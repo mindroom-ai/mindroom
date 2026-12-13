@@ -16,7 +16,7 @@ from logging.handlers import QueueHandler, RotatingFileHandler
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Event, RLock, Thread
-from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast, override
 from weakref import ref
 
 from mindroom.background_tasks import run_blocking_until_complete
@@ -367,13 +367,10 @@ class _RotatingLogFile(RotatingFileHandler):
         Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
         return super()._open()
 
-    def emit(self, record: logging.LogRecord) -> None:
-        """A failed write (including failed error reporting) must not stop the writer."""
-        try:
-            super().emit(record)
-        except Exception:
-            with suppress(Exception):
-                self.handleError(record)
+    @override
+    def handleError(self, record: logging.LogRecord) -> None:
+        """Propagate the write failure to the writer without touching stderr."""
+        raise  # noqa: PLE0704 - called from logging's exception handlers
 
 
 def _report_drops(dropped: dict[Path, int]) -> None:
@@ -399,6 +396,8 @@ class _ToolCallLogWriter:
         self._pending_records = 0
         self._dropped: defaultdict[Path, int] = defaultdict(int)
         self._handlers: dict[Path, _RotatingLogFile] = {}
+        self._failed_writes = 0
+        self._first_write_failure: tuple[Path, str] | None = None
 
     def append(self, path: Path, line: str) -> None:
         """Accept a line or drop it until the backlog has completely caught up."""
@@ -436,20 +435,25 @@ class _ToolCallLogWriter:
                 with suppress(Exception):
                     handler.close()
 
+    def _write(self, item: _LogItem) -> None:
+        try:
+            handler = self._handlers.get(item.path)
+            if handler is None:
+                handler = self._handlers[item.path] = _RotatingLogFile(item.path)
+            handler.emit(logging.makeLogRecord({"msg": item.line, "levelno": logging.INFO, "levelname": "INFO"}))
+        except Exception as error:
+            self._failed_writes += 1
+            if self._first_write_failure is None:
+                self._first_write_failure = (item.path, _safe_error_message(error))
+
     def _run(self) -> None:
         try:
             while not isinstance(item := self._queue.get(), _StopItem):
                 try:
-                    with suppress(Exception):
-                        if isinstance(item, _LogItem):
-                            handler = self._handlers.get(item.path)
-                            if handler is None:
-                                handler = self._handlers[item.path] = _RotatingLogFile(item.path)
-                            handler.emit(
-                                logging.makeLogRecord({"msg": item.line, "levelno": logging.INFO, "levelname": "INFO"}),
-                            )
-                        elif item.close_path:
-                            self._close_handlers(item.path)
+                    if isinstance(item, _LogItem):
+                        self._write(item)
+                    elif item.close_path:
+                        self._close_handlers(item.path)
                 finally:
                     if isinstance(item, _LogItem):
                         with self._lock:
@@ -480,12 +484,15 @@ class _ToolCallLogWriter:
             if isinstance(item, _StopItem) and not self._exiting and self._thread is None and self._atexit_registered:
                 atexit.unregister(self._close_at_exit)
                 self._atexit_registered = False
+                self._failed_writes = 0
+                self._first_write_failure = None
             return self._take_drops() if not self._pending_records else {}
 
     def _close_at_exit(self) -> None:
         with self._lock:
             self._exiting = True
-        if not (dropped := self.sync(_StopItem())):
+        dropped = self.sync(_StopItem())
+        if not dropped and self._first_write_failure is None:
             return
         handlers = list(logging.getLogger().handlers)
         with ExitStack() as stack:
@@ -500,6 +507,17 @@ class _ToolCallLogWriter:
                     handler.enqueue = target.handle
                     stack.callback(delattr, handler, "enqueue")
             _report_drops(dropped)
+            # Library logging may also write synchronously to stderr. Report only after storage owners have unwound.
+            if self._first_write_failure is not None:
+                path, error = self._first_write_failure
+                with suppress(Exception):
+                    contextvars.Context().run(
+                        logger.warning,
+                        "Tool call log dropped records due to write errors",
+                        first_failed_path=str(path),
+                        first_error=error,
+                        dropped_records=self._failed_writes,
+                    )
             for handler in handlers:
                 with suppress(Exception):
                     handler.flush()

@@ -10,7 +10,6 @@ import subprocess
 import sys
 import threading
 import traceback
-from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -596,8 +595,6 @@ def test_tool_call_log_recovers_from_filesystem_errors(
             monkeypatch.setattr(stream, "write", maybe_fail_write)
         return stream
 
-    stderr = StringIO()
-    monkeypatch.setattr(sys, "stderr", stderr)
     if operation == "mkdir":
         monkeypatch.setattr(Path, "mkdir", maybe_fail_mkdir)
     else:
@@ -605,19 +602,26 @@ def test_tool_call_log_recovers_from_filesystem_errors(
     _record_test_call(paths, 1)
     _record_test_call(paths, 2)
     flush_tool_call_logs(paths)
-    assert "Filesystem temporarily unavailable" in stderr.getvalue()
+    assert tool_calls._TOOL_CALL_WRITER._failed_writes == 1
     assert [json.loads(line)["result"] for line in log_path.read_text().splitlines()] == [2]
 
 
-def test_tool_call_log_drains_an_inaccessible_path_with_closed_stderr(tmp_path: Path) -> None:
-    """If even handleError's output is broken, the drain still completes and other paths still write."""
+@pytest.mark.parametrize("stderr_mode", ["closed", "blocked"])
+def test_tool_call_log_drains_an_inaccessible_path_with_unavailable_stderr(tmp_path: Path, stderr_mode: str) -> None:
+    """A failed write must not hold up a healthy root's write, flush, or close via stderr."""
     child = """
+import asyncio
 import logging
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
+
+from structlog.contextvars import bind_contextvars
 
 from mindroom.constants import tracking_dir
-from mindroom.tool_system.tool_calls import flush_tool_call_logs
+from mindroom.logging_config import use_library_logging
+from mindroom.tool_system.tool_calls import aclose_tool_call_logs, flush_tool_call_logs
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_tool_calls import _record_test_call
 
@@ -626,14 +630,53 @@ blocked, working = [test_runtime_paths(root / name) for name in ("blocked", "wor
 tracking_dir(blocked).parent.mkdir(parents=True)
 tracking_dir(blocked).touch()  # A file in place of the directory always prevents mkdir, even as root.
 logging.raiseExceptions = True
-sys.stderr.close()
-_record_test_call(blocked, 0)
-_record_test_call(working, 1)
-flush_tool_call_logs()
+release = Event()
+stderr = sys.stderr
+
+class BlockedStderr:
+    def write(self, text):
+        release.wait()
+        return stderr.write(text)
+
+    def flush(self):
+        stderr.flush()
+
+if sys.argv[2] == "closed":
+    stderr.close()
+else:
+    sys.stderr = BlockedStderr()
+use_library_logging()
+logging.basicConfig(level=logging.WARNING)
+bind_contextvars(correlation_id="unrelated-exit-context")
+
+def drain():
+    flush_tool_call_logs()
+    asyncio.run(aclose_tool_call_logs(working.storage_root))
+
+with ThreadPoolExecutor(max_workers=1) as pool:
+    try:
+        _record_test_call(blocked, 0)
+        _record_test_call(blocked, 1)
+        _record_test_call(working, 2)
+        pool.submit(drain).result(timeout=5)
+    finally:
+        release.set()
 """
-    subprocess.run([sys.executable, "-c", child, str(tmp_path)], capture_output=True, check=True, timeout=20)
+    result = subprocess.run(
+        [sys.executable, "-c", child, str(tmp_path), stderr_mode],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
     working_log = tmp_path / "working" / "mindroom_data" / "tracking" / "tool_calls.jsonl"
-    assert json.loads(working_log.read_text())["result"] == 1
+    assert json.loads(working_log.read_text())["result"] == 2
+    if stderr_mode == "blocked":
+        assert result.stderr.count("Tool call log dropped records due to write errors") == 1
+        assert "dropped_records=2" in result.stderr
+        assert "blocked/mindroom_data/tracking/tool_calls.jsonl" in result.stderr
+        assert "unrelated-exit-context" not in result.stderr
 
 
 def test_tool_call_log_drains_at_exit_after_logging_is_reconfigured(tmp_path: Path) -> None:
