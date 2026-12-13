@@ -29,6 +29,13 @@ def test_mcp_server_config_validates_stdio_shape() -> None:
     assert config.command == "npx"
 
 
+def test_mcp_server_call_timeout_defaults_to_five_minutes_and_can_be_overridden() -> None:
+    """A slow server can override the default with a YAML integer."""
+    assert MCPServerConfig(transport="stdio", command="npx").call_timeout_seconds == 300.0
+    config = MCPServerConfig.model_validate({"transport": "stdio", "command": "npx", "call_timeout_seconds": 600})
+    assert config.call_timeout_seconds == 600.0
+
+
 def test_mcp_server_close_timeout_defaults_to_five_seconds_and_can_be_overridden() -> None:
     """A server can set its own teardown budget."""
     assert MCPServerConfig(transport="stdio", command="npx").close_timeout_seconds == 5.0

@@ -236,7 +236,7 @@ class MCPServerConfig(BaseModel):
     include_tools: list[str] = Field(default_factory=list, description="Optional remote tool allowlist")
     exclude_tools: list[str] = Field(default_factory=list, description="Optional remote tool denylist")
     startup_timeout_seconds: float = Field(default=20.0, gt=0, description="Startup timeout")
-    call_timeout_seconds: float = Field(default=120.0, gt=0, description="Default call timeout")
+    call_timeout_seconds: float = Field(default=300.0, gt=0, description="Default call timeout")
     close_timeout_seconds: float = Field(
         default=5.0,
         gt=0,

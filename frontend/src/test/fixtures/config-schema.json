@@ -4499,7 +4499,7 @@
           "type": "number"
         },
         "call_timeout_seconds": {
-          "default": 120.0,
+          "default": 300.0,
           "description": "Default call timeout",
           "exclusiveMinimum": 0,
           "title": "Call Timeout Seconds",
