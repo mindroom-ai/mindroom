@@ -26666,7 +26666,11 @@ Upgrade the provisioning service first, then upgrade the MindRoom backend and re
 Remove any operator grant-file setting from the provisioning configuration before upgrading; configure sharing with `desktop_pairing_users` on each agent instead.
 
 If an existing namespace-exempt install has lost its linked owner or credentials, [recover that same link](#pair-again) to keep sharing its plain IDs.
-If the install was never linked, run `mindroom connect`, restart MindRoom, and ask recipients to use the shared agent's ID in the assigned namespace.
+
+If the install was never linked, run `mindroom connect` and restart MindRoom.
+Connecting and restarting do not rename existing agents.
+With a namespaced link, provision and share a new agent in the assigned namespace rather than reusing an existing plain-ID agent.
+To share an existing plain ID, use a trusted link that the provisioning operator has explicitly made namespace-exempt.
 
 # Docker Deployment
 
