@@ -883,6 +883,7 @@ _HTTP_EXPORTS = [
     "require_room_member",
     "require_room_messenger",
     "require_room_reader",
+    "runtime_room_reader",
     "stream_room_reader",
     "tool_room_plaintext_power",
     "worker_relay",
@@ -916,6 +917,7 @@ _ELSEWHERE_SIGNATURES = {
     "mindroom.plugin_http.require_room_member": "(request, room_id)",
     "mindroom.plugin_http.require_room_messenger": "(request, room_id)",
     "mindroom.plugin_http.require_room_reader": "(request, room_id)",
+    "mindroom.plugin_http.runtime_room_reader": "(runtime_paths, user, room_id, *, expected_config)",
     "mindroom.plugin_http.stream_room_reader": "(websocket, user, room_id)",
     "mindroom.plugin_http.TerminalError": "(status_code, detail)",
     "mindroom.plugin_http.tool_room_plaintext_power": "(context)",
@@ -929,7 +931,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 69), "470c738c531d8b341c36c31c5eebe049bd43454448418a7a2d2be20281ee0a95")
+_PINNED_VERSION = ((1, 70), "0a8425475d6d5d3fc3870a5bbcc796e581104da18346dfa0c84ff73da06558e7")
 
 
 def _is_enum(obj: object) -> bool:

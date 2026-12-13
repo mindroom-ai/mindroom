@@ -224,6 +224,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.70 adds [`runtime_room_reader`](#reading-a-room) for trusted background room reads.
 Plugin API 1.69 adds verified plaintext power reads for [routes](#reading-a-room) and [tools](#tool-runtime-context), and the [requester identity helpers](#people-agents-and-administrators).
 Plugin API 1.68 adds [`OAuthDiscoveryConfig.client_registration`](#oauth-providers), an opt-in registration preference of `"auto"`, `"dcr"`, or `"cimd"`.
 Plugin API 1.67 adds [memory backends](#memory-backends), [reply memory exposures](hooks.md#reply-memory-exposures), and [multi-type room state snapshots](hooks.md#room-state-and-recent-messages).
@@ -1350,6 +1351,12 @@ MindRoom resolves `root` itself, never from the request; a route that opens file
 It checks each room as `require_room_member` does and leaves out a room whose check fails, and it answers 401 without a live session and 503 with `Room membership is unavailable.` outside `mindroom run`.
 A plugin that uses `require_room_reader` or `client_rooms` states `"mindroom_plugin_api": "1.7"` in its manifest, one that uses `modes()` or `set_modes()` states `"1.9"`, one that calls `history()` states `"1.11"`, one that uses `agents()` or `agent()` states `"1.13"`, one that relies on `terminal` being `none` for a shell in the primary process, or `watch` for a `static_runner` that does not mount the agents' storage, states `"1.18"`, and one that relies on `files` being `read` for writing toolkits on such a `static_runner` states `"1.19"`.
 A plugin that calls `human_members()` states `"mindroom_plugin_api": "1.65"`.
+
+`await runtime_room_reader(runtime_paths, user, room_id, expected_config=config)` from `mindroom.plugin_http` opens a fresh `RoomReader` for trusted background work without an HTTP request or WebSocket connection.
+Pass the runtime and `ClientUser` from server-owned state, never from an unauthenticated request.
+It checks room membership and workspace admission just as a client request does, and answers 503 if the embedded room API or its config is unavailable or if the live config no longer matches `expected_config`.
+Open a fresh reader for each background check because it keeps its opening roster and config snapshot, and expect 503 during startup, shutdown, or config reload.
+Plugins using this helper declare `"mindroom_plugin_api": "1.70"`.
 
 ### Posting to a room
 

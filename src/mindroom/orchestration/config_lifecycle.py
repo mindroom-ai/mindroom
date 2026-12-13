@@ -43,13 +43,6 @@ _REPLACEMENT_DRAIN_WARNING_INTERVAL_SECONDS = 30.0
 _REPLACEMENT_DRAIN_FORCE_AFTER_SECONDS = 600.0
 
 
-def _effective_config_state(config: Config) -> tuple[dict[str, object], object, tuple[object, ...]]:
-    """Compare runtime config, preserving typed approval rules and plugin settings."""
-    payload = config.runtime_model_dump()
-    payload.pop("plugins", None)
-    return payload, config.tool_approval, tuple(entry.reload_state() for entry in config.plugins)
-
-
 @dataclass
 class _ReplacementDrainState:
     """Track response-drain state for one replacement apply."""
@@ -282,9 +275,9 @@ class ConfigReloadLifecycle:
 
             self._warn_pending_store_restarts(new_config)
 
-            current_effective_config = _effective_config_state(current_config)
-            new_effective_config = _effective_config_state(new_config)
-            runtime_effective_config = _effective_config_state(runtime_config)
+            current_effective_config = current_config.effective_reload_state()
+            new_effective_config = new_config.effective_reload_state()
+            runtime_effective_config = runtime_config.effective_reload_state()
             if (
                 self._incomplete_config is None
                 and current_effective_config == new_effective_config == runtime_effective_config
@@ -345,7 +338,7 @@ class ConfigReloadLifecycle:
                     self._incomplete_config = repair_config
                     updated = await self._apply_config_transition(repair_config, fully_applied_config)
                     self._incomplete_config = None
-                if _effective_config_state(fully_applied_config) != _effective_config_state(requested_config):
+                if fully_applied_config.effective_reload_state() != requested_config.effective_reload_state():
                     self._incomplete_config = requested_config
                     requested_updated = await self._apply_config_transition(
                         fully_applied_config,
