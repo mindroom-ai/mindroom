@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging.config
+import os
 import queue
 import subprocess
 import sys
@@ -831,6 +832,41 @@ atexit.register(release.set)
     assert [json.loads(line)["result"] for line in log_path.read_text().splitlines()] == list(range(6))
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork only")
+def test_tool_call_log_writer_starts_fresh_after_fork(tmp_path: Path) -> None:
+    """A forked child can drain records even though the parent's writer thread does not survive fork."""
+    child = """
+import os
+import signal
+import sys
+from pathlib import Path
+
+from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
+from tests.test_tool_calls import _record_test_call
+
+paths = test_runtime_paths(Path(sys.argv[1]))
+_record_test_call(paths, 0)
+flush_tool_call_logs()
+if (pid := os.fork()) == 0:
+    signal.alarm(10)  # Bound a stuck drain or atexit and let the subprocess parent reap this child.
+    _record_test_call(paths, 1)
+    flush_tool_call_logs()
+    sys.exit(0)
+_, status = os.waitpid(pid, 0)
+assert os.waitstatus_to_exitcode(status) == 0, f"fork child failed with wait status {status}"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", child, str(tmp_path)],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    log_path = tmp_path / "mindroom_data" / "tracking" / "tool_calls.jsonl"
+    assert [json.loads(line)["result"] for line in log_path.read_text().splitlines()] == [0, 1]
+
+
 def test_tool_call_log_reports_write_failures_to_queued_app_logs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -846,6 +882,7 @@ from pathlib import Path
 
 from mindroom import logging_config
 from mindroom.constants import tracking_dir
+from mindroom.tool_system import tool_calls
 from mindroom.tool_system.tool_calls import ToolCallTiming, aclose_tool_call_logs, record_tool_failure
 from tests.runtime_fixture_helpers import test_runtime_paths
 
@@ -877,6 +914,8 @@ for index in range(1, 3):
     fail_tool_call(index)
     asyncio.run(aclose_tool_call_logs(paths.storage_root))
 assert_first_notice_written()
+assert tool_calls._TOOL_CALL_WRITER._failed_writes == 0
+assert tool_calls._TOOL_CALL_WRITER._first_write_failure is None
 """
     result = subprocess.run(
         [sys.executable, "-c", child, str(tmp_path)],

@@ -10344,6 +10344,7 @@ depends_on = [
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.tool_calls",
     "mindroom.tool_system.tool_hooks",
     "mindroom.agent_reply_membership",
     "mindroom.authorization",

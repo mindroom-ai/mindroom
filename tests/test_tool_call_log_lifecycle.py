@@ -18,11 +18,13 @@ from mindroom import _headless_config, headless, orchestrator
 from mindroom.cli import headless as headless_cli
 from mindroom.constants import tracking_dir
 from mindroom.file_locks import file_lock_is_held
+from mindroom.plugin_testing import load_plugin
 from mindroom.tool_system import tool_calls
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.headless_cli_helpers import cli_fixture, configured_agent, run_state  # noqa: F401 - pytest fixture.
 from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
 from tests.support.turn_mocks import install_model_providers
+from tests.test_plugin_testing import ALICE, CONFIG, EXAMPLE, ROOM, SETTINGS
 from tests.test_tool_calls import _record_test_call
 
 if TYPE_CHECKING:
@@ -131,6 +133,46 @@ async def test_temporary_headless_storage_waits_for_the_tool_log_writer(
     assert log_path not in writer._handlers
     assert not root.exists()
     assert not list(temporary_roots.iterdir())
+
+
+def test_load_plugin_drains_and_closes_its_tool_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A call can return while the writer is stalled, but the plugin context must drain and close its file."""
+    log_path = tmp_path / "mindroom_data" / "tracking" / "tool_calls.jsonl"
+    stalled, release = threading.Event(), threading.Event()
+    streams: list[TextIO] = []
+    writer = tool_calls._TOOL_CALL_WRITER
+    open_file, sync = tool_calls._RotatingLogFile._open, writer.sync
+
+    def stall_open(handler: tool_calls._RotatingLogFile) -> TextIO:
+        stalled.set()
+        assert release.wait(10)
+        stream = open_file(handler)
+        streams.append(stream)
+        return stream
+
+    def release_on_close(item: tool_calls._DrainItem | tool_calls._StopItem) -> tool_calls._Notices:
+        if isinstance(item, tool_calls._DrainItem) and item.close_path == log_path:
+            release.set()
+        return sync(item)
+
+    monkeypatch.setattr(tool_calls._RotatingLogFile, "_open", stall_open)
+    monkeypatch.setattr(writer, "sync", release_on_close)
+    config = CONFIG | {"debug": {"log_llm_requests": True}}
+    try:
+        with load_plugin(EXAMPLE, tmp_path, config=config, settings=SETTINGS) as plugin:
+            plugin.add_room(ROOM, members={ALICE: "Alice"})
+            call = plugin.call_tool("greeter", "greet", {"name": "Ann"}, agent="helper", sender=ALICE, room=ROOM)
+            assert asyncio.run(call).status == "ok"
+            assert stalled.wait(5)
+            assert not log_path.exists()
+
+        assert release.is_set(), "load_plugin exited without draining its tool log"
+        assert json.loads(log_path.read_text())["arguments"] == {"name": "Ann"}
+        [stream] = streams
+        assert stream.closed
+        assert log_path not in writer._handlers
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio

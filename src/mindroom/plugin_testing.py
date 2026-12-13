@@ -94,6 +94,7 @@ from mindroom.tool_system.runtime_context import (
     emit_custom_event,
     tool_runtime_context,
 )
+from mindroom.tool_system.tool_calls import aclose_tool_call_logs
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.turn_origin import classify_turn_origin
@@ -721,6 +722,8 @@ def load_plugin(
     with ExitStack() as stack:
         try:
             portal = stack.enter_context(start_blocking_portal())
+            # LIFO: retire memory and restore the prior publication before draining, while the portal is alive.
+            stack.callback(portal.call, aclose_tool_call_logs, runtime_paths.storage_root)
             plugins = ConfigPlugins.of(generation, validated, runtime_paths)
             serving = portal.call(bind_memory, validated, plugins)
             try:

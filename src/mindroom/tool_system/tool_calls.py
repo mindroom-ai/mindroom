@@ -7,6 +7,7 @@ import contextvars
 import json
 import logging
 import math
+import os
 import traceback
 from collections import defaultdict
 from contextlib import suppress
@@ -497,6 +498,8 @@ class _ToolCallLogWriter:
             handler.emit(logging.makeLogRecord({"msg": item.line, "levelno": logging.INFO, "levelname": "INFO"}))
         except Exception as error:
             with self._lock:
+                if self._write_failure_reported:
+                    return
                 self._failed_writes += 1
                 if self._first_write_failure is None:
                     self._first_write_failure = (item.path, _safe_error_message(error))
@@ -566,6 +569,17 @@ class _ToolCallLogWriter:
 
 
 _TOOL_CALL_WRITER = _ToolCallLogWriter()
+
+
+def _reset_tool_call_writer_after_fork() -> None:
+    """Discard inherited writer thread state in a forked child."""
+    global _TOOL_CALL_WRITER
+    atexit.unregister(_TOOL_CALL_WRITER._close_at_exit)
+    _TOOL_CALL_WRITER = _ToolCallLogWriter()
+
+
+if os.name == "posix":
+    os.register_at_fork(after_in_child=_reset_tool_call_writer_after_fork)
 
 
 def _tool_call_log_path(storage_root: Path) -> Path:
