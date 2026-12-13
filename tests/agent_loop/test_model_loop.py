@@ -655,8 +655,8 @@ async def test_the_tool_call_limit_refuses_counted_calls_and_caps_the_requests()
     ]
 
 
-async def test_final_text_at_the_tool_request_cap_completes_without_a_limit_warning() -> None:
-    """A continuation hook cannot turn a finished text reply into a tool-budget stop."""
+async def test_tool_request_cap_reports_a_blocked_continuation_without_appending_its_notice() -> None:
+    """The loop keeps the final text and reports why it could not honor the requested continuation."""
     model = ScriptedModel(
         [calls(tool_call("add", "c1", a=1, b=1)), calls(tool_call("add", "c2", a=2, b=2)), answer("Done")],
     )
@@ -675,7 +675,7 @@ async def test_final_text_at_the_tool_request_cap_completes_without_a_limit_warn
         )
 
     assert record.content == "Done"
-    assert events[-1] == LoopEnded(paused=False)
+    assert events[-1] == LoopEnded(paused=False, stop_reason="max_tool_calls")
     assert len(model.requests) == 3
     assert notice not in messages
     assert not any(entry["event"] == "tool_call_limit_reached" for entry in logs)

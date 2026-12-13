@@ -523,17 +523,16 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 break
             calls_at_last_answer = record.model_calls
             if not message.tool_calls:
-                if isinstance(record, RunRecord):
-                    if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
-                        record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
-                    elif (
-                        turn.stop_reason in (None, "end")
-                        and record.metadata is not None
-                        and message.meta.cut_off_text is None
-                        and message.authored_text().strip()
-                    ):
-                        record.metadata.pop(RUN_LOOP_STOP_REASON, None)
-                        record.metadata.pop(RUN_LOOP_STOP_DETAIL, None)
+                if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
+                    record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
+                elif (
+                    turn.stop_reason in (None, "end")
+                    and record.metadata is not None
+                    and message.meta.cut_off_text is None
+                    and message.authored_text().strip()
+                ):
+                    record.metadata.pop(RUN_LOOP_STOP_REASON, None)
+                    record.metadata.pop(RUN_LOOP_STOP_DETAIL, None)
                 next_step = await _continue_after_text(hooks, state, turn)
                 if isinstance(next_step, StopText):
                     stop_reason = next_step.reason
@@ -618,11 +617,11 @@ def _discard_unstarted_batch(state: LoopState, message: Message, steer: StreamSt
 
 def _end_for_failing_tool(tool_name: str, state: LoopState, progress: _Progress) -> TextDelta:
     """End the run for ``tool_name``: log it, add the line saying why to its content, and return that line's delta."""
-    tool = state.record.failing_tools[tool_name]
-    logger.warning("failing_tool_ended_run", entity=_entity(state.record), tool_name=tool_name)
+    record = state.record
+    tool = record.failing_tools[tool_name]
+    logger.warning("failing_tool_ended_run", entity=_entity(record), tool_name=tool_name)
     text = failing_tool_stop_text(tool_name, tool)
-    if isinstance(record := state.record, RunRecord):
-        record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: "failing_tool", RUN_LOOP_STOP_DETAIL: text}
+    record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: "failing_tool", RUN_LOOP_STOP_DETAIL: text}
     _add_text(text, state, progress)
     return TextDelta(text)
 
@@ -687,7 +686,7 @@ async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCom
         if isinstance(decision, ContinueText):
             limit = state._request_limit
             if limit == "max_tool_calls":
-                return StopText()
+                return StopText(limit)
             # Let the request boundary report a model budget stop without appending an unsent notice.
             if decision.notice is not None and limit is None:
                 state.messages.append(decision.notice)

@@ -26,6 +26,7 @@ from structlog.testing import capture_logs
 
 from mindroom import ai_runtime, loop_hooks, response_turn
 from mindroom.agent_loop.model_loop import LoopHooks
+from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.approval.manager import get_approval_store
 from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.approval.receipt_readers import approval_receipt_context
@@ -3552,6 +3553,45 @@ def _shown(bot: AgentBot) -> str:
     content = bot.client.room_send.await_args_list[-1].kwargs["content"]
     shown = content.get("m.new_content", content)
     return str(tool_markers_in_text(shown)["body"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop", "reason"),
+    [("max_tool_calls", "step_limit"), ("output_limit", "budget_limit"), ("failing_tool", "step_limit")],
+)
+async def test_team_goal_pauses_on_leader_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+    reason: str,
+) -> None:
+    """The team leader's stop must reach the bound goal, even when the reply has visible prose."""
+    if stop == "failing_tool":
+        turns = [
+            calls(tool_call("wait_goal", f"wait-{i}", reason="")) for i in range(MAX_CONSECUTIVE_TOOL_FAILURES + 2)
+        ]
+    elif stop == "output_limit":
+        turns = [[TurnCompleted(message=Message(role="assistant", content="Partial"), stop_reason="output_limit")]]
+    else:
+        turns = [answer("Still working.") for _ in range(3)]
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=turns,
+        max_tool_calls_per_turn=1 if stop == "max_tool_calls" else None,
+    )
+    bot = _team_bot(team)
+    await bot._response_runner.generate_team_response_helper(
+        replace(_request("/goal Investigate"), disposition=SourceDisposition.GOAL),
+        member_names=team.member_names,
+        team_mode="coordinate",
+    )
+    leader, _ = team.stored_runs()
+    assert leader.loop_stop_reason == stop
+    goal = await bot.journal_principal().goals.get(ROOM_ID, THREAD_ID)
+    assert goal
+    assert (goal.status, goal.reason) == ("paused", reason)
 
 
 @pytest.mark.asyncio

@@ -167,6 +167,24 @@ async def test_goal_control_stops_bound_reply(tmp_path: Path, monkeypatch: pytes
 
 
 @pytest.mark.asyncio
+async def test_prose_only_goal_pauses_at_tool_request_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even without a tool call, the goal cannot continue past the last allowed request."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={"default": [answer("Still working.") for _ in range(3)]},
+    )
+    turn.bot.config.agents["general"].max_tool_calls_per_turn = 1
+    await _send_goal(turn, 0, "/goal investigate")
+    assert len(turn.models["default"].requests) == 3
+    goal = await turn.bot.journal_principal().goals.get(_ROOM, _SOURCE)
+    assert goal
+    assert (goal.status, goal.reason) == ("paused", "step_limit")
+
+
+@pytest.mark.asyncio
 async def test_wait_wakes_on_requester_then_pause_requires_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
