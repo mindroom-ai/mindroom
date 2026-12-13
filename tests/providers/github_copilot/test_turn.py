@@ -114,8 +114,16 @@ async def test_repeated_unoffered_batches_fail_without_waiting_for_idle() -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", ["misalignment_policy_violation", "MODERATION_BLOCKED", "prohibited_content"])
-async def test_runtime_policy_code_is_not_masked_by_upstream_code(code: str) -> None:
+@pytest.mark.parametrize(
+    ("code", "public_code"),
+    [
+        ("misalignment_policy_violation", "misalignment_policy_violation"),
+        ("MODERATION_BLOCKED", "MODERATION_BLOCKED"),
+        ("prohibited_content", "prohibited_content"),
+        ("content_filter:/private/path", None),
+    ],
+)
+async def test_runtime_policy_code_is_not_masked_by_upstream_code(code: str, public_code: str | None) -> None:
     event = _event(
         "session.error",
         errorType="query",
@@ -129,7 +137,7 @@ async def test_runtime_policy_code_is_not_masked_by_upstream_code(code: str) -> 
         await _handoff(event)
 
     assert raised.value.code == SAFEGUARD_REFUSAL
-    assert raised.value.provider_code == code
+    assert raised.value.provider_code == public_code
     assert fails_over(raised.value)
 
 

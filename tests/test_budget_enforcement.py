@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 
 from mindroom.ai import TurnResult
 from mindroom.background_tasks import wait_for_background_tasks
-from mindroom.budgets.monitor import BudgetMonitor
+from mindroom.budgets.monitor import BudgetMonitor, budget_allows_model_fallback
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.budgets import BudgetsConfig
@@ -593,6 +593,21 @@ async def test_capped_user_cannot_fail_over_from_unpriced_primary_to_priced_fall
 
     assert len(models_by_ref["opus"].requests) == 1
     assert models_by_ref["bedrock-opus"].requests == []
+
+
+def test_retargeted_fallback_checks_live_prices_for_its_retained_identity(tmp_path: Path) -> None:
+    config = _make_config({"leader": AgentConfig(display_name="Leader")})
+    _budget(config)
+    paths = _runtime_paths(tmp_path)
+    pinned = config.models["backup"] = ModelConfig(provider="openai", id="retained-model")
+    live = config.model_copy(deep=True)
+    live.models["backup"] = ModelConfig(provider="ollama", id="local-free")
+    live.budgets = BudgetsConfig(fallback_model="backup", monthly_limit_usd=0)
+    live.models["priced-retained"] = pinned.model_copy(update={"pricing": ModelPricing(input=5, output=25)})
+
+    assert budget_allows_model_fallback(config, config, paths, None, _ALICE, "backup")
+    assert budget_allows_model_fallback(live, live, paths, None, _ALICE, "backup")
+    assert not budget_allows_model_fallback(config, live, paths, None, _ALICE, "backup")
 
 
 def test_context_scope_precedence_and_restoration(tmp_path: Path) -> None:

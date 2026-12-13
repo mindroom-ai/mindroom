@@ -590,7 +590,9 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     raise
                 fields["duration_ms"] = _elapsed_ms(started)
                 logger.warning("Compaction summary chunk failed", **fields, error=failure_text(exc))
-                if _terminal_summary_error(exc) and not (isinstance(exc, AIPolicyError) and candidate.eligible):
+                if isinstance(exc, AIPolicyError) and candidate.eligible is not None:
+                    break
+                if _terminal_summary_error(exc):
                     raise
                 last_error = exc
                 decision = retry.retry_budget(

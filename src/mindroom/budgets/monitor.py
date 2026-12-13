@@ -188,10 +188,15 @@ def budget_allows_model_fallback(
         and current is not None
         and pinned.configured_destination() == current.configured_destination()
     )
-    if same_destination and _is_budget_fallback_ref(config, model_name, live.budgets.fallback_model):
+    if same_destination:
+        exempt = _is_budget_fallback_ref(config, model_name, live.budgets.fallback_model)
+        return exempt or not is_priced_model(live, model_name)
+    if pinned is None:
         return True
-    # A retained route has its own pricing and cannot inherit the new destination's budget exemption.
-    return not is_priced_model(live if same_destination else config, model_name)
+    # Either price table can price the retained identity; it cannot inherit the new destination's budget exemption.
+    identity = model_identity(pinned)
+    key = (identity.provider, identity.id)
+    return key not in model_prices(config) and key not in model_prices(live)
 
 
 @dataclass(frozen=True, slots=True)

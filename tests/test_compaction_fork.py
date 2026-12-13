@@ -21,6 +21,7 @@ from structlog.testing import capture_logs
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
+from mindroom.ai_policy import AIPolicyError
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.history.compaction import compact_scope_history
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
@@ -2026,6 +2027,36 @@ async def test_fork_refusal_does_not_revisit_primary_after_cold_fallback_fails()
     assert is_transient_context(warm_request.messages[-1].content)
     assert "<new_conversation>" in cold_request.messages[-1].get_content_string()
     assert not primary.requests
+
+
+@pytest.mark.parametrize("warm", [True, False], ids=["warm-refusal", "cold-refusal"])
+@pytest.mark.asyncio
+async def test_pre_dispatch_policy_block_on_xml_fallback_does_not_replace_the_primary_failure(*, warm: bool) -> None:
+    refusal = ModelSafeguardRefusal(provider="openai")
+    primary = summary_model("Cold primary summary" if warm else refusal, model_id=_ID.id, provider=_ID.provider)
+    backup = summary_model("Unexpected backup summary")
+    warm_model, summarizer, fork, runs = _fork_case([_raise_step(refusal)], primary, xml_fallback=backup)
+    policy_error = AIPolicyError("chat", "models.fallback", ("cloud",), frozenset({"local"}), None)
+    denied: list[ModelRequest] = []
+
+    def deny_backup(_inner: ModelProvider, request: ModelRequest) -> Never:
+        denied.append(request)
+        raise policy_error
+
+    [route] = summarizer.fallbacks
+    guarded = replace(route, model=WrappedProvider(backup, deny_backup), eligible=lambda: True)
+    summarizer = replace(summarizer, fallbacks=(guarded,))
+
+    if warm:
+        assert await summarize_runs(summarizer, None, runs, fork=fork) == ("Cold primary summary", "primary")
+    else:
+        with pytest.raises(ModelSafeguardRefusal) as raised:
+            await summarize_runs(summarizer, None, runs)
+        assert raised.value is refusal
+
+    assert len(warm_model.requests) == int(warm)
+    assert len(primary.requests) == len(denied) == 1
+    assert not backup.requests
 
 
 @pytest.mark.asyncio
