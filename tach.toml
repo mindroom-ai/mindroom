@@ -4157,6 +4157,7 @@ depends_on = [
 from = ["mindroom.workflow"]
 expose = [
     "AgentError",
+    "AgentResult",
     "PartialFailure",
     "Session",
     "ShellResult",

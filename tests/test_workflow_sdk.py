@@ -481,15 +481,17 @@ def test_stop_reason_opt_in_does_not_change_the_wire_request(
     session: bool,
 ) -> None:
     """Both helpers wrap the parsed answer from the settled receipt without changing what is sent."""
-    gateway.polls_before_settled = 1
     gateway.respond = lambda request: completed(None) if request["kind"] == "session" else completed(None, **fields)
     answer = False if "result_ref" in fields else None
     requests = []
     for include in (False, True):
         sdk._local.lane = sdk._Lane("")  # Replay from the same root call keys and first session turn.
         call = sdk.spawn("reviewer").ask if session else sdk.agent
-        gateway.results[f"n{len(gateway.nodes)}"] = False
+        if "result_ref" in fields:
+            gateway.results[f"n{len(gateway.nodes)}"] = answer
+        gateway.polls_before_settled = 1
         result = call("Review", schema={"type": ["boolean", "null"]}, include_stop_reason=include)
+        assert gateway.polls_before_settled == 0
         if include:
             assert result == sdk.AgentResult(answer=answer, stop_reason=reason)
             with pytest.raises(TypeError, match="not JSON serializable"):

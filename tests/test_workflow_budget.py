@@ -219,7 +219,7 @@ async def test_recovered_workflow_enforces_remaining_cap_between_requests(
 @pytest.mark.parametrize("schema", [None, {"type": "boolean"}], ids=["text", "structured"])
 @pytest.mark.parametrize("stop_reason", [None, "cost_limit"], ids=["clean", "wrap-up"])
 @pytest.mark.asyncio
-async def test_agent_stop_reason_survives_opt_in_on_resume(
+async def test_agent_stop_reason_opt_in_for_fresh_and_replayed_turns(
     local_stack: LocalWorkflowStack,  # noqa: F811 - pytest fixture
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -227,7 +227,7 @@ async def test_agent_stop_reason_survives_opt_in_on_resume(
     schema: dict[str, str] | None,
     stop_reason: str | None,
 ) -> None:
-    """Identical valid answers end either normally or at a budget wrap-up; opting in reuses the saved turn."""
+    """A clean or budget-limited turn gives the same answer with or without metadata, including on replay."""
     local_stack.context.config.models["default"].pricing = ModelPricing(input=1, output=2)
     local_stack.show()
     local_stack.engine.agents = local_stack._agents
@@ -238,7 +238,7 @@ async def test_agent_stop_reason_survives_opt_in_on_resume(
 from mindroom.workflow import agent, spawn
 
 def main(args):
-    include = False
+    include = INCLUDE_STOP_REASON
     options = {"schema": args["schema"]}
     if include:
         options["include_stop_reason"] = True
@@ -248,15 +248,23 @@ def main(args):
         reply = agent("Report", max_cost_usd=0.10, **options)
     return [reply.answer, reply.stop_reason] if include else reply
 """
-    run = await local_stack.start(source, args={"session": session, "schema": schema})
+    # Both APIs and both answer types opt in on a fresh turn in one case and on replay in the other.
+    fresh_include = session != (schema is not None)
+    run = await local_stack.start(
+        source.replace("INCLUDE_STOP_REASON", str(fresh_include)),
+        args={"session": session, "schema": schema},
+    )
     done = await local_stack.engine.wait(run.run_id)
-    expected = False if schema is not None else "false"
-    assert (done.state, done.result) == (WorkflowRunState.COMPLETED, expected), done.error
+    plain = False if schema is not None else "false"
+    wrapped = [plain, stop_reason]
+    assert (done.state, done.result) == (WorkflowRunState.COMPLETED, wrapped if fresh_include else plain), done.error
     assert len(model.requests) == len(steps) + 1
 
-    await local_stack.resume(run.run_id, source=source.replace("include = False", "include = True"))
+    await local_stack.resume(run.run_id, source=source.replace("INCLUDE_STOP_REASON", str(not fresh_include)))
     replayed = await local_stack.engine.wait(run.run_id)
-    assert (replayed.state, replayed.result) == (WorkflowRunState.COMPLETED, [expected, stop_reason]), replayed.error
+    assert (replayed.state, replayed.result) == (WorkflowRunState.COMPLETED, plain if fresh_include else wrapped), (
+        replayed.error
+    )
     assert len(model.requests) == len(steps) + 1
 
 

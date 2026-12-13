@@ -11008,7 +11008,8 @@ The turn runs as a [subagent](https://docs.mindroom.chat/tools/agent-orchestrati
 
 Pass `include_stop_reason=True` to get `AgentResult(answer, stop_reason)` instead of just the answer.
 Its `.answer` is the same text or parsed JSON you would otherwise get.
-A usable budget wrap-up can have `.stop_reason == 'cost_limit'`; `None` means no persisted stop reason is available, not a guarantee of exhaustive completion.
+For example, `.stop_reason` can be `'cost_limit'` when the agent wraps up at its budget.
+`None` means no persisted stop reason is available, not a guarantee of exhaustive completion.
 Return the fields you need in a JSON report, not the `AgentResult` itself.
 
 | Option | Meaning |
@@ -11272,7 +11273,8 @@ That call waits for the new run and returns its report to the agent.
 
 A script can start agents and runs through `tool()` as well.
 
-- `tool("delegate", "run_subagent", task=..., agent_name=..., system_prompt=...)` is the same as `agent()`: the run shows an agent call, with a job of its own, and the call returns the agent's answer.
+- `tool("delegate", "run_subagent", task=..., agent_name=..., system_prompt=...)` shows an agent call with its own job and returns only the agent's answer.
+  To also get the stop reason, use `agent(..., include_stop_reason=True)` instead.
 - `tool("workflow", "workflow_write", action="start", source=...)` starts a run inside the script's run and returns its report.
   Its agents are as deep as the script's own.
 - Both first pass what every `tool()` call passes: the tool must still be the agent's, the hooks run, and the operator's approval rule for `run_subagent` or `workflow_write` applies.

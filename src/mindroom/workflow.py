@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Never, Self, TypedDict, Unpack, cast, overload
+from typing import TYPE_CHECKING, Never, Self, TypedDict, cast, overload
 
 from mindroom.script_runs.launch_contract import (
     ENTRY_ENV,
@@ -425,22 +425,9 @@ def _call(
     name: str | None = None,
     cached: bool = True,
     timeout: float | None = None,
+    include_stop_reason: bool = False,
 ) -> object:
     """Run one node: submit it under *key* or the lane's next key, wait until it settles, return its result or raise."""
-    return _call_settled(kind, args, key=key, label=label, name=name, cached=cached, timeout=timeout)[0]
-
-
-def _call_settled(
-    kind: str,
-    args: dict[str, object],
-    *,
-    key: str | None = None,
-    label: str | None = None,
-    name: str | None = None,
-    cached: bool = True,
-    timeout: float | None = None,
-) -> tuple[object, dict[str, object]]:
-    """Run one node and return its full result and settled receipt, or raise if it failed."""
     lane = _current_lane()
     meta = {"cached": cached, "phase": lane.phase, "label": label, "name": name, "timeout": timeout}
     gateway = _gateway()
@@ -459,7 +446,12 @@ def _call_settled(
             receipt = gateway.poll(node_id, state=str(receipt["state"]))
     if receipt["state"] == "completed":
         result = gateway.result(node_id) if receipt.get("result_ref") else receipt.get("result")
-        return result, receipt
+        if kind in {"agent", "turn"} and "schema" not in args:
+            result = str(result)
+        if include_stop_reason:
+            raw = receipt.get("stop_reason")
+            return AgentResult(answer=result, stop_reason=raw if isinstance(raw, str) and raw else None)
+        return result
     errs = {"agent": AgentError, "turn": AgentError, "session": AgentError, "tool": ToolError}
     raise _failure(receipt, errs.get(kind, WorkflowError))
 
@@ -488,62 +480,11 @@ def _check_options(function: str, given: Iterable[str], allowed: frozenset[str])
         raise WorkflowError(msg)
 
 
-def _agent_answer(
-    call: Callable[[], tuple[object, dict[str, object]]],
-    schema: object,
-    include_stop_reason: bool,
-) -> object:
-    """Validate the client option before the call and shape the successful answer."""
+def _check_include_stop_reason(include_stop_reason: bool) -> None:
+    """Reject non-bool flags before starting a node or consuming a session turn."""
     if not isinstance(include_stop_reason, bool):
         msg = "include_stop_reason must be a bool."
         raise WorkflowError(msg)
-    value, receipt = call()
-    answer = str(value) if schema is None else value
-    if not include_stop_reason:
-        return answer
-    raw = receipt.get("stop_reason")
-    return AgentResult(answer=answer, stop_reason=raw if isinstance(raw, str) and raw else None)
-
-
-class _AgentCallOptions(TypedDict, total=False):
-    """Agent keywords shared by the return-type overloads."""
-
-    agent_name: str | None
-    title: str | None
-    name: str | None
-    model: str | None
-    system_prompt: str | None
-    schema: object
-    tools: list[str] | None
-    skills: list[str] | None
-    knowledge: list[str] | None
-    profile: str | None
-    minimal: bool
-    timeout: float | None
-    max_cost_usd: float | None
-    output_path: str | None
-    dedicated_worker: bool | None
-    resource_profile: str | None
-    sandbox: bool | None
-    mount_dir: str | None
-    mount_read_only: bool | None
-
-
-@overload
-def agent(
-    task: str,
-    *,
-    include_stop_reason: Literal[False] = False,
-    **options: Unpack[_AgentCallOptions],
-) -> object: ...
-
-
-@overload
-def agent(task: str, *, include_stop_reason: Literal[True], **options: Unpack[_AgentCallOptions]) -> AgentResult: ...
-
-
-@overload
-def agent(task: str, *, include_stop_reason: bool, **options: Unpack[_AgentCallOptions]) -> object: ...
 
 
 def agent(
@@ -592,11 +533,8 @@ def agent(
     label = (_clean_label(str(title)) if title is not None else None) or (lane.branch_label if name is None else None)
     if schema is not None:
         call["schema"] = schema
-    return _agent_answer(
-        functools.partial(_call_settled, "agent", call, label=label, name=name, timeout=timeout),
-        schema,
-        include_stop_reason,
-    )
+    _check_include_stop_reason(include_stop_reason)
+    return _call("agent", call, label=label, name=name, timeout=timeout, include_stop_reason=include_stop_reason)
 
 
 _SHARED_OPTIONS = (
@@ -657,36 +595,6 @@ class Session:
     def __init__(self, key: str, name: str) -> None:
         self._key, self._name, self._turn, self._lock = key, name, 0, threading.Lock()
 
-    @overload
-    def ask(
-        self,
-        message: str,
-        *,
-        schema: object = None,
-        timeout: float | None = None,
-        include_stop_reason: Literal[False] = False,
-    ) -> object: ...
-
-    @overload
-    def ask(
-        self,
-        message: str,
-        *,
-        schema: object = None,
-        timeout: float | None = None,
-        include_stop_reason: Literal[True],
-    ) -> AgentResult: ...
-
-    @overload
-    def ask(
-        self,
-        message: str,
-        *,
-        schema: object = None,
-        timeout: float | None = None,
-        include_stop_reason: bool,
-    ) -> object: ...
-
     def ask(
         self,
         message: str,
@@ -697,17 +605,14 @@ class Session:
     ) -> object:
         """Send the next message and return its answer, or an `AgentResult` with `include_stop_reason=True`."""
         _current_lane()
-
-        def call() -> tuple[object, dict[str, object]]:
-            with self._lock:
-                self._turn += 1
-                turn = self._turn
-            args: dict[str, object] = {"session": self._key, "turn": turn, "message": str(message)}
-            if schema is not None:
-                args["schema"] = schema
-            return _call_settled("turn", args, name=self._name, timeout=timeout)
-
-        return _agent_answer(call, schema, include_stop_reason)
+        _check_include_stop_reason(include_stop_reason)
+        with self._lock:
+            self._turn += 1
+            turn = self._turn
+        call: dict[str, object] = {"session": self._key, "turn": turn, "message": str(message)}
+        if schema is not None:
+            call["schema"] = schema
+        return _call("turn", call, name=self._name, timeout=timeout, include_stop_reason=include_stop_reason)
 
 
 def spawn(
