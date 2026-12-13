@@ -86,16 +86,16 @@ class TestMemoryTools:
             yield mock_search
 
     @pytest.mark.asyncio
-    @pytest.mark.usefixtures("similar_lookup")
-    async def test_add_memory(self, tools: MemoryTools) -> None:
-        """Test that add_memory stores content via add_agent_memory."""
+    async def test_add_memory_reports_duplicate(self, tools: MemoryTools, similar_lookup: AsyncMock) -> None:
+        """Forward content and report the write outcome, even when the lookup found a related row."""
+        similar_lookup.return_value = MemorySearchOutcome([{"id": "prior", "memory": "The user prefers dark mode"}])
         with patch(
             "mindroom.custom_tools.memory.add_agent_memory",
-            return_value=MemoryAddResult("created"),
+            return_value=MemoryAddResult("duplicate"),
         ) as mock_add:
             result = await tools.memory(action="add", content="The user prefers dark mode")
 
-            mock_add.assert_called_once_with(
+            mock_add.assert_awaited_once_with(
                 "The user prefers dark mode",
                 "test_agent",
                 tools._config,
@@ -104,8 +104,7 @@ class TestMemoryTools:
                 execution_identity=None,
                 scope=None,
             )
-            assert "Memorized" in result
-            assert "dark mode" in result
+            assert result == "Memory already present."
 
     @pytest.mark.asyncio
     async def test_add_memory_uses_stored_execution_identity(
@@ -130,7 +129,10 @@ class TestMemoryTools:
             execution_identity=execution_identity,
         )
 
-        with patch("mindroom.custom_tools.memory.add_agent_memory", new_callable=AsyncMock) as mock_add:
+        with patch(
+            "mindroom.custom_tools.memory.add_agent_memory",
+            return_value=MemoryAddResult("created"),
+        ) as mock_add:
             await tools.memory(action="add", content="Remember this")
 
         assert mock_add.await_args.kwargs["execution_identity"] == execution_identity
@@ -244,7 +246,7 @@ class TestMemoryTools:
     async def test_add_memory_reply_stays_plain_when_the_similar_lookup_fails(self, tools: MemoryTools) -> None:
         """A failed similar-memory lookup never fails the add."""
         with (
-            patch("mindroom.custom_tools.memory.add_agent_memory", new_callable=AsyncMock),
+            patch("mindroom.custom_tools.memory.add_agent_memory", return_value=MemoryAddResult("created")),
             patch(
                 "mindroom.custom_tools.memory.search_agent_memories",
                 new_callable=AsyncMock,
@@ -870,7 +872,7 @@ class TestMemoryToolRegistration:
 @pytest.mark.parametrize(
     ("status", "expected"),
     [
-        ("created", "Memorized: green tea"),
+        ("created", "Memorized: green tea\n\nFound 1 memory(ies):\n1. [id=s] safe match"),
         ("updated", "Updated memory: green tea"),
         ("duplicate", "Memory already present."),
         ("similar", "Similar memory found; nothing stored."),
@@ -884,7 +886,10 @@ async def test_plugin_add_never_searches_and_reports_no_write_honestly(
     """The provider alone decides whether the requested write is safe or redundant."""
     async with memory_turn(tmp_path, supports_scope_hint=True) as turn:
         backend = memory_provider(turn.plugins)
-        backend.result = MemoryAddResult(status, ({"id": "s", "memory": "safe match"},) if status == "similar" else ())
+        backend.result = MemoryAddResult(
+            status,
+            ({"id": "s", "memory": "safe match"},) if status in {"created", "similar"} else (),
+        )
         tools = MemoryTools("general", turn.config, turn.runtime_paths)
         result = await tools.memory("add", content="green tea", scope=" notes ")
         [(operation, ctx, content, metadata)] = backend.calls
