@@ -1912,6 +1912,26 @@ async def test_fork_timeout_downgrades_to_cold_xml(*, backup_fails: bool) -> Non
 
 
 @pytest.mark.asyncio
+async def test_fork_refusal_does_not_revisit_primary_after_cold_fallback_fails() -> None:
+    primary = summary_model("unexpected primary XML", model_id=_ID.id, provider=_ID.provider)
+    fallback = summary_model(ProviderError("no quota", provider="openai", code=QUOTA_EXHAUSTED))
+    fork_model, summarizer, fork, runs = _fork_case(
+        [_raise_step(ModelSafeguardRefusal(provider="openai"))],
+        primary,
+        xml_fallback=fallback,
+    )
+
+    with pytest.raises(ProviderError, match="no quota"):
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    [warm_request] = fork_model.requests
+    [cold_request] = fallback.requests
+    assert is_transient_context(warm_request.messages[-1].content)
+    assert "<new_conversation>" in cold_request.messages[-1].get_content_string()
+    assert not primary.requests
+
+
+@pytest.mark.asyncio
 async def test_fork_usage_save_failure_warns_and_fatal_errors_propagate() -> None:
     metrics = MessageMetrics(tokens=TokenCounts(input_tokens=1_000, output_tokens=20, cache_read_tokens=800))
     xml_primary = summary_model("never", model_id=_ID.id, provider=_ID.provider)

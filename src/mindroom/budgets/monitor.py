@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["BudgetMonitor", "budget_model", "budget_user_id", "is_priced_model"]
+__all__ = ["BudgetMonitor", "budget_allows_model_fallback", "budget_model", "budget_user_id", "is_priced_model"]
 
 logger = get_logger(__name__)
 
@@ -115,6 +115,22 @@ def _is_budget_fallback_ref(config: Config, ref: str, fallback_model: str) -> bo
     )
 
 
+def _spend_at_cap(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    monitor: BudgetMonitor | None,
+    requester_id: str,
+) -> tuple[str, float, float] | None:
+    """Return canonical requester, spend and limit if the cap has been reached."""
+    if config.budgets is None or (user_id := budget_user_id(requester_id, config, runtime_paths)) is None:
+        return None
+    limit = _budget_limit_usd(config.budgets, monitor.caps.get(user_id) if monitor is not None else None)
+    if limit is None:
+        return None
+    spend = monitor._spend_usd(user_id) if monitor is not None else 0.0
+    return (user_id, spend, limit) if limit_reached(spend, limit) else None
+
+
 def budget_model(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -137,16 +153,11 @@ def budget_model(
     # Unpriced models add no tracked spend, so swapping them could only raise cost.
     if _is_budget_fallback_ref(config, model_name, budgets.fallback_model) or not is_priced_model(config, model_name):
         return model_name
-    canonical_requester_id = budget_user_id(requester_id, config, runtime_paths)
-    if canonical_requester_id is None:
-        return model_name
-    limit = _budget_limit_usd(budgets, monitor.caps.get(canonical_requester_id) if monitor is not None else None)
-    if limit is None:
-        return model_name
-    spend = monitor._spend_usd(canonical_requester_id) if monitor is not None else 0.0
-    if not limit_reached(spend, limit):
+    cap = _spend_at_cap(config, runtime_paths, monitor, requester_id)
+    if cap is None:
         return model_name
     if log_fallback:
+        canonical_requester_id, spend, limit = cap
         logger.info(
             "budget_fallback_applied",
             requester_id=canonical_requester_id,
@@ -156,6 +167,28 @@ def budget_model(
             limit_usd=limit,
         )
     return budgets.fallback_model
+
+
+def budget_allows_model_fallback(
+    config: Config,
+    live: Config,
+    runtime_paths: RuntimePaths,
+    monitor: BudgetMonitor | None,
+    requester_id: str | None,
+    model_name: str,
+) -> bool:
+    """Check the live cap against the configured route actually serving the fallback."""
+    if live.budgets is None or requester_id is None:
+        return True
+    pinned, current = config.models.get(model_name), live.models.get(model_name)
+    if config is live or (
+        pinned is not None
+        and current is not None
+        and pinned.configured_destination() == current.configured_destination()
+    ):
+        return budget_model(live, runtime_paths, monitor, requester_id, model_name, log_fallback=False) == model_name
+    # A retained route has its own pricing and cannot inherit the new destination's budget exemption.
+    return not is_priced_model(config, model_name) or _spend_at_cap(live, runtime_paths, monitor, requester_id) is None
 
 
 @dataclass(frozen=True, slots=True)

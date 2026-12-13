@@ -448,18 +448,9 @@ def fallback_eligibility(
                 live=live,
             ):
                 return False
-        # Use live budget settings when they describe the bound destination, not a replacement route.
-        budget_config = config
-        if live is not config:
-            pinned, current = config.models.get(candidate), live.models.get(candidate)
-            if (
-                pinned is not None
-                and current is not None
-                and pinned.configured_destination() == current.configured_destination()
-            ):
-                budget_config = live
-        return budget_config.budgets is None or _budget_allows_fallback(
-            budget_config,
+        return live.budgets is None or _budget_allows_fallback(
+            config,
+            live,
             runtime_paths,
             requester,
             candidate,
@@ -471,24 +462,22 @@ def fallback_eligibility(
 
 def _budget_allows_fallback(
     config: Config,
+    live: Config,
     runtime_paths: RuntimePaths,
     bound_requester: str | None,
     candidate_ref: str,
     monitor: BudgetMonitor | None,
 ) -> bool:
-    from mindroom.budgets.monitor import budget_model  # noqa: PLC0415
+    from mindroom.budgets.monitor import budget_allows_model_fallback  # noqa: PLC0415
 
     requester_id = bound_requester if bound_requester is not None else current_requester_id()
-    return (
-        budget_model(
-            config,
-            runtime_paths,
-            monitor or current_budget_monitor(),
-            requester_id,
-            candidate_ref,
-            log_fallback=False,
-        )
-        == candidate_ref
+    return budget_allows_model_fallback(
+        config,
+        live,
+        runtime_paths,
+        monitor or current_budget_monitor(),
+        requester_id,
+        candidate_ref,
     )
 
 

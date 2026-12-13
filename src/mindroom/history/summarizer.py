@@ -121,18 +121,17 @@ class ChunkState:
     fork: SummaryFork | None = None
     shrunk_budget_tokens: int | None = None
     fork_only: bool = False
-    limit_xml_retry: bool = field(default=False, init=False)
-    prefer_fallback: bool = field(default=False, init=False)
+    warm_failure: str | None = field(default=None, init=False)
 
     def _xml_models(self) -> Iterator[SummaryModel]:
-        """After a failed warm fork try the remaining routes first, with cold XML on primary as a last resort."""
+        """After a failed warm fork try the remaining routes before considering cold XML on primary."""
         current = self.current_model
-        if not self.prefer_fallback:
+        if self.warm_failure is None:
             yield current
         while self.fallbacks:
             fallback, self.fallbacks = self.fallbacks[0], self.fallbacks[1:]
             yield fallback
-        if self.prefer_fallback:
+        if self.warm_failure is not None:
             yield current
 
 
@@ -318,15 +317,12 @@ def _elapsed_ms(started: float) -> int:
     return int((asyncio.get_running_loop().time() - started) * 1000)
 
 
-def _fork_fallback_reason(state: ChunkState, error: Exception) -> str:
-    state.prefer_fallback = True
-    reason = (
+def _fork_fallback_reason(error: Exception) -> str:
+    return (
         "timeout"
         if is_summary_timeout(error)
         else next((r for kind, r in _FORK_FALLBACK_REASONS if isinstance(error, kind)), "empty_or_invalid")
     )
-    state.limit_xml_retry = reason in {"safeguard_refusal", "timeout"}
-    return reason
 
 
 async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade rules together
@@ -409,10 +405,11 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
         if state.fork_only:
             log_outcome("Compaction fork failed", compaction_strategy="fork", error=failure_text(exc))
             raise
+        state.warm_failure = _fork_fallback_reason(exc)
         log_outcome(
             "Compaction fork failed; falling back to XML summary",
             compaction_strategy="xml",
-            fork_fallback_reason=_fork_fallback_reason(state, exc),
+            fork_fallback_reason=state.warm_failure,
             error=failure_text(exc),
         )
         return None
@@ -469,6 +466,9 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
     last_error: Exception | None = None
     reusable: _BuiltInput | None = None
     for candidate in st._xml_models():
+        if candidate is first and st.warm_failure == "safeguard_refusal" and last_error is not None:
+            # A distinct route was actually tried; don't send the history back to the refusing route.
+            break
         if candidate.eligible is not None and not candidate.eligible():
             continue
         budget = candidate.input_budget_tokens
@@ -491,7 +491,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         if not xml.text:
             continue
         retry = DEFAULT_SUMMARY_RETRY_POLICY
-        if candidate is first and st.limit_xml_retry:
+        if candidate is first and st.warm_failure in {"safeguard_refusal", "timeout"}:
             retry = replace(retry, max_attempts=1)
 
         source = xml.source
@@ -549,6 +549,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 logger.warning("Compaction summary chunk failed", **fields, error=failure_text(exc))
                 if _terminal_summary_error(exc) and not (isinstance(exc, AIPolicyError) and candidate.eligible):
                     raise
+                last_error = exc
                 decision = retry.retry_budget(
                     attempt=attempt,
                     budget=budget,
@@ -566,14 +567,12 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                         shrunk_budget = budget
                         continue
 
-                last_error = exc
                 reusable = xml if budget == candidate.input_budget_tokens else None
                 break
             fields["duration_ms"] = _elapsed_ms(started)
             logger.info("Compaction summary chunk completed", **fields, compaction_strategy="xml")
             st.current_model, st.shrunk_budget_tokens = candidate, shrunk_budget
-            st.limit_xml_retry = False
-            st.prefer_fallback = False
+            st.warm_failure = None
             return SummaryChunk(summary, list(runs[:folded_count]), candidate.name, candidate.model.identity.id)
 
     if last_error is not None:

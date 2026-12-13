@@ -1531,6 +1531,58 @@ async def test_compaction_rechecks_live_policy_and_budget_before_dispatch(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lowered", [False, True], ids=["new-zero-cap", "lowered-cap-with-retargeted-budget-fallback"])
+async def test_retargeted_implicit_active_fallback_still_obeys_the_live_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    lowered: bool,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=500)
+    config.models["summary"] = ModelConfig(provider="openai", id="summary-model", context_window=48_000)
+    config.models["default"].pricing = ModelPricing(input=1, output=1)
+    if lowered:
+        config.budgets = BudgetsConfig(fallback_model="summary", monthly_limit_usd=10)
+    live = config.model_copy(deep=True)
+    live.models["default"] = ModelConfig(provider="openai", id="replacement", context_window=48_000)
+    live.budgets = BudgetsConfig(fallback_model="default" if lowered else "summary", monthly_limit_usd=int(lowered))
+    settings = live.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(
+        config=live,
+        history_settings=settings,
+        active_model_name="default",
+        active_config=config,
+        active_context_window=48_000,
+        pin_active_context_window=True,
+    )
+    refusal = ModelSafeguardRefusal(provider="openai")
+    primary = summary_model(refusal)
+    active = summary_model("Must not send the summary to the retained paid route", model_id="test-model")
+    install_model_providers(monkeypatch, {"summary": primary})
+    identity = build_requester_execution_identity(agent_name="test_agent", runtime_paths=paths, requester_id="@a:test")
+    monitor = MagicMock(caps={})
+    monitor._spend_usd.return_value = 1 if lowered else 0
+    monkeypatch.setattr(registry, "current_budget_monitor", lambda: monitor)
+
+    with live_config_context(lambda: live):
+        summarizer = _load_fallback_summarizer(
+            inputs,
+            live,
+            paths,
+            active_model=active,
+            active_config=config,
+            execution_identity=identity,
+        )
+        with pytest.raises(ModelSafeguardRefusal) as error:
+            await summarize_runs(summarizer, None, [_completed_run("one")])
+
+    assert error.value is refusal
+    assert len(primary.requests) == 1
+    assert not active.requests
+
+
+@pytest.mark.asyncio
 async def test_unloadable_dedicated_summary_model_uses_active_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

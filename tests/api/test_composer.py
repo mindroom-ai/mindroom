@@ -687,7 +687,7 @@ async def test_refusal_pricing_uses_proven_request_boundaries(api: _Api, dispatc
         )
 
 
-async def test_fallback_refusal_counts_the_failed_and_answering_models_once(api: _Api) -> None:
+async def test_fallback_refusal_counts_both_failed_requests_once(api: _Api) -> None:
     """The refusal belongs to the fallback route, but both requests count toward the same user's budget."""
     primary_id = api.provider.identity
     prior = MessageMetrics(tokens=TokenCounts(input_tokens=10).with_totals())
@@ -735,7 +735,7 @@ async def test_fallback_refusal_counts_the_failed_and_answering_models_once(api:
         (primary_id.provider, primary_id.id): 10,
         (backup.identity.provider, backup.identity.id): 20,
     }
-    assert [call["outcome"] for call in row["provider_calls"]] == ["failed", "completed"]
+    assert [call["outcome"] for call in row["provider_calls"]] == ["failed", "failed"]
     [spent] = monitor.status().users
     assert (spent.user_id, spent.spend_usd) == (_ALICE, pytest.approx(0.0021))
     await monitor._scan(requested=True)
