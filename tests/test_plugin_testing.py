@@ -114,6 +114,14 @@ def test_a_route_reads_the_room_as_set_up(plugin: LoadedPlugin) -> None:
     assert plugin.client(ALICE).get(f"{ROUTES}/about").json()["thread_mode"] is None
 
 
+def test_route_reads_verified_plaintext_power(plugin: LoadedPlugin) -> None:
+    """A room added with the public test kit supplies the state needed to verify its power."""
+    plugin.add_room(ROOM, members={ALICE: "Alice", BOB: "Bob"}, power_levels={"users": {ALICE: 100}})
+    for user, admin in ((ALICE, True), (BOB, False)):
+        response = plugin.client(user).get(f"{ROUTES}/plaintext-power")
+        assert (response.status_code, response.json()) == (200, admin)
+
+
 def test_a_room_is_direct_as_running_agents_tell_and_no_load_sees_another_ones_answer(tmp_path: Path) -> None:
     """A room its members joined as a direct message is one, as is one person alone with an agent; loads never share."""
     cases = [
@@ -276,6 +284,7 @@ async def test_hook_reads_room_state_event_senders(plugin: LoadedPlugin) -> None
     assert isinstance(ctx, MessageReceivedContext)
     members = await ctx.query_room_state_events(ROOM, "m.room.member")
     assert members is not None
+    assert set(members) == {ALICE}
     assert members[ALICE].sender == ALICE
     snapshot = await ctx.query_room_state_snapshot(
         ROOM,

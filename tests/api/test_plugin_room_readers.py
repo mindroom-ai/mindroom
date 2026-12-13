@@ -21,6 +21,7 @@ from mindroom.api import room_reads
 from mindroom.api.app_state import ensure_app_state
 from mindroom.api.client_sessions import client_session_store
 from mindroom.matrix import rooms
+from mindroom.matrix.client_session import _RoomStateResponse
 from mindroom.matrix.rooms import is_dm_room
 from mindroom.orchestration.plugin_http_runtime import bind_room_members, unbind_room_members
 from mindroom.plugin_http import ClientUser, RoomPower, RoomReader, client_rooms, require_room_reader
@@ -77,6 +78,8 @@ def _state(
             "content": power_levels if power_levels is not None else {"users": {ALICE: 100}},
         },
     ]
+    for user_id, content in (members if members is not None else {ROUTER: {"membership": "join"}}).items():
+        events.append({"type": "m.room.member", "state_key": user_id, "sender": user_id, "content": content})
     if encrypted:
         events.append(
             {
@@ -86,9 +89,16 @@ def _state(
                 "content": {"algorithm": "m.megolm.v1.aes-sha2"},
             },
         )
-    for user_id, content in (members or {}).items():
-        events.append({"type": "m.room.member", "state_key": user_id, "sender": user_id, "content": content})
-    return nio.RoomGetStateResponse(events, ROOM)
+    return nio.RoomGetStateResponse(
+        [event | {"event_id": f"${i}", "origin_server_ts": i} for i, event in enumerate(events)],
+        ROOM,
+    )
+
+
+def _filtered_state(state: nio.RoomGetStateResponse, dropped: dict[str, object]) -> nio.RoomGetStateResponse:
+    response = _RoomStateResponse.from_dict([*state.events, dropped], ROOM)
+    assert isinstance(response, nio.RoomGetStateResponse)
+    return response
 
 
 def _client(
@@ -292,6 +302,134 @@ async def test_a_failed_power_read_answers_503_never_no_power() -> None:
 
 
 @pytest.mark.asyncio
+async def test_plaintext_power_is_fresh_and_uses_only_canonical_creator_power() -> None:
+    """Read power anew without rechecking membership or using the steward's authority."""
+    state = _state(room_version="12", additional_creators=(CAROL,), power_levels={"events_default": 100})
+    state.events.insert(0, state.events[0] | {"state_key": "stray", "sender": ROUTER})
+    client = _client({BOB: None}, state=_filtered_state(state, {"type": "m.room.topic"}))
+    reader = await _reader(client, BOB)
+    power = await reader.plaintext_power()
+    assert power is not None
+    assert not power.encrypted
+    assert power.creators == {ALICE, CAROL}
+    assert power.may_send(CAROL, "m.room.message")
+    assert not power.may_send(reader.user.user_id, "m.room.message")
+    assert not power.is_admin(ROUTER)
+
+    client.room_get_state.return_value = _state(
+        room_version="9",
+        power_levels={"users": {BOB: "50"}, "events_default": "50"},
+    )
+    renewed = await reader.plaintext_power()
+    assert renewed is not None
+    assert renewed.may_send(BOB, "m.room.message")
+    assert client.room_get_state.await_count == 2
+    client.joined_members.assert_awaited_once_with(ROOM)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room_version", ["9", "10", "12", "org.matrix.hydra.11"])
+@pytest.mark.parametrize(
+    "threshold",
+    [{"events_default": "50"}, {"events": {"m.room.message": "50"}}],
+    ids=["scalar", "map"],
+)
+async def test_plaintext_power_only_accepts_string_thresholds_before_version_10(
+    room_version: str,
+    threshold: dict[str, object],
+) -> None:
+    """Verify both scalar and event-specific thresholds according to the canonical room version."""
+    reader = await _reader(_client(state=_state(room_version=room_version, power_levels=threshold)))
+    assert (await _answer(reader.plaintext_power()))[0] == (200 if room_version == "9" else 503)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decoder", [nio.RoomGetStateResponse, _RoomStateResponse])
+@pytest.mark.parametrize("reader_membership", ["leave", "missing", "duplicate"])
+async def test_plaintext_power_requires_current_state(
+    decoder: type[nio.RoomGetStateResponse],
+    reader_membership: str,
+) -> None:
+    """A joined requester cannot use a departure snapshot or one without an unambiguous join for the reading bot."""
+    members = {ALICE: {"membership": "join"}}
+    if reader_membership != "missing":
+        members[ROUTER] = {"membership": "join" if reader_membership == "duplicate" else reader_membership}
+    state = _state(members=members)
+    if reader_membership == "duplicate":
+        state.events.append(state.events[-1] | {"event_id": "$leave", "content": {"membership": "leave"}})
+    response = decoder.from_dict(state.events, ROOM)
+    assert isinstance(response, nio.RoomGetStateResponse)
+    reader = await _reader(_client(state=response))
+    assert reader.user.user_id == ALICE
+    assert (await _answer(reader.plaintext_power()))[0] == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["", "unexpected"])
+async def test_plaintext_power_reports_encryption_at_any_key(key: str) -> None:
+    """Even an unexpected key or malformed algorithm does not make an encrypted room plaintext."""
+    state = _state(encrypted=True)
+    state.events[-1].update(state_key=key, content=None)
+    assert await (await _reader(_client(state=state))).plaintext_power() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "damage",
+    ["missing-create", "duplicate-create", "duplicate-power", "wrong-room", "foreign-event", "untyped", "non-list"],
+)
+async def test_plaintext_power_rejects_ambiguous_state(damage: str) -> None:
+    """Malformed, inconsistent or conflicting responses cannot grant plaintext power."""
+    state = _state()
+    match damage:
+        case "missing-create":
+            state.events[0]["state_key"] = "stray"
+        case "duplicate-create" | "duplicate-power":
+            state.events.append(state.events[0 if damage == "duplicate-create" else 3])
+        case "wrong-room":
+            state.room_id = OTHER_ROOM
+        case "foreign-event":
+            state.events[-1]["room_id"] = OTHER_ROOM
+        case "untyped":
+            state.events.append({"state_key": "", "content": {}})
+        case "non-list":
+            state.events = None  # type: ignore[assignment]
+    reader = await _reader(_client(state=state))
+    assert (await _answer(reader.plaintext_power()))[0] == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event_type",
+    [None, "", "m.room.create", "m.room.power_levels", "m.room.member", "m.room.encryption"],
+)
+async def test_plaintext_power_rejects_dropped_relevant_state(event_type: str | None) -> None:
+    """An apparently intact remainder is not proof when the decoder dropped relevant state."""
+    state = _filtered_state(_state(), {"type": event_type})
+    reader = await _reader(_client(state=state))
+    assert (await _answer(reader.plaintext_power()))[0] == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_index", "fields"),
+    [
+        (0, {"sender": None}),
+        (0, {"content": {"room_version": "unknown"}}),
+        (0, {"content": {"room_version": "12", "additional_creators": [BOB, None]}}),
+        (3, {"content": []}),
+        (3, {"content": {"users": {BOB: True}, "users_default": 100}}),
+        (3, {"content": {"events": {"m.room.message": None}}}),
+    ],
+)
+async def test_plaintext_power_rejects_malformed_auth_content(event_index: int, fields: dict[str, object]) -> None:
+    """Unusable creators or levels cannot be interpreted with permissive defaults."""
+    state = _state()
+    state.events[event_index].update(fields)
+    assert (await _answer((await _reader(_client(state=state))).plaintext_power()))[0] == 503
+
+
+@pytest.mark.asyncio
 async def test_a_power_read_that_never_answers_503(monkeypatch: pytest.MonkeyPatch) -> None:
     """A state read that hangs gives up after the lookup timeout with 503, never holding the request open."""
     monkeypatch.setattr(room_reads, "_ROOM_READ_TIMEOUT_SECONDS", 0.01)
@@ -299,6 +437,7 @@ async def test_a_power_read_that_never_answers_503(monkeypatch: pytest.MonkeyPat
     reader = await _reader(client)
     client.room_get_state = _never_answers
     assert await _answer(reader.power()) == (503, "Room state read failed; try again.")
+    assert (await _answer(reader.plaintext_power()))[0] == 503
 
 
 @pytest.mark.asyncio
@@ -414,3 +553,27 @@ def test_routes_read_a_room_through_the_dependency() -> None:
     assert http.get("/my-rooms", headers=alice).json() == [ROOM]
     unbind_room_members(app)
     assert http.get(f"/rooms/{room}/roster", headers=alice).status_code == 503
+
+
+def test_route_gates_plaintext_power_on_membership_and_state() -> None:
+    """The route sees distinct results for non-membership, encrypted state and unavailable state."""
+    client = _client(state=_state(power_levels={"users": {ROUTER: 100}, "events_default": 50}))
+    app = _bound(client)
+
+    @app.get("/rooms/{room_id}/power")
+    async def read(reader: Annotated[RoomReader, Depends(require_room_reader)]) -> bool | None:
+        power = await reader.plaintext_power()
+        return None if power is None else power.may_send(reader.user.user_id, "m.room.message")
+
+    http = TestClient(app)
+    path = f"/rooms/{quote(ROOM, safe='')}/power"
+    headers = {user: dict(_request(app, user).headers) for user in (ALICE, BOB)}
+    assert http.get(path, headers=headers[BOB]).status_code == 403
+    client.room_get_state.assert_not_awaited()
+    denied = http.get(path, headers=headers[ALICE])
+    assert (denied.status_code, denied.json()) == (200, False)
+    client.room_get_state.return_value = _state(encrypted=True)
+    encrypted = http.get(path, headers=headers[ALICE])
+    assert (encrypted.status_code, encrypted.json()) == (200, None)
+    client.room_get_state.return_value = nio.RoomGetStateError("Unknown", "M_UNKNOWN")
+    assert http.get(path, headers=headers[ALICE]).status_code == 503

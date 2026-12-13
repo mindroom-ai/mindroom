@@ -368,6 +368,7 @@ _.zoom_manage  # Toolkit function its @tool mark offers (src/mindroom/tools/zoom
 _.zoom_read  # Toolkit function its @tool mark offers (src/mindroom/tools/zoom.py)
 _.is_on  # Trafilatura's crawl loop reads it to stop (src/mindroom/tools/trafilatura.py)
 _.is_direct  # Plugin route API, called by plugins (src/mindroom/plugin_http.py)
+_.plaintext_power  # Plugin route API, called by plugins (src/mindroom/plugin_http.py)
 _.set_modes  # Plugin route API, called by plugins (src/mindroom/plugin_http.py)
 _.reply_in_effect  # Plugin route API, read by plugins (src/mindroom/plugin_http.py)
 _.human_members  # Plugin route API, called by plugins (src/mindroom/plugin_http.py)

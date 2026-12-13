@@ -3652,6 +3652,7 @@ depends_on = [
 visibility = [
     "mindroom.api.room_triggers",
     "mindroom.orchestration.plugin_http_runtime",
+    "mindroom.plugin_http",
 ]
 
 [[modules]]
@@ -15068,12 +15069,14 @@ depends_on = [
     "mindroom.api.connection_agents",
     "mindroom.api.plugin_origins",
     "mindroom.api.plugin_routes",
+    "mindroom.api.room_reads",
     "mindroom.constants",
     "mindroom.entity_directory",
     "mindroom.event_sources",
     "mindroom.hooks.types",
     "mindroom.logging_config",
     "mindroom.matrix.history_visibility",
+    "mindroom.matrix.identity",
     "mindroom.matrix.reserved_content",
     "mindroom.matrix.room_power",
     "mindroom.matrix.room_reconciliation",
@@ -15130,6 +15133,7 @@ expose = [
     "require_room_messenger",
     "require_room_reader",
     "stream_room_reader",
+    "tool_room_plaintext_power",
     "worker_relay",
 ]
 

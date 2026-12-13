@@ -21,10 +21,12 @@ __all__ = [
     "send_power_level",
     "state_power_level",
     "user_power_level",
+    "valid_power_levels",
 ]
 
 _PRIVILEGED_CREATOR_PREVIEW_VERSION = "org.matrix.hydra.11"
 _FIRST_PRIVILEGED_CREATOR_VERSION = 12
+_STRING_POWER_LEVEL_ROOM_VERSIONS = frozenset(str(version) for version in range(1, 10))
 _DEFAULT_USER_POWER_LEVEL = 0
 # The level Matrix clients show as room admin, and the one MindRoom grants the users it makes room admins.
 ROOM_ADMIN_POWER_LEVEL = 100
@@ -84,6 +86,25 @@ def _level(value: object) -> int | None:
         return int(value)
     except ValueError:
         return None
+
+
+def valid_power_levels(content: Mapping[str, object], *, room_version: str) -> bool:
+    """Check known power-level fields against the verified room version before applying defaults."""
+    allow_strings = room_version in _STRING_POWER_LEVEL_ROOM_VERSIONS
+
+    def valid(level: object) -> bool:
+        return _level(level) is not None if allow_strings else type(level) is int
+
+    scalars = {"ban", "events_default", "invite", "kick", "redact", "state_default", "users_default"}
+    if any(not valid(content[name]) for name in scalars & content.keys()):
+        return False
+    for name in {"events", "notifications", "users"} & content.keys():
+        levels = content[name]
+        if not isinstance(levels, Mapping) or not all(
+            isinstance(key, str) and valid(level) for key, level in levels.items()
+        ):
+            return False
+    return True
 
 
 def _event_power_level(

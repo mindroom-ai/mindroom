@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, cast, overload
+from typing import TYPE_CHECKING, Annotated, Protocol, cast, overload, runtime_checkable
 
 import nio
 from fastapi import HTTPException, Path, Request, WebSocket, WebSocketDisconnect, status
@@ -34,6 +34,7 @@ from mindroom.api.config_lifecycle import (
 )
 from mindroom.api.connection_agents import build_connection_agent_target
 from mindroom.api.plugin_routes import published_plugins
+from mindroom.api.room_reads import bounded_room_read, read_in_room
 from mindroom.authorization import is_sender_allowed_for_agent_oauth_connection, is_sender_allowed_for_responder
 from mindroom.config.agent import RoomReplyMode  # noqa: TC001 - Pydantic resolves RoomModes when a route returns it.
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY
@@ -48,8 +49,16 @@ from mindroom.event_sources import (
 from mindroom.hooks.types import format_hook_source
 from mindroom.logging_config import get_logger
 from mindroom.matrix.history_visibility import RoomHistory
+from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.matrix.reserved_content import validate_plugin_content_keys
-from mindroom.matrix.room_power import ROOM_ADMIN_POWER_LEVEL, send_power_level, user_power_level
+from mindroom.matrix.room_power import (
+    ROOM_ADMIN_POWER_LEVEL,
+    has_privileged_creators,
+    privileged_creators,
+    send_power_level,
+    user_power_level,
+    valid_power_levels,
+)
 from mindroom.matrix.room_reconciliation import room_state_snapshot_from_events
 from mindroom.matrix.room_thread_mode import reconcile_room_thread_mode
 from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY, is_member_notification
@@ -99,6 +108,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.event_sources import EventSourceEmitter
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 logger = get_logger(__name__)
@@ -129,6 +139,7 @@ __all__ = [
     "require_room_messenger",
     "require_room_reader",
     "stream_room_reader",
+    "tool_room_plaintext_power",
     "worker_relay",
 ]
 
@@ -143,6 +154,10 @@ _open_streams: Counter[str] = Counter()
 _SESSION_ENDED_CLOSE_CODE = 4401
 _NOT_A_MEMBER = "Not a member of this room."
 _MAX_NOTIFY_MENTIONS = 32
+_PLAINTEXT_POWER_FAILED = "Room encryption and power could not be verified; try again."
+_AUTH_STATE_TYPES = {"m.room.create", "m.room.power_levels"}
+_RELEVANT_STATE_TYPES = _AUTH_STATE_TYPES | {"m.room.encryption", "m.room.member"}
+_KNOWN_ROOM_VERSIONS = {str(version) for version in range(1, 13)} | {"org.matrix.hydra.11"}
 
 
 @dataclass(frozen=True)
@@ -361,6 +376,98 @@ def _is_notifiable_human_member(user_id: str, bot: AgentBot, room_id: str) -> bo
     return is_human_room_trigger_actor(user_id, bot.config, bot.runtime_paths, room_id=room_id)
 
 
+@runtime_checkable
+class _RoomStateDropReport(Protocol):
+    """The completeness metadata present when the Matrix decoder filters invalid events."""
+
+    has_dropped_untyped_state_event: bool
+    dropped_state_event_types: frozenset[str]
+
+
+async def _read_plaintext_power(room_id: str, client: nio.AsyncClient) -> RoomPower | None:
+    reader_id = client.user_id
+    response = await client.room_get_state(room_id)
+    if (
+        not isinstance(response, nio.RoomGetStateResponse)
+        or response.room_id != room_id
+        or not isinstance(response.events, list)
+        or any(isinstance(event, dict) and event.get("room_id", room_id) != room_id for event in response.events)
+    ):
+        raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+    # Nio's base response does not drop events; a filtering response must attest completeness.
+    if type(response) is not nio.RoomGetStateResponse and (
+        not isinstance(response, _RoomStateDropReport)
+        or response.has_dropped_untyped_state_event is not False
+        or not isinstance(response.dropped_state_event_types, frozenset)
+        or any(
+            not isinstance(kind, str) or not kind or kind in _RELEVANT_STATE_TYPES
+            for kind in response.dropped_state_event_types
+        )
+    ):
+        raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+    # A reported encryption event is enough to refuse plaintext, whatever its key or algorithm.
+    if any(isinstance(event, dict) and event.get("type") == "m.room.encryption" for event in response.events):
+        return None
+
+    reader_join = ("m.room.member", reader_id)
+    auth: dict[tuple[str, str], dict[str, object]] = {}
+    for event in response.events:
+        if (
+            not isinstance(event, dict)
+            or not isinstance(kind := event.get("type"), str)
+            or not kind
+            or not isinstance(key := event.get("state_key"), str)
+            or not isinstance(event.get("content"), dict)
+        ):
+            raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+        if kind in _AUTH_STATE_TYPES or (kind, key) == reader_join:
+            if (kind, key) in auth:
+                raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+            auth[kind, key] = event
+
+    # Matrix can return a departure snapshot after the reading account leaves.
+    membership = cast("dict[str, object]", auth.get(reader_join, {}).get("content", {}))
+    if not _valid_matrix_user_id(reader_id) or membership.get("membership") != "join":
+        raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+    room_version, creators = _verified_create(auth.get(("m.room.create", "")))
+    levels = cast("dict[str, object]", auth.get(("m.room.power_levels", ""), {}).get("content", {}))
+    if not valid_power_levels(levels, room_version=room_version):
+        raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+    return RoomPower(levels, creators, encrypted=False)
+
+
+def _verified_create(create: dict[str, object] | None) -> tuple[str, frozenset[str]]:
+    if create is None or not _valid_matrix_user_id(create.get("sender")):
+        raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+    content = cast("dict[str, object]", create["content"])
+    version = content.get("room_version", "1")
+    if not isinstance(version, str) or version not in _KNOWN_ROOM_VERSIONS:
+        raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+    if has_privileged_creators(version):
+        additional = content.get("additional_creators", [])
+        if not isinstance(additional, list) or not all(_valid_matrix_user_id(user) for user in additional):
+            raise HTTPException(503, _PLAINTEXT_POWER_FAILED)
+    return version, privileged_creators(create)
+
+
+def _valid_matrix_user_id(value: object) -> bool:
+    return isinstance(value, str) and try_parse_historical_matrix_user_id(value) is not None
+
+
+async def tool_room_plaintext_power(context: ToolRuntimeContext) -> RoomPower | None:
+    """Verify the turn room's plaintext power with a fresh, bounded state read using its Matrix client.
+
+    Return None for encryption or raise HTTPException(503) if the relevant state cannot be verified.
+    This does not verify the requester's membership or authority; the tool must check both separately.
+    """
+    room_id = context.room_id
+    return await bounded_room_read(
+        room_id,
+        partial(_read_plaintext_power, room_id, context.client),
+        _PLAINTEXT_POWER_FAILED,
+    )
+
+
 @dataclass(frozen=True)
 class RoomReader:
     """What a route may read about one room, and change as its admin, once its caller is found joined to it."""
@@ -378,6 +485,7 @@ class RoomReader:
         repr=False,
     )
     _workspace_terminals: Callable[[AgentWorkspace, bool], Awaitable[WorkerTerminals | None]] = field(repr=False)
+    _plaintext_power: Callable[[], Awaitable[RoomPower | None]] = field(repr=False)
 
     def human_members(self) -> Mapping[str, str | None]:
         """Return the read-only roster of joined people eligible for ``RoomMessenger.notify_members()``.
@@ -405,6 +513,14 @@ class RoomReader:
         times out.
         """
         return await self._room_direct()
+
+    async def plaintext_power(self) -> RoomPower | None:
+        """Read fresh power for an unencrypted room, or return None when encryption is reported.
+
+        Answer 503 when the relevant state cannot be verified. This does not recheck the caller's membership or grant
+        permission; use the session's ``user.user_id`` to check what the caller may do with the returned power levels.
+        """
+        return await self._plaintext_power()
 
     def modes(self) -> RoomModes:
         """Return the room's thread and reply mode overrides and the reply mode it uses, answering 503 without an agent."""
@@ -541,6 +657,13 @@ async def _room_reader(connection: HTTPConnection, user: ClientUser, room_id: st
         partial(_bound(state.room_history), room_id, user.user_id),
         partial(room_agent_workspaces, connection, user.user_id, room_id, members),
         partial(_workspace_terminals, connection, user.user_id, room_id),
+        partial(
+            read_in_room,
+            connection.app,
+            room_id,
+            partial(_read_plaintext_power, room_id),
+            _PLAINTEXT_POWER_FAILED,
+        ),
     )
 
 

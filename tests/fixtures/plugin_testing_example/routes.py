@@ -38,6 +38,13 @@ async def about(room: Annotated[RoomReader, Depends(require_room_reader)]) -> di
     }
 
 
+@router.get("/rooms/{room_id}/plaintext-power")
+async def plaintext_power(room: Annotated[RoomReader, Depends(require_room_reader)]) -> bool | None:
+    """Report whether the member is an admin in this verified plaintext room."""
+    power = await room.plaintext_power()
+    return None if power is None else power.is_admin(room.user.user_id)
+
+
 @router.post("/rooms/{room_id}/thread-mode")
 async def use_room_mode(room: Annotated[RoomReader, Depends(require_room_reader)]) -> None:
     """Have the room's agents answer in the room, not in threads."""
