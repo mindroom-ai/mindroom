@@ -43,6 +43,7 @@ __all__ = [
     "persist_interrupted_replay_snapshot",
     "render_stopped_attempt",
     "split_interrupted_tool_trace",
+    "stored_prompt_index",
     "stored_turn_input",
 ]
 
@@ -79,6 +80,18 @@ class TurnInput:
 
 
 NO_TURN_INPUT = TurnInput()
+
+
+def stored_prompt_index(messages: Sequence[Message]) -> int:
+    """Locate the prompt in a paused input, or the start of the input if the prompt was folded."""
+    first = next((i for i, m in enumerate(messages) if m.role != "system" and not m.from_history), len(messages))
+    prompt = first
+    for index, message in enumerate(messages[first:], first):
+        if not _is_turn_input(message) or message.role == "tool":
+            break
+        if message.role == "user" and not is_compaction_summary(message) and not is_standing_turn_context(message):
+            prompt = index
+    return prompt
 
 
 def stored_turn_input(messages: Sequence[Message]) -> TurnInput:

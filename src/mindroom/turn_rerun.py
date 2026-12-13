@@ -197,7 +197,7 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
     if problem := await source_problem(original):
         return TurnRerunResult(problem)
     assert original is not None  # source_problem verified the finished reply.
-    restrictions = decode_presentation(original.presentation).turn_restrictions
+    presentation = decode_presentation(original.presentation)
     prompt, structured = bot._edit_regenerator.reconstruct_prompt(room, record, record.source_event_ids)
     if not prompt or not prompt.strip():
         return TurnRerunResult("not_regenerable")
@@ -212,6 +212,7 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
         member_display_names=room_member_display_names(room),
         prompt=prompt,
         disposition=record.disposition_for(),
+        mention_names=presentation.mention_names,
         response_envelope=MessageEnvelope(
             source_event_id=rerun_id,
             target=replace(target, reply_to_event_id=target_id),
@@ -219,7 +220,7 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
             attachment_ids=(),
             mentioned_agents=(),
             agent_name=agent,
-            origin=IngressFacts(sender, "rerun", requester, restrictions=restrictions).origin,
+            origin=IngressFacts(sender, "rerun", requester, restrictions=presentation.turn_restrictions).origin,
         ),
         # A synthetic source belongs only to this reply. Neither the original sources nor the reaction journal
         # callback (possibly on another bot) may be claimed, edited, or settled by it.

@@ -8,7 +8,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.llm.errors import (
     ENCRYPTED_REPLAY_REJECTED,
@@ -26,6 +26,7 @@ from mindroom.providers.extra_kwargs import sdk_request_body, settings_params
 from mindroom.providers.openai.adapter_common import (
     SDKClients,
     native_tool_kind,
+    raw_stream,
     reject_native_tools,
     request_settings,
     uses_openai_local_tokenizer,
@@ -81,7 +82,7 @@ if TYPE_CHECKING:
         StreamEvent,
         TokenCounter,
     )
-    from mindroom.providers.openai.responses_wire import ResponsesReplay
+    from mindroom.providers.openai.responses_wire import ResponsesEvent, ResponsesReplay
     from mindroom.providers.openai.settings import ResponsesSettings
     from mindroom.token_counting.requests import RequestParts
 
@@ -476,13 +477,15 @@ class ResponsesAdapter:
                     store_key = normalize_codex_scope_key(self._codex_home(auth), auth.owner if auth else None)
                     record_codex_headers(store_key, headers)
         try:
-            async for event in sdk_stream:
-                if is_heartbeat_event(event):
+            async for frame in raw_stream(sdk_stream):
+                if is_heartbeat_event(frame):
                     continue
+                event = cast("ResponsesEvent", frame)
                 if (
                     timer.first_decode_at is not None
-                    and event.type == "response.output_item.added"
-                    and event.item.type == "reasoning"
+                    and event.get("type") == "response.output_item.added"
+                    and isinstance(item := event.get("item"), Mapping)
+                    and item.get("type") == "reasoning"
                 ):
                     timer.decode_unreliable = True
                 if (usage := usage_report(event)) is not None:

@@ -10,8 +10,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
-from openai.types.chat import ChatCompletionChunk
-from openai.types.responses import Response, ResponseStreamEvent, ResponseUsage
+from openai.types.responses import Response, ResponseUsage
 from openai.types.responses.response_input_item_param import ResponseInputItemParam
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
@@ -127,9 +126,6 @@ def _response(output: list[dict[str, Any]], *, status: str = "completed") -> Res
     )
 
 
-_STREAM_EVENT = TypeAdapter(ResponseStreamEvent)
-
-
 def _streamed(
     response: Response,
     *,
@@ -146,7 +142,7 @@ def _streamed(
         conversation_digest=conversation_digest([]),
     )
     for event in responses_events(response.model_dump(mode="json", exclude_none=True)):
-        stream.add(_STREAM_EVENT.validate_python(event))
+        stream.add(event)
     assert stream.ended
     return stream.finish()
 
@@ -1711,7 +1707,7 @@ def _chat_usage(adapter: ChatAdapter, usage: dict[str, Any]) -> MessageMetrics |
     report = {"x_groq": {"usage": usage}} if adapter.wire.route == "groq" else {"usage": usage}
     chunk = {"id": "chatcmpl_test", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": []}
     stream = ChatStream(adapter.wire)
-    stream.add(ChatCompletionChunk.model_validate({**chunk, **report}))
+    stream.add({**chunk, **report})
     stream.finish()
     return stream.parts.usage
 

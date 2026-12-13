@@ -164,6 +164,11 @@ class LoopState:
         return self._request_limit is None
 
     @property
+    def request_limit(self) -> LoopStopReason | None:
+        """The reason a continuation would be denied, if any."""
+        return self._request_limit
+
+    @property
     def _request_limit(self) -> LoopStopReason | None:
         """Which budget prevents another request, if any."""
         if self.model_call_budget is not None and self.model_call_budget._exhausted:
@@ -212,6 +217,8 @@ class ContinueText:
 @dataclass(frozen=True, slots=True)
 class StopText:
     """End the run without consulting later continuation hooks."""
+
+    reason: LoopStopReason | None = None
 
 
 type TextContinuation = PassText | ContinueText | StopText
@@ -521,19 +528,21 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 break
             calls_at_last_answer = record.model_calls
             if not message.tool_calls:
-                if isinstance(record, RunRecord):
-                    if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
-                        record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
-                    elif (
-                        turn.stop_reason in (None, "end")
-                        and record.metadata is not None
-                        and message.meta.cut_off_text is None
-                        and message.authored_text().strip()
-                    ):
-                        record.metadata.pop(RUN_LOOP_STOP_REASON, None)
-                        record.metadata.pop(RUN_LOOP_STOP_DETAIL, None)
-                if (continuation := await _continue_after_text(hooks, state, turn)) is None:
+                if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
+                    record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
+                elif (
+                    turn.stop_reason in (None, "end")
+                    and record.metadata is not None
+                    and message.meta.cut_off_text is None
+                    and message.authored_text().strip()
+                ):
+                    record.metadata.pop(RUN_LOOP_STOP_REASON, None)
+                    record.metadata.pop(RUN_LOOP_STOP_DETAIL, None)
+                next_step = await _continue_after_text(hooks, state, turn)
+                if isinstance(next_step, StopText):
+                    stop_reason = next_step.reason
                     break
+                continuation = next_step
                 continue
             # From here the batch is admitted and settles even if interrupted during its work.
             batch_events = _run_tool_batch(turn, state, progress, hooks, request, nested_host)
@@ -613,11 +622,11 @@ def _discard_unstarted_batch(state: LoopState, message: Message, steer: StreamSt
 
 def _end_for_failing_tool(tool_name: str, state: LoopState, progress: _Progress) -> TextDelta:
     """End the run for ``tool_name``: log it, add the line saying why to its content, and return that line's delta."""
-    tool = state.record.failing_tools[tool_name]
-    logger.warning("failing_tool_ended_run", entity=_entity(state.record), tool_name=tool_name)
+    record = state.record
+    tool = record.failing_tools[tool_name]
+    logger.warning("failing_tool_ended_run", entity=_entity(record), tool_name=tool_name)
     text = failing_tool_stop_text(tool_name, tool)
-    if isinstance(record := state.record, RunRecord):
-        record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: "failing_tool", RUN_LOOP_STOP_DETAIL: text}
+    record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: "failing_tool", RUN_LOOP_STOP_DETAIL: text}
     _add_text(text, state, progress)
     return TextDelta(text)
 
@@ -672,9 +681,9 @@ async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision
     return SendRequest()
 
 
-async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCompleted) -> ContinueText | None:
+async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCompleted) -> ContinueText | StopText:
     if _interrupted(hooks):
-        return None
+        return StopText()
     for hook in hooks.continue_after_text:
         decision = await hook(state, turn)
         if isinstance(decision, PassText):
@@ -682,13 +691,12 @@ async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCom
         if isinstance(decision, ContinueText):
             limit = state._request_limit
             if limit == "max_tool_calls":
-                return None
+                return StopText()
             # Let the request boundary report a model budget stop without appending an unsent notice.
             if decision.notice is not None and limit is None:
                 state.messages.append(decision.notice)
-            return decision
-        break
-    return None
+        return decision
+    return StopText()
 
 
 def _notify_usage_updated(hooks: LoopHooks, state: LoopState) -> None:

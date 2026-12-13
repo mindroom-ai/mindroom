@@ -653,6 +653,10 @@ depends_on = [
     "mindroom.turn_restrictions",
 ]
 visibility = [
+    "mindroom.commands.goal_commands",
+    "mindroom.owner_run_options",
+    "mindroom.goal_mode",
+    "mindroom.goal_admission",
     "mindroom.orchestrator",
     "mindroom.agent_cli.delegation",
     "mindroom.agent_reply_membership_sync",
@@ -5971,6 +5975,7 @@ depends_on = [
     "mindroom.redaction",
 ]
 visibility = [
+    "mindroom.owner_run_options",
     "mindroom.skill_learning.transcript",
     "mindroom.approval.execution",
     "mindroom.history.run_checkpoint",
@@ -6612,6 +6617,7 @@ visibility = [
 [[modules]]
 path = "mindroom.reply_turn.locked_turn"
 depends_on = [
+    "mindroom.goal_admission",
     "mindroom.ai_policy",
     "mindroom.memory.contracts",
     "mindroom.ai_run_metadata",
@@ -6670,6 +6676,7 @@ expose = ["InboxResponses"]
 [[modules]]
 path = "mindroom.response_runner"
 depends_on = [
+    "mindroom.goal_admission",
     "mindroom.owner_run_options",
     "mindroom.matrix.provenance",
     "mindroom.teams.formation",
@@ -7972,6 +7979,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.commands.goal_commands",
     "mindroom.sharing.matrix_access",
     "mindroom.api.schedules",
     "mindroom.custom_tools.thread_move",
@@ -9947,6 +9955,7 @@ depends_on = ["mindroom.commands.parsing", "mindroom.tool_system.plugin_imports"
 [[modules]]
 path = "mindroom.commands.handler"
 depends_on = [
+    "mindroom.commands.goal_commands",
     "mindroom.command_registry",
     "mindroom.matrix.guarded_rooms",
     "mindroom.plugin_context",
@@ -10836,6 +10845,10 @@ depends_on = [
 [[modules]]
 path = "mindroom.owner_run_options"
 depends_on = [
+    "mindroom.event_journal",
+    "mindroom.history.interrupted_replay",
+    "mindroom.llm",
+    "mindroom.reply_scope",
     "mindroom.approval.tool_approval",
     "mindroom.tool_jobs.control",
     "mindroom.agent_loop",
@@ -10853,6 +10866,7 @@ depends_on = [
     "mindroom.usage.turn",
 ]
 visibility = [
+    "mindroom.goal_admission",
     "mindroom.response_runner",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.ai",
@@ -10867,6 +10881,7 @@ visibility = [
 [[modules]]
 path = "mindroom.goal_mode"
 depends_on = [
+    "mindroom.event_journal",
     "mindroom.run_metadata_keys",
     "mindroom.tool_system.owner_tools",
     "mindroom.tool_system.tool_function",
@@ -11488,6 +11503,7 @@ depends_on = ["mindroom.coalescing.batch", "mindroom.coalescing.cleanup", "mindr
 [[modules]]
 path = "mindroom.coalescing.policy"
 depends_on = [
+    "mindroom.commands.parsing",
     "mindroom.constants",
     "mindroom.timestamp_formatting",
     "mindroom.dispatch_handoff",
@@ -11780,6 +11796,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.turn_policy"
 depends_on = [
+    "mindroom.turn_record",
     "mindroom.config.judgment_resolution",
     "mindroom.commands.desktop_commands",
     "mindroom.commands.parsing",
@@ -13152,6 +13169,7 @@ expose = [
     "persist_interrupted_replay_snapshot",
     "render_stopped_attempt",
     "split_interrupted_tool_trace",
+    "stored_prompt_index",
     "stored_turn_input",
 ]
 from = ["mindroom.history.interrupted_replay"]
@@ -17474,9 +17492,11 @@ depends_on = [
     "mindroom.helper_usage",
     "mindroom.knowledge_graph.async_support",
     "mindroom.knowledge_graph.usage",
+    "mindroom.logging_config",
     "mindroom.providers.registry",
     "mindroom.agent_loop.helper",
     "mindroom.session_storage.agent_storage",
+    "mindroom.timing",
     "mindroom.tool_system.runtime_context",
 ]
 visibility = ["mindroom.knowledge_graph.store"]
@@ -17506,6 +17526,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.embeddings.factory",
     "mindroom.entity_resolution",
+    "mindroom.event_loop_stall",
     "mindroom.knowledge_graph.async_support",
     "mindroom.knowledge_graph.clients",
     "mindroom.knowledge_graph.extraction",
@@ -22487,3 +22508,21 @@ depends_on = [
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registration",
 ]
+
+[[modules]]
+path = "mindroom.goal_admission"
+depends_on = [
+    "mindroom.llm",
+    "mindroom.reply_lifecycle",
+    "mindroom.commands.parsing",
+    "mindroom.event_journal",
+    "mindroom.owner_run_options",
+    "mindroom.turn_origin",
+    "mindroom.turn_record",
+    "mindroom.final_delivery",
+]
+
+[[modules]]
+path = "mindroom.commands.goal_commands"
+depends_on = ["mindroom.event_journal", "mindroom.matrix.client_room_admin", "mindroom.requester_identity"]
+visibility = ["mindroom.commands.handler"]

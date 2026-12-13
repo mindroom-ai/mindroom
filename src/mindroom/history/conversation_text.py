@@ -153,7 +153,7 @@ def utterances(run: AnyRunRecord, *, agent_work: bool = False) -> list[Utterance
     said: list[Utterance] = []
     # The agent's own thread message, which its input carried as a tagged message, is a reply of the agent.
     for message in map(spoken_message, run.messages):
-        if message.is_turn_context:
+        if message.ephemeral or message.is_turn_context:
             continue
         content = message.content if isinstance(message.content, str) else ""
         if message is recovered_ending:

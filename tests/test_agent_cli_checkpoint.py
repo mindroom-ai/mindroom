@@ -381,7 +381,8 @@ async def test_a_minimal_checkpoint_recovers_as_a_turn_with_every_bash_call_answ
         output_file_policy=None,
     )
     owner.shell_env = AgentCliShellEnv("http://127.0.0.1:9", "test-grant")
-    history = [Message(role="user", content="do work"), _assistant("done", "running")]
+    goal = Message(role="user", content="<objective>old goal</objective>", is_turn_context=True, ephemeral=True)
+    history = [goal, Message(role="user", content="do work"), _assistant("done", "running")]
     await _capture(owner.checkpoint, _record(), history)
     key = ToolKey("shell", "run_shell_command")
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
@@ -400,6 +401,8 @@ async def test_a_minimal_checkpoint_recovers_as_a_turn_with_every_bash_call_answ
     assert recovered is not None
     assert is_model_history_visible_run(recovered)
     assert recovered.messages[:3] == saved.messages
+    assert recovered.messages[0].content == "do work"
+    assert all(message.content != goal.content for message in recovered.messages)
     assert [(message.role, message.tool_call_id, message.content) for message in recovered.messages[2:]] == [
         ("tool", "done", "real sibling result"),
         ("tool", "running", INTERRUPTED_CALL_RESULT),

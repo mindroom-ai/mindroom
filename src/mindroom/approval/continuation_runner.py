@@ -174,6 +174,7 @@ __all__ = ["ApprovalContinuationRunner"]
 # The note a settled failure shows below its reply; an error's carries its reason.
 _FAILURE_NOTES = {
     ApprovalFailureKind.USER_STOP: NoteKind.CANCELLED,
+    ApprovalFailureKind.SUPERSEDED_BY_EDIT: NoteKind.CANCELLED,
     ApprovalFailureKind.RESTART: NoteKind.RESTART,
     ApprovalFailureKind.INTERRUPTED: NoteKind.INTERRUPTED,
 }
@@ -1153,6 +1154,7 @@ class ApprovalContinuationRunner:
                     lifecycle.identity._memory_exposures,
                     resume_context=resume_memory.context,
                 ),
+                goal_recorder=recorder,
             )
             ending = outcome.ending
             await self._settle_claimed_resume_ending(post_effect_continuation, ending, target=target)
@@ -1580,7 +1582,7 @@ class ApprovalContinuationRunner:
                             prior_presentation_state=paused_answer.team_state,
                             show_tool_calls=continuation.show_tool_calls,
                             tool_trace_collector=tool_trace_collector,
-                            telemetry=recorder.telemetry if recorder is not None else None,
+                            turn_recorder=recorder,
                             progress=progress,
                             system_enrichment_items=system_enrichment_items,
                             quiet=request.quiet,

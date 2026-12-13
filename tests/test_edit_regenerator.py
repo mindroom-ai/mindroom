@@ -1512,3 +1512,21 @@ async def test_an_empty_edit_finalizes_its_reply_before_any_team_decision(tmp_pa
     harness.runner.rejection_entry.assert_not_awaited()
     harness.runner.team_entry.assert_not_awaited()
     harness.generate_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_direct_edit_preserves_verified_goal_address(tmp_path: Path) -> None:
+    """The same verified pill must be stripped at ingress and when admitting the regenerated request."""
+    body = "@Agent /goal inspect"
+    harness = _harness(tmp_path, turn_record=_turn_record())
+    event, info = _edit_event(new_body=body)
+    facts = replace(
+        make_ingress_facts(USER_ID, source_kind=EDIT_SOURCE_KIND),
+        physical_sender_is_human=True,
+        mention_names=("Agent",),
+    )
+    assert await harness.regenerator.handle_message_edit(harness.room, event, info, facts)
+    await asyncio.gather(*harness.regenerations)
+    request = harness.generate_response.await_args.args[0]
+    assert request.mention_names == ("Agent",)
+    assert request.disposition is SourceDisposition.GOAL

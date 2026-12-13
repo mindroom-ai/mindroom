@@ -52,6 +52,7 @@ from mindroom.dispatch_source import (
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.approval_calls import CallKey
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
+from mindroom.event_journal.goals import GoalStore
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Owed, Suppressed, Suppression
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
@@ -86,7 +87,7 @@ from mindroom.matrix_content_keys import (
     TOOL_TRACE_CONTENT_KEY,
 )
 from mindroom.message_target import MessageTarget
-from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
+from mindroom.owner_run_options import restore_owner_run
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
     _RESTART_INTERRUPTED_RESPONSE_NOTE,
@@ -121,6 +122,7 @@ from tests.access_schema_support import with_current_room_member_access
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
+from tests.goal_helpers import goal_context
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _plain_request, _target
@@ -316,6 +318,7 @@ class _Hooks:
 
     fired: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     suppress: bool = False
+    hold_after: asyncio.Event | None = None
     redact_tool_trace: bool = False
     # Text the final transform appends to the answer.
     transform_suffix: str = ""
@@ -362,6 +365,9 @@ def _hook_registry(
 
     @hook(EVENT_MESSAGE_AFTER_RESPONSE)
     async def after(ctx: AfterResponseContext) -> None:
+        if hooks.hold_after is not None:
+            hooks.hold_after.set()
+            await asyncio.Event().wait()
         result = ctx.result
         hooks.fired.append(
             (
@@ -2552,19 +2558,21 @@ async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(  # noqa: PLR0
 
 
 @pytest.mark.parametrize("adaptive", [False, True], ids=["solo", "adaptive-multi-human"])
-async def test_editing_the_original_bare_goal_regenerates_its_usage_reply(
+async def test_editing_a_goal_status_command_does_not_authorize_a_task(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     adaptive: bool,
 ) -> None:
-    """Only one agent answers a bare goal, without a model, and only its reply regenerates on edit."""
+    """Only one agent answers status and editing its command does not run a model."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=False,
         seed_source=False,
-        scripts={"default": [calls(tool_call("complete_goal", "finish")), answer("Report summarized.")]},
+        scripts={
+            "default": [calls(tool_call("complete_goal", "finish", status="achieved")), answer("Report summarized.")],
+        },
     )
     other = None
     thread: dict[str, object] = {}
@@ -2600,58 +2608,230 @@ async def test_editing_the_original_bare_goal_regenerates_its_usage_reply(
                     sender=sender,
                     event_class=EventClass.CONTEXT_ONLY,
                 )
+    else:
+        room = turn.bot.client.rooms[_ROOM]
+        for member in (_REQUESTER, turn.bot.matrix_id.full_id):
+            room.add_member(member, member, None)
     observers = (turn,) if other is None else (turn, other)
     for observer in observers:
         await _dispatch_room_message(observer, _SOURCE, 4, {"msgtype": "m.text", "body": "/goal", **thread})
         await drain_coalescing(observer.bot)
-    assert [body for observer in observers for body in observer.homeserver.bodies] == ["Usage: /goal <task>."]
-
-    original = await turn.reply()
-    assert original.event_id is not None
-    assert original.state is rl.ReplyState.COMPLETED
-    assert "Usage: /goal <task>." in turn.homeserver.bodies
+    [notice] = [body for observer in observers for body in observer.homeserver.bodies]
+    assert "No goal here" in notice
     assert turn.models["default"].requests == []
-    record = await turn.bot._turn_store.get_turn_record(_SOURCE)
-    assert record is not None
-    assert record.disposition_for() is SourceDisposition.GOAL_USAGE
 
     task = "/goal summarize the report"
     for observer in observers:
-        await _dispatch_room_message(
-            observer,
-            "$goal-edit",
-            5,
-            {
-                "msgtype": "m.text",
-                "body": f"* {task}",
-                "m.new_content": {"msgtype": "m.text", "body": task},
-                "m.relates_to": {"rel_type": "m.replace", "event_id": _SOURCE},
-            },
-        )
-        await drain_coalescing(observer.bot)
-        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=observer.bot._runtime_view)
+        await _edit_goal(observer, task)
 
-    edited = await turn.reply()
-    assert edited.event_id == original.event_id
-    assert edited.state is rl.ReplyState.COMPLETED
-    assert "Report summarized." in turn.homeserver.bodies[-1]
-    assert turn.homeserver.writes[-1]["m.relates_to"]["event_id"] == original.event_id
-    assert "complete_goal" in {tool.name for tool in turn.models["default"].requests[0].tools}
-    revision = await turn.bot._turn_store.get_turn_record(_SOURCE)
-    assert revision is not None
-    assert revision.disposition_for() is SourceDisposition.GOAL
+    assert turn.models["default"].requests == []
+    assert await turn.bot.journal_principal().goals.get(_ROOM, "$root" if adaptive else _SOURCE) is None
     if other is not None:
         assert other.homeserver.writes == []
         assert other.models["writer-model"].requests == []
         assert await other.bot.journal_principal().replies.for_sources((_SOURCE,)) is None
 
 
-@pytest.mark.parametrize("completed", [False, True], ids=["before-first-request", "after-receipt"])
+async def _send_goal(turn: _Turn, number: int, body: str) -> None:
+    if number == 0:
+        assert turn.bot.client is not None
+        room = turn.bot.client.rooms[_ROOM]
+        room.add_member(_REQUESTER, "Human", None)
+        room.add_member("@mindroom_general:localhost", "General", None)
+    content: dict[str, object] = {"msgtype": "m.text", "body": body}
+    if number:
+        content["m.relates_to"] = {"rel_type": "m.thread", "event_id": _SOURCE, "m.in_reply_to": {"event_id": _SOURCE}}
+    await _dispatch_room_message(turn, f"$msg{number}" if number else _SOURCE, number + 2, content)
+    await drain_coalescing(turn.bot)
+
+
+async def _edit_goal(turn: _Turn, edit: str) -> None:
+    await _dispatch_room_message(
+        turn,
+        "$goal-edit",
+        5,
+        {
+            "msgtype": "m.text",
+            "body": f"* {edit}",
+            "m.new_content": {"msgtype": "m.text", "body": edit},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": _SOURCE},
+        },
+    )
+    await drain_coalescing(turn.bot)
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+
+
+@pytest.mark.parametrize("edit", ["/goal review the draft", "/goal pause"])
+async def test_editing_a_parked_goal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edit: str) -> None:
+    """Correcting the task replaces the goal, but editing in a command cannot wake it."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={
+            "default": [
+                calls(tool_call("wait_goal", "first", reason="check later")),
+                answer("Waiting."),
+                calls(tool_call("wait_goal", "second", reason="check later")),
+                answer("Updated."),
+            ],
+        },
+    )
+    await _send_goal(turn, 0, "/goal reveiw the draft")
+    goals = turn.bot.journal_principal().goals
+    first = await goals.get(_ROOM, _SOURCE)
+    assert first
+    await _edit_goal(turn, edit)
+    saved = await goals.get(_ROOM, _SOURCE)
+    assert saved
+    if edit == "/goal pause":
+        assert "Usage:" in turn.homeserver.bodies[-1]
+        assert saved == first
+        assert len(turn.models["default"].requests) == 2
+    else:
+        assert saved.goal_id != first.goal_id, turn.homeserver.bodies
+        assert saved.objective == "review the draft"
+
+
+@pytest.mark.parametrize("action", ["pause", "clear"])
+@pytest.mark.parametrize("owner", ["live", "reloading", "wake_failure"])
+async def test_goal_control_fences_waiting_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    echo_tool: type[_EchoTools],
+    action: str,
+    owner: str,
+) -> None:
+    """The Stop and approval fence are durable before the optional live wakeup."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [calls(tool_call("echo", "approve", text="sample"))]},
+    )
+    _require_echo_approval(turn)
+    try:
+        await _send_goal(turn, 0, "/goal echo")
+        assert (await turn.reply()).state is rl.ReplyState.PAUSED
+        if owner == "reloading":
+            monkeypatch.setattr(turn.bot.orchestrator.fleet, "bots", {})
+        wake = AsyncMock(side_effect=RuntimeError("post-commit wake failed"))
+        if owner == "wake_failure":
+            monkeypatch.setattr(turn.bot, "after_goal_stop", wake)
+        await _send_goal(turn, 1, f"/goal {action}")
+        if owner == "wake_failure":
+            wake.assert_awaited_once()
+        principal = turn.bot.journal_principal()
+        goal = await principal.goals.get(_ROOM, _SOURCE)
+        if action == "pause":
+            assert goal
+            assert goal.reason == "user_paused"
+        else:
+            assert goal is None
+        assert (await turn.reply()).stop_receipt_order is not None, turn.homeserver.bodies
+        stopped = await principal.approvals.approval_continuation_for_source(_SOURCE)
+        assert stopped
+        assert stopped.failure
+        assert stopped.failure.kind is rl.ApprovalFailureKind.USER_STOP
+        assert not echo_tool.calls
+    finally:
+        await shutdown_approval_runtime()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "normal",
+        "resumed",
+        "tool",
+        "tool_resumed",
+        "tool_empty",
+        "owed",
+        "suppressed",
+        "shutdown_after_response",
+        "shutdown_final_send",
+    ],
+)
+async def test_model_limit_pauses_goal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    echo_tool: type[_EchoTools],
+    case: str,
+) -> None:
+    """A terminal reply commits its budget stop alongside the final disposition."""
+    direct_write = AsyncMock(side_effect=AssertionError("Turn limits must settle in the reply transaction"))
+    monkeypatch.setattr(GoalStore, "change", direct_write)
+    partial = answer("" if case == "tool_empty" else "Partial")
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        tools=[_ECHO_TOOL],
+        scripts={
+            "default": [calls(tool_call("echo", "approve", text="sample")), partial]
+            if case == "resumed" or case.startswith("tool")
+            else [partial],
+        },
+    )
+    agent = turn.bot.config.agents["general"]
+    if case.startswith("tool"):
+        agent.max_tool_calls_per_turn = 1
+    else:
+        agent.max_model_calls_per_turn = 2 if case == "resumed" else 1
+    request = replace(_plain_request(_target()), prompt="/goal investigate", disposition=SourceDisposition.GOAL)
+    if case.endswith("resumed"):
+        await _respond_auto_approved(turn, request)
+        assert echo_tool.calls == ["sample"]
+    elif case.startswith("shutdown"):
+        held = turn.homeserver.held
+        if case == "shutdown_final_send":
+            turn.homeserver.hold_text = "Partial"
+        else:
+            turn.hooks.hold_after = held
+        task = asyncio.create_task(turn.runner.generate_response(request))
+        try:
+            await asyncio.wait_for(held.wait(), SETTLE_TIMEOUT_SECONDS)
+            assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+            assert not await turn.pending()
+            committed = await turn.bot.journal_principal().goals.get(_ROOM, None)
+            assert committed
+            assert (committed.status, committed.reason) == ("paused", "budget_limit")
+        finally:
+            request_task_cancel(task, process_shutdown=True)
+            turn.homeserver.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        turn.homeserver.fail_completed = int(case == "owed")
+        turn.hooks.suppress = case == "suppressed"
+        await turn.runner.generate_response(request)
+    if case == "suppressed":
+        assert await turn.span_outcomes() == [rl.SpanOutcome.SUPPRESSED]
+    elif case == "owed":
+        assert turn.homeserver.fail_completed == 0
+        assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+    elif case != "tool_empty":
+        assert "Partial" in turn.homeserver.bodies[-1]
+    goal = await turn.bot.journal_principal().goals.get(_ROOM, None)
+    assert goal
+    expected = "step_limit" if case.startswith("tool") else "budget_limit"
+    assert (goal.status, goal.reason) == ("paused", expected)
+    direct_write.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("action", "status"),
+    [(None, "active"), ("complete", "completed"), ("wait", "waiting"), ("pause", "paused"), ("wait", None)],
+)
 async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    completed: bool,
+    echo_tool: type[_EchoTools],
+    action: str | None,
+    status: str | None,
 ) -> None:
     """Restart restores the authored goal, but its stored native receipt prevents reopening it."""
     reached = asyncio.Event()
@@ -2666,13 +2846,26 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
     async def check_recovered_policy() -> None:
         assert require_tool_runtime_context().turn_restrictions == policy
 
-    script = [calls(tool_call("complete_goal", "finish")), [Await(check_recovered_policy), *answer("Done.")]]
-    if completed:
+    fulfilled = action is not None
+    transition = action or "complete"
+    arguments = {"status": "achieved"} if transition == "complete" else {"reason": "Pending review"}
+    checkpoint = "Done." if transition == "complete" else "Awaiting review."
+    script = [
+        calls(tool_call(f"{transition}_goal", "finish", **arguments)),
+        [Await(check_recovered_policy), *answer(checkpoint)],
+    ]
+    if fulfilled:
         script.insert(1, [_blocks(reached)])
-    turn = await _turn(tmp_path, monkeypatch, streaming=True, seed_source=False, scripts={"default": script})
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        seed_source=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": script},
+    )
     task = "/goal Check the report"
     model = turn.models["default"]
-    owner = OwnerRun(OwnerRunOption.GOAL, _SOURCE, fulfilled=True)
 
     async def block_preparation(*_args: object, **_kwargs: object) -> None:
         reached.set()
@@ -2680,7 +2873,7 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
 
     with monkeypatch.context() as startup:
         startup.setattr(IngressValidator, "classify", admit_aggregate)
-        if not completed:
+        if not fulfilled:
             startup.setattr("mindroom.ai._prepare_agent_run_context", block_preparation)
         await _dispatch_room_message(turn, _SOURCE, 2, {"msgtype": "m.text", "body": task})
         await asyncio.wait_for(reached.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
@@ -2696,10 +2889,18 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
     assert record.disposition_for() is SourceDisposition.GOAL
     session_id = record.conversation_target.session_id
     attempts = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
-    assert [restore_owner_run(run) for run in attempts] == ([owner] if completed else [])
-    assert len(model.requests) == (2 if completed else 0)
+    assert len(attempts) == int(fulfilled)
+    assert len(model.requests) == (2 if fulfilled else 0)
+    goals = turn.bot.journal_principal().goals
+    goal = await goals.get(_ROOM, _SOURCE)
+    assert goal
+    if status is None:
+        assert await goals.clear(goal)
+    else:
+        assert goal.status == status
 
     replacement = _new_bot(tmp_path, direct_response_admission=False)
+    replacement.config.agents["general"].tools = [_ECHO_TOOL]
     replacement.client = turn.bot.client
     replacement._journal_dispatcher.room_for_id = turn.bot._journal_dispatcher.room_for_id
     await replacement._reply_runtime.start()
@@ -2707,20 +2908,36 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
     await drain_coalescing(replacement)
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=replacement._runtime_view)
 
-    resumed = model.requests[2 if completed else 0 :]
-    assert len(resumed) == (1 if completed else 2)
+    resumed = model.requests[2 if fulfilled else 0 :]
+    assert len(resumed) == (1 if fulfilled else 2)
+    assert "echo" in {tool.name for tool in model.requests[0].tools}
+    assert "echo" in {tool.name for tool in resumed[-1].tools}
+    assert resumed[-1].tool_choice != "none"
+    assert not echo_tool.calls
     first = resumed[0]
-    assert ("complete_goal" in {tool.name for tool in first.tools}) is not completed
-    assert (GOAL_INSTRUCTIONS in system_text(first.messages)) is not completed
+    if fulfilled:
+        assert not any(tool.name.endswith("_goal") for tool in first.tools)
+        assert await goals.get(_ROOM, _SOURCE) == (goal if status else None)
+    else:
+        assert "complete_goal" in {tool.name for tool in first.tools}
+    assert (GOAL_INSTRUCTIONS in goal_context(first.messages)) is not fulfilled
     assert any(task in message.get_content_string() for message in first.messages if message.role == "user")
     *earlier, replay = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
-    assert len(earlier) == int(completed)
-    assert restore_owner_run(replay) == owner
+    assert len(earlier) == int(fulfilled)
+    owner = restore_owner_run(replay)
+    assert owner
+    assert owner.fulfilled
+    assert owner.goal_id == goal.goal_id
+    assert owner.invocation == _SOURCE
+    assert owner.objective == "Check the report"
+    assert owner.goal_status == arguments.get("status")
+    if fulfilled:
+        assert owner == restore_owner_run(attempts[0])
     assert (replay.metadata or {}).get(CONTINUED_RUNS_METADATA_KEY, []) == [run.run_id for run in earlier]
     after = await turn.reply()
     assert after.event_id == before.event_id
     assert after.state is rl.ReplyState.COMPLETED
-    assert "Done." in turn.homeserver.bodies[-1]
+    assert checkpoint in turn.homeserver.bodies[-1]
     final = turn.homeserver.writes[-1]
     assert final[TURN_RESTRICTIONS_KEY] == final["m.new_content"][TURN_RESTRICTIONS_KEY] == policy.to_dict()
     assert not await turn.pending()

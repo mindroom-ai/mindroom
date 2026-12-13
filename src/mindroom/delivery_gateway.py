@@ -1279,7 +1279,7 @@ class DeliveryGateway:
         if effects and self.deps.reply_effects is not None:
             await self.deps.reply_effects(effects)
 
-    async def _after_reply_commit(self, applied: AppliedTransition) -> None:
+    async def after_reply_commit(self, applied: AppliedTransition) -> None:
         """Run what a committed reply transition left for after its commit, then deliver what its reply owes."""
         await self._run_reply_effects(applied.post_commit)
         if applied.transition.reply is not None:
@@ -1313,7 +1313,7 @@ class DeliveryGateway:
                 reason=hook_failure_reason(ending),
                 **target.log_context,
             )
-            await self.end_reply_span(handle, suppress_decision(handle))
+            await self.end_reply_span(handle, handle.with_goal(suppress_decision(handle), ending))
             return None
         if end is not None:
             return await self._end_reply_span_with_note(handle, target, state=end.state, note=end.note, ending=ending)
@@ -1353,7 +1353,7 @@ class DeliveryGateway:
             )
             return _NoteRow(
                 reply,
-                terminal_write(handle, shown, state=row_state),
+                terminal_write(handle, shown, state=row_state, ending=ending),
                 rendered,
                 target,
                 error_info=row_error_info,
@@ -1512,7 +1512,7 @@ class DeliveryGateway:
             return None
         if applied.transition.outcome is ReplyOutcome.DEFERRED:
             return False
-        await self._after_reply_commit(applied)
+        await self.after_reply_commit(applied)
         return True
 
     async def settle_unclaimed_reply(self, source_event_ids: tuple[str, ...], *, source_deleted: bool) -> bool:
@@ -1532,7 +1532,7 @@ class DeliveryGateway:
             span_id=reply.last_span_id,
             decide=terminal_source_decision(source_deleted=source_deleted),
         )
-        await self._after_reply_commit(applied)
+        await self.after_reply_commit(applied)
         return True
 
     async def pause_shown_reply(
@@ -1693,7 +1693,7 @@ class DeliveryGateway:
                 now_ns=now_ns,
             ),
         )
-        await self._after_reply_commit(applied)
+        await self.after_reply_commit(applied)
         return True
 
     async def add_reply_stop_button(self, handle: SpanHandle, event_id: str) -> None:
@@ -1736,14 +1736,19 @@ class DeliveryGateway:
         )
         if isinstance(recorded, bool):
             return recorded
-        await self._after_reply_commit(recorded)
+        await self.after_reply_commit(recorded)
         return True
 
-    async def stop_reply_by_id(self, reply_id: str, receipt_order: int) -> None:
-        """Record a Stop on one reply, even before Matrix acknowledged its event, and run what it left."""
-        recorded = await self.deps.outbox.replies.stop(reply_id, receipt_order=receipt_order, now_ns=time.time_ns())
+    async def stop_reply_by_id(self, reply_id: str, receipt_order: int, *, superseded_by_edit: bool = False) -> None:
+        """Stop a running reply; superseding an edit preserves the goal."""
+        recorded = await self.deps.outbox.replies.stop(
+            reply_id,
+            receipt_order=receipt_order,
+            now_ns=time.time_ns(),
+            superseded_by_edit=superseded_by_edit,
+        )
         if recorded is not None:
-            await self._after_reply_commit(recorded)
+            await self.after_reply_commit(recorded)
 
     async def accepts_reply_stop(self, event_id: str, room_id: str) -> bool:
         """Return whether a Stop reaction on this event reaches a running reply or a pending create."""
@@ -2478,6 +2483,7 @@ class DeliveryGateway:
         audit: tuple[str, dict[str, Any]] | None = None,
     ) -> FinalDeliveryOutcome:
         """End a span whose answer is not shown; the outcome names what the reply showed before, if anything."""
+        decide = handle.with_goal(decide, ending)
         if audit is None:
             await self.end_reply_span(handle, decide)
         else:

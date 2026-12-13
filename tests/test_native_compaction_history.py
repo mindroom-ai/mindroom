@@ -583,7 +583,7 @@ async def test_proxy_replay_budget_counts_tokens_and_discards_stored_chain(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["normal", "manual", "bounded", "custom_summary", "disabled", "built_in", "scheduled"],
+    ["normal", "manual", "bounded", "custom_summary", "disabled", "built_in", "scheduled", "ephemeral"],
 )
 @pytest.mark.parametrize("authored_claude", [False, True])
 async def test_native_activation_respects_history_policy(
@@ -637,6 +637,12 @@ async def test_native_activation_respects_history_policy(
         config,
         ScopeSessionContext(_SCOPE, db, session, "session", storage_factory=lambda: db),
         allow_native_compaction=case != "scheduled",
+        frame=replace(
+            _FRAME,
+            turn=replace(_FRAME.turn, transient=(Message(role="user", content="goal", ephemeral=True),)),
+        )
+        if case == "ephemeral"
+        else _FRAME,
     )
 
     native = prepared.native_history

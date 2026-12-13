@@ -431,7 +431,7 @@ async def drive_run[R: AnyRunRecord](
                 async for event in loop:
                     if isinstance(event, LoopEnded):
                         paused = event.paused
-                        if isinstance(record, RunRecord) and event.stop_reason is not None and not paused:
+                        if event.stop_reason is not None and not paused:
                             reason = record.loop_stop_reason or event.stop_reason
                             record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: reason}
                     else:
@@ -547,6 +547,7 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
         message.for_history()
         for message in messages
         if not message.from_history
+        and not message.ephemeral
         and (
             not message.is_turn_context
             or not stopped

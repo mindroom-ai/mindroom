@@ -8,7 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
+from contextvars import ContextVar
 from functools import partial
+from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Self, cast, override
 from uuid import uuid4
 
@@ -35,8 +39,10 @@ from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
 from mindroom.knowledge_graph.async_support import UnusableExtractionError, run_on_loop
 from mindroom.knowledge_graph.usage import current_usage_target
 from mindroom.llm.provider import RequestOverrides
+from mindroom.logging_config import get_logger
 from mindroom.providers import registry as provider_registry
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.timing import elapsed_ms_between
 from mindroom.tool_system.runtime_context import live_config_context
 
 if TYPE_CHECKING:
@@ -58,6 +64,8 @@ if TYPE_CHECKING:
     from mindroom.embeddings.base import Embedder
 
 __all__ = ["MindRoomEmbedder", "MindRoomGraphiti", "MindRoomLLMClient", "MindRoomRelateDriver", "UnusedCrossEncoder"]
+
+logger = get_logger(__name__)
 
 # Requests in flight at once for an embedder that embeds one text per request.
 _EMBED_CONCURRENCY = 8
@@ -303,7 +311,15 @@ class _GuardedRelateTransaction(RelateTransaction):
             raise
 
 
+# RelateStore.open constructs the store with cls() before submitting _open_native to its worker.
+_RELATE_OPEN_THRESHOLD: ContextVar[float | None] = ContextVar("relate_open_threshold", default=None)
+
+
 class _GuardedRelateStore(RelateStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self._slow_operation_threshold_seconds = _RELATE_OPEN_THRESHOLD.get()
+
     def transaction(self) -> AbstractAsyncContextManager[RelateTransaction]:
         """Use the guarded transaction for writes, including Graphiti's bulk episode save."""
         if self.read_only:
@@ -314,6 +330,50 @@ class _GuardedRelateStore(RelateStore):
         # Ordinary statements already queued at the gate must check again after acquiring the lease.
         self._check_open()
         return super()._execute_native(cypher, parameters, commit)
+
+    def _time_native[**P, T](self, operation: str, call: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
+        threshold = self._slow_operation_threshold_seconds
+        if threshold is None:
+            return call(*args, **kwargs)
+        start = monotonic()
+        error_type: str | None = None
+        try:
+            return call(*args, **kwargs)
+        except BaseException as exc:
+            error_type = type(exc).__name__
+            raise
+        finally:
+            end = monotonic()
+            if end - start >= threshold:
+                with suppress(Exception):  # Telemetry must not change the native outcome.
+                    logger.warning(
+                        "Slow RelateDB operation",
+                        operation=operation,
+                        store=Path(self._database).name,
+                        elapsed_ms=elapsed_ms_between(start, end),
+                        outcome="ok" if error_type is None else "error",
+                        **({"error_type": error_type} if error_type is not None else {}),
+                    )
+
+    @override
+    def _open_native(self) -> None:
+        self._time_native("open", super()._open_native)
+
+    @override
+    def _execute_statement_native(self, cypher: str, parameters: Mapping[str, Any] | None) -> QueryResult:
+        return self._time_native("execute", super()._execute_statement_native, cypher, parameters)
+
+    @override
+    def _commit_native(self) -> str | None:
+        return self._time_native("commit", super()._commit_native)
+
+    @override
+    def _rollback_native(self) -> None:
+        self._time_native("rollback", super()._rollback_native)
+
+    @override
+    def _close_native(self) -> None:
+        self._time_native("close", super()._close_native)
 
 
 class _ScopedRelateSearchOperations(RelateSearchOperations):
@@ -374,9 +434,19 @@ class MindRoomRelateDriver(RelateDriver):
     """Graphiti's Relate driver adapted to one physical store per scope."""
 
     @classmethod
-    async def open(cls, database: str | PathLike[str] = ":memory:", *, namespace: str = "neo4j") -> Self:
+    async def open(
+        cls,
+        database: str | PathLike[str] = ":memory:",
+        *,
+        namespace: str = "neo4j",
+        slow_operation_threshold_seconds: float | None = None,
+    ) -> Self:
         """Open a persistent store (or an in-memory one) guarded against indeterminate commits."""
-        store = await _GuardedRelateStore.open(database, namespace=namespace)
+        token = _RELATE_OPEN_THRESHOLD.set(slow_operation_threshold_seconds)
+        try:
+            store = await _GuardedRelateStore.open(database, namespace=namespace)
+        finally:
+            _RELATE_OPEN_THRESHOLD.reset(token)
         driver = cls(store=store)
         driver._search_ops = _ScopedRelateSearchOperations()
         return driver

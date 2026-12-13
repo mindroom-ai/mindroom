@@ -2167,6 +2167,13 @@
           "title": "Max Tool Calls Per Turn",
           "type": "integer"
         },
+        "max_automatic_wakes": {
+          "default": 10,
+          "description": "Automatic goal wakes allowed per explicit start or resume",
+          "minimum": 0,
+          "title": "Max Automatic Wakes",
+          "type": "integer"
+        },
         "max_model_calls_per_turn": {
           "anyOf": [
             {
@@ -7768,6 +7775,7 @@
         "num_history_messages": null,
         "max_tool_calls_from_history": null,
         "max_tool_calls_per_turn": 1000,
+        "max_automatic_wakes": 10,
         "max_model_calls_per_turn": null,
         "show_tool_calls": true,
         "tool_trace_preview": {

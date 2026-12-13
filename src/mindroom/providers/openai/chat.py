@@ -27,6 +27,7 @@ from mindroom.providers.openai.adapter_common import (
     dynamic_routing_headers,
     is_openrouter_endpoint,
     native_tool_kind,
+    raw_stream,
     reject_native_tools,
     request_settings,
     uses_openai_local_tokenizer,
@@ -318,7 +319,7 @@ class ChatAdapter:
             body = _WatchedBody(cast("httpx2.AsyncByteStream", sdk_stream.response.stream))
             sdk_stream.response.stream = body
             try:
-                async for chunk in sdk_stream:
+                async for chunk in raw_stream(sdk_stream):
                     # A chunk can update replay metadata without showing model progress.
                     events = accumulator.add(chunk)
                     if not events and is_empty_keepalive_chunk(chunk):

@@ -87,7 +87,13 @@ from mindroom.timing import (
 from mindroom.timing import timing_scope as timing_scope_context
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import PreparedDispatch, ResponseAction
-from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, TurnRecord, canonicalize_turn_record
+from mindroom.turn_record import (
+    FixedReply,
+    RevisionSnapshotChangedError,
+    SourceDisposition,
+    TurnRecord,
+    canonicalize_turn_record,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -112,7 +118,7 @@ if TYPE_CHECKING:
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_sources import SourceFate
     from mindroom.turn_policy import DispatchPlan, TurnPolicy
-    from mindroom.turn_record import SourceDisposition, SourceEventRevision
+    from mindroom.turn_record import SourceEventRevision
     from mindroom.turn_store import TurnClaim, TurnStore
     from mindroom.turns.facts import IngressFacts, RunIdentity
     from mindroom.turns.interactive_selection import InteractiveSelections
@@ -737,6 +743,8 @@ class TurnDispatcher:
         may_be_superseded = (
             prepared.dispatch.envelope.origin.may_be_superseded_by_newer_requester_turn
             and prepared.handled_turn.sources_all_from_requester(requester_user_id)
+            # A later prompt cannot stand in for an authored goal change before admission applies it.
+            and prepared.dispatch.source_disposition not in {SourceDisposition.GOAL, SourceDisposition.GOAL_RESUME}
             # A later turn's history shows a voice message only as a file: its transcript is posted,
             # and read, only by the turn that answers it.
             and not (prepared.turn.payload.voice_transcript or prepared.turn.payload.raw_audio_fallback)
@@ -913,6 +921,7 @@ class TurnDispatcher:
                 on_lifecycle_lock_acquired=response_started.set,
                 on_participation_approved=publish_voice if response_action.participation is not None else None,
                 human_route=turn.facts.human_route,
+                mention_names=turn.facts.mention_names,
                 on_model_response_selected=on_model_response_selected
                 if routed and response_action.kind in {"individual", "team"}
                 else None,
@@ -1334,6 +1343,7 @@ class TurnDispatcher:
         on_lifecycle_lock_acquired: Callable[[], None] | None = None,
         on_participation_approved: Callable[[], Awaitable[None]] | None = None,
         human_route: bool = False,
+        mention_names: tuple[str, ...] = (),
         on_model_response_selected: Callable[[], Awaitable[None]] | None = None,
         notices: tuple[QueuedHumanNoticeReservation, ...] = (),
     ) -> None:
@@ -1412,6 +1422,7 @@ class TurnDispatcher:
                 thread_history=dispatch.context.thread_history,
                 member_display_names=room_member_display_names(room),
                 prompt=prompt,
+                mention_names=mention_names,
                 disposition=None if too_large else handled_turn.disposition_for(),
                 sources=ResponseSources(
                     pending_event_ids=tuple(

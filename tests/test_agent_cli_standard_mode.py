@@ -54,6 +54,7 @@ from tests.access_schema_support import with_responder_access
 from tests.agent_tool_helpers import toolkit_offers
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.goal_helpers import goal_context
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (
     ScriptedProvider,
@@ -1086,10 +1087,10 @@ async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_o
     first, completing, _final = root.requests
     assert "complete_goal" in offered_tools(first)
     assert "complete_goal" in offered_tools(completing)
-    assert GOAL_INSTRUCTIONS in system_text(first.messages)
+    assert GOAL_INSTRUCTIONS in goal_context(first.messages)
     for provider in (middle, grandchild):
         assert "complete_goal" not in offered_tools(provider.requests[0])
-        assert GOAL_INSTRUCTIONS not in system_text(provider.requests[0].messages)
+        assert GOAL_INSTRUCTIONS not in goal_context(provider.requests[0].messages)
     assert "middle done" in _tool_output(root)
     assert "grandchild done" in _tool_output(middle)
     output = _tool_output(grandchild)

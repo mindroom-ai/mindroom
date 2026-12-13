@@ -106,6 +106,7 @@ def holds_source_in_room(alias: str) -> str:
 _FAILURE_REASONS = {
     ApprovalFailureKind.ERROR: "Tool approval continuation failed safely.",
     ApprovalFailureKind.USER_STOP: "Tool approval request ended because the reply was stopped.",
+    ApprovalFailureKind.SUPERSEDED_BY_EDIT: "Tool approval request ended because the message was edited.",
     ApprovalFailureKind.RESTART: "Tool approval request ended because MindRoom restarted.",
     ApprovalFailureKind.INTERRUPTED: "Tool approval request ended because the reply was interrupted.",
     ApprovalFailureKind.SHUTDOWN: "Tool approval continuation was interrupted before final delivery and denied safely.",

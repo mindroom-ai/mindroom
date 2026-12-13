@@ -2214,6 +2214,21 @@ _COMPACTION_USAGE = {
 
 
 @pytest.mark.asyncio
+async def test_ephemeral_input_cannot_create_a_native_checkpoint(tmp_path: Path) -> None:
+    """A live goal disables the edit and even an unexpected summary cannot enter the stored blocks."""
+    checkpoint = {"type": "compaction", "content": "Turn-only goal.", "encrypted_content": "opaque"}
+    wire = Wire(sse_reply([checkpoint, {"type": "text", "text": "Done."}], usage=_COMPACTION_USAGE))
+    provider = route_provider("anthropic", tmp_path, wire, extra_kwargs={"base_url": "https://openrouter.ai/api"})
+    replay = native_settings(provider)
+    assert replay is not None
+    request = ModelRequest(messages=(Message(role="user", content="goal", ephemeral=True),), native_compaction=replay)
+    turn = await claude_turn(provider, request)
+    assert "context_management" not in wire.body(0)
+    assert turn.message.meta.native_compaction is None
+    assert checkpoint not in (turn.message.provider_data or {})["claude_blocks"]
+
+
+@pytest.mark.asyncio
 async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

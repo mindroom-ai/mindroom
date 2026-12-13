@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, nullcontext, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -13,7 +13,7 @@ from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
 from mindroom.constants import ATTACHMENT_IDS_KEY
 from mindroom.matrix.typing import typing_indicator
 from mindroom.mid_turn import MidTurnMode
-from mindroom.owner_run_options import OwnerRun, OwnerRunOption, owner_run_invocation
+from mindroom.owner_run_options import OwnerRun, owner_run_invocation
 from mindroom.response_sources import ResponseSources
 from mindroom.turn_record import SourceDisposition
 
@@ -106,6 +106,8 @@ class ResponseRequest:
     sources: ResponseSources
     participation: ParticipationConfig | None = None
     disposition: SourceDisposition | None = None
+    mention_names: tuple[str, ...] = ()
+    goal_open: bool = False
     recovered_owner_run: OwnerRun | None = None
     # Runs once ``participation`` approves this reply, before it shows anything.
     on_participation_approved: Callable[[], Awaitable[None]] | None = None
@@ -182,7 +184,11 @@ class ResponseRequest:
     @property
     def requires_model_loop(self) -> bool:
         """Whether this reply must use the model loop rather than a saved workflow."""
-        return self.owner_run is not None or self.response_envelope.origin.restrictions.no_tools
+        return (
+            self.owner_run is not None
+            or self.disposition in {SourceDisposition.GOAL, SourceDisposition.GOAL_RESUME}
+            or self.response_envelope.origin.restrictions.no_tools
+        )
 
     @property
     def can_refresh_route(self) -> bool:
@@ -192,15 +198,17 @@ class ResponseRequest:
     @property
     def owner_run_invocation(self) -> str:
         """Name the exact turn that may start or recover an owner run."""
-        return owner_run_invocation(self.sources.delivery_id, self.matrix_run_metadata)
+        sources = self.sources
+        if self.edit_regeneration and self.disposition is SourceDisposition.GOAL:
+            # An edit has its own pending event, but revises the original delivery's objective.
+            sources = replace(sources, pending_event_ids=sources.logical_source_event_ids)
+        return owner_run_invocation(sources.delivery_id, self.matrix_run_metadata)
 
     @property
     def owner_run(self) -> OwnerRun | None:
-        """Start a new obligation for the selected authored revision or reuse this invocation's fulfillment."""
+        """Return the authorized projection only when it matches this invocation."""
         if self.recovered_owner_run is not None and self.recovered_owner_run.invocation == self.owner_run_invocation:
             return self.recovered_owner_run
-        if self.disposition is SourceDisposition.GOAL:
-            return OwnerRun(OwnerRunOption.GOAL, self.owner_run_invocation)
         return None
 
     @property

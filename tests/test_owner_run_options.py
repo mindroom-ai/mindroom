@@ -13,9 +13,10 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.code_mode import code_mode_callable
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
+from mindroom.history.request_messages import TurnMessages
 from mindroom.history.run_checkpoint import recover_interrupted_turn
 from mindroom.history.types import HistoryScope
-from mindroom.llm.messages import system_text
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.owner_run_options import (
     OwnerRun,
@@ -24,6 +25,7 @@ from mindroom.owner_run_options import (
     owner_run_metadata,
     resolve_owner_run,
     restore_owner_run,
+    resume_owner_run,
 )
 from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY, OWNER_RUN_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
@@ -35,6 +37,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_origin import TurnIntent
 from tests.access_schema_support import with_current_room_member_access
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.goal_helpers import goal_context
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.sessions import seed_session
 from tests.support.turn_inputs import message_origin
@@ -149,7 +152,7 @@ def test_native_only_tools_are_excluded_from_both_nested_surfaces() -> None:
         "required": [],
         "additionalProperties": False,
     }
-    [instruction] = effects.enrichment
+    [instruction] = effects.transient_enrichment
     assert instruction.text == GOAL_INSTRUCTIONS
     assert "complete_goal" in instruction.text
     assert instruction.minimal_required
@@ -189,7 +192,7 @@ def test_only_a_successful_native_owner_call_discharges_the_obligation() -> None
     )
     assert restore_owner_run(member) is None
     assert restore_owner_run(record) == _OWNER
-    assert resolve_owner_run(record=record).owner_tool_offers
+    assert resolve_owner_run(restore_owner_run(record)).owner_tool_offers
     latest = replace(receipt, tool_call_id="latest", tool_args={"status": "blocked"})
     record = replace(record, tools=[receipt, latest, plain, failed, pending])
     restored = restore_owner_run(TeamRunRecord.from_dict(record.to_dict()))
@@ -271,8 +274,33 @@ async def test_model_switch_carries_fulfillment_to_a_fresh_attempt(
     [second] = next_model.requests
     assert "complete_goal" in {tool.name for tool in first.tools}
     assert "complete_goal" not in {tool.name for tool in second.tools}
-    assert GOAL_INSTRUCTIONS in system_text(first.messages)
-    assert GOAL_INSTRUCTIONS not in system_text(second.messages)
+    assert GOAL_INSTRUCTIONS in goal_context(first.messages)
+    assert GOAL_INSTRUCTIONS not in goal_context(second.messages)
     records = original.storage.list_runs(SESSION_ID)
     assert len(records) == 2
-    assert [restore_owner_run(record) for record in records] == [replace(_OWNER, fulfilled=True)] * 2
+    assert [restore_owner_run(record) for record in records] == [
+        replace(_OWNER, fulfilled=True),
+    ] * 2
+
+
+@pytest.mark.asyncio
+async def test_resume_preserves_unseen_context_before_goal_instructions() -> None:
+    """An approval must reproduce the original request prefix up to its tool call."""
+    turn = TurnMessages(
+        context=(Message(role="user", content="Unseen thread message"),),
+        prompt=Message(role="user", content="Request approval"),
+        transient=(
+            *resolve_owner_run(_OWNER).context_messages(),
+            Message(role="user", content="Memory", is_turn_context=True),
+        ),
+    )
+    prefix = [Message(role="system", content="system"), *turn.in_request_order()]
+    paused = RunRecord(
+        run_id="paused",
+        status=RunStatus.paused,
+        metadata=owner_run_metadata({}, _OWNER),
+        messages=[m for m in prefix if not m.ephemeral],
+    )
+    paused.messages.append(Message(role="assistant", tool_calls=[tool_call("calculate", "pending")]))
+    await resume_owner_run(paused)
+    assert [m.content for m in paused.messages[:-1]] == [m.content for m in prefix]

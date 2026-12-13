@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, cast
 
+from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_runtime import reply_ended_for_follow_up
@@ -34,7 +35,7 @@ from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks
 from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, without_no_report_lines
-from mindroom.owner_run_options import resolve_owner_run
+from mindroom.owner_run_options import resume_owner_run
 from mindroom.response_turn import CompletedApprovalRun, pause_without_approval_error, paused_attempt_from_response
 from mindroom.run_storage import scope_run_storage
 from mindroom.teams.attempt import TeamAttempt
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.history.session_context import ScopeSessionContext
+    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import HistoryScope, ResolvedReplayPlan
     from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
@@ -379,7 +381,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
     system_enrichment_items: tuple[EnrichmentItem, ...],
     quiet: bool,
     live_ai_run: ReplyAiRunProgress | None = None,
-    telemetry: TurnTelemetry | None = None,
+    turn_recorder: TurnRecorder | None = None,
     replay_stored_history: bool = True,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Rebuild a team and continue its exact persisted paused run.
@@ -394,6 +396,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         # Saved approvals name their members; without them no member could run the approved calls.
         msg = "The paused team approval names no members"
         raise RuntimeError(msg)
+    telemetry = turn_recorder.telemetry if turn_recorder is not None else None
     # None for an ad hoc team, which compacts and stores as no configured entity.
     team_name = config.configured_team_name(configured_team_name)
     # The entity the run's logs, notices, and delegations name, as its turn named it: the configured team, or the
@@ -464,7 +467,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         )
         if team_name is None:
             entity_name = materialized_team_label(members.display_names)
-        owner_effects = resolve_owner_run(record=persisted)
+        owner_effects = await resume_owner_run(persisted)
         built = await run_blocking_until_complete(
             partial(
                 build_team_spec,
@@ -514,6 +517,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         )
         # The resumed turn goes on from what its subagents had cost before the pause, and its reply reports it.
         subagent_cost = SubagentCost.from_metadata(persisted.metadata)
+        budget = ModelCallBudget(built.spec.leader.max_model_calls_per_turn)
         leader = LeaderRun(
             built=built,
             storage=storage,
@@ -529,6 +533,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                     execution_identity=execution_identity,
                     checkpoints=False,
                     continue_after_text=owner_effects.continue_after_text,
+                    model_call_budget=budget,
                     on_login_fallback=attempt.login_fallback.note,
                 ),
             ),
@@ -598,6 +603,16 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         response_text = (
             quiet_answer if quiet_answer is not None else presentation.render_body(finished=True) or fallback
         )
+        if turn_recorder is not None:
+            turn_recorder.record_completed(
+                run_id=continued.run_id,
+                run_metadata=continued.metadata,
+                assistant_text=quiet_answer
+                if quiet_answer is not None
+                else presentation.text_without_tool_markers(finished=True),
+                completed_tools=presentation.tool_tracker.completed_tools,
+                model_call_limit_reached=budget.stop_reason == "max_model_calls",
+            )
         with receiving_subagent_cost(subagent_cost):
             return CompletedApprovalRun(
                 response_text=response_text,

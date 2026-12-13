@@ -76,6 +76,7 @@ async def save_run_checkpoint(store: ConversationStore, session: ConversationSes
     until recovery finishes it. The run and the session state its tools ran with commit together, without its usage.
     """
     run.status = RunStatus.cancelled
+    run.messages = [message.for_history() for message in run.messages if not message.ephemeral]
     return await write_with_session_state(
         store,
         session,
@@ -101,7 +102,7 @@ def checkpoint_hooks(
 
     async def checkpoint(state: LoopState) -> None:
         # The run's task waits here, so nothing changes the live record and messages the copy shares.
-        run = replace(state.record, messages=[message.for_history() for message in state.history_messages])
+        run = replace(state.record, messages=list(state.history_messages))
         try:
             outcome = await save_run_checkpoint(store, session, run)
         except Exception:

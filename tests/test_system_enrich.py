@@ -386,7 +386,6 @@ def _built_team(
         configured_team_name=None,
         timezone="UTC",
         system_enrichment=system_enrichment,
-        owner_enrichment=render_system_enrichment_block(effects.enrichment),
         owner_tool_offers=effects.owner_tool_offers,
     )
 
@@ -411,7 +410,7 @@ async def test_a_team_turn_renders_system_enrichment_for_the_leader_and_every_me
 
     leader_prompt = system_text(spec.leader.system_messages)
     assert rendered.strip() in leader_prompt
-    assert (GOAL_INSTRUCTIONS in leader_prompt) is (owner is not None)
+    assert GOAL_INSTRUCTIONS not in leader_prompt
     assert ("complete_goal" in spec.leader.functions) is (owner is not None)
     for member in spec.members:
         member_spec = member.build().spec

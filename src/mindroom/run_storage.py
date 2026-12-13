@@ -45,7 +45,7 @@ class RunStorage:
     usage_kind: IndependentUsageKind | None = None
     telemetry: TurnTelemetry | None = None
     # Finalize the record before observing it or taking snapshots of usage and replayable messages.
-    before_persist: Callable[[AnyRunRecord], None] | None = None
+    before_persist: Callable[[AnyRunRecord], Awaitable[None] | None] | None = None
 
 
 def scope_run_storage(
@@ -148,8 +148,12 @@ def persist_into[R: AnyRunRecord](
     )
 
     async def persist(record: AnyRunRecord) -> None:
-        if storage is not None and storage.before_persist is not None:
-            storage.before_persist(record)
+        if (
+            storage is not None
+            and storage.before_persist is not None
+            and (pending := storage.before_persist(record)) is not None
+        ):
+            await pending
         if terminal is not None:
             terminal.keep(record)
         if storage is not None and storage.telemetry is not None:

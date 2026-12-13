@@ -50,6 +50,7 @@ from mindroom.thread_utils import (
     thread_requires_explicit_agent_targeting,
 )
 from mindroom.timing import timed
+from mindroom.turn_record import SourceDisposition
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -67,7 +68,6 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget
-    from mindroom.turn_record import SourceDisposition
 
 __all__ = ["DispatchPlan", "PreparedDispatch", "ResponseAction", "TurnPolicy", "TurnPolicyDeps"]
 
@@ -764,6 +764,8 @@ class TurnPolicy:
 
         A bot answers by its own rules first; a turn they leave unanswered is routed by the room's steward alone.
         """
+        if dispatch.source_disposition is SourceDisposition.GOAL_RESUME:
+            return await self._plan_goal_resume(room, dispatch)
         is_router = self.deps.agent_name == ROUTER_AGENT_NAME
         if await self._reply_mode_awaits_mention(
             dispatch,
@@ -791,6 +793,29 @@ class TurnPolicy:
             if action.kind != "skip":
                 return DispatchPlan(kind="respond", response_action=action)
         return await self._plan_routing(room, dispatch, has_explicit_team_request=explicit_members is not None)
+
+    async def _plan_goal_resume(self, room: nio.MatrixRoom, dispatch: PreparedDispatch) -> DispatchPlan:
+        """Address resume to the saved owner, not the model router."""
+        store = self.deps.runtime.orchestrator.event_journal_store()
+        goal = await store.goals.get(room.room_id, dispatch.target.resolved_thread_id)
+        requester = dispatch.requester_user_id
+        is_router = self.deps.agent_name == ROUTER_AGENT_NAME
+        addressed = (
+            goal.owner_entity == self.deps.agent_name and self._listed_for_room(room)
+            if goal
+            else self.is_room_steward(room.room_id)
+        )
+        observed = room if is_router else None
+        if not addressed or not self.can_reply_to_sender_in_room(requester, room.room_id, observed_room=observed):
+            return DispatchPlan(kind="ignore")
+        if not goal or goal.requester_id != requester:
+            return DispatchPlan(
+                kind="respond",
+                response_action=ResponseAction(kind="reject", rejection_message="No goal you can resume here."),
+            )
+        if is_router:
+            return DispatchPlan(kind="ignore")
+        return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
 
     async def _reply_mode_awaits_mention(
         self,
@@ -1132,6 +1157,10 @@ class TurnPolicy:
             return rejection
         return ResponseAction(kind="individual" if agent_response_decision.should_respond else "skip")
 
+    def _listed_for_room(self, room: nio.MatrixRoom) -> bool:
+        configured = configured_responder_entities_for_room(room, self.deps.runtime.config, self.deps.runtime_paths)
+        return configured is None or self.deps.matrix_id in configured
+
     def _unlisted_room_mention_rejection(
         self,
         context: MessageContext,
@@ -1142,12 +1171,7 @@ class TurnPolicy:
         """Explain a direct mention that the configured room's responder boundary excludes."""
         if not context.am_i_mentioned or agent_response_decision.skip_reason != "agent_not_available":
             return None
-        configured_responders = configured_responder_entities_for_room(
-            room,
-            self.deps.runtime.config,
-            self.deps.runtime_paths,
-        )
-        if configured_responders is None or self.deps.matrix_id in configured_responders:
+        if self._listed_for_room(room):
             return None
         self.deps.logger.info("Rejecting mention: agent is not configured for this room", room_id=room.room_id)
         return ResponseAction(
