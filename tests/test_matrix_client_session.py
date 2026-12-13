@@ -289,7 +289,7 @@ async def test_strict_state_rejects_inconsistent_success_metadata(
     client = MindRoomAsyncClient("https://matrix.example.org", "@bot:localhost")
     client.access_token = "token"  # noqa: S105
     room_id = "!room:localhost"
-    response = nio.RoomGetStateResponse(
+    response = client_session._RoomStateResponse(
         [{"type": "m.room.create", "state_key": "", "content": {}}],
         "!other:localhost" if failure == "wrong-room" else room_id,
     )

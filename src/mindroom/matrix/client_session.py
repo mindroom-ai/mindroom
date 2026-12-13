@@ -190,10 +190,10 @@ class _RoomStateResponse(nio.RoomGetStateResponse):
 
 
 def _validate_strict_authorization_state(
-    response: nio.RoomGetStateResponse | nio.RoomGetStateError,
+    response: _RoomStateResponse | nio.RoomGetStateError,
     room_id: str,
 ) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
-    if not isinstance(response, nio.RoomGetStateResponse):
+    if isinstance(response, nio.RoomGetStateError):
         return response
     # nio's async client attaches an aiohttp response and can decode arrays even on non-200 responses.
     transport = cast("aiohttp.ClientResponse | None", response.transport_response)
@@ -204,10 +204,10 @@ def _validate_strict_authorization_state(
     ):
         reason = "mismatched room ID"
     elif (
-        getattr(response, "has_invalid_history_state", False)
-        or getattr(response, "has_invalid_encryption_state", False)
-        or getattr(response, "has_dropped_untyped_state_event", False)
-        or getattr(response, "dropped_state_event_types", ())
+        response.has_invalid_history_state
+        or response.has_invalid_encryption_state
+        or response.has_dropped_untyped_state_event
+        or response.dropped_state_event_types
     ):
         reason = "invalid or dropped state events"
     elif not any(event.get("type") == "m.room.create" and event.get("state_key") == "" for event in response.events):
