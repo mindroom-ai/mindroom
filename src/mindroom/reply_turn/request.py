@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, nullcontext, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -198,7 +198,11 @@ class ResponseRequest:
     @property
     def owner_run_invocation(self) -> str:
         """Name the exact turn that may start or recover an owner run."""
-        return owner_run_invocation(self.sources.delivery_id, self.matrix_run_metadata)
+        sources = self.sources
+        if self.edit_regeneration and self.disposition is SourceDisposition.GOAL:
+            # An edit has its own pending event, but revises the original delivery's objective.
+            sources = replace(sources, pending_event_ids=sources.logical_source_event_ids)
+        return owner_run_invocation(sources.delivery_id, self.matrix_run_metadata)
 
     @property
     def owner_run(self) -> OwnerRun | None:

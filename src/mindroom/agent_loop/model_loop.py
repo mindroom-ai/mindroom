@@ -164,6 +164,11 @@ class LoopState:
         return self._request_limit is None
 
     @property
+    def request_limit(self) -> LoopStopReason | None:
+        """The reason a continuation would be denied, if any."""
+        return self._request_limit
+
+    @property
     def _request_limit(self) -> LoopStopReason | None:
         """Which budget prevents another request, if any."""
         if self.model_call_budget is not None and self.model_call_budget._exhausted:
@@ -686,7 +691,7 @@ async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCom
         if isinstance(decision, ContinueText):
             limit = state._request_limit
             if limit == "max_tool_calls":
-                return StopText(limit)
+                return StopText()
             # Let the request boundary report a model budget stop without appending an unsent notice.
             if decision.notice is not None and limit is None:
                 state.messages.append(decision.notice)

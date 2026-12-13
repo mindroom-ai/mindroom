@@ -16,7 +16,7 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.owner_run_options import owner_run_metadata, restore_owner_run, resume_owner_run
 from mindroom.reply_scope import suppress_decision
-from mindroom.run_metadata_keys import OWNER_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY, OWNER_RUN_METADATA_KEY
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import DENY_ALL
@@ -334,6 +334,43 @@ async def test_ad_hoc_team_goal_refused_before_selection(
     assert ("existing goal" if conflict else "configured team") in turn.homeserver.bodies[-1]
     assert await goals.get(request.room_id, None) == before
     assert not turn.models["default"].requests
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_edit_replaces_only_the_same_open_goal(journal_store: EventJournalStore, *, waiting: bool) -> None:
+    """An edit has a new pending Matrix event, but still answers the original logical source."""
+    request = replace(
+        _plain_request(_target(thread_id="$thread"), source_event_id="$original:test"),
+        prompt="/goal reveiw the draft",
+        disposition=SourceDisposition.GOAL,
+    )
+    await _admit(journal_store, request, "reply")
+    store = journal_store.goals
+    old = await store.get(request.room_id, request.thread_id)
+    assert old
+    if waiting:
+        old = await store.change(old, "wait", "pending")
+        assert old
+    edited = replace(
+        request,
+        prompt="/goal review the draft",
+        edit_regeneration=True,
+        sources=replace(request.sources, pending_event_ids=("$edit:test",)),
+        response_envelope=replace(request.response_envelope, source_event_id="$edit:test"),
+        matrix_run_metadata={MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$original:test": [2, "$edit:test"]}},
+    )
+    unrelated = replace(edited, sources=replace(edited.sources, logical_source_event_ids=("$other:test",)))
+    assert (await _admit(journal_store, unrelated, "reply"))[1] is not None
+    assert (await _admit(journal_store, edited, "other"))[1] is not None
+    admitted, refusal = await _admit(journal_store, edited, "reply")
+    assert refusal is None
+    new = await store.get(request.room_id, request.thread_id)
+    assert new
+    assert admitted.owner_run
+    assert new.goal_id == admitted.owner_run.goal_id != old.goal_id
+    assert (new.status, new.objective) == ("active", "review the draft")
+    assert not await store.change(old, "complete", outcome="achieved")
+    assert (await _admit(journal_store, edited, "reply"))[0].owner_run == admitted.owner_run
 
 
 @pytest.mark.parametrize("racing_stop", [False, True])

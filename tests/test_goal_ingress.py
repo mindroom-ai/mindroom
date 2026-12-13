@@ -43,6 +43,7 @@ _NAMES = ("Research Expert", "Research", "Code")
         (" !goal inspect this  ", SourceDisposition.GOAL),
         ("  /goal  ", SourceDisposition.GOAL_USAGE),
         ("!goal", SourceDisposition.GOAL_USAGE),
+        ("/goal edit foo", SourceDisposition.GOAL_USAGE),
         ("@Code /goal\n\t", SourceDisposition.GOAL_USAGE),
         ("/goalkeeper", None),
         ("/goal/task", None),
@@ -73,7 +74,9 @@ def test_builtin_goal_command_is_documented() -> None:
 )
 def test_human_source_can_request_goal(kind: str) -> None:
     """All authored input modalities use the same modifier."""
-    assert source_disposition_for(replace(_HUMAN, source_kind=kind), "/goal inspect") is SourceDisposition.GOAL
+    facts = replace(_HUMAN, source_kind=kind)
+    assert source_disposition_for(facts, "/goal inspect") is SourceDisposition.GOAL
+    assert source_disposition_for(facts, "/goal clear") is SourceDisposition.GOAL_USAGE
 
 
 @pytest.mark.parametrize(

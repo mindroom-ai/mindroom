@@ -216,9 +216,21 @@ class GoalStore:
                 astuple(goal),
             )
             saved = _read(tx, room_id, goal.thread_id)
-            expected = (invocation, owner_entity, requester_id, "active")
-            if saved and (saved.origin_invocation, saved.owner_entity, saved.requester_id, saved.status) == expected:
-                return saved
+            owner = (owner_entity, owner_entity_kind, requester_id)
+            if not saved or (saved.owner_entity, saved.owner_entity_kind, saved.requester_id) != owner:
+                return None
+            if saved.origin_invocation == invocation:
+                return saved if saved.status == "active" else None
+            # Matrix event IDs can contain colons. Only the final revision digest is a suffix.
+            delivery, _, revision = invocation.rpartition(":")
+            if (
+                saved.status in {"active", "waiting"}
+                and saved.bound_reply_id == reply_id
+                and delivery
+                and len(revision) == 64
+                and delivery in (saved.origin_invocation, saved.origin_invocation.rpartition(":")[0])
+            ):
+                return _save(tx, saved, goal)
             return None
 
         return await self.backend.write(write)

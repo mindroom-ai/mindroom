@@ -26,7 +26,8 @@ An explicit Stop pauses the bound active or waiting goal in the reply transactio
 - `/goal resume` addresses the saved owner and lets only the requester resume paused or waiting work with a fresh wake allowance.
 
 Controls must match exactly; extra arguments and the reserved words `edit` and `done` get usage guidance rather than launching a task.
-Clear and start over to change an objective.
+Regenerating the original `/goal <task>` after a Matrix edit replaces an active or waiting goal still bound to that reply with a fresh goal ID.
+Otherwise, clear and start over to change an objective.
 Neither follow-ups nor steers rewrite it.
 Natural language remains conversation: no English phrase is a privileged cancellation command.
 

@@ -233,8 +233,7 @@ def source_disposition_for(facts: IngressFacts, text: str) -> SourceDisposition 
         return None
     if goal := parse_goal_text(command_input(text, facts.mention_names)):
         return {
-            "status": SourceDisposition.GOAL_USAGE,
             "resume": SourceDisposition.GOAL_RESUME,
             "start": SourceDisposition.GOAL,
-        }.get(goal[0])
+        }.get(goal[0], SourceDisposition.GOAL_USAGE)
     return None

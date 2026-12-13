@@ -2622,19 +2622,7 @@ async def test_editing_a_goal_status_command_does_not_authorize_a_task(
 
     task = "/goal summarize the report"
     for observer in observers:
-        await _dispatch_room_message(
-            observer,
-            "$goal-edit",
-            5,
-            {
-                "msgtype": "m.text",
-                "body": f"* {task}",
-                "m.new_content": {"msgtype": "m.text", "body": task},
-                "m.relates_to": {"rel_type": "m.replace", "event_id": _SOURCE},
-            },
-        )
-        await drain_coalescing(observer.bot)
-        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=observer.bot._runtime_view)
+        await _edit_goal(observer, task)
 
     assert turn.models["default"].requests == []
     assert await turn.bot.journal_principal().goals.get(_ROOM, "$root" if adaptive else _SOURCE) is None
@@ -2655,6 +2643,55 @@ async def _send_goal(turn: _Turn, number: int, body: str) -> None:
         content["m.relates_to"] = {"rel_type": "m.thread", "event_id": _SOURCE, "m.in_reply_to": {"event_id": _SOURCE}}
     await _dispatch_room_message(turn, f"$msg{number}" if number else _SOURCE, number + 2, content)
     await drain_coalescing(turn.bot)
+
+
+async def _edit_goal(turn: _Turn, edit: str) -> None:
+    await _dispatch_room_message(
+        turn,
+        "$goal-edit",
+        5,
+        {
+            "msgtype": "m.text",
+            "body": f"* {edit}",
+            "m.new_content": {"msgtype": "m.text", "body": edit},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": _SOURCE},
+        },
+    )
+    await drain_coalescing(turn.bot)
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+
+
+@pytest.mark.parametrize("edit", ["/goal review the draft", "/goal pause"])
+async def test_editing_a_parked_goal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edit: str) -> None:
+    """Correcting the task replaces the goal, but editing in a command cannot wake it."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={
+            "default": [
+                calls(tool_call("wait_goal", "first", reason="check later")),
+                answer("Waiting."),
+                calls(tool_call("wait_goal", "second", reason="check later")),
+                answer("Updated."),
+            ],
+        },
+    )
+    await _send_goal(turn, 0, "/goal reveiw the draft")
+    goals = turn.bot.journal_principal().goals
+    first = await goals.get(_ROOM, _SOURCE)
+    assert first
+    await _edit_goal(turn, edit)
+    saved = await goals.get(_ROOM, _SOURCE)
+    assert saved
+    if edit == "/goal pause":
+        assert "Usage:" in turn.homeserver.bodies[-1]
+        assert saved == first
+        assert len(turn.models["default"].requests) == 2
+    else:
+        assert saved.goal_id != first.goal_id, turn.homeserver.bodies
+        assert saved.objective == "review the draft"
 
 
 @pytest.mark.parametrize("action", ["pause", "clear"])
@@ -2711,6 +2748,7 @@ async def test_goal_control_fences_waiting_approval(
         "resumed",
         "tool",
         "tool_resumed",
+        "tool_empty",
         "owed",
         "suppressed",
         "shutdown_after_response",
@@ -2726,7 +2764,7 @@ async def test_model_limit_pauses_goal(
     """A terminal reply commits its budget stop alongside the final disposition."""
     direct_write = AsyncMock(side_effect=AssertionError("Turn limits must settle in the reply transaction"))
     monkeypatch.setattr(GoalStore, "change", direct_write)
-    partial = answer("Partial")
+    partial = answer("" if case == "tool_empty" else "Partial")
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -2775,7 +2813,7 @@ async def test_model_limit_pauses_goal(
     elif case == "owed":
         assert turn.homeserver.fail_completed == 0
         assert (await turn.reply()).state is rl.ReplyState.COMPLETED
-    else:
+    elif case != "tool_empty":
         assert "Partial" in turn.homeserver.bodies[-1]
     goal = await turn.bot.journal_principal().goals.get(_ROOM, None)
     assert goal

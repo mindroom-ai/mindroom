@@ -291,7 +291,8 @@ _GOAL_TOOL_OFFER = OwnerToolOffer(
 
 _PERSISTENT_INSTRUCTIONS = GOAL_INSTRUCTIONS + (
     " Alternatively call `wait_goal` alone after confirming a wake source, or `pause_goal` on cancellation, "
-    "task switch or a human blocker. After any transition, report briefly and stop."
+    "task switch or a human blocker. After any transition, report briefly and stop. "
+    "On an automated check-in with nothing new, call `wait_goal` again; ending silently pauses the goal."
 )
 
 
@@ -301,14 +302,14 @@ def resolve_owner_run(owner: OwnerRun | None) -> OwnerRunEffects:
         return NO_OWNER_EFFECTS
 
     async def continue_after_text(state: LoopState, turn: TurnCompleted) -> TextContinuation:
-        if (
-            turn.stop_reason not in (None, "end")
-            or not turn.message.get_content_string().strip()
-            or owner.observe(state.record).fulfilled
-        ):
+        if turn.stop_reason not in (None, "end") or owner.observe(state.record).fulfilled:
             return PassText()
         if not state.has_tool_budget:
             return StopText("max_tool_calls") if owner.goal_id else PassText()
+        if not turn.message.get_content_string().strip():
+            return PassText()
+        if owner.goal_id and state.request_limit == "max_tool_calls":
+            return StopText("max_tool_calls")
         # ContinueText lets the loop record model exhaustion without sending another request; PassText hides it.
         notice = continuation_notice_message(GOAL_CONTINUATION_NOTICE_TEXT)
         return ContinueText(replace(notice, ephemeral=True) if owner.goal_id else notice)
@@ -320,9 +321,10 @@ def resolve_owner_run(owner: OwnerRun | None) -> OwnerRunEffects:
         return NO_OWNER_EFFECTS
 
     async def change(action: Action, text: str, status: Outcome | None) -> bool:
-        if (goal := await _active_goal(owner, span)) is None:
-            return False
-        return await span.runtime.store.goals.change(goal, action, text, outcome=status) is not None
+        goal = await _active_goal(owner, span)
+        return (
+            goal is not None and await span.runtime.store.goals.change(goal, action, text, outcome=status) is not None
+        )
 
     tools = GoalTools(change)
     template = offer.toolkit.functions[0]
