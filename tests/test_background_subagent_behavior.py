@@ -752,7 +752,8 @@ async def test_a_continued_subagent_is_told_its_calls_when_its_history_limits_le
             await conversation.close()
 
 
-def test_subagent_continuation_recovers_bounded_previews_for_retired_calls() -> None:
+@pytest.mark.parametrize("target", ["sharing_write", " sharing.sharing_write "])
+def test_subagent_continuation_recovers_bounded_previews_for_retired_calls(target: str) -> None:
     """The child account keeps outcomes even when full tool history is disabled."""
     config = delegating_config()
     config.agents["code"].max_tool_calls_from_history = 0
@@ -769,7 +770,7 @@ def test_subagent_continuation_recovers_bounded_previews_for_retired_calls() -> 
             ToolExecution(
                 tool_call_id="write",
                 tool_name="call_tool",
-                tool_args={"name": "sharing_write", "arguments": {"action": "stage_item", "title": "fixture-input"}},
+                tool_args={"name": target, "arguments": {"action": "stage_item", "title": "fixture-input"}},
                 result="fixture-validation-error",
                 is_error=True,
             ),

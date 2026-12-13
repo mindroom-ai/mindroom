@@ -155,6 +155,11 @@ def test_interrupted_replay_says_a_failed_tool_call_failed() -> None:
             {"name": " sharing.sharing_read ", "arguments": {"item_id": "fixture-input"}},
             "item_id=fixture-input, name= sharing.sharing_read ",
         ),
+        (
+            "call_tool",
+            {"arguments": {"item_id": "fixture-input"}, "name": " sharing.sharing_read "},
+            "arguments={item_id=fixture-input…",
+        ),
     ],
 )
 @pytest.mark.parametrize("failed", [False, True])

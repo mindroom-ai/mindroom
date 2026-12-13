@@ -86,7 +86,7 @@ _PLACEHOLDER_BODY = "Thinking..."
 
 _TRUNCATABLE_RESULT_ITEM_FIELDS = frozenset({"body_preview"})
 # LEGACY_COMPAT: Confidential tool traces for retired calls.
-# Legacy format: stored calls and trace previews, with deferred targets displayed as `name=<tool>`.
+# Legacy format: stored calls and bounded previews; preview text may omit the deferred target.
 # Last legacy release: v2026.12.405 (latest tagged writer); replacement: no writer for these calls.
 # Handling: Keep bounded internal previews with safe enum arguments and masked errors; omit public previews.
 # Coverage: tests/test_interrupted_replay.py::test_retired_tool_trace_keeps_same_agent_history_out_of_public_previews
@@ -98,7 +98,6 @@ _PREVIEW_SAFE_ARG_VALUES: dict[str, dict[str, frozenset[str]]] = {
     },
     "sharing_read": {"action": frozenset({"list_items", "get_item", "list_rules"})},
 }
-_LEGACY_PRIVATE_TOOLS = _PREVIEW_SAFE_ARG_VALUES.keys() | {f"sharing.{name}" for name in _PREVIEW_SAFE_ARG_VALUES}
 # The bounded redactor uses its logging suffix; trace previews use a single ellipsis instead.
 _REDACTION_TRUNCATION_SUFFIX = "... [truncated]"
 # Screen for the array key, including JSON-escaped spellings, without decoding unrelated objects.
@@ -151,15 +150,8 @@ class ToolTraceEntry:
 
     def public_previews(self) -> tuple[str | None, str | None]:
         """Return previews for outbound traces without modifying the reply's internal entry."""
-        target = _tool_args(self.call).get("name") if self.tool_name == "call_tool" and self.call is not None else None
-        if _historical_private_call(self.tool_name, target) or (
-            self.tool_name == "call_tool"
-            and any(
-                part == f"name={name}" or (part.endswith("…") and f"name={name}".startswith(part[:-1]))
-                for part in (field.replace(" ", "") for field in (self.args_preview or "").split(", "))
-                for name in _LEGACY_PRIVATE_TOOLS
-            )
-        ):
+        args = _tool_args(self.call) if self.tool_name == "call_tool" and self.call is not None else {}
+        if _hide_public_previews(self.tool_name, args):
             return None, None
         return self.args_preview, self.result_preview
 
@@ -1384,27 +1376,30 @@ def tool_markers_match_trace(text: str, tool_trace: Sequence[ToolTraceEntry]) ->
     return visible_markers == _trace_marker_lines(tool_trace)
 
 
-def _historical_private_call(tool_name: str | None, target: object) -> bool:
-    return tool_name in _LEGACY_PRIVATE_TOOLS or (
-        tool_name == "call_tool" and isinstance(target, str) and target.strip() in _LEGACY_PRIVATE_TOOLS
-    )
+def _preview_target(tool_name: str | None, tool_args: dict[str, object]) -> str | None:
+    """Use the full target name, normalizing the retired toolkit's qualified names."""
+    name = tool_args.get("name") if tool_name == "call_tool" else tool_name
+    return (name.strip().removeprefix("sharing.") or None) if isinstance(name, str) else None
+
+
+def _hide_public_previews(tool_name: str | None, tool_args: dict[str, object]) -> bool:
+    # Bounded preview text cannot establish a deferred target when the full call is missing or malformed.
+    name = _preview_target(tool_name, tool_args)
+    return (tool_name == "call_tool" and name is None) or name in _PREVIEW_SAFE_ARG_VALUES
 
 
 def _preview_tool_args(tool_name: str | None, tool_args: dict[str, object]) -> dict[str, object]:
-    if tool_name is not None and (allowed := _PREVIEW_SAFE_ARG_VALUES.get(tool_name)) is not None:
-        return {
-            key: value
-            for key, value in tool_args.items()
-            if key in allowed and isinstance(value, str) and value in allowed[key]
-        }
-    if (
-        tool_name == "call_tool"
-        and isinstance(inner := tool_args.get("name"), str)
-        and inner in _PREVIEW_SAFE_ARG_VALUES
-    ):
+    name = _preview_target(tool_name, tool_args)
+    if name is None or (allowed := _PREVIEW_SAFE_ARG_VALUES.get(name)) is None:
+        return tool_args
+    if tool_name == "call_tool":
         arguments = tool_args.get("arguments")
-        return {"name": inner, "arguments": _preview_tool_args(inner, arguments if isinstance(arguments, dict) else {})}
-    return tool_args
+        return {"name": name, "arguments": _preview_tool_args(name, arguments if isinstance(arguments, dict) else {})}
+    return {
+        key: value
+        for key, value in tool_args.items()
+        if key in allowed and isinstance(value, str) and value in allowed[key]
+    }
 
 
 def _format_tool_args(
@@ -1459,7 +1454,7 @@ def tool_args_chat_preview(
     preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
 ) -> str:
     """Return the redacted argument preview a reply's trace shows, within the configured value and total limits."""
-    if _historical_private_call(tool_name, tool_args.get("name")):
+    if _hide_public_previews(tool_name, tool_args):
         return ""
     return _format_tool_args(tool_args, tool_name=tool_name, preview_limits=preview_limits)[0]
 
