@@ -323,6 +323,43 @@ def test_audit_manual_compaction_when_automatic_compaction_is_disabled() -> None
     ] == ["models.summary", "models.backup", "models.default"]
 
 
+@pytest.mark.parametrize(
+    ("summary", "active", "authored_fallback"),
+    [("summary@high", "reply", "reply@high"), ("summary", "reply@high", "reply")],
+)
+def test_audit_compaction_deduplicates_implicit_fallback_at_default_reasoning_level(
+    summary: str,
+    active: str,
+    authored_fallback: str,
+) -> None:
+    """The authored fallback already represents the reply route at the same reasoning level."""
+    config = Config.model_validate(
+        {
+            "models": {
+                "summary": {
+                    "provider": "openai",
+                    "id": "summary",
+                    "context_window": 100_000,
+                    "reasoning": {"levels": ["high"], "default": "high"},
+                    "fallbacks": ["reply"],
+                },
+                "reply": {
+                    "provider": "openai",
+                    "id": "reply",
+                    "context_window": 100_000,
+                    "reasoning": {"levels": ["low", "high"], "default": "high"},
+                },
+            },
+            "agents": {"mind": {"display_name": "Mind", "model": active, "compaction": {"model": summary}}},
+        },
+    )
+    assert [
+        row["destination"]
+        for row in audit_ai_policy(config)["entries"]
+        if row["site"] == "agents.mind.compaction.model"
+    ] == [f"models.{summary}", f"models.{authored_fallback}"]
+
+
 def test_audit_ad_hoc_team_compaction_when_every_agent_overrides_it() -> None:
     """Ad hoc teams use defaults for compaction even when their members clear the summary model."""
     config = Config.model_validate(

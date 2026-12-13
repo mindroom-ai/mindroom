@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.config.models import fallback_references, split_model_reference
+from mindroom.config.models import effective_model_reference, fallback_references
 from mindroom.history.types import (
     COMPACTION_SUMMARY_MIN_INPUT_TOKENS,
     COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS,
@@ -242,14 +242,6 @@ def _resolve_summary_input_budget(
     return summary_input_budget_tokens, None
 
 
-def _effective_reference(config: Config, reference: str) -> tuple[str, str | None]:
-    """Treat a bare alias as that alias at its default reasoning level."""
-    name, level = split_model_reference(reference)
-    if level is None and (model := config.models.get(name)) is not None and model.reasoning is not None:
-        level = model.reasoning.default
-    return name, level
-
-
 def _resolve_compaction_fallbacks(
     config: Config,
     compaction: CompactionConfig,
@@ -259,10 +251,10 @@ def _resolve_compaction_fallbacks(
     active_config: Config,
 ) -> tuple[CompactionFallbackCandidate, ...]:
     refs = fallback_references(config.models, primary) if primary in config.models else []
-    active_reference = _effective_reference(active_config, active)
+    active_reference = effective_model_reference(active_config.models, active)
     bound_name: str | None = active
     for name in (primary, *refs):
-        equivalent = _effective_reference(config, name) == active_reference
+        equivalent = effective_model_reference(config.models, name) == active_reference
         if name != active and not equivalent:
             continue
         # Keep the authored position, but don't reuse the turn's provider for a changed route.

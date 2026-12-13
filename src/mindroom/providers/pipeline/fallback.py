@@ -266,7 +266,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     continuation whose new input cannot be omitted.
     """
     if not request.overrides.allow_fallbacks:
-        events = inner.stream(request)
+        events = inner.stream(_primary_request(request))
         async with closing_async_stream(events):
             async for event in events:
                 yield event

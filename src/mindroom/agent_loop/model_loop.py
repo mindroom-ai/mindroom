@@ -1278,6 +1278,8 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
                 elif isinstance(event, ReasoningDelta | ReasoningReset):
                     yield event
                 elif isinstance(event, ModelSelected):
+                    # A new route can follow reasoning that a refused attempt rolled back.
+                    committed = False
                     committed_hosted_work = False
                 elif isinstance(event, StreamProgress) and event.commits:
                     committed_hosted_work = True

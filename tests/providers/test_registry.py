@@ -17,7 +17,7 @@ import sys
 import threading
 from copy import deepcopy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args
 from unittest.mock import Mock, call, sentinel
 
 import anthropic
@@ -31,8 +31,9 @@ from structlog.testing import capture_logs
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope, rebind_ai_policy_scope
 from mindroom.budgets.pricing import model_prices
+from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config, iter_config_validation_messages
-from mindroom.config.models import DebugConfig, ModelConfig, ModelPricing
+from mindroom.config.models import DebugConfig, ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, MISSING_API_KEY, ModelSafeguardRefusal, ProviderError
@@ -72,7 +73,8 @@ from mindroom.providers.registry import (
     supports_tool_free_requests,
 )
 from mindroom.providers.synthetic_adapter import SyntheticProvider
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.tool_system.runtime_context import live_config_context
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
 from mindroom.usage.settlement import price_run_usage
 from tests.agno_parity.golden_files import render
 from tests.providers.bare_adapter import bare_adapter, drain_into
@@ -1421,6 +1423,59 @@ async def test_configured_refusal_chain_streams_thinking_and_accounts_for_all_fa
     assert isinstance(turn := events[-1], TurnCompleted)
     assert turn.message.meta.fallback_model == "a-last"
     assert [log["provider_code"] for log in logs if log["event"] == "model_fallback_used"] == ["refusal", "refusal"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("pinned_default", "live_default"), [("high", "low"), ("low", "high")])
+async def test_budget_fallback_uses_pinned_reasoning_default_after_reload(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+    pinned_default: Literal["low", "high"],
+    live_default: Literal["low", "high"],
+) -> None:
+    """Only a pinned route that actually dispatches at low can use the paid@low cap exemption."""
+    config = Config(
+        models={
+            "default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5", api_key="sk-test", fallbacks=["paid"]),
+            "paid": ModelConfig(
+                provider="openai",
+                api="chat_completions",
+                id="gpt-6.3-astra",
+                api_key="sk-test",
+                pricing=ModelPricing(input=5, output=25),
+                reasoning=ReasoningConfig(levels=["low", "high"], default=pinned_default),
+            ),
+        },
+        budgets=BudgetsConfig(fallback_model="paid@low", monthly_limit_usd=0),
+    )
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["paid"].reasoning = ReasoningConfig(levels=["low", "high"], default=live_default)
+    live = config
+
+    def refuse_after_reload(request: httpx.Request) -> httpx.Response:
+        nonlocal live
+        live = reloaded
+        return _claude_refusal(request)
+
+    good = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")
+    wire.replies.extend([refuse_after_reload, lambda _: encoded_response(good["response_raw"])])
+    identity = build_requester_execution_identity(
+        agent_name="agent",
+        runtime_paths=runtime_paths,
+        requester_id="@alice:localhost",
+    )
+    provider = build_model_provider(config, runtime_paths, execution_identity=identity)
+    request = ModelRequest(messages=[_user()])
+    with live_config_context(lambda: live):
+        if pinned_default == "high":
+            with pytest.raises(ModelSafeguardRefusal):
+                await complete(provider, request)
+            assert len(wire.requests) == 1
+        else:
+            turn = await complete(provider, request)
+            assert turn.message.meta.fallback_model == "paid"
+            assert len(wire.requests) == 2
+            assert wire.body(1)["reasoning_effort"] == "low"
 
 
 @pytest.mark.asyncio

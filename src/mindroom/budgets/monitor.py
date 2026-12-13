@@ -180,15 +180,18 @@ def budget_allows_model_fallback(
     """Check the live cap against the configured route actually serving the fallback."""
     if live.budgets is None or requester_id is None:
         return True
+    if _spend_at_cap(live, runtime_paths, monitor, requester_id) is None:
+        return True
     pinned, current = config.models.get(model_name), live.models.get(model_name)
-    if config is live or (
+    same_destination = config is live or (
         pinned is not None
         and current is not None
         and pinned.configured_destination() == current.configured_destination()
-    ):
-        return budget_model(live, runtime_paths, monitor, requester_id, model_name, log_fallback=False) == model_name
+    )
+    if same_destination and _is_budget_fallback_ref(config, model_name, live.budgets.fallback_model):
+        return True
     # A retained route has its own pricing and cannot inherit the new destination's budget exemption.
-    return not is_priced_model(config, model_name) or _spend_at_cap(live, runtime_paths, monitor, requester_id) is None
+    return not is_priced_model(live if same_destination else config, model_name)
 
 
 @dataclass(frozen=True, slots=True)

@@ -305,6 +305,23 @@ async def test_allow_fallbacks_false_bypasses_cooldown_and_selection() -> None:
     assert not fallback.requests
 
 
+@pytest.mark.asyncio
+async def test_allow_fallbacks_false_keeps_replay_portable_after_a_fallback_answer() -> None:
+    primary = _Model("primary", [_answer("primary")])
+    fallback = _Model("fallback", [_answer("fallback")])
+    request = ModelRequest(
+        messages=(
+            Message(role="assistant", content="Earlier answer", meta=MessageMeta(fallback_model="fallback")),
+            Message(role="user", content="Follow-up"),
+        ),
+        overrides=RequestOverrides(allow_fallbacks=False),
+    )
+
+    await drain(_with_fallbacks(primary, fallback), request)
+
+    assert primary.requests == [replace(request, portable_replay=True)]
+
+
 @pytest.mark.parametrize(
     "error",
     [

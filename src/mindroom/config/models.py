@@ -84,6 +84,7 @@ __all__ = [
     "ToolConfigEntry",
     "ToolDeferMode",
     "ToolTracePreviewConfig",
+    "effective_model_reference",
     "fallback_references",
     "lazy_loading_prohibited_reason",
     "normalize_api_key_setting",
@@ -1320,6 +1321,14 @@ def split_model_reference(reference: str) -> tuple[str, str | None]:
     """Split a model reference ``name@level`` into the model name and the level, which is None without ``@``."""
     name, separator, level = reference.partition("@")
     return name, level if separator else None
+
+
+def effective_model_reference(models: Mapping[str, ModelConfig], reference: str) -> tuple[str, str | None]:
+    """Treat a bare alias as that alias at its default reasoning level."""
+    name, level = split_model_reference(reference)
+    if level is None and (model := models.get(name)) is not None and model.reasoning is not None:
+        level = model.reasoning.default
+    return name, level
 
 
 def _fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:

@@ -17,11 +17,11 @@ from mindroom.api import config_lifecycle, main
 from mindroom.config.main import Config
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, RequestOverrides, complete
+from mindroom.llm.provider import ModelRequest, complete
 from mindroom.providers.login_notices import disconnected_notice_sent, mark_disconnected_notice_sent
 from mindroom.providers.openai.codex_auth import shared_codex_home, user_codex_home, write_codex_auth
 from mindroom.providers.openai.codex_login import CODEX_LOGINS
-from mindroom.providers.pipeline import fallback
+from mindroom.providers.pipeline import fallback, retry
 from mindroom.providers.registry import _cooldown_key, build_model_provider
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.api.conftest import publish_api_payload, trusted_upstream_env, trusted_upstream_headers
@@ -404,6 +404,8 @@ async def test_portal_distinguishes_rejected_login_from_refresh_outage(
 
     # Every case must attempt the primary, even if another case left this account on cooldown.
     monkeypatch.setattr(fallback, "_COOLDOWN_UNTIL", {})
+    # Exercise the normal retry path without waiting for backoff.
+    monkeypatch.setattr(retry, "_retry_delay_seconds", lambda _attempt: 0.0)
     refresh = (
         Mock(return_value=failure)
         if isinstance(failure, httpx.Response)
@@ -420,15 +422,9 @@ async def test_portal_distinguishes_rejected_login_from_refresh_outage(
         assert await connected()
         identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
         provider = build_model_provider(config, paths, execution_identity=identity)
-        turn = await complete(
-            provider,
-            ModelRequest(
-                messages=(Message(role="user", content="Hello"),),
-                overrides=RequestOverrides(transient_retries="fallback"),
-            ),
-        )
+        turn = await complete(provider, ModelRequest(messages=(Message(role="user", content="Hello"),)))
         assert turn.message.meta.fallback_model == "backup"
-        refresh.assert_called_once()
+        assert refresh.call_count == (1 if rejected else 1 + retry._MAX_TRANSIENT_RETRIES)
         if rejected:
             assert not await connected()
             assert not auth_file.exists()

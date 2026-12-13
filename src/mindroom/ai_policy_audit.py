@@ -18,7 +18,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AI_PURPOSES
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
-from mindroom.config.models import fallback_references
+from mindroom.config.models import effective_model_reference, fallback_references
 from mindroom.config.resolution import memory_backend, memory_search, team_uses_mem0
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
 from mindroom.matrix_identifiers import authored_rooms_match
@@ -85,13 +85,19 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
     if target is None or (isinstance(target, str) and target not in config.models):
         return
 
-    refs = [(use.name, target)]
+    refs = [target]
     if isinstance(target, str):
-        refs.extend((use.name, ref) for ref in fallback_references(config.models, target))
-    if (backup := use.implicit_fallback) is not None and backup in config.models and (use.name, backup) not in refs:
-        refs.append((use.name, backup))
+        refs.extend(fallback_references(config.models, target))
+    if (backup := use.implicit_fallback) is not None and backup in config.models:
+        effective_backup = effective_model_reference(config.models, backup)
+        if all(
+            not isinstance(ref, str) or effective_model_reference(config.models, ref) != effective_backup
+            for ref in refs
+        ):
+            refs.append(backup)
     primary_blocked = False
-    for i, (site, ref) in enumerate(refs):
+    site = use.name
+    for i, ref in enumerate(refs):
         if isinstance(ref, str):
             model = config.models[ref]
             dest, provider, tags = f"models.{ref}", model.provider, model.tags
@@ -119,7 +125,7 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
             "tags": tags,
             "verdict": verdict,
             "hint": error.hint if error else None,
-            "fallback_of": use.fallback_of or (use.name if i else None),
+            "fallback_of": use.fallback_of or (site if i else None),
         }
 
 
