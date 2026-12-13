@@ -2276,6 +2276,11 @@ visibility = ["mindroom.oauth.legacy_spotify_credentials"]
 
 [[interfaces]]
 from = ["mindroom.credentials.manager"]
+expose = ["read_primary_runtime_requester_credentials"]
+visibility = ["mindroom.desktop.credentials"]
+
+[[interfaces]]
+from = ["mindroom.credentials.manager"]
 expose = ["runtime_credentials_manager_key"]
 visibility = ["mindroom.workers.backends.docker_config"]
 
@@ -6144,6 +6149,7 @@ depends_on = [
     "mindroom.matrix.provisioning_env",
     "mindroom.matrix_identifiers",
     "mindroom.matrix_openid",
+    "mindroom.path_confinement",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -13479,6 +13485,7 @@ from = ["mindroom.mcp.toolkit"]
 [[interfaces]]
 expose = [
     "DesktopPairingPostConsumeError",
+    "has_paired_desktop_computer",
     "load_desktop_credentials",
     "mutate_desktop_computer",
     "pair_desktop_computer",

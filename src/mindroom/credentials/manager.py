@@ -88,6 +88,7 @@ __all__ = [
     "get_runtime_shared_credentials_manager",
     "load_scoped_credentials",
     "primary_runtime_credential_document_path",
+    "read_primary_runtime_requester_credentials",
     "remove_worker_service_credentials",
     "runtime_credentials_manager_key",
     "save_scoped_credentials",
@@ -184,6 +185,12 @@ def _decrypt_credentials_payload(payload: bytes, *, service: str, key: bytes) ->
     ciphertext = encrypted_payload[_AES_GCM_NONCE_SIZE:]
     plaintext = AESGCM(key).decrypt(nonce, ciphertext, _credentials_aad(service))
     return _decode_credentials_json(plaintext, service)
+
+
+def _decode_credentials_payload(payload: bytes, *, service: str, key: bytes | None) -> dict[str, Any]:
+    if key is not None:
+        return _decrypt_credentials_payload(payload, service=service, key=key)
+    return _decode_credentials_json(payload, service)
 
 
 def _ensure_private_directory(path: Path, *, harden_existing: bool = False) -> None:
@@ -520,12 +527,8 @@ class CredentialsManager:
 
     def for_primary_runtime_scope(self, requester_id: str, agent_name: str | None) -> CredentialsManager:
         """Return a primary-runtime-only scoped credentials manager."""
-        requester_dir = _scoped_credentials_dir_part(requester_id)
-        # Config reserves "_shared" as an entity name, so no agent's store collides with the requester-wide one.
-        agent_dir = _scoped_credentials_dir_part(agent_name or "_shared")
-        scoped_path = self.storage_root / _PRIMARY_RUNTIME_SCOPED_CREDENTIALS_DIRNAME / requester_dir / agent_dir
         return CredentialsManager(
-            base_path=scoped_path,
+            base_path=_primary_runtime_requester_credentials_dir(self.storage_root, requester_id, agent_name),
             encryption_key=self._encryption_key_config,
         )
 
@@ -577,14 +580,7 @@ class CredentialsManager:
 
     def decode_credentials(self, service: str, payload: bytes) -> dict[str, Any]:
         """Deserialize credentials with the same policy used by the file store."""
-        normalized_service = validate_service_name(service)
-        if self._encryption_key is not None:
-            return _decrypt_credentials_payload(
-                payload,
-                service=normalized_service,
-                key=self._encryption_key,
-            )
-        return _decode_credentials_json(payload, normalized_service)
+        return _decode_credentials_payload(payload, service=validate_service_name(service), key=self._encryption_key)
 
     def load_credentials(self, service: str, *, fail_on_unreadable: bool = False) -> dict[str, Any] | None:
         """Load credentials for a service.
@@ -782,6 +778,13 @@ def _primary_runtime_agent_credentials_dir(storage_root: Path, agent_name: str) 
     return _primary_runtime_agent_credentials_root(storage_root) / _scoped_credentials_dir_part(agent_name)
 
 
+def _primary_runtime_requester_credentials_dir(storage_root: Path, requester_id: str, agent_name: str | None) -> Path:
+    requester_dir = _scoped_credentials_dir_part(requester_id)
+    # Config reserves "_shared" as an entity name, so no agent's store collides with the requester-wide one.
+    agent_dir = _scoped_credentials_dir_part(agent_name or "_shared")
+    return storage_root / _PRIMARY_RUNTIME_SCOPED_CREDENTIALS_DIRNAME / requester_dir / agent_dir
+
+
 def verifiable_primary_runtime_agent_scopes(storage_root: Path) -> list[str]:
     """List stored agent scopes whose exact name can be verified without configuration."""
     root = _primary_runtime_agent_credentials_root(storage_root)
@@ -846,6 +849,32 @@ def runtime_credentials_manager_key(runtime_paths: RuntimePaths) -> _Credentials
         ),
         declaring_env_digest=None if runner else runtime_paths.env_digest,
     )
+
+
+def read_primary_runtime_requester_credentials(
+    runtime_paths: RuntimePaths,
+    service: str,
+    *,
+    requester_id: str,
+    agent_name: str | None,
+) -> dict[str, Any] | None:
+    """Read a saved requester-scoped document without creating or hardening any credential store."""
+    service = validate_service_name(service)
+    runtime_key = runtime_credentials_manager_key(runtime_paths)
+    directory = _primary_runtime_requester_credentials_dir(runtime_key.base_path.parent, requester_id, agent_name)
+    try:
+        payload = _read_credentials_payload(_credential_document_path(directory, service))
+        if payload is None:
+            return None
+        key = (
+            None
+            if runtime_key.encryption_key is None
+            else _decode_credentials_encryption_key(runtime_key.encryption_key)
+        )
+        return _decode_credentials_payload(payload, service=service, key=key)
+    except _UNREADABLE_CREDENTIALS_ERRORS as exc:
+        msg = f"Stored credentials for {service} could not be loaded"
+        raise CredentialsUnreadableError(msg) from exc
 
 
 def get_runtime_credentials_manager(runtime_paths: RuntimePaths) -> CredentialsManager:

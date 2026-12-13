@@ -12,6 +12,7 @@ from mindroom.credentials.manager import (
     CredentialsUnreadableError,
     credential_layers,
     get_runtime_credentials_manager,
+    read_primary_runtime_requester_credentials,
 )
 from mindroom.desktop.configuration import (
     DesktopComputer,
@@ -256,6 +257,11 @@ def has_ready_self_service_desktop(
     """Return whether self-service Desktop pairing is READY for one requester and agent."""
     if config.defaults.desktop_pairing != "self_service" or agent_name not in config.agents or not requester_id:
         return False
+    return has_paired_desktop_computer(runtime_paths, agent_name, requester_id)
+
+
+def has_paired_desktop_computer(runtime_paths: RuntimePaths, agent_name: str, requester_id: str) -> bool:
+    """Whether this requester has a paired computer with this agent, without creating a roster or lock."""
     return bool(_paired_computers(runtime_paths, agent_name, requester_id))
 
 
@@ -277,8 +283,9 @@ def _paired_computers(
     requester_id: str,
 ) -> tuple[DesktopComputer, ...]:
     try:
-        credentials = load_desktop_credentials(
-            get_runtime_credentials_manager(runtime_paths),
+        credentials = read_primary_runtime_requester_credentials(
+            runtime_paths,
+            _DESKTOP_SERVICE,
             requester_id=requester_id,
             agent_name=agent_name,
         )
@@ -290,6 +297,7 @@ def _paired_computers(
 __all__ = [
     "DesktopPairingPostConsumeError",
     "has_desktop_pairing",
+    "has_paired_desktop_computer",
     "has_ready_self_service_desktop",
     "load_desktop_credentials",
     "mutate_desktop_computer",

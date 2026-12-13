@@ -27,6 +27,7 @@ from mindroom.desktop.configuration import (
 )
 from mindroom.desktop.credentials import (
     DesktopPairingPostConsumeError,
+    has_paired_desktop_computer,
     load_desktop_credentials,
     mutate_desktop_computer,
     pair_desktop_computer,
@@ -203,16 +204,7 @@ async def admits_desktop_revocation(
         return False
     if desktop_room_agent(config, runtime_paths, room, requester_id, args_text=args_text) != agent_name:
         return False
-    try:
-        saved = await asyncio.to_thread(
-            load_desktop_credentials,
-            get_runtime_credentials_manager(runtime_paths),
-            requester_id=requester_id,
-            agent_name=agent_name,
-        )
-    except CredentialsUnreadableError:
-        return False
-    return desktop_configuration_state(saved).status is DesktopConfigurationStatus.READY
+    return await asyncio.to_thread(has_paired_desktop_computer, runtime_paths, agent_name, requester_id)
 
 
 def _validate_desktop_scope(scope: DesktopCommandScope) -> bool:

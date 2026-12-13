@@ -19,7 +19,13 @@ from nio.durable import RecordKind, SyncBatch, SyncRecord
 
 import mindroom.tools  # noqa: F401
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.commands.desktop_commands import DesktopCommandScope, desktop_room_agent, handle_desktop_command
+from mindroom.bot import AgentBot
+from mindroom.commands.desktop_commands import (
+    DesktopCommandScope,
+    admits_desktop_revocation,
+    desktop_room_agent,
+    handle_desktop_command,
+)
 from mindroom.commands.handler import handle_command
 from mindroom.commands.parsing import Command, CommandType
 from mindroom.config.access import ResponderAccessConfig
@@ -81,12 +87,15 @@ from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.orchestration.bot_receivers import register_bot_receivers
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.personal_agents import _write_personal_agent_roster
 from tests.access_schema_support import joined_members_response, refresh_memberships
 from tests.authorization_helpers import make_test_bot_for_entity, make_test_command_handler_context
 from tests.desktop_roster_helpers import seed_desktop_document
 from tests.identity_helpers import entity_ids, persist_entity_accounts
 from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
+from tests.support.config_reload import install_bots, published_config_load
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -2953,10 +2962,148 @@ async def test_public_pairing_rechecks_the_requester_on_applied_removal(
     assert load_desktop_credentials(manager, **roster) == before
     assert "Desktop is configured" in handle_desktop_command("list", scope=guest)
     assert "Desktop renamed" in handle_desktop_command('rename --label "Travel Mac"', scope=guest)
-    disconnected = await call(
-        _PUBLIC_GUEST,
-        DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
-        DesktopDisconnectRequest(nonce, "computer").to_content(),
-    )
-    assert DesktopDisconnectConfirmed.from_content(disconnected).ok
+    current.agents["computer"].access = ResponderAccessConfig(users=[_PUBLIC_OWNER])
+    assert DesktopDisconnectConfirmed.from_content(
+        await call(
+            _PUBLIC_GUEST,
+            DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
+            DesktopDisconnectRequest(nonce, "computer").to_content(),
+        ),
+    ).ok
     assert not desktop_configuration_state(load_desktop_credentials(manager, **roster)).devices
+
+
+@pytest.mark.parametrize("targeted", [False, True], ids=["legacy", "targeted"])
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_public_disconnect_for_an_unpaired_unauthorized_requester_does_not_create_storage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    targeted: bool,
+) -> None:
+    """The disconnect exception requires a paired computer in this exact requester-agent scope."""
+    paths = _public_paths(tmp_path)
+    config = _desktop_config(paths)
+    config.agents["computer"].access = ResponderAccessConfig(users=[_PUBLIC_OWNER])
+    receiver, sent = _olm_receiver(
+        paths,
+        monkeypatch,
+        devices={_PUBLIC_GUEST: {"CHAT": _olm_device("chat-key")}},
+        config=config,
+    )
+    before = set(paths.storage_root.rglob("*"))
+    nonce = "disconnect-test-nonce"
+    await receiver.on_event(
+        _olm_event(
+            sender=_PUBLIC_GUEST,
+            device_id="CHAT",
+            ed25519="chat-key",
+            event_type=DESKTOP_DISCONNECT_REQUEST_V2_EVENT_TYPE if targeted else DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
+            content=(
+                DesktopTargetedDeviceRequest(nonce, "computer", "MAC", "example-pairing-ref").to_content()
+                if targeted
+                else DesktopDisconnectRequest(nonce, "computer").to_content()
+            ),
+        ),
+    )
+    assert set(paths.storage_root.rglob("*")) == before
+    assert not sent
+
+
+@pytest.mark.asyncio
+async def test_manual_public_disconnect_probe_does_not_create_a_roster(tmp_path: Path) -> None:
+    """Manual disconnect, too, checks the existing requester-agent roster without creating storage."""
+    paths = _public_paths(tmp_path)
+    config = _desktop_config(paths)
+    persist_entity_accounts(config, paths, usernames={"computer": "mindroom_computer"})
+    user_id = "@mindroom_computer:mindroom.chat"
+    room = nio.MatrixRoom(room_id="!desktop:mindroom.chat", own_user_id=user_id)
+    for member in (_PUBLIC_GUEST, user_id):
+        room.add_member(member, None, None)
+    room.members_synced = True
+    client = make_matrix_client_mock(user_id=user_id)
+    scope = {"requester_id": _PUBLIC_GUEST, "agent_name": "computer"}
+    before = set(paths.storage_root.rglob("*"))
+    assert not await admits_desktop_revocation(config, paths, room, client=client, args_text="disconnect", **scope)
+    assert set(paths.storage_root.rglob("*")) == before
+    seed_desktop_document(
+        get_runtime_credentials_manager(paths),
+        {"device_user_id": _PUBLIC_GUEST, "device_id": "MAC", "device_ed25519": "mac-key"},
+        **scope,
+    )
+    assert await admits_desktop_revocation(config, paths, room, client=client, args_text="disconnect", **scope)
+
+
+@pytest.mark.parametrize("public", [False, True], ids=["custom", "public"])
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_olm_setup_uses_live_responder_access_after_partial_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    public: bool,
+) -> None:
+    """A room-reconciliation failure does not keep old responder access or apply proposed public shares."""
+    paths = _public_paths(tmp_path) if public else test_runtime_paths(tmp_path)
+    removed, retained = "@alice:mindroom.chat", "@bob:mindroom.chat"
+    config = _desktop_config(paths)
+    del config.agents["notes"]
+    config.agents["computer"].access = ResponderAccessConfig(users=[removed, retained])
+    if public:
+        config.agents["computer"].desktop_pairing_users = [removed, retained]
+    proposed = config.model_copy(deep=True)
+    proposed.agents["computer"].access = ResponderAccessConfig(users=[retained])
+    proposed.agents["computer"].desktop_pairing_users = []
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+    orchestrator.running = True
+    bot = AgentBot(
+        AgentMatrixUser("computer", "@mindroom_computer:mindroom.chat", "Computer", None),
+        rooms=[],
+        orchestrator=orchestrator,
+    )
+    router = AgentBot(
+        AgentMatrixUser("router", "@mindroom_router:mindroom.chat", "Router", None),
+        rooms=[],
+        orchestrator=orchestrator,
+    )
+    bot.running = True
+    router.running = True
+    install_bots(orchestrator, {"computer": bot, "router": router})
+    receiver, sent = _olm_receiver(
+        paths,
+        monkeypatch,
+        devices={user: {"CHAT": _olm_device("chat-key")} for user in (removed, retained)},
+    )
+    client = Mock(olm=receiver.client.olm, rooms={})
+    await register_bot_receivers(bot, client, callback_wrapper=lambda callback: callback)
+    callback = client.add_to_device_callback.call_args_list[0].args[0]
+
+    async def setup(user: str) -> None:
+        await callback(
+            _olm_event(
+                sender=user,
+                device_id="CHAT",
+                ed25519="chat-key",
+                event_type=DESKTOP_SETUP_REQUEST_EVENT_TYPE,
+                content=DesktopSetupRequest("reload-test-nonce", "computer").to_content(),
+            ),
+        )
+
+    await setup(removed)
+    assert DesktopSetupOffer.from_content(sent.pop()[2]).eligible
+    monkeypatch.setattr(orchestrator.config_reload, "load_config", lambda: published_config_load(proposed))
+    monkeypatch.setattr(
+        orchestrator,
+        "_reconcile_post_update_rooms",
+        AsyncMock(side_effect=RuntimeError("room setup failed")),
+    )
+    monkeypatch.setattr(orchestrator, "_finalize_config_reload", AsyncMock())
+    with pytest.raises(RuntimeError, match="room setup failed"):
+        await orchestrator.config_reload._update_config()
+    assert orchestrator.applied_config() is config
+    assert bot.config is proposed
+    await setup(removed)
+    assert not sent
+    await setup(retained)
+    assert DesktopSetupOffer.from_content(sent.pop()[2]).eligible

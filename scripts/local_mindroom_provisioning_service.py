@@ -160,6 +160,7 @@ RATE_LIMIT_CLEANUP_INTERVAL_SECONDS = 300
 RATE_LIMIT_STALE_SECONDS = 3600
 NAMESPACE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 NAMESPACE_LENGTH = 8
+# The runtime mirrors this shape when filtering locally detectable ambiguous plain shares.
 _PROVISIONED_NAMESPACE_RE = re.compile(rf"(?:[{re.escape(NAMESPACE_ALPHABET)}]{{{NAMESPACE_LENGTH}}}|[0-9a-f]{{8}})")
 MANAGED_AGENT_USERNAME_PREFIX = "mindroom_"
 MATRIX_LOCALPART_RE = re.compile(r"\A[-a-z0-9._=/+]+\Z")

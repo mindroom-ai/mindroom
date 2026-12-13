@@ -10,11 +10,23 @@ from typing import TYPE_CHECKING, cast
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
+from structlog.testing import capture_logs
 
+import scripts.local_mindroom_provisioning_service as provisioning
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix import provisioning_desktop_shares as shares
-from tests.test_local_mindroom_provisioning_service import _SHARE_AUDIENCE, _SHARES_URL
+from tests.test_local_mindroom_provisioning_service import (
+    _CONNECTIONS_URL,
+    _SHARE_AUDIENCE,
+    _SHARES_URL,
+    BOB_OPENID_HEADERS,
+    _pair_local_client,
+    _patch_openid_auth,
+    _service_config,
+    _set_connection_namespace,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -211,3 +223,102 @@ async def test_publisher_drops_superseded_proof_before_sending(tmp_path: Path, m
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+
+
+@pytest.mark.parametrize("case", ["ambiguous_plain_name", "restart", "lost_response"])
+@pytest.mark.asyncio
+async def test_publisher_projects_and_withdraws_plain_shares_at_the_service(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """A valid plain agent publishes independently and its lease can be cleared after a runtime restart."""
+    _patch_openid_auth(monkeypatch)
+    state_path = tmp_path / "provisioning.sqlite3"
+    app = provisioning.create_app(_service_config(state_path))
+    with TestClient(app) as service:
+        link = _pair_local_client(service)
+    _set_connection_namespace(state_path, link["client_id"], "")
+    paths = _paths(
+        tmp_path,
+        MINDROOM_NAMESPACE="",
+        MINDROOM_OWNER_USER_ID="@alice:mindroom.chat",
+        MINDROOM_LOCAL_CLIENT_ID=link["client_id"],
+        MINDROOM_LOCAL_CLIENT_SECRET=link["client_secret"],
+    )
+    config = _config(paths, guests=["@bob:mindroom.chat"])
+    ambiguous = {"web_research", "web_deadbeef"} if case == "ambiguous_plain_name" else set()
+    for name in ambiguous:
+        config.agents[name] = config.agents["lark"].model_copy()
+    bots = {
+        name: cast(
+            "AgentBot",
+            SimpleNamespace(
+                running=True,
+                first_sync_complete=True,
+                client=SimpleNamespace(user_id=f"@mindroom_{name}:mindroom.chat", access_token="matrix-fixture"),  # noqa: S106
+            ),
+        )
+        for name in config.agents
+    }
+    results: asyncio.Queue[int] = asyncio.Queue()
+    minted: list[str] = []
+    real_client = httpx.AsyncClient
+
+    async def route(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            user_id = request.url.path.split("/")[5]
+            minted.append(user_id)
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": user_id,
+                    "matrix_server_name": "mindroom.chat",
+                    "token_type": "Bearer",
+                    "expires_in": 60,
+                },
+            )
+        if request.url.path == "/_matrix/client/versions":
+            return httpx.Response(200, json={"unstable_features": {"io.mindroom.openid_audience": True}})
+        if request.url.path == "/_matrix/federation/v1/openid/userinfo":
+            return httpx.Response(200, json={"sub": request.url.params["access_token"]})
+        assert request.method == "PUT"
+        assert request.url.path == _SHARES_URL
+        response = await asyncio.to_thread(
+            service.put,
+            _SHARES_URL,
+            headers=request.headers,
+            content=request.content,
+        )
+        results.put_nowait(response.status_code)
+        if case == "lost_response" and json.loads(request.content)["shares"]:
+            message = "simulated lost response after commit"
+            raise httpx.ReadTimeout(message)
+        return httpx.Response(response.status_code)
+
+    async def publish_until_put(policy: Config) -> int:
+        task = asyncio.create_task(
+            shares.run_desktop_pairing_share_publication(
+                paths,
+                applied_config=lambda: policy,
+                running_bots=lambda: bots,
+                changed=asyncio.Event(),
+            ),
+        )
+        try:
+            return await asyncio.wait_for(results.get(), timeout=2)
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    with TestClient(app) as service, capture_logs() as logs:
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(route), **kw))
+        assert await publish_until_put(config) == 204
+        assert minted == ["@mindroom_lark:mindroom.chat"]
+        assert {log.get("agent") for log in logs if log["log_level"] == "warning"} >= ambiguous
+        assert service.get(_CONNECTIONS_URL, headers=BOB_OPENID_HEADERS).json()["desktop_pairing_shares"] == [
+            {"agent_name": "lark", "user_id": "@mindroom_lark:mindroom.chat", "namespace": ""},
+        ]
+        assert await publish_until_put(_config(paths, guests=[])) == 204
+        assert service.get(_CONNECTIONS_URL, headers=BOB_OPENID_HEADERS).json()["desktop_pairing_shares"] == []

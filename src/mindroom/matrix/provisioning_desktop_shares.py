@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 import httpx
 
-from mindroom.constants import DEFAULT_MATRIX_HOMESERVER
+from mindroom.constants import DEFAULT_MATRIX_HOMESERVER, runtime_mindroom_namespace, tracking_dir
 from mindroom.desktop.configuration import (
     desktop_pairing_error,
     public_desktop_pairing_requesters,
@@ -26,9 +26,11 @@ from mindroom.matrix.provisioning_env import (
 )
 from mindroom.matrix_identifiers import agent_username_localpart
 from mindroom.matrix_openid import MatrixOpenIDToken
+from mindroom.path_confinement import write_file_within_root
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+    from pathlib import Path
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
@@ -41,6 +43,9 @@ _REFRESH_SECONDS = 120
 _SHARE_PATH = "/v1/local-mindroom/desktop-pairing-shares"
 _SHARE_AUDIENCE = f"{DEFAULT_MATRIX_HOMESERVER}/local-mindroom/desktop-pairing-shares"
 _PUBLIC_MATRIX_DOMAIN = DEFAULT_MATRIX_HOMESERVER.removeprefix("https://")
+# Match the offline portion of the standalone service's namespace check (current and legacy suffixes).
+# Only the service can check historical, explicitly claimed namespaces.
+_PROVISIONED_NAMESPACE_SUFFIX = re.compile(r"_(?:[abcdefghjkmnpqrstuvwxyz23456789]{8}|[0-9a-f]{8})\Z")
 
 
 @dataclass(frozen=True)
@@ -50,10 +55,17 @@ class _AgentShare:
     recipients: tuple[str, ...]
 
 
-def _share_snapshot(config: Config | None, bots: Mapping[str, AgentBot], paths: RuntimePaths) -> list[_AgentShare]:
+def _share_snapshot(
+    config: Config | None,
+    bots: Mapping[str, AgentBot],
+    paths: RuntimePaths,
+    *,
+    diagnose: bool = False,
+) -> list[_AgentShare]:
     shares = []
     if config is None:
         return shares
+    plain = not runtime_mindroom_namespace(paths)
     for name, agent in config.agents.items():
         if not agent.desktop_pairing_users or not re.fullmatch(r"[a-z0-9_]{1,128}", name):
             continue
@@ -64,8 +76,17 @@ def _share_snapshot(config: Config | None, bots: Mapping[str, AgentBot], paths: 
         if client.user_id != expected_id or not client.access_token or desktop_pairing_error(config, name) is not None:
             continue
         requesters = public_desktop_pairing_requesters(config, name, paths)
-        if requesters and len(requesters) > 1:
-            shares.append(_AgentShare(expected_id, client.access_token, requesters[1:]))
+        if not requesters or len(requesters) < 2:
+            continue
+        if plain and _PROVISIONED_NAMESPACE_SUFFIX.search(name):
+            if diagnose:
+                logger.warning(
+                    "Desktop pairing share skipped: plain agent names ending in a provisioning namespace are not "
+                    "discoverable. Use a different agent name or a namespaced installation.",
+                    agent=name,
+                )
+            continue
+        shares.append(_AgentShare(expected_id, client.access_token, requesters[1:]))
     return shares
 
 
@@ -94,6 +115,38 @@ def _publication_headers(paths: RuntimePaths) -> dict[str, str] | None:
     return None if credentials is None else local_client_headers(*credentials)
 
 
+async def _publish_snapshot(
+    shares: list[_AgentShare],
+    snapshot: Callable[[], list[_AgentShare]],
+    headers: dict[str, str],
+    marker: Path,
+) -> httpx.Response | None:
+    async with httpx.AsyncClient(timeout=15) as client:
+        async with asyncio.timeout(10):
+            projection = [
+                {
+                    "user_id": share.user_id,
+                    "openid_token": await _mint_agent_proof(client, share),
+                    "recipients": share.recipients,
+                }
+                for share in shares
+            ]
+        if snapshot() != shares:
+            return None
+        if shares and not marker.exists():
+            await asyncio.to_thread(write_file_within_root, marker.parent, marker.name, b"")
+            if snapshot() != shares:
+                return None
+        response = await client.put(
+            f"{DEFAULT_MATRIX_HOMESERVER}{_SHARE_PATH}",
+            headers=headers,
+            json={"shares": projection},
+        )
+    if (response.status_code == 204 and not shares) or response.status_code in {404, 405}:
+        marker.unlink(missing_ok=True)
+    return response
+
+
 async def run_desktop_pairing_share_publication(
     paths: RuntimePaths,
     *,
@@ -106,45 +159,28 @@ async def run_desktop_pairing_share_publication(
     if headers is None:
         return
 
-    def snapshot() -> list[_AgentShare]:
-        return _share_snapshot(applied_config(), running_bots(), paths)
+    def snapshot(*, diagnose: bool = False) -> list[_AgentShare]:
+        return _share_snapshot(applied_config(), running_bots(), paths, diagnose=diagnose)
 
-    # A lost response might still have installed a snapshot. Try to clear it on removal, too.
-    may_have_published = False
+    # Record only that a lease may exist, before any nonempty PUT, so a restart or lost response cannot forget it.
+    marker = tracking_dir(paths) / "desktop-pairing-shares.pending"
     while True:
         changed.clear()
-        shares = snapshot()
-        if shares or may_have_published:
-            try:
-                async with httpx.AsyncClient(timeout=15) as client:
-                    async with asyncio.timeout(10):
-                        projection = [
-                            {
-                                "user_id": share.user_id,
-                                "openid_token": await _mint_agent_proof(client, share),
-                                "recipients": share.recipients,
-                            }
-                            for share in shares
-                        ]
-                    if snapshot() != shares:
-                        continue
-                    may_have_published |= bool(shares)
-                    response = await client.put(
-                        f"{DEFAULT_MATRIX_HOMESERVER}{_SHARE_PATH}",
-                        headers=headers,
-                        json={"shares": projection},
-                    )
+        shares = snapshot(diagnose=True)
+        try:
+            if shares or marker.exists():
+                response = await _publish_snapshot(shares, snapshot, headers, marker)
+                if response is None:
+                    continue
                 if local_client_credentials_rejected(response):
                     logger.warning("Desktop pairing share publication rejected; run `mindroom connect` again.")
                     return
-                if response.status_code == 204:
-                    may_have_published = bool(shares)
-                elif response.status_code in {404, 405}:
-                    may_have_published = False  # This version of provisioning does not accept snapshots.
-                else:
+                if response.status_code != 204:
                     logger.debug("Desktop pairing share publication rejected", status_code=response.status_code)
-            except (httpx.HTTPError, TimeoutError, ValueError):
-                # Do not log HTTP exception details or validation inputs (which can contain credentials).
-                logger.debug("Desktop pairing share publication failed; will retry")
+        except (httpx.HTTPError, TimeoutError, ValueError):
+            # Do not log HTTP exception details or validation inputs (which can contain credentials).
+            logger.debug("Desktop pairing share publication failed; will retry")
+        except OSError:
+            logger.warning("Could not update Desktop pairing publication state; check storage directory permissions.")
         with suppress(TimeoutError):
             await asyncio.wait_for(changed.wait(), timeout=_REFRESH_SECONDS)
