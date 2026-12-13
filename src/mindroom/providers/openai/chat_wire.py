@@ -48,7 +48,6 @@ from mindroom.providers.wire_options import merge_body_layers, merge_headers
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from openai.types.chat import ChatCompletionChunk
     from pydantic import BaseModel
 
     from mindroom.llm.messages import Message, ToolResultView
@@ -652,13 +651,32 @@ def chat_body_parts(body: Mapping[str, Any], messages: Sequence[Message], parts:
 # --- Replies --------------------------------------------------------------------------------------------------
 
 
-def _extra(model: BaseModel | None) -> dict[str, Any]:
-    return dict(model.model_extra or {}) if model is not None else {}
+type ChatChunk = Mapping[str, Any]
+
+# Match ChatCompletionChunk.model_fields so declared SDK fields do not leak into model_extra.
+_CHAT_CHUNK_FIELDS = frozenset(
+    {
+        "choices",
+        "created",
+        "id",
+        "model",
+        "moderation",
+        "obfuscation",
+        "object",
+        "service_tier",
+        "system_fingerprint",
+        "usage",
+    },
+)
+
+
+def _mapping(value: object) -> Mapping[str, Any] | None:
+    return value if isinstance(value, Mapping) else None
 
 
 def _detail(usage: Mapping[str, Any], section: str, name: str) -> int | None:
-    details = usage.get(section)
-    value = details.get(name) if isinstance(details, Mapping) else None
+    details = _mapping(usage.get(section))
+    value = details.get(name) if details is not None else None
     return value if isinstance(value, int) else None
 
 
@@ -676,33 +694,27 @@ def _usage_metrics(usage: Mapping[str, Any]) -> MessageMetrics:
     return MessageMetrics(tokens=replace(counts, total_tokens=usage.get("total_tokens") or 0))
 
 
-def _groq_chunk_usage(chunk: ChatCompletionChunk) -> Mapping[str, Any] | None:
-    groq = _extra(chunk).get("x_groq")
-    usage = groq.get("usage") if isinstance(groq, Mapping) else None
-    return usage if isinstance(usage, Mapping) else None
-
-
-def _chunk_usage(chunk: ChatCompletionChunk, wire: ChatWire) -> Mapping[str, Any] | None:
+def _chunk_usage(chunk: ChatChunk, route: str) -> Mapping[str, Any] | None:
     """Return the usage a chunk reports; Groq streams its usage in its own chunk extension."""
-    if wire.route == "groq":
-        return _groq_chunk_usage(chunk)
-    return None if chunk.usage is None else chunk.usage.model_dump()
+    fields = _mapping(chunk.get("x_groq")) if route == "groq" else chunk
+    return _mapping(fields.get("usage")) if fields is not None else None
 
 
 def _executed_tool_name(tool: object) -> str:
-    """Read a Groq executed tool's name from either a mapping or an SDK model."""
-    kind = tool.get("type") if isinstance(tool, Mapping) else getattr(tool, "type", None)
+    """Read a Groq executed tool's name."""
+    fields = _mapping(tool) or {}
+    kind = fields.get("type")
     if isinstance(kind, str) and kind:
         return kind
-    name = tool.get("name") if isinstance(tool, Mapping) else getattr(tool, "name", None)
+    name = fields.get("name")
     return name if isinstance(name, str) and name else "executed_tool"
 
 
 def _hosted_tool_progress(usage: Mapping[str, Any] | None, executed_tools: object) -> StreamProgress | None:
     """Report one hosted tool marker per chunk, preferring a tool that commits the attempt."""
-    tool_use = usage.get("server_tool_use") if usage is not None else None
+    tool_use = _mapping(usage.get("server_tool_use")) if usage is not None else None
     names: list[str] = []
-    if isinstance(tool_use, Mapping):
+    if tool_use is not None:
         names.extend(
             name
             for name, count in tool_use.items()
@@ -724,12 +736,12 @@ def _completed_tool_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return calls
 
 
-def _reply_metadata(reply: ChatCompletionChunk) -> dict[str, Any]:
+def _reply_metadata(chunk: ChatChunk) -> dict[str, Any]:
     """Return the ``id`` and unknown fields a chunk carried, for stored provider data."""
     data: dict[str, Any] = {}
-    if reply.id:
-        data["id"] = reply.id
-    if extra := _extra(reply):
+    if reply_id := chunk.get("id"):
+        data["id"] = reply_id
+    if extra := {key: value for key, value in chunk.items() if key not in _CHAT_CHUNK_FIELDS}:
         data["model_extra"] = extra
     return data
 
@@ -740,25 +752,31 @@ def _reasoning_field(fields: Mapping[str, Any]) -> object:
     return fields.get("reasoning") if reasoning is None else reasoning
 
 
-def is_empty_keepalive_chunk(chunk: ChatCompletionChunk) -> bool:
+def is_empty_keepalive_chunk(chunk: object) -> bool:
     """Return whether the chunk has no usage, stop reason, or semantic delta on any choice."""
-    if chunk.usage or _groq_chunk_usage(chunk) is not None:
+    if not isinstance(chunk, Mapping):
+        return True
+    if _chunk_usage(chunk, "openai") is not None or _chunk_usage(chunk, "groq") is not None:
         return False
-    for choice in chunk.choices or ():
-        if choice.finish_reason is not None or _extra(choice).get("native_finish_reason"):
-            return False
-        if (delta := choice.delta) is None:
+    if not isinstance(choices := chunk.get("choices"), list):
+        return True
+    for choice in choices:
+        if not isinstance(choice, Mapping):
             continue
-        fields = _extra(delta)
-        legacy_call = getattr(delta, "function_call", None)
+        if choice.get("finish_reason") is not None or choice.get("native_finish_reason"):
+            return False
+        if not isinstance(delta := choice.get("delta"), Mapping):
+            continue
+        legacy_call = _mapping(delta.get("function_call")) or {}
         if (
-            delta.content
-            or delta.refusal
-            or delta.tool_calls
-            or (legacy_call is not None and (legacy_call.name or legacy_call.arguments))
-            or _reasoning_field(fields)
-            or fields.get("reasoning_details")
-            or fields.get("executed_tools")
+            delta.get("content")
+            or delta.get("refusal")
+            or (isinstance(calls := delta.get("tool_calls"), list) and calls)
+            or legacy_call.get("name")
+            or legacy_call.get("arguments")
+            or _reasoning_field(delta)
+            or delta.get("reasoning_details")
+            or delta.get("executed_tools")
         ):
             return False
     return True
@@ -795,42 +813,40 @@ class ChatStream:
     # finished it, so its reasoning carries this as the thought's start; other routes stream reasoning as it is written.
     _output_at: float = field(default_factory=time.monotonic)
 
-    def add(self, chunk: ChatCompletionChunk) -> list[StreamEvent]:
+    def add(self, chunk: ChatChunk) -> list[StreamEvent]:
         """Fold one chunk and return the events it carried: a partial report of usage it carried, then its deltas.
 
         The usage comes first, so a reply stopped while the chunk's deltas are delivered still settles it.
         """
+        if not isinstance(chunk, Mapping):
+            return []
         events: list[StreamEvent] = []
-        usage = _chunk_usage(chunk, self.wire)
+        usage = _chunk_usage(chunk, self.wire.route)
         if usage is not None:
             events.append(self._add_usage(usage))
-        choice = chunk.choices[0] if chunk.choices else None
-        delta = choice.delta if choice is not None else None
-        fields = _extra(delta)
-        executed_tools = getattr(delta, "executed_tools", None) or fields.get("executed_tools")
-        if (progress := _hosted_tool_progress(usage, executed_tools)) is not None:
+        choices = chunk.get("choices")
+        choice = (_mapping(choices[0]) or {}) if isinstance(choices, list) and choices else {}
+        delta = _mapping(choice.get("delta")) or {}
+        if (progress := _hosted_tool_progress(usage, delta.get("executed_tools"))) is not None:
             events.append(progress)
-        if choice is not None:
-            if choice.finish_reason is not None:
-                self.parts.finish_reason = choice.finish_reason
-            native = _extra(choice).get("native_finish_reason")
-            if isinstance(native, str) and native:
-                self.parts.native_finish_reason = native
-            if delta is not None:
-                self.parts.refused |= bool(delta.refusal)
-                events.extend(self._add_content(chunk, delta.content))
-                if delta.tool_calls:
-                    work = [
-                        progress
-                        for position, call in enumerate(delta.tool_calls)
-                        if (progress := self._add_call_delta(call, position)) is not None
-                    ]
-                    events.extend(work or [StreamProgress(produced_work=True)])
-                events.extend(self._add_reasoning(fields))
+        if (finish := choice.get("finish_reason")) is not None:
+            self.parts.finish_reason = finish
+        if isinstance(native := choice.get("native_finish_reason"), str) and native:
+            self.parts.native_finish_reason = native
+        self.parts.refused |= bool(delta.get("refusal"))
+        events.extend(self._add_content(chunk, delta.get("content")))
+        if isinstance(calls := delta.get("tool_calls"), list) and calls:
+            work = [
+                progress
+                for position, call in enumerate(calls)
+                if isinstance(call, Mapping) and (progress := self._add_call_delta(call, position)) is not None
+            ]
+            events.extend(work or [StreamProgress(produced_work=True)])
+        events.extend(self._add_reasoning(delta))
         return events
 
-    def _add_content(self, chunk: ChatCompletionChunk, content: str | list[Any] | None) -> list[StreamEvent]:
-        if content is None:
+    def _add_content(self, chunk: ChatChunk, content: object) -> list[StreamEvent]:
+        if not isinstance(content, str | list):
             return []
         self.parts.provider_data.update(_reply_metadata(chunk))
         if not content:
@@ -871,20 +887,20 @@ class ChatStream:
         started_at = self._output_at if self.wire.route == "openrouter" else None
         return [ReasoningDelta(reasoning, started_at=started_at)] if reasoning else []
 
-    def _add_call_delta(self, call: Any, position: int) -> StreamProgress | None:  # noqa: ANN401 - SDK tool-call delta model
+    def _add_call_delta(self, call: Mapping[str, Any], position: int) -> StreamProgress | None:
         """Fold one call delta into the call at its index; a server that sends no index places it by its position."""
-        function = call.function
-        name = function.name if function is not None else None
-        arguments = function.arguments if function is not None else None
-        index = call.index if call.index is not None else position
+        function = _mapping(call.get("function")) or {}
+        name, arguments = function.get("name"), function.get("arguments")
+        idx = call.get("index")
+        index = idx if isinstance(idx, int) and not isinstance(idx, bool) else position
         entry = self._calls.setdefault(index, {"id": None, "type": None, "function": {"name": "", "arguments": ""}})
         if name:
             entry["function"]["name"] = name
-        if call.id:
-            entry["id"] = call.id
-        if call.type:
-            entry["type"] = call.type
-        if arguments:
+        if call_id := call.get("id"):
+            entry["id"] = call_id
+        if kind := call.get("type"):
+            entry["type"] = kind
+        if isinstance(arguments, str) and arguments:
             self._call_args.setdefault(index, []).append(arguments)
             return StreamProgress(produced_work=True, tool_args=arguments, tool_call_key=index)
         return None

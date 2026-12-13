@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
 from mindroom.llm.errors import ToolFreeRequestUnsupported
@@ -14,7 +14,7 @@ from mindroom.providers.tool_policy import disables_tools
 from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import AsyncIterator, Callable, Collection
 
     from openai import AsyncOpenAI
 
@@ -26,6 +26,7 @@ __all__ = [
     "dynamic_routing_headers",
     "is_openrouter_endpoint",
     "native_tool_kind",
+    "raw_stream",
     "reject_native_tools",
     "request_settings",
     "uses_openai_local_tokenizer",
@@ -114,6 +115,16 @@ def with_large_fields_untyped(kwargs: Mapping[str, Any], large: Collection[str])
     """
     moved = {key: kwargs[key] for key in large if key in kwargs}
     return {**kwargs, **dict.fromkeys(moved, ()), "extra_body": {**moved, **(kwargs.get("extra_body") or {})}}
+
+
+def raw_stream(stream: Any) -> AsyncIterator[object]:  # noqa: ANN401 - heterogeneous SDK streams
+    """Use the SDK's raw JSON fast path for this stream, without changing SSE decoding or the client."""
+    from openai import AsyncStream  # noqa: PLC0415 - keep the SDK out of module import time
+
+    if isinstance(stream, AsyncStream):
+        # The SDK reads this once on first iteration; ``object`` bypasses model construction.
+        stream._cast_to = object
+    return cast("AsyncIterator[object]", stream)
 
 
 @dataclass(frozen=True, slots=True)

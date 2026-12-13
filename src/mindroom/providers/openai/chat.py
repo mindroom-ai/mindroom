@@ -7,6 +7,7 @@ settings come from ``extra_kwargs``.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -27,6 +28,7 @@ from mindroom.providers.openai.adapter_common import (
     dynamic_routing_headers,
     is_openrouter_endpoint,
     native_tool_kind,
+    raw_stream,
     reject_native_tools,
     request_settings,
     uses_openai_local_tokenizer,
@@ -54,7 +56,7 @@ from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import RequestParts, route_request_tokens
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator
 
     from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest, StopReason, StreamEvent, TokenCounter
     from mindroom.providers.openai.chat_wire import ChatTurnParts
@@ -280,7 +282,7 @@ class ChatAdapter:
             raise WarmCacheUnavailableError(reason)
         return request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(request.messages))
 
-    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:  # noqa: C901 - keep dispatch and SDK cleanup together
         """Send one Chat Completions request and yield its deltas, usage, and finished turn."""
         timer = TurnTimer(text_decode_only=self.wire.route == "openrouter")
         # Reading and encoding attachments can be slow, so the body is built off the event loop.
@@ -318,7 +320,9 @@ class ChatAdapter:
             body = _WatchedBody(cast("httpx2.AsyncByteStream", sdk_stream.response.stream))
             sdk_stream.response.stream = body
             try:
-                async for chunk in sdk_stream:
+                async for chunk in raw_stream(sdk_stream):
+                    if not isinstance(chunk, Mapping):
+                        continue
                     # A chunk can update replay metadata without showing model progress.
                     events = accumulator.add(chunk)
                     if not events and is_empty_keepalive_chunk(chunk):
