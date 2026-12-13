@@ -448,37 +448,20 @@ def fallback_eligibility(
                 live=live,
             ):
                 return False
-        return live.budgets is None or _budget_allows_fallback(
+        if live.budgets is None:
+            return True
+        from mindroom.budgets.monitor import budget_allows_model_fallback  # noqa: PLC0415
+
+        return budget_allows_model_fallback(
             config,
             live,
             runtime_paths,
-            requester,
+            budget_monitor or current_budget_monitor(),
+            requester if requester is not None else current_requester_id(),
             candidate,
-            budget_monitor,
         )
 
     return allowed
-
-
-def _budget_allows_fallback(
-    config: Config,
-    live: Config,
-    runtime_paths: RuntimePaths,
-    bound_requester: str | None,
-    candidate_ref: str,
-    monitor: BudgetMonitor | None,
-) -> bool:
-    from mindroom.budgets.monitor import budget_allows_model_fallback  # noqa: PLC0415
-
-    requester_id = bound_requester if bound_requester is not None else current_requester_id()
-    return budget_allows_model_fallback(
-        config,
-        live,
-        runtime_paths,
-        monitor or current_budget_monitor(),
-        requester_id,
-        candidate_ref,
-    )
 
 
 def _codex_owner(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity | None) -> str | None:
