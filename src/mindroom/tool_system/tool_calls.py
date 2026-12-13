@@ -407,6 +407,7 @@ class _ToolCallLogWriter:
         self._atexit_registered = False
         self._exiting = False
         self._pending_records = 0
+        self._pending_by_path: defaultdict[Path, int] = defaultdict(int)
         self._dropping = False
         self._dropped: defaultdict[Path, int] = defaultdict(int)
         self._handlers: dict[Path, _RotatingLogFile] = {}
@@ -432,6 +433,7 @@ class _ToolCallLogWriter:
                         atexit.register(self._close_at_exit)
                         self._atexit_registered = True
                 self._pending_records += 1
+                self._pending_by_path[path] += 1
                 self._queue.put(_LogItem(path, line))
         _report_notices(*notices)
 
@@ -452,9 +454,10 @@ class _ToolCallLogWriter:
         return dropped, write_failure
 
     def _close_handlers(self, path: Path | None) -> None:
-        handlers = list(self._handlers.values()) if path is None else [self._handlers.pop(path, None)]
-        if path is None:
-            self._handlers.clear()
+        with self._lock:
+            handlers = list(self._handlers.values()) if path is None else [self._handlers.pop(path, None)]
+            if path is None:
+                self._handlers.clear()
         for handler in handlers:
             if handler is not None:
                 with suppress(Exception):
@@ -464,7 +467,9 @@ class _ToolCallLogWriter:
         try:
             handler = self._handlers.get(item.path)
             if handler is None:
-                handler = self._handlers[item.path] = _RotatingLogFile(item.path)
+                handler = _RotatingLogFile(item.path)
+                with self._lock:
+                    self._handlers[item.path] = handler
             handler.emit(logging.makeLogRecord({"msg": item.line, "levelno": logging.INFO, "levelname": "INFO"}))
         except Exception as error:
             with self._lock:
@@ -484,6 +489,9 @@ class _ToolCallLogWriter:
                     if isinstance(item, _LogItem):
                         with self._lock:
                             self._pending_records -= 1
+                            self._pending_by_path[item.path] -= 1
+                            if not self._pending_by_path[item.path]:
+                                del self._pending_by_path[item.path]
                             if not self._pending_records:
                                 self._dropping = False
                     else:
@@ -495,12 +503,16 @@ class _ToolCallLogWriter:
                     if isinstance(item := self._queue.get_nowait(), _DrainItem):
                         item.done.set()
                 self._pending_records = 0
+                self._pending_by_path.clear()
                 self._dropping = False
                 self._thread = None
 
     def sync(self, item: _DrainItem | _StopItem) -> _Notices:
         """Wait for the requested drain or full stop, returning notices outside the writer thread."""
         with self._lock:
+            path = item.close_path if isinstance(item, _DrainItem) else None
+            if path is not None and path not in self._pending_by_path and path not in self._handlers:
+                return self._take_notices()
             thread = self._thread
             if thread is not None:
                 self._queue.put(item)

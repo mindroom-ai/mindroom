@@ -448,6 +448,38 @@ def observed_queue(monkeypatch: pytest.MonkeyPatch) -> Iterator[_ObservedQueue]:
     tool_calls._close_tool_call_logs()
 
 
+@pytest.mark.asyncio
+async def test_closing_unused_tool_call_log_does_not_wait_for_another_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unused root closes even while another root's write is stalled."""
+    root_a = test_runtime_paths(tmp_path / "a")
+    root_b = test_runtime_paths(tmp_path / "b")
+    stalled, release = threading.Event(), threading.Event()
+    emit = tool_calls._RotatingLogFile.emit
+
+    def stall_emit(handler: tool_calls._RotatingLogFile, record: logging.LogRecord) -> None:
+        stalled.set()
+        assert release.wait(15)
+        emit(handler, record)
+
+    monkeypatch.setattr(tool_calls._RotatingLogFile, "emit", stall_emit)
+    close_unused = None
+    try:
+        _record_test_call(root_a, 0)
+        assert await asyncio.to_thread(stalled.wait, 5)
+        close_unused = asyncio.create_task(tool_calls.aclose_tool_call_logs(root_b.storage_root))
+        await asyncio.wait_for(asyncio.shield(close_unused), timeout=5)
+    finally:
+        release.set()
+        if close_unused is not None:
+            await close_unused
+        await tool_calls.aclose_tool_call_logs(root_a.storage_root)
+
+    assert json.loads((tracking_dir(root_a) / "tool_calls.jsonl").read_text())["result"] == 0
+
+
 def _drop_warnings(app_log: Path) -> list[dict[str, object]]:
     for handler in logging.getLogger().handlers:
         handler.flush()
