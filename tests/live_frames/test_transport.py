@@ -61,7 +61,7 @@ async def test_an_encrypted_room_gets_the_frame_encrypted_without_counting_towar
     """Frames use the room's session, shared to unverified devices as replies are, and leave its message count alone."""
     client = _client(encrypted=True, response=nio.RoomSendEphemeralResponse(_ROOM_ID))
 
-    with patch.object(Api, "to_json", wraps=Api.to_json) as serialize:
+    with patch.object(transport_module, "_serialized_size", wraps=transport_module._serialized_size) as serialize:
         assert await send_live_frame(client, _ROOM_ID, _FRAME, transaction_id="sid.0") is LiveSendOutcome.SENT
     # The small outgoing envelope is proven to fit without another serialization.
     serialize.assert_not_called()
@@ -147,60 +147,59 @@ def test_a_frame_fits_by_the_size_it_goes_out_at() -> None:
 
 
 @pytest.mark.parametrize(
-    "value",
-    [
-        None,
-        False,
-        -(10**18 - 1),
-        -(10**18),
-        10**24,
-        -1.25e-31,
-        ["plain", "日本", "😀", '\x00\x1f\n\\"'],
-        {"😀": ([], {}, [1, True])},
-    ],
+    "encrypted",
+    [{}, {"ASCII": "text"}, {"日本": "語"}, {"𐀀": "😀"}, {'\x00\\"': "\x1f\n"}, {"": "", "key": "value"}],
 )
-def test_json_bound_covers_nio_json(value: object) -> None:
-    """The upper bound never understates the wire size, and exhaustion defers to exact serialization."""
-    payload = {"value": value}
-    bound = transport_module._json_size_upper_bound(payload, limit=60_000)
-    assert bound is not None
-    assert bound >= len(Api.to_json(payload))
-    assert transport_module._json_size_upper_bound(payload, limit=bound) == bound
-    assert transport_module._json_size_upper_bound(payload, limit=bound - 1) is None
+def test_encrypted_envelope_bound_covers_nio_json(encrypted: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even escaped keys and values fit whenever the envelope shortcut returns true."""
+    content = {"v": transport_module.FRAME_VERSION, "encrypted": encrypted}
+    actual_size = len(Api.to_json(content))
+    assert transport_module._encrypted_envelope_fits(encrypted)
+    monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", actual_size - 1)
+    assert not transport_module._encrypted_envelope_fits(encrypted)
 
 
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), MappingProxyType({"x": 1}), {3: "x"}])
-def test_json_bound_leaves_uncertain_values_to_nio(value: object) -> None:
-    """The shortcut is not a replacement JSON encoder."""
-    assert transport_module._json_size_upper_bound({"value": value}, limit=60_000) is None
+@pytest.mark.parametrize("encrypted", [None, ["ciphertext"], MappingProxyType({"x": "y"}), {3: "x"}, {"x": 3}])
+def test_encrypted_envelope_bound_defers_non_flat_dicts(encrypted: object) -> None:
+    """Only exact dictionaries of exact strings can skip serialization."""
+    assert not transport_module._encrypted_envelope_fits(encrypted)
+
+
+def test_encrypted_envelope_bound_at_exact_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keys, values, quotes, separators, and the outer envelope all count toward the inclusive cap."""
+    encrypted = {"\x00": "\x01", "\x02": "\x03"}
+    actual_size = len(Api.to_json({"v": transport_module.FRAME_VERSION, "encrypted": encrypted}))
+    monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", actual_size)
+    assert transport_module._encrypted_envelope_fits(encrypted)
+    monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", actual_size - 1)
+    assert not transport_module._encrypted_envelope_fits(encrypted)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("encrypted", [False, True])
-async def test_json_bound_uses_exact_fallback_at_the_limit(encrypted: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A loose bound may not reject an exactly fitting frame or accept one byte beyond the limit."""
+async def test_exact_sizing_at_the_limit(encrypted: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use the exact size for fit decisions and whenever the encrypted envelope bound cannot prove a fit."""
     client = _client(encrypted=encrypted, response=nio.RoomSendEphemeralResponse(_ROOM_ID))
     frame = {**_FRAME, "snapshot": {"md": "a" * 500}}
     event_type = "io.mindroom.live"
     size, _ = transport_module.frame_plaintext_size(client, _ROOM_ID, frame, event_type=event_type)
     if encrypted:
         size = transport_module._encrypted_size_for_plaintext(size)
-    with patch.object(Api, "to_json", wraps=Api.to_json) as serialize:
-        assert frame_fits(client, _ROOM_ID, frame, event_type=event_type)
-        serialize.assert_not_called()
-        monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", size)
-        assert frame_fits(client, _ROOM_ID, frame, event_type=event_type)
-        monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", size - 1)
-        assert not frame_fits(client, _ROOM_ID, frame, event_type=event_type)
-        assert serialize.call_count == 2
+    monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", size)
+    assert frame_fits(client, _ROOM_ID, frame, event_type=event_type)
+    monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", size - 1)
+    assert not frame_fits(client, _ROOM_ID, frame, event_type=event_type)
 
     actual = _megolm_content(_ROOM_ID, event_type, frame) if encrypted else frame
     client.room_encrypt.return_value = actual.get("encrypted")
     actual_size = len(Api.to_json(actual))
-    monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", actual_size)
-    assert await send_live_frame(client, _ROOM_ID, frame, transaction_id="sid.0") is LiveSendOutcome.SENT
-    monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", actual_size - 1)
-    assert await send_live_frame(client, _ROOM_ID, frame, transaction_id="sid.1") is LiveSendOutcome.STOP
+    with patch.object(transport_module, "_serialized_size", wraps=transport_module._serialized_size) as serialize:
+        monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", actual_size)
+        assert await send_live_frame(client, _ROOM_ID, frame, transaction_id="sid.0") is LiveSendOutcome.SENT
+        serialize.assert_called_once_with(actual)
+        monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", actual_size - 1)
+        assert await send_live_frame(client, _ROOM_ID, frame, transaction_id="sid.1") is LiveSendOutcome.STOP
+        assert serialize.call_count == 2
     client.room_send_ephemeral.assert_awaited_once()
 
 

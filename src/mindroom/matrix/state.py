@@ -166,11 +166,6 @@ def matrix_state_for_runtime(
     """
     if current_domain is None:
         current_domain = _current_runtime_domain(runtime_paths)
-    return _matrix_state_for_runtime(runtime_paths, current_domain=current_domain)
-
-
-def _matrix_state_for_runtime(runtime_paths: constants.RuntimePaths, *, current_domain: str) -> MatrixState:
-    """Load the shared state when the caller already knows the runtime domain."""
     state_file = constants.matrix_state_file(runtime_paths=runtime_paths)
     return _load_matrix_state_file_cached(*_matrix_state_cache_key(state_file), current_domain=current_domain)
 

@@ -121,7 +121,7 @@ class LivePublisher:
         docs: LiveDocs,
         *,
         require_fit: bool,
-    ) -> tuple[dict[str, object], LiveDocs, bool | None]:
+    ) -> tuple[dict[str, object], LiveDocs, bool]:
         """Return a snapshot frame within the size limit, without the previews of the fewest more oldest tool entries.
 
         When even no previews do not fit, as when the Markdown alone is too big, the transport refuses the frame and
@@ -143,8 +143,8 @@ class LivePublisher:
         frame, shown = built(self.bare)
         if "_fits" not in self.__dict__ and type(self)._fits is _DEFAULT_FITS:
             if not require_fit and self.bare == count:
-                # With nothing left to strip and no delta to prefer, only the transport needs to size it.
-                return frame, shown, None
+                # This snapshot is mandatory; the transport enforces the limit.
+                return frame, shown, True
             plaintext_size, encrypted = frame_plaintext_size(
                 self.client,
                 self.room_id,
