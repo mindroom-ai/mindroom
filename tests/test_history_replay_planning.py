@@ -16,7 +16,13 @@ import pytest
 
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, DefaultsConfig, ModelConfig
+from mindroom.config.models import (
+    CompactionConfig,
+    CompactionOverrideConfig,
+    DefaultsConfig,
+    ModelConfig,
+    ReasoningConfig,
+)
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.history.policy import (
     _context_budget_after_reserve,
@@ -711,17 +717,43 @@ def test_resolve_history_execution_plan_uses_each_compaction_model_window_for_su
     assert [candidate.input_budget_tokens for candidate in execution_plan.compaction_fallbacks] == [161_616, 881_616]
 
 
-def test_compaction_fallbacks_deduplicate_the_active_reference(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("primary", "active", "replacement", "expected"),
+    [
+        ("summary-model", "default", False, CompactionFallbackCandidate("default", 2_800, True)),
+        ("summary-model@high", "default", False, CompactionFallbackCandidate("default@high", 2_800, True)),
+        ("summary-model@high", "default", True, CompactionFallbackCandidate("default@high", 24_816)),
+        ("default", "default@high", False, None),
+    ],
+    ids=["same-reference", "explicit-default", "replacement-uses-live-window", "already-primary"],
+)
+def test_compaction_fallbacks_deduplicate_the_active_reference(
+    tmp_path: Path,
+    primary: str,
+    active: str,
+    *,
+    replacement: bool,
+    expected: CompactionFallbackCandidate | None,
+) -> None:
     config = _fallback_inheritance_config(tmp_path, override=CompactionOverrideConfig(enabled=True))
     config.models["summary-model"].fallbacks = ["fallback-model", "default"]
+    for name in ("summary-model", "default"):
+        config.models[name].reasoning = ReasoningConfig(levels=["high"], default="high")
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.model = primary
+    active_config = config.model_copy(deep=True)
+    if replacement:
+        config.models["default"].id = "reloaded-model"
     plan = _resolve_history_execution_plan(
         config=config,
         history_settings=_agent_settings(config),
-        active_model_name="default",
+        active_model_name=active,
         active_context_window=12_000,
+        active_config=active_config,
     )
-    assert [candidate.model_name for candidate in plan.compaction_fallbacks] == ["fallback-model", "default"]
-    assert plan.compaction_fallbacks[-1].input_budget_tokens < plan.compaction_fallbacks[0].input_budget_tokens
+    assert plan.compaction_fallbacks == (
+        () if expected is None else (CompactionFallbackCandidate("fallback-model", 10_800), expected)
+    )
 
 
 def test_resolve_history_execution_plan_uses_compaction_model_window_only_for_summary_budget(

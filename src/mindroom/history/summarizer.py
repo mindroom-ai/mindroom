@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from mindroom.ai_policy import AIPolicyError, refresh_active_ai_policy_scope
@@ -74,7 +75,7 @@ class SummaryModel:
     name: str
     input_budget_tokens: int
     keeps_thinking_setting: bool = False
-    eligible: Callable[[str], bool] | None = None
+    eligible: Callable[[], bool] | None = None
 
     def estimate(self, text: str) -> int:
         """Count a conservative input size for this model."""
@@ -211,14 +212,18 @@ def load_summarizer(
                 continue
             bound = active_model if use_bound_active_route else None
             route_config = active_config if bound is not None else config
+            route_name = plan.active_model_name if bound is not None else name
             eligibility = None
             if name != primary:
-                eligibility = provider_registry.fallback_eligibility(
-                    route_config,
-                    runtime_paths,
-                    execution_identity=execution_identity,
+                eligibility = partial(
+                    provider_registry.fallback_eligibility(
+                        route_config,
+                        runtime_paths,
+                        execution_identity=execution_identity,
+                    ),
+                    route_name,
                 )
-                if not eligibility(name):
+                if not eligibility():
                     continue
             try:
                 provider = (
@@ -245,7 +250,7 @@ def load_summarizer(
                     error=failure_text(exc),
                 )
                 continue
-            cfg = route_config.models.get(name)
+            cfg = route_config.models.get(route_name)
             keeps = bool(cfg and cfg.reasoning and cfg.reasoning.default == "off")
             models.append(SummaryModel(provider, name, budget, keeps, eligibility))
     if not models:
@@ -381,7 +386,7 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
         log(event, **fields, **toks, duration_ms=_elapsed_ms(started), **extra, model_name=state.current_model.name)
 
     candidate = state.current_model
-    if candidate.eligible is not None and not candidate.eligible(candidate.name):
+    if candidate.eligible is not None and not candidate.eligible():
         return None
     summarizer._begin_attempt(candidate.name)
     try:
@@ -464,7 +469,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
     last_error: Exception | None = None
     reusable: _BuiltInput | None = None
     for candidate in st._xml_models():
-        if candidate.eligible is not None and not candidate.eligible(candidate.name):
+        if candidate.eligible is not None and not candidate.eligible():
             continue
         budget = candidate.input_budget_tokens
         estimate = candidate.estimate
@@ -519,7 +524,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                 "summary_input_budget_tokens": budget,
                 "timeout_seconds": summarizer.timeout_seconds,
             }
-            if candidate.eligible is not None and not candidate.eligible(candidate.name):
+            if candidate.eligible is not None and not candidate.eligible():
                 break
             summarizer._begin_attempt(candidate.name)
             started = asyncio.get_running_loop().time()

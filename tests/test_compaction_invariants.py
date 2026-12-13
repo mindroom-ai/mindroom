@@ -23,7 +23,14 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
-from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, DefaultsConfig, ModelConfig, ModelPricing
+from mindroom.config.models import (
+    CompactionConfig,
+    CompactionOverrideConfig,
+    DefaultsConfig,
+    ModelConfig,
+    ModelPricing,
+    ReasoningConfig,
+)
 from mindroom.constants import (
     DEFAULT_COMPACTION_TIMEOUT_SECONDS,
     RuntimePaths,
@@ -1333,6 +1340,53 @@ async def test_implicit_active_compaction_fallback_does_not_expand_its_own_chain
     with pytest.raises(ProviderError, match="Active model unavailable"):
         await summarize_runs(summarizer, None, [_completed_run("one")])
     assert (len(primary.requests), len(active.requests), len(backup.requests)) == (1, 2, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active_ref", ["default@high", "default@low"], ids=["default-level", "different-level"])
+async def test_compaction_does_not_repeat_a_refused_active_route_at_its_default_level(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    active_ref: str,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=500)
+    config.models["default"].reasoning = ReasoningConfig(levels=["low", "high"], default="high")
+    config.models["summary"] = ModelConfig(
+        provider="openai",
+        id="summary-model",
+        context_window=48_000,
+        fallbacks=["default", "backup"],
+    )
+    config.models["backup"] = ModelConfig(provider="openai", id="backup-model", context_window=48_000)
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=settings,
+        active_model_name=active_ref,
+        active_context_window=12_000,
+    )
+    primary, unbound, active, backup = (
+        summary_model(ModelSafeguardRefusal(provider="openai"), model_id=model_id, default=None)
+        for model_id in ("summary-model", "test-model", "test-model", "backup-model")
+    )
+    install_model_providers(monkeypatch, {"summary": primary, "default": unbound, "backup": backup})
+    attempts: list[str] = []
+    summarizer = _load_fallback_summarizer(inputs, config, paths, active_model=active, on_model_attempt=attempts.append)
+
+    with pytest.raises(ModelSafeguardRefusal):
+        await summarize_runs(summarizer, None, [_completed_run("one")])
+
+    expected = ["summary", "default", "backup"]
+    distinct_level = active_ref == "default@low"
+    if distinct_level:
+        expected.append(active_ref)
+    assert attempts == expected
+    assert len(active.requests) == 1
+    assert len(unbound.requests) == int(distinct_level)
+    if not distinct_level:
+        bound, following = summarizer.fallbacks
+        assert bound.input_budget_tokens < following.input_budget_tokens
 
 
 @pytest.mark.parametrize(

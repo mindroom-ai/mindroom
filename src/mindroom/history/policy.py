@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.config.models import fallback_references
+from mindroom.config.models import fallback_references, split_model_reference
 from mindroom.history.types import (
     COMPACTION_SUMMARY_MIN_INPUT_TOKENS,
     COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS,
@@ -242,6 +242,14 @@ def _resolve_summary_input_budget(
     return summary_input_budget_tokens, None
 
 
+def _effective_reference(config: Config, reference: str) -> tuple[str, str | None]:
+    """Treat a bare alias as that alias at its default reasoning level."""
+    name, level = split_model_reference(reference)
+    if level is None and (model := config.models.get(name)) is not None and model.reasoning is not None:
+        level = model.reasoning.default
+    return name, level
+
+
 def _resolve_compaction_fallbacks(
     config: Config,
     compaction: CompactionConfig,
@@ -251,18 +259,28 @@ def _resolve_compaction_fallbacks(
     active_config: Config,
 ) -> tuple[CompactionFallbackCandidate, ...]:
     refs = fallback_references(config.models, primary) if primary in config.models else []
-    use_bound_active = True
-    if active in refs:
-        # An authored alias follows the live destination, unlike the implicit fallback to the turn's provider.
-        pinned = active_config.models.get(active)
-        use_bound_active = (
-            pinned is not None and pinned.configured_destination() == config.models[active].configured_destination()
+    active_reference = _effective_reference(active_config, active)
+    bound_name: str | None = active
+    for name in (primary, *refs):
+        equivalent = _effective_reference(config, name) == active_reference
+        if name != active and not equivalent:
+            continue
+        # Keep the authored position, but don't reuse the turn's provider for a changed route.
+        pinned, live = active_config.models.get(active), config.models.get(name)
+        bound_name = (
+            name
+            if equivalent
+            and pinned is not None
+            and live is not None
+            and pinned.configured_destination() == live.configured_destination()
+            else None
         )
-    elif primary != active:
+        break
+    else:
         refs.append(active)
     candidates = []
     for name in refs:
-        use_bound_route = name == active and use_bound_active
+        use_bound_route = name == bound_name
         budget, reason = _resolve_summary_input_budget(
             compaction_context_window=active_context_window
             if use_bound_route
