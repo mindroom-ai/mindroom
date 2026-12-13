@@ -8,7 +8,7 @@ import socket
 import sys
 import time
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 from urllib.parse import quote
@@ -951,7 +951,7 @@ async def test_relay_drains_upstream_on_disconnect(cancel_at: str | None) -> Non
         if cancel_at == "upstream close":
             scope.cancel()
 
-    upstream = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
+    upstream = AsyncMock(spec=aiohttp.ClientWebSocketResponse, _timeout=aiohttp.ClientWSTimeout())
     upstream.receive.side_effect = receive_upstream
     upstream.close.side_effect = close_upstream
 
@@ -975,6 +975,51 @@ async def test_relay_drains_upstream_on_disconnect(cancel_at: str | None) -> Non
             send.assert_not_awaited()
         else:
             send.assert_awaited_once_with({"type": "websocket.close", "code": 4001, "reason": ""})
+
+
+@pytest.mark.asyncio
+async def test_cancelled_relay_times_out_stalled_upstream_close() -> None:
+    """A stalled upstream close cannot block relay cancellation or take over closing the client."""
+    closing, close_cancelled, release_close = (asyncio.Event() for _ in range(3))
+    scope = anyio.CancelScope()
+    messages: asyncio.Queue[dict] = asyncio.Queue()
+    messages.put_nowait({"type": "websocket.connect"})
+    send = AsyncMock()
+    websocket = WebSocket({"type": "websocket"}, messages.get, send)
+    await websocket.accept()
+    send.reset_mock()
+
+    async def stall_close(**_kwargs: object) -> None:
+        closing.set()
+        try:
+            await release_close.wait()
+        except asyncio.CancelledError:
+            close_cancelled.set()
+            raise
+
+    upstream = AsyncMock(spec=aiohttp.ClientWebSocketResponse, _timeout=SimpleNamespace(ws_close=0.01))
+    upstream.receive.return_value = aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 4001, "")
+    upstream.close.side_effect = stall_close
+
+    async def cancel_while_closing() -> None:
+        try:
+            async with asyncio.timeout(2):
+                await closing.wait()
+                scope.cancel()
+                await close_cancelled.wait()
+        finally:
+            # A regression should fail the test, not leave the shielded close blocked.
+            release_close.set()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(cancel_while_closing)
+        with scope:
+            await relay_websocket(websocket, upstream)
+
+        assert scope.cancelled_caught
+        assert close_cancelled.is_set()
+        upstream.close.assert_awaited_once_with(code=4001)
+        send.assert_not_awaited()
 
 
 @pytest.mark.asyncio

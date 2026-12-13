@@ -635,13 +635,19 @@ async def test_stream_disconnect_drains_and_releases_session_under_cancellation(
     scope = anyio.CancelScope()
 
     async def disconnect_and_cancel() -> None:
-        await started.wait()
-        assert computers.active_computer_worker_keys(app) == frozenset({"worker"})
-        messages.put_nowait({"type": "websocket.disconnect", "code": 1000})
-        await draining.wait()
-        scope.cancel()
-        # Leave the drain blocked for AnyIO's next cancellation delivery.
-        asyncio.get_running_loop().call_soon(proceed.set)
+        release_scheduled = False
+        try:
+            await started.wait()
+            assert computers.active_computer_worker_keys(app) == frozenset({"worker"})
+            messages.put_nowait({"type": "websocket.disconnect", "code": 1000})
+            await draining.wait()
+            scope.cancel()
+            # Leave the drain blocked for AnyIO's next cancellation delivery.
+            asyncio.get_running_loop().call_soon(proceed.set)
+            release_scheduled = True
+        finally:
+            if not release_scheduled:
+                proceed.set()
 
     async with app.router.lifespan_context(app):
         store = app_state(app).computer_sessions

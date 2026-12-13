@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from math import inf
 from typing import TYPE_CHECKING
 
 import aiohttp
+from aiohttp.client_ws import DEFAULT_WS_CLIENT_TIMEOUT
 from starlette.websockets import WebSocketDisconnect
 
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -54,6 +56,16 @@ def _close_code(code: int | None) -> int:
         return 1000
     # 1006 and the other codes no frame carries stand for a lost connection.
     return code if code in _SENDABLE_CLOSE_CODES or 3000 <= code <= 4999 else 1011
+
+
+def _upstream_close_timeout(upstream: aiohttp.ClientWebSocketResponse) -> float:
+    # aiohttp doesn't expose the socket's configured close timeout publicly.
+    timeout = upstream._timeout.ws_close
+    if isinstance(timeout, (int, float)) and 0 < timeout < inf:
+        return timeout
+    default = DEFAULT_WS_CLIENT_TIMEOUT.ws_close
+    assert default is not None
+    return default
 
 
 async def _client_to_upstream(websocket: WebSocket, upstream: aiohttp.ClientWebSocketResponse) -> int:
@@ -117,8 +129,10 @@ async def relay_websocket(websocket: WebSocket, upstream: aiohttp.ClientWebSocke
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
             finally:
-                with suppress(aiohttp.ClientError, OSError, RuntimeError):
-                    await upstream.close(code=code)
+                with suppress(aiohttp.ClientError, OSError, RuntimeError, TimeoutError):
+                    # aiohttp's own timeout does not bound the writer drain or the entire close handshake.
+                    async with asyncio.timeout(_upstream_close_timeout(upstream)):
+                        await upstream.close(code=code)
 
         try:
             await run_coroutine_until_complete(cleanup(), on_cancelled=mark_cancelled)
