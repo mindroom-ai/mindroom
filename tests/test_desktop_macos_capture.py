@@ -86,6 +86,7 @@ def framework(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             CGImageGetHeight=lambda _image: 1200,
         ),
     )
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(platform, "mac_ver", lambda: ("14.0", ("", "", ""), ""))
     return SimpleNamespace(
         api=api,
@@ -284,12 +285,14 @@ def test_primary_display_is_selected_by_id(framework: SimpleNamespace) -> None:
         macos_capture.capture_display(8)
 
 
-def test_old_macos_is_rejected_before_framework_calls(
+@pytest.mark.parametrize("version", ["13.6", "unknown"])
+def test_unsupported_macos_is_rejected_before_framework_calls(
     framework: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
+    version: str,
 ) -> None:
-    """Missing screenshot selectors on older macOS have an actionable error."""
-    monkeypatch.setattr(platform, "mac_ver", lambda: ("13.6", ("", "", ""), ""))
+    """An old or unknown version fails before the framework is used."""
+    monkeypatch.setattr(platform, "mac_ver", lambda: (version, ("", "", ""), ""))
     with pytest.raises(macos_capture.MacOSCaptureError, match="macOS 14"):
         macos_capture.capture_window(3, 42, REGION)
     framework.shared.assert_not_called()

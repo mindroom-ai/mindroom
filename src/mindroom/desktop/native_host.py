@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import platform
 import stat
 import sys
 from contextlib import contextmanager, suppress
@@ -19,6 +18,7 @@ from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
 from yarl import URL
 
+from mindroom.desktop import macos_capture
 from mindroom.desktop.account_key import desktop_account_key, is_desktop_account_key, normalize_homeserver_url
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
 from mindroom.desktop.command_journal import (
@@ -195,7 +195,7 @@ class _NativeDesktopHost:
         """Return device-wide state and each account's redacted status."""
         state = "stopping" if self._shutting_down else "stopped" if self._helper_stopped else "running"
         permissions = _permission_status()
-        if _direct_capture_check_supported():
+        if macos_capture.is_supported_platform():
             permissions["direct_capture_check_supported"] = True
         return {
             "device": {
@@ -1795,19 +1795,10 @@ def _optional_controller_key(parameters: dict[str, object]) -> tuple[dict[str, o
     return {key: value for key, value in parameters.items() if key != "controller_key"}, controller_key
 
 
-def _direct_capture_check_supported() -> bool:
-    if sys.platform != "darwin":
-        return False
-    major = platform.mac_ver()[0].partition(".")[0]
-    return major.isdecimal() and int(major) >= 14
-
-
 async def _check_direct_capture() -> None:
     try:
-        if _direct_capture_check_supported():
-            from mindroom.desktop.macos_capture import check_direct_capture
-
-            await check_direct_capture(lambda: _permission_status()["gui_permissions_ready"] is True)
+        if macos_capture.is_supported_platform():
+            await macos_capture.check_direct_capture(lambda: _permission_status()["gui_permissions_ready"] is True)
             return
     except PermissionError:
         raise NativeProtocolError(

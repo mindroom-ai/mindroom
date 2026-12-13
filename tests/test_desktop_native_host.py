@@ -3276,7 +3276,7 @@ def direct_capture_framework(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str,
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("os_name", "version", "supported"),
-    [("darwin", "14.0", True), ("darwin", "13.6", False), ("linux", "", False)],
+    [("darwin", "14.0", True), ("darwin", "13.6", False), ("linux", "14.0", False)],
 )
 async def test_direct_capture_capability_is_inert_on_launch_and_status(
     tmp_path: Path,
@@ -3311,6 +3311,14 @@ async def test_direct_capture_capability_is_inert_on_launch_and_status(
     assert len(polls) == 2
     shared.assert_not_called()
     frameworks.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_direct_capture_rejects_nonempty_parameters_at_dispatch(tmp_path: Path) -> None:
+    request = parse_native_request(_wire_record("check_direct_capture", {"window_id": 123}))
+    with pytest.raises(NativeProtocolError, match="Action parameters are missing or unsupported") as caught:
+        await _host(tmp_path).handle(request)
+    assert caught.value.code == "invalid_request"
 
 
 @pytest.mark.asyncio

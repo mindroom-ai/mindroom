@@ -138,12 +138,8 @@ def parse_native_request(line: bytes) -> NativeRequest:
         message = "Native desktop request has unsupported fields."
     elif not isinstance(action, str) or action not in _NATIVE_ACTIONS:
         message = "Native desktop action is unsupported."
-    elif not isinstance(parameters, dict) or (action == "check_direct_capture" and parameters):
-        message = (
-            "The direct capture check takes no parameters."
-            if isinstance(parameters, dict)
-            else "Native desktop parameters must be a JSON object."
-        )
+    elif not isinstance(parameters, dict):
+        message = "Native desktop parameters must be a JSON object."
     else:
         return NativeRequest(request_id, action, cast("dict[str, object]", parameters), version)
     raise NativeProtocolError("invalid_request", message, request_id=request_id, response_version=version)

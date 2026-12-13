@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import platform
+import sys
 import threading
 import time
 from concurrent.futures import Future
@@ -28,9 +29,16 @@ class MacOSCaptureError(RuntimeError):
     """A screenshot could not preserve its authorized content binding."""
 
 
+def is_supported_platform() -> bool:
+    """Check the OS and version without loading any capture frameworks."""
+    if sys.platform != "darwin":
+        return False
+    major = platform.mac_ver()[0].partition(".")[0]
+    return major.isdecimal() and int(major) >= 14
+
+
 def _frameworks() -> tuple[Any, Any]:
-    version = platform.mac_ver()[0]
-    if not version or int(version.split(".")[0]) < 14:
+    if not is_supported_platform():
         msg = "Desktop screenshots require macOS 14 or later."
         raise MacOSCaptureError(msg)
     try:
@@ -397,4 +405,5 @@ __all__ = [
     "capture_display",
     "capture_window",
     "check_direct_capture",
+    "is_supported_platform",
 ]

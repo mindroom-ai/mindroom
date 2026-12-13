@@ -50,8 +50,8 @@ def test_parse_native_request_accepts_direct_capture_check() -> None:
     assert (request.action, request.parameters) == ("check_direct_capture", {})
 
 
-@pytest.mark.parametrize("parameters", [None, [], {"account_key": "desktop"}, {"window_id": 123}])
-def test_direct_capture_check_rejects_anything_but_an_empty_object(parameters: object) -> None:
+@pytest.mark.parametrize("parameters", [None, []])
+def test_direct_capture_check_rejects_non_object_parameters(parameters: object) -> None:
     request_id = str(uuid4())
     with pytest.raises(NativeProtocolError) as caught:
         parse_native_request(_request(action="check_direct_capture", parameters=parameters, request_id=request_id))

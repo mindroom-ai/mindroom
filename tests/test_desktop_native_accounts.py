@@ -506,6 +506,7 @@ async def test_account_scope_rejects_malformed_missing_and_device_keys(tmp_path:
         "dashboard_configuration",
         "request_permission",
         "inspect_browser_extension",
+        "check_direct_capture",
         "install_browser_extension",
     }
     assert set(host.status()) == {"device", "accounts"}
