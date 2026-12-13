@@ -622,33 +622,6 @@
       "status": "available"
     },
     {
-      "agent_override_fields": null,
-      "auth_provider": null,
-      "category": "communication",
-      "config_fields": null,
-      "consumes_workspace_paths": false,
-      "default_execution_target": "primary",
-      "dependencies": null,
-      "description": "Stage private share drafts and manage standing sharing rules",
-      "display_name": "Sharing",
-      "docs_url": "https://docs.mindroom.chat/tools/matrix-and-attachments/",
-      "executes_code": false,
-      "file_access": "none",
-      "function_names": [
-        "sharing_read",
-        "sharing_write"
-      ],
-      "helper_text": null,
-      "icon": "Share2",
-      "icon_color": "text-cyan-500",
-      "name": "sharing",
-      "requires_conversation": false,
-      "requires_primary_runtime": true,
-      "requires_room_context": true,
-      "setup_type": "none",
-      "status": "available"
-    },
-    {
       "agent_override_fields": [
         {
           "authored_override": true,
@@ -9605,38 +9578,6 @@
       "icon_color": "text-emerald-500",
       "name": "report_publishing",
       "requires_conversation": false,
-      "requires_room_context": true,
-      "setup_type": "none",
-      "status": "available"
-    },
-    {
-      "agent_override_fields": null,
-      "auth_provider": null,
-      "category": "productivity",
-      "config_fields": null,
-      "consumes_workspace_paths": false,
-      "default_execution_target": "primary",
-      "dependencies": null,
-      "description": "Read and manage versioned files shared by the current room",
-      "display_name": "Room Files",
-      "docs_url": "https://docs.mindroom.chat/tools/matrix-and-attachments/",
-      "executes_code": false,
-      "file_access": "none",
-      "function_names": [
-        "list_room_files",
-        "read_room_file",
-        "write_room_file",
-        "move_room_file",
-        "delete_room_file",
-        "list_room_file_versions",
-        "restore_room_file_version"
-      ],
-      "helper_text": null,
-      "icon": "FolderOpen",
-      "icon_color": "text-blue-500",
-      "name": "room_files",
-      "requires_conversation": false,
-      "requires_primary_runtime": true,
       "requires_room_context": true,
       "setup_type": "none",
       "status": "available"

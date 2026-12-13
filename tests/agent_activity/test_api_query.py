@@ -68,6 +68,22 @@ def test_list_filters_search_visible_columns_and_treats_wildcards_as_literals(au
     )
 
 
+@pytest.mark.parametrize("tool_name", ["write_room_file", "sharing_write"])
+def test_historical_tool_outcome_survives_toolkit_removal(audit: AuditAPI, tool_name: str) -> None:
+    """List and detail use the stored outcome, even when the tool is no longer registered."""
+    record = action("old-write", tool_name=tool_name, category="external_write", status="failed")
+    audit.store.write([record])
+
+    [listed] = audit.get(category="external_write", status="failed").json()["items"]
+    assert listed["action_id"] == record.detail.action_id
+    detail = audit.get(f"/{record.detail.action_id}").json()
+    assert (detail["tool_name"], detail["category"], detail["status"]) == (
+        tool_name,
+        "external_write",
+        "failed",
+    )
+
+
 def test_search_rejects_nul(audit: AuditAPI) -> None:
     """SQLite LIKE and the masked-row name matcher must not disagree about search text."""
     response = audit.get(q="read\x00ignored")

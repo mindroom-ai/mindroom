@@ -404,7 +404,6 @@ replicate = [
 resend = [
   "resend",
 ]
-room_files = []
 scheduler = []
 script = []
 scrapegraph = [
@@ -427,7 +426,6 @@ serper = [
   "httpx>=0.27",
 ]
 shared_directories = []
-sharing = []
 shell = []
 shopify = [
   "httpx>=0.27",

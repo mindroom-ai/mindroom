@@ -28,11 +28,6 @@ from mindroom.tool_system.registry import builtin_tool_registry
         ("twilio", "twilio_read", {"error": "provider detail"}),
         ("slack", "slack_send", {"status": "error", "tool": "slack", "message": "provider detail"}),
         (
-            "room_files",
-            "write_room_file",
-            {"status": "error", "tool": "room_files", "code": "not_joined", "message": "Room access denied."},
-        ),
-        (
             "custom_api",
             "custom_api_request",
             {"status_code": 403, "headers": {}, "data": {}, "error": "Request failed"},
@@ -79,30 +74,6 @@ def test_native_write_inventory_uses_only_offered_functions() -> None:
         "write_file",
     ):
         assert category_for("tool", name) == "tool_call"
-
-
-@pytest.mark.parametrize(
-    ("name", "expected"),
-    [
-        ("write_room_file", "external_write"),
-        ("move_room_file", "external_write"),
-        ("delete_room_file", "external_write"),
-        ("restore_room_file_version", "external_write"),
-        ("list_room_files", "tool_call"),
-        ("list_room_file_versions", "tool_call"),
-        ("read_room_file", "tool_call"),
-    ],
-)
-def test_room_files_classify_mutations_to_shared_room_state(name: str, expected: str) -> None:
-    """Room file mutations affect other room members even though storage is local."""
-    assert category_for("tool", name) == expected
-
-
-def test_room_file_content_is_not_a_reported_error() -> None:
-    """A successful read nests file content, even if that content looks like a native failure."""
-    content = json.dumps({"status": "error", "tool": "room_files", "message": "example document"})
-    output = json.dumps({"status": "ok", "tool": "room_files", "encoding": "utf-8", "content": content})
-    assert not native_tool_reported_error(("room_files", "read_room_file"), output, is_builtin=True)
 
 
 @pytest.mark.parametrize(

@@ -39,8 +39,6 @@ pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 _ROOM = "/api/rooms/{room_id}"
 _AGENT = f"{_ROOM}/agents/{{agent_user_id}}"
 _WORKSPACE = f"{_AGENT}/workspace"
-_FILES = f"{_ROOM}/files"
-_FILE_ENTRY = f"{_FILES}/entries/{{entry_id}}"
 EXPECTED_CLIENT_API_OPERATIONS = frozenset(
     {
         ("POST", "/api/call-transcripts/v1/rooms/{room_id}/call"),
@@ -60,21 +58,6 @@ EXPECTED_CLIENT_API_OPERATIONS = frozenset(
         ("POST", f"{_WORKSPACE}/folder"),
         ("POST", f"{_WORKSPACE}/move"),
         ("DELETE", f"{_WORKSPACE}/entry"),
-        ("GET", f"{_FILES}/status"),
-        ("GET", _FILES),
-        ("GET", f"{_FILES}/resolve"),
-        ("POST", f"{_FILES}/folders"),
-        ("POST", f"{_FILES}/entries"),
-        ("GET", _FILE_ENTRY),
-        ("GET", f"{_FILE_ENTRY}/content"),
-        ("PUT", f"{_FILE_ENTRY}/content"),
-        ("PATCH", _FILE_ENTRY),
-        ("DELETE", _FILE_ENTRY),
-        ("GET", f"{_FILE_ENTRY}/versions"),
-        ("POST", f"{_FILE_ENTRY}/versions/{{version_number}}/restore"),
-        ("GET", f"{_FILES}/trash"),
-        ("POST", f"{_FILES}/trash/{{entry_id}}/restore"),
-        ("DELETE", f"{_FILES}/trash/{{entry_id}}"),
         ("GET", f"{_AGENT}/profile"),
         ("GET", f"{_ROOM}/triggers"),
         ("PATCH", f"{_ROOM}/triggers/{{trigger_id}}"),
@@ -90,17 +73,6 @@ EXPECTED_CLIENT_API_OPERATIONS = frozenset(
         ("GET", f"{_ROOM}/terminals"),
         ("POST", f"{_AGENT}/terminals"),
         ("DELETE", f"{_AGENT}/terminals/{{terminal_id}}"),
-        ("GET", "/api/sharing/items"),
-        ("POST", "/api/sharing/items"),
-        ("GET", "/api/sharing/items/{item_id}"),
-        ("PATCH", "/api/sharing/items/{item_id}"),
-        ("DELETE", "/api/sharing/items/{item_id}"),
-        ("POST", "/api/sharing/items/{item_id}/share"),
-        ("POST", "/api/sharing/items/{item_id}/dismiss"),
-        ("GET", "/api/sharing/rules"),
-        ("POST", "/api/sharing/rules"),
-        ("PATCH", "/api/sharing/rules/{rule_id}"),
-        ("DELETE", "/api/sharing/rules/{rule_id}"),
         ("GET", "/api/plugins"),
         ("GET", "/api/github/status"),
         ("POST", "/api/github/request"),
@@ -131,14 +103,9 @@ def test_exact_client_http_surface() -> None:
     assert [route.path for route in routes if isinstance(route.original_route, Mount)] == ["/api/plugins"]
     assert not any(isinstance(route.original_route, APIWebSocketRoute) for route in routes)
     assert len(routes) == len(http_routes) + 1
-    assert _operations(client_app) == EXPECTED_CLIENT_API_OPERATIONS <= _operations(main.app)
-    assert _operations(main.app) - EXPECTED_CLIENT_API_OPERATIONS >= {
-        ("POST", f"{_FILES}/upload"),
-        ("PUT", f"{_FILE_ENTRY}/upload"),
-        ("POST", f"{_FILE_ENTRY}/raw-ticket"),
-        ("GET", f"{_FILE_ENTRY}/raw"),
-        ("HEAD", f"{_FILE_ENTRY}/raw"),
-    }
+    direct_operations = _operations(main.app)
+    assert _operations(client_app) == EXPECTED_CLIENT_API_OPERATIONS <= direct_operations
+    assert not any(path.startswith((f"{_ROOM}/files", "/api/sharing")) for _, path in direct_operations)
     assert not any(_uses_dashboard_auth(route.dependant) for route in http_routes)
     assert app_state(client_app) is app_state(main.app)
     assert re.fullmatch(r"ep_[0-9a-f]{32}", app_state(client_app).boot_epoch)
@@ -229,6 +196,8 @@ def test_matrix_http_contract_subtracts_operations_not_paths() -> None:
         ("GET", "/api/health"),
         ("GET", "/api/ready"),
         ("GET", "/api/client/ping"),
+        ("GET", f"/api/rooms/{ROOM}/files/status"),
+        ("POST", f"/api/rooms/{ROOM}/files/entries"),
         ("GET", "/docs"),
         ("GET", "/openapi.json"),
         ("GET", "/"),
@@ -240,6 +209,17 @@ def test_n12_excluded_routes(method: str, path: str) -> None:
     response = client.request(method, path, follow_redirects=False)
     assert response.status_code == 404
     assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    ("method", "suffix", "status"),
+    [("GET", "/status", 404), ("POST", "/upload", 405), ("HEAD", "/entries/entry/raw", 404)],
+)
+def test_retired_room_file_routes_are_denied_on_direct_http(method: str, suffix: str, status: int) -> None:
+    """The dashboard fallback cannot expose the retired JSON or raw-transfer routes."""
+    client = matrix_http_client(main.app, matrix_identity(ALICE))
+    response = client.request(method, f"/api/rooms/{ROOM}/files{suffix}", follow_redirects=False)
+    assert response.status_code == status
 
 
 def test_github_token_routes_on_main_still_require_bearer_sessions() -> None:

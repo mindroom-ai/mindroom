@@ -134,7 +134,6 @@ from mindroom.tools.redshift import redshift_tools
 from mindroom.tools.reminders import reminders_tools
 from mindroom.tools.replicate import replicate_tools
 from mindroom.tools.resend import resend_tools
-from mindroom.tools.room_files import room_files_tools
 from mindroom.tools.scheduler import scheduler_tools
 from mindroom.tools.scrapegraph import scrapegraph_tools
 from mindroom.tools.script import script_tools
@@ -142,7 +141,6 @@ from mindroom.tools.searxng import searxng_tools
 from mindroom.tools.serpapi import serpapi_tools
 from mindroom.tools.serper import serper_tools
 from mindroom.tools.shared_directories import shared_directories_tools
-from mindroom.tools.sharing import sharing_tools
 from mindroom.tools.shell import shell_tools
 from mindroom.tools.shopify import shopify_tools
 from mindroom.tools.slack import slack_tools

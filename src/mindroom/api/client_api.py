@@ -22,12 +22,9 @@ from mindroom.api.github_requests import client_router as github_client_router
 from mindroom.api.plugin_routes import mount_plugin_routes
 from mindroom.api.reminders import router as reminders_router
 from mindroom.api.request_body_limit import RequestBodyLimitMiddleware
-from mindroom.api.room_files import DIRECT_HTTP_ONLY_ENDPOINTS as ROOM_FILES_DIRECT_HTTP_ONLY_ENDPOINTS
-from mindroom.api.room_files import router as room_files_router
 from mindroom.api.room_triggers import client_router as client_triggers_router
 from mindroom.api.room_triggers import router as room_triggers_router
-from mindroom.api.sharing import router as sharing_router
-from mindroom.api.workspace_files import DIRECT_HTTP_ONLY_ENDPOINTS as WORKSPACE_FILES_DIRECT_HTTP_ONLY_ENDPOINTS
+from mindroom.api.workspace_files import DIRECT_HTTP_ONLY_ENDPOINTS
 from mindroom.api.workspace_files import router as workspace_files_router
 from mindroom.call_transcripts.routes import router as call_transcripts_router
 from mindroom.http_validation import validation_error_response
@@ -54,18 +51,13 @@ CLIENT_API_ROUTERS = (
     composer_router,
     reminders_router,
     workspace_files_router,
-    room_files_router,
     agent_profiles_router,
     client_agents_router,
     room_triggers_router,
     client_triggers_router,
     agent_terminals_router,
     agent_activity_router,
-    sharing_router,
 )
-
-
-_DIRECT_HTTP_ONLY_ENDPOINTS = WORKSPACE_FILES_DIRECT_HTTP_ONLY_ENDPOINTS | ROOM_FILES_DIRECT_HTTP_ONLY_ENDPOINTS
 
 _MATRIX_PLUGIN_AUTH = (require_client_user, require_room_member, require_room_reader, require_room_messenger)
 
@@ -112,7 +104,7 @@ def _include_http_only_routes(target_app: FastAPI, router: APIRouter) -> None:
     for route in iter_route_contexts(included.routes):
         original = route.original_route
         if not isinstance(original, Route) or any(
-            route.endpoint is endpoint for endpoint in _DIRECT_HTTP_ONLY_ENDPOINTS
+            route.endpoint is endpoint for endpoint in DIRECT_HTTP_ONLY_ENDPOINTS
         ):
             continue
         assert route.path is not None

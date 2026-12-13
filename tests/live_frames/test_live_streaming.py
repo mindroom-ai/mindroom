@@ -1808,6 +1808,33 @@ def test_sync_live_tools_cache_key_tracks_started_at(tmp_path: Path) -> None:
     assert "started_at" not in streaming._sync_live_tools(tuple(streaming.tool_trace))[0]
 
 
+def test_live_tools_do_not_recover_a_suppressed_result_preview(tmp_path: Path) -> None:
+    """Job handle recovery must not disclose a full result that the public trace suppresses."""
+    config = _config(tmp_path)
+    streaming = _StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
+        target=MessageTarget.resolve(_ROOM_ID, None, "$question"),
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        show_tool_calls=True,
+        **_records().hooks(),
+    )
+    entry = ToolTraceEntry(
+        type="tool_call_completed",
+        tool_name="call_tool",
+        args_preview="name=sha…",
+        result_preview="{…",
+        truncated=True,
+        call=ReportedCall(
+            tool_call_id="c1",
+            tool_name="call_tool",
+            tool_args={"name": "sharing_read"},
+            result='{"job_id":"fixture-id","tool":"example","status":"running"}',
+        ),
+    )
+    assert "result_preview" not in streaming._sync_live_tools((entry,))[0]
+
+
 def test_sync_live_tools_guards_reused_call_id_progress_to_running_entry(tmp_path: Path) -> None:
     """A running call's progress never attaches to an earlier completed trace row with the same call ID."""
     config = _config(tmp_path)
