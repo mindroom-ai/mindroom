@@ -1098,6 +1098,7 @@ async def test_ci_settle_from_seed(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         ("push", "skipped", False),
         ("base", "skipped", False),
         ("base", "skipped", True),
+        ("base-unknown", "skipped", False),
         ("unknown", "skipped", False),
         ("unknown", "skipped", True),
         ("unknown", "success", False),
@@ -1150,7 +1151,12 @@ async def test_ci_passing_waits_for_mergeability(  # noqa: PLR0915 - exercise th
         assert gated.state["ci_head_seen_at"] == seed.updated_at
         assert gated.next_poll_at == gated.state["ci_suite_gate_poll_at"] == now + 60
         assert not any("/check-suites?" in path for path, _, _ in fake.calls)
+        if resolution == "base-unknown":
+            computing_pr = _pr(repo, 5) | {"mergeable": None, "mergeable_state": "unknown"}
+            fake.set_json(pr_path, computing_pr, etag=pr_etag)
         assert await poller.poll_due_once(now=now + 60) == 0  # No new webhook required.
+        if resolution == "base-unknown":
+            assert _cp(store, tid).state["pr_mergeability"] == "unknown"
         assert [etag for path, etag, _ in fake.calls if path == pr_path][-1] is None
         assert _cp(store, tid).next_poll_at == now + 180
         assert _rule(store, tid).enabled

@@ -576,6 +576,32 @@ def _pr_mergeability(payload: Mapping[str, Any]) -> Literal["conflicting", "unkn
     return "clear" if mergeable is True or mergeable_state else "unavailable"
 
 
+def _handle_ci_mergeability_transition(
+    state: _JsonDict,
+    head_sha: str,
+    previous_mergeability: str | None,
+    *,
+    now: float,
+) -> None:
+    conflict_before_unknown = state.pop("ci_conflict_before_unknown", False)
+    if state.get("ci_head_sha") != head_sha or previous_mergeability not in _BLOCKED_PR_MERGEABILITY:
+        return
+
+    had_conflict = previous_mergeability == "conflicting" or conflict_before_unknown
+    mergeability = state.get("pr_mergeability")
+    if mergeability in _BLOCKED_PR_MERGEABILITY:
+        # GitHub can report unknown while recomputing mergeability after a base-branch update.
+        if mergeability == "unknown" and had_conflict:
+            state["ci_conflict_before_unknown"] = True
+        return
+
+    state["checks_etag"] = None
+    if had_conflict and state.get("last_ci_overall") != "passing":
+        # Workflows can now register without a new head SHA.
+        state["ci_head_seen_at"] = now
+        state.pop("ci_suite_gate_attempts", None)
+
+
 async def _sync_pr(
     source_spec: rm.GitHubPRSourceSpec,
     checkpoint: rm.GitHubPRCheckpoint | None,
@@ -634,16 +660,7 @@ async def _sync_pr(
         await _poll_review_comments(source_spec, state, fetch, pairs, seed_only=is_seed, now=now)
     seeded_ci = None
     if "ci" in source_spec.events and pr_state == "open" and head_sha:
-        if (
-            state.get("ci_head_sha") == head_sha
-            and previous_mergeability in _BLOCKED_PR_MERGEABILITY
-            and state.get("pr_mergeability") not in _BLOCKED_PR_MERGEABILITY
-        ):
-            state["checks_etag"] = None
-            if previous_mergeability == "conflicting" and state.get("last_ci_overall") != "passing":
-                # Workflows can now register without a new head SHA.
-                state["ci_head_seen_at"] = now
-                state.pop("ci_suite_gate_attempts", None)
+        _handle_ci_mergeability_transition(state, head_sha, previous_mergeability, now=now)
         seeded_ci = await _poll_check_runs(
             source_spec,
             head_sha,
@@ -655,6 +672,7 @@ async def _sync_pr(
             min_poll=min_poll,
         )
     else:
+        state.pop("ci_conflict_before_unknown", None)
         state.pop("ci_suite_gate_attempts", None)
         state.pop("ci_head_seen_at", None)
         state.pop("ci_settle_poll_at", None)
