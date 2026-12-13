@@ -415,6 +415,27 @@ def _record_test_call(runtime_paths: RuntimePaths, index: int) -> None:
 
 
 @pytest.mark.asyncio
+async def test_closing_a_tool_log_leaves_other_roots_alone(tmp_path: Path) -> None:
+    """A new owner can reopen the same root without replacing any other active handler."""
+    paths = test_runtime_paths(tmp_path / "first")
+    other_paths = test_runtime_paths(tmp_path / "other")
+    _record_test_call(paths, 0)
+    _record_test_call(other_paths, 1)
+    closed_logger = tool_calls._tool_call_logger(paths)
+    other_logger = tool_calls._tool_call_logger(other_paths)
+    [other_handler] = other_logger.handlers
+
+    await tool_calls.aclose_tool_call_logs(paths.storage_root)
+    assert not closed_logger.handlers
+    assert other_logger.handlers == [other_handler]
+
+    _record_test_call(paths, 2)
+    await tool_calls.aclose_tool_call_logs(paths.storage_root)
+    records = (tracking_dir(paths) / "tool_calls.jsonl").read_text().splitlines()
+    assert [json.loads(line)["result"] for line in records] == [0, 2]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("report_on_resume", [False, True])
 async def test_stalled_tool_call_log_drops_records_without_blocking_the_loop(
     tmp_path: Path,
@@ -498,7 +519,7 @@ def test_tool_call_log_opens_on_the_first_record_on_the_writer_thread(
 
     monkeypatch.setattr(Path, "mkdir", track_mkdir)
     monkeypatch.setattr(logging.FileHandler, "_open", track_open)
-    tool_calls._tool_call_logger(log_path)
+    tool_calls._tool_call_logger(runtime_paths)
     assert not operations
     assert not log_path.parent.exists()
 

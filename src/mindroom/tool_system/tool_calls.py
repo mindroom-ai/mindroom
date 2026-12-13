@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from threading import Lock
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import tracking_dir
 from mindroom.logging_config import get_logger, queued_rotating_file_handler
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ToolCallTiming",
+    "aclose_tool_call_logs",
     "flush_tool_call_logs",
     "record_tool_failure",
     "record_tool_success",
@@ -325,11 +327,14 @@ def _tool_call_log_path(runtime_paths: RuntimePaths) -> Path:
     return tracking_dir(runtime_paths) / "tool_calls.jsonl"
 
 
-def _tool_call_logger(path: Path) -> logging.Logger:
+def _tool_call_logger(runtime_paths: RuntimePaths) -> logging.Logger:
     with _TOOL_CALL_LOGGER_LOCK:
-        cached = _TOOL_CALL_LOGGERS.get(path)
+        root = runtime_paths.storage_root
+        cached = _TOOL_CALL_LOGGERS.get(root)
         if cached is not None:
             return cached
+
+        path = _tool_call_log_path(runtime_paths)
 
         def warn_about_drops(dropped: int) -> None:
             logger.warning(
@@ -349,39 +354,52 @@ def _tool_call_logger(path: Path) -> logging.Logger:
         )
         handler.setFormatter(logging.Formatter("%(message)s"))
         tool_call_logger.addHandler(handler)
-        _TOOL_CALL_LOGGERS[path] = tool_call_logger
+        _TOOL_CALL_LOGGERS[root] = tool_call_logger
         return tool_call_logger
 
 
 def flush_tool_call_logs(runtime_paths: RuntimePaths | None = None) -> None:
     """Drain queued records for one runtime or, by default, every cached tool-call log."""
-    path = None if runtime_paths is None else _tool_call_log_path(runtime_paths)
+    root = None if runtime_paths is None else runtime_paths.storage_root
     with _TOOL_CALL_LOGGER_LOCK:
         handlers = [
             handler
-            for log_path, cached in _TOOL_CALL_LOGGERS.items()
-            if path is None or log_path == path
+            for storage_root, cached in _TOOL_CALL_LOGGERS.items()
+            if root is None or storage_root == root
             for handler in cached.handlers
         ]
     for handler in handlers:
         handler.flush()
 
 
-def _close_tool_call_logs() -> None:
-    """Detach and close the cached handlers for test isolation."""
+async def aclose_tool_call_logs(storage_root: Path) -> None:
+    """Drain and close a resolved storage root's log after its producers have stopped, even on cancellation."""
+    await run_blocking_until_complete(_close_tool_call_logs, storage_root)
+
+
+def _close_tool_call_logs(storage_root: Path | None = None) -> None:
+    """Detach and close one root's handlers, or all handlers for test isolation."""
     with _TOOL_CALL_LOGGER_LOCK:
+        if storage_root is None:
+            loggers = list(_TOOL_CALL_LOGGERS.values())
+            _TOOL_CALL_LOGGERS.clear()
+        else:
+            cached = _TOOL_CALL_LOGGERS.pop(storage_root, None)
+            loggers = [] if cached is None else [cached]
         handlers = []
-        for cached in _TOOL_CALL_LOGGERS.values():
+        for cached in loggers:
             for handler in cached.handlers[:]:
                 cached.removeHandler(handler)
                 handlers.append(handler)
-        _TOOL_CALL_LOGGERS.clear()
     for handler in handlers:
-        handler.close()
+        try:
+            handler.flush()  # Report drops while the main logging sinks can still receive the warning.
+        finally:
+            handler.close()
 
 
 def _append_tool_call_record(record: _ToolCallRecord, runtime_paths: RuntimePaths) -> None:
-    _tool_call_logger(_tool_call_log_path(runtime_paths)).info(
+    _tool_call_logger(runtime_paths).info(
         json.dumps(record.as_dict(), sort_keys=True, allow_nan=False),
     )
 

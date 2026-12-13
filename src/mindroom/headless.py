@@ -123,6 +123,7 @@ from mindroom.tool_system.runtime_context import (
     HeadlessWorkflowHost,
     detached_authority_scope,
 )
+from mindroom.tool_system.tool_calls import aclose_tool_call_logs
 from mindroom.tool_system.worker_routing import is_headless_session_id
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.usage.storage import carry_request_usage
@@ -863,11 +864,13 @@ async def _open_session(
         config, paths, workdir, identity, local = validate(storage=root, temporary_storage=storage is None)
         if storage is not None:
             await _prepare_persistent_storage(paths)
-        elif "postgres" in (config.session_storage.backend, config.workflow_runs.backend):
-            # Closing the invocation can delete its SQLite files, not rows in a shared database.
-            config = config.model_copy(
-                update={"session_storage": StoreDatabaseConfig(), "workflow_runs": StoreDatabaseConfig()},
-            )
+        else:
+            stack.push_async_callback(aclose_tool_call_logs, paths.storage_root)
+            if "postgres" in (config.session_storage.backend, config.workflow_runs.backend):
+                # Closing the invocation can delete its SQLite files, not rows in a shared database.
+                config = config.model_copy(
+                    update={"session_storage": StoreDatabaseConfig(), "workflow_runs": StoreDatabaseConfig()},
+                )
         name = identity.agent_name
         scope = HistoryScope(kind="team" if name in config.teams else "agent", scope_id=name)
         if session_database_settings(paths, config).backend == "postgres":

@@ -6408,6 +6408,7 @@ depends_on = [
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.skills",
+    "mindroom.tool_system.tool_calls",
     "mindroom.turn_restrictions",
     "mindroom.automations.builtins",
     "mindroom.automations.runner",
@@ -9663,6 +9664,7 @@ depends_on = [
     "mindroom.providers.names",
     "mindroom.redaction",
     "mindroom.runtime_env_policy",
+    "mindroom.tool_system.tool_calls",
 ]
 visibility = ["mindroom.cli.headless", "mindroom.cli.headless_worker"]
 
@@ -10681,12 +10683,13 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.tool_system.tool_calls"
-depends_on = ["mindroom.constants", "mindroom.logging_config", "mindroom.redaction"]
+depends_on = ["mindroom.background_tasks", "mindroom.constants", "mindroom.logging_config", "mindroom.redaction"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.tool_calls"]
 expose = [
     "ToolCallTiming",
+    "aclose_tool_call_logs",
     "flush_tool_call_logs",
     "record_tool_failure",
     "record_tool_success",
@@ -21415,6 +21418,7 @@ depends_on = [
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.output_files",
     "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.tool_calls",
     "mindroom.tool_system.worker_routing",
     "mindroom.turn_model",
     "mindroom.usage.storage",
