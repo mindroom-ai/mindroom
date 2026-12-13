@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import OrderedDict
+from dataclasses import dataclass
 from time import monotonic
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
@@ -16,7 +17,7 @@ from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
     import ssl as ssl_module
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
 __all__ = [
     "STRICT_FILTERED_STATE_FEATURE",
@@ -32,7 +33,17 @@ _DEFINITIVE_TTL_SECONDS = 600.0
 _TRANSIENT_FAILURE_TTL_SECONDS = 30.0
 _MAX_CACHE_ENTRIES = 64
 _strict_state_cache: OrderedDict[str, tuple[float, bool]] = OrderedDict()
-_strict_state_probes: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Task[bool]]] = WeakKeyDictionary()
+
+
+@dataclass(eq=False, slots=True)
+class _StrictStateWaiter:
+    ssl: ssl_module.SSLContext | bool | None
+    headers: Mapping[str, str] | None
+    can_probe: Callable[[], bool] | None
+
+
+type _StrictStateFlight = tuple[asyncio.Task[bool], list[_StrictStateWaiter]]
+_strict_state_probes: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _StrictStateFlight]] = WeakKeyDictionary()
 
 
 async def homeserver_unstable_features(
@@ -70,46 +81,68 @@ async def homeserver_unstable_features(
     return features if isinstance(features, dict) else {}
 
 
+async def _discover_strict_filtered_state(url: str, waiters: list[_StrictStateWaiter]) -> bool:
+    # The shielded task can start after its first client is fenced. Use a still-admitted caller's transport options.
+    waiter = next((waiter for waiter in waiters if waiter.can_probe is None or waiter.can_probe()), None)
+    if waiter is None:
+        return False  # Local shutdown is not a homeserver capability result.
+
+    features = await homeserver_unstable_features(
+        url,
+        failure_message="Strict filtered room state discovery failed",
+        ssl=waiter.ssl,
+        headers=waiter.headers,
+    )
+    supported = features is not None and features.get(STRICT_FILTERED_STATE_FEATURE) is True
+    ttl = _TRANSIENT_FAILURE_TTL_SECONDS if features is None else _DEFINITIVE_TTL_SECONDS
+    _strict_state_cache[url] = (monotonic() + ttl, supported)
+    _strict_state_cache.move_to_end(url)
+    if len(_strict_state_cache) > _MAX_CACHE_ENTRIES:
+        _strict_state_cache.popitem(last=False)
+    return supported
+
+
 async def homeserver_supports_strict_filtered_state(
     homeserver_url: str,
     *,
     ssl: ssl_module.SSLContext | bool | None = None,
     headers: Mapping[str, str] | None = None,
+    can_probe: Callable[[], bool] | None = None,
 ) -> bool:
-    """Cache capability only; concurrent probes on the same loop share one request."""
+    """Share capability probes on the same loop, checking caller admission when a new probe starts."""
     url = homeserver_url.rstrip("/")
     if (cached := _strict_state_cache.get(url)) is not None and monotonic() < cached[0]:
         _strict_state_cache.move_to_end(url)
         return cached[1]
 
     probes = _strict_state_probes.setdefault(asyncio.get_running_loop(), {})
-    if (probe := probes.get(url)) is None:
+    waiter = _StrictStateWaiter(ssl, headers, can_probe)
+    if (flight := probes.get(url)) is None:
+        waiters = [waiter]
 
         async def discover() -> bool:
-            features = await homeserver_unstable_features(
-                url,
-                failure_message="Strict filtered room state discovery failed",
-                ssl=ssl,
-                headers=headers,
-            )
-            supported = features is not None and features.get(STRICT_FILTERED_STATE_FEATURE) is True
-            ttl = _TRANSIENT_FAILURE_TTL_SECONDS if features is None else _DEFINITIVE_TTL_SECONDS
-            _strict_state_cache[url] = (monotonic() + ttl, supported)
-            _strict_state_cache.move_to_end(url)
-            if len(_strict_state_cache) > _MAX_CACHE_ENTRIES:
-                _strict_state_cache.popitem(last=False)
-            return supported
+            try:
+                return await _discover_strict_filtered_state(url, waiters)
+            finally:
+                probes.pop(url, None)
 
-        probe = probes[url] = asyncio.create_task(discover())
-        probe.add_done_callback(lambda _: probes.pop(url, None))
-    return await asyncio.shield(probe)
+        probe = asyncio.create_task(discover())
+        if not probe.done():
+            probes[url] = (probe, waiters)
+    else:
+        probe, waiters = flight
+        waiters.append(waiter)
+    try:
+        return await asyncio.shield(probe)
+    finally:
+        waiters.remove(waiter)
 
 
 def clear_strict_filtered_state_cache() -> None:
     """Forget capability answers and cancel any unfinished discovery probes."""
     _strict_state_cache.clear()
     for probes in _strict_state_probes.values():
-        for probe in probes.values():
+        for probe, _ in probes.values():
             if not probe.done():
                 probe.cancel()
     _strict_state_probes.clear()

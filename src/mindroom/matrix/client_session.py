@@ -635,7 +635,14 @@ class MindRoomAsyncClient(nio.AsyncClient):
             if custom_headers is None
             else {name: custom_headers[name] for name in custom_headers if name.lower() != "authorization"}
         )
-        if not await homeserver_supports_strict_filtered_state(self.homeserver, ssl=self.ssl, headers=headers):
+        supported = await homeserver_supports_strict_filtered_state(
+            self.homeserver,
+            ssl=self.ssl,
+            headers=headers,
+            can_probe=lambda: not self.process_shutdown_transport_fenced,
+        )
+        self._assert_transport_open()
+        if not supported:
             return await self.room_get_state(room_id)
         path = nio.Api._build_path(
             ["rooms", room_id, "state"],

@@ -827,6 +827,70 @@ async def test_process_shutdown_transport_fence_stops_send_after_header_preparat
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+@pytest.mark.parametrize("concurrent_waiter", [False, True], ids=["only-fenced", "another-client-admitted"])
+async def test_process_shutdown_transport_fence_before_queued_versions_probe(*, concurrent_waiter: bool) -> None:
+    """A queued probe can start only on behalf of a client still admitted to transport."""
+    probes: list[str] = []
+
+    async def versions(request: web.Request) -> web.Response:
+        probes.append(request.headers["X-Route"])
+        return web.json_response({"unstable_features": {_STRICT_FEATURE: True}})
+
+    async def state(request: web.Request) -> web.Response:
+        assert "cc.koja.types" in request.query
+        return web.json_response(
+            [
+                {
+                    "type": "m.room.create",
+                    "state_key": "",
+                    "sender": "@bot:localhost",
+                    "event_id": "$create",
+                    "origin_server_ts": 1,
+                    "content": {},
+                },
+            ],
+        )
+
+    app = web.Application()
+    app.router.add_get("/_matrix/client/versions", versions)
+    app.router.add_get("/_matrix/client/v3/rooms/{room_id}/state", state)
+    async with TestServer(app) as server, AsyncExitStack() as clients, asyncio.timeout(5):
+
+        def make_client(route: str) -> MindRoomAsyncClient:
+            client = MindRoomAsyncClient(
+                str(server.make_url("")),
+                "@bot:localhost",
+                config=matrix_client_config(http_headers={"X-Route": route}),
+            )
+            client.access_token = "token"  # noqa: S105
+            clients.push_async_callback(client.close)
+            return client
+
+        fenced, live = make_client("fenced"), make_client("live")
+        with patch.object(aiohttp.ClientSession, "get", autospec=True, side_effect=aiohttp.ClientSession.get) as get:
+            async with asyncio.TaskGroup() as tasks:
+                first = tasks.create_task(fenced.room_get_authorization_state(_ROOM_ID))
+                second = tasks.create_task(live.room_get_authorization_state(_ROOM_ID)) if concurrent_waiter else None
+                # Let the reads queue/join discovery. Its new task runs after this continuation.
+                await asyncio.sleep(0)
+                fenced.begin_process_shutdown_transport_fence()
+                first.cancel()
+
+            assert first.cancelled()
+            if second is None:
+                get.assert_not_called()  # No hidden probe may still be traveling to the TestServer.
+                assert probes == []
+            else:
+                assert isinstance(second.result(), nio.RoomGetStateResponse)
+                assert probes == ["live"]
+
+        # A skipped probe is not a negative capability result, and the live client's result is cached.
+        assert isinstance(await live.room_get_authorization_state(_ROOM_ID), nio.RoomGetStateResponse)
+        assert probes == ["live"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("request_timeout", "action", "expected"),
     [
