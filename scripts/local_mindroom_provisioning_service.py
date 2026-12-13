@@ -101,7 +101,7 @@ only installs you fully control. The OpenID-authenticated ownership check is
 narrower: only an active namespaced connection confers ownership of names in
 its claimed namespace, and the bare ``mindroom_router`` is never reported.
 
-Desktop pairing grants: optionally set ``MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE``
+Deprecated desktop pairing discovery grants: optionally set ``MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE``
 (``desktopPairingGrantsFile`` on NixOS) to a private JSON file such as
 ``{"@alice:example.org": ["@mindroom_lark:example.org"]}``.
 Keep the file in an operator-controlled directory outside the Nix store, readable only by the service and trusted operators.
@@ -109,8 +109,10 @@ List only same-server human accounts and exact plain agent accounts you control 
 The grants are visible only to the named human in ``GET /v1/local-mindroom/connections``, even without a paired install.
 Names ending in claimed or generated-looking namespace suffixes are not offered.
 They do not confer agent ownership or change registration or runtime access policy.
-An unset path grants nothing; an invalid file prevents startup.
-Remove an entry and restart the service to stop offering that pairing; this does not unpair an already paired desktop.
+An unset path disables the legacy input; an invalid file prevents startup.
+Remove a migrated entry and restart the service after checking the new ``desktop_pairing_shares`` response.
+A linked runtime publishes those renewable shares with an exact-agent OpenID proof per agent.
+Neither discovery input grants runtime permission or affects an already paired desktop.
 """
 
 from __future__ import annotations
@@ -137,7 +139,7 @@ import httpx
 import uvicorn
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -163,6 +165,9 @@ MANAGED_AGENT_USERNAME_PREFIX = "mindroom_"
 MATRIX_LOCALPART_RE = re.compile(r"\A[-a-z0-9._=/+]+\Z")
 _DESKTOP_PAIRING_GRANTS_FILE_ENV = "MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE"
 _DESKTOP_PAIRING_AGENT_RE = re.compile(rf"{MANAGED_AGENT_USERNAME_PREFIX}[a-z0-9_]{{1,128}}")
+_DESKTOP_SHARE_AUDIENCE = "https://mindroom.chat/local-mindroom/desktop-pairing-shares"
+_DESKTOP_SHARE_LEASE = timedelta(minutes=6)  # Three 2-minute refresh intervals.
+_DESKTOP_SHARE_MAX_BYTES = 192 * 1024
 # The local MindRoom client (src/mindroom/matrix/provisioning.py) classifies
 # register-agent and heartbeat errors by these exact strings; a contract test keeps the two sides in sync.
 CONNECTION_REVOKED_DETAIL = "Connection revoked"
@@ -184,6 +189,20 @@ MIN_PAIR_POLL_INTERVAL_SECONDS = 60 // DEVICE_POLL_LIMIT_PER_SECRET_PER_MINUTE +
 _OWNERSHIP_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS claimed_namespaces (namespace TEXT PRIMARY KEY, user_id TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS exempt_owners (user_id TEXT PRIMARY KEY)",
+)
+_DESKTOP_SHARE_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS desktop_pairing_shares (
+        connection_id TEXT NOT NULL,
+        namespace TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        recipient_id TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        PRIMARY KEY (connection_id, recipient_id, user_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS desktop_pairing_shares_recipient ON desktop_pairing_shares (recipient_id, expires_at)",
+    "CREATE INDEX IF NOT EXISTS desktop_pairing_shares_expiry ON desktop_pairing_shares (expires_at)",
 )
 # One row per record, so each change writes only the rows it touches.
 STATE_SCHEMA = (
@@ -311,11 +330,34 @@ class LocalConnectionOut(BaseModel):
     revoked_at: datetime | None = None
 
 
+class DesktopPairingShareOut(BaseModel):
+    """One exact agent offered to the authenticated recipient, never an ownership claim."""
+
+    user_id: str
+    agent_name: str
+    namespace: str
+
+
+class _DesktopShareIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    user_id: str = Field(max_length=255)
+    openid_token: str = Field(min_length=1, max_length=1024, repr=False)
+    recipients: list[Annotated[str, Field(max_length=255)]] = Field(min_length=1, max_length=32)
+
+
+class _DesktopSharesIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    shares: list[_DesktopShareIn] = Field(max_length=16)
+
+
 class ConnectionsResponse(BaseModel):
-    """User-owned local connections and operator-approved desktop pairing grants."""
+    """User-owned local connections and desktop pairing shares for this recipient."""
 
     connections: list[LocalConnectionOut]
     desktop_pairing_grants: list[str] = Field(default_factory=list)
+    desktop_pairing_shares: list[DesktopPairingShareOut] = Field(default_factory=list)
 
 
 class CheckAgentsRequest(BaseModel):
@@ -553,12 +595,18 @@ def _parse_required_room(raw: str | None, *, matrix_server_name: str) -> str | N
     raise ValueError(msg)
 
 
-def _grant_localpart(user_id: object, matrix_server_name: str) -> str:
+def _canonical_localpart(user_id: object, matrix_server_name: str) -> str | None:
     """Read an exact canonical MXID on the configured server, without normalizing it."""
     if isinstance(user_id, str) and user_id.startswith("@"):
         localpart, sep, server = user_id[1:].partition(":")
         if sep and server == matrix_server_name and MATRIX_LOCALPART_RE.fullmatch(localpart) and len(user_id) <= 255:
             return localpart
+    return None
+
+
+def _grant_localpart(user_id: object, matrix_server_name: str) -> str:
+    if (localpart := _canonical_localpart(user_id, matrix_server_name)) is not None:
+        return localpart
     msg = f"{_DESKTOP_PAIRING_GRANTS_FILE_ENV} requires canonical Matrix user IDs on the configured server"
     raise ValueError(msg)
 
@@ -867,8 +915,9 @@ def _load_state_unlocked(state: ProvisioningState, state_path: Path) -> None:
         connection = _connection_from_row(dict(row))
         state.connections[connection.id] = connection
 
-    for statement in _OWNERSHIP_SCHEMA:
+    for statement in (*_OWNERSHIP_SCHEMA, *_DESKTOP_SHARE_SCHEMA):
         db.execute(statement)
+    db.execute("DELETE FROM desktop_pairing_shares WHERE expires_at <= ?", (_as_utc_iso(_now_utc()),))
 
     # LEGACY_COMPAT: SQLite state predating the namespace claim ledger
     # Legacy format: a provisioning database with connection rows but no claimed_namespaces table.
@@ -1426,7 +1475,7 @@ async def list_connections(
     config: Annotated[ServiceConfig, Depends(_service_config_from_request)],
     state: Annotated[ProvisioningState, Depends(_runtime_state_from_request)],
 ) -> ConnectionsResponse:
-    """List local connections and desktop pairing grants for the authenticated Matrix user."""
+    """List local connections and desktop pairing shares for the authenticated Matrix user."""
     async with state.lock:
         _enforce_rate_limit_unlocked(state, key=f"connections:list:{user_id}", limit=60, window_seconds=60)
         connections = [_serialize_connection(c) for c in state.connections.values() if c.user_id == user_id]
@@ -1435,8 +1484,144 @@ async def list_connections(
             for agent_id in config.desktop_pairing_grants.get(user_id, ())
             if not _has_provisioned_namespace_suffix(agent_id[1:].partition(":")[0], state.claimed_namespaces)
         ]
+        shares = _list_desktop_shares(state, config.matrix_server_name, user_id)
+    # Only plain identities have a safe legacy representation.
+    grants.extend(share.user_id for share in shares if share.namespace == "")
     response.headers["Cache-Control"] = "private, no-store"
-    return ConnectionsResponse(connections=connections, desktop_pairing_grants=grants)
+    return ConnectionsResponse(
+        connections=connections,
+        desktop_pairing_grants=list(dict.fromkeys(grants)),
+        desktop_pairing_shares=shares,
+    )
+
+
+def _desktop_share_name(user_id: str, namespace: str, server: str, claimed_namespaces: set[str]) -> str | None:
+    localpart = _canonical_localpart(user_id, server)
+    if localpart is None or not _is_username_permitted_for_connection(localpart, namespace):
+        return None
+    if namespace:
+        if re.fullmatch(r"[a-z0-9]{4,32}", namespace) is None:
+            return None
+        localpart = localpart.removesuffix(f"_{namespace}")
+    elif _has_provisioned_namespace_suffix(localpart, claimed_namespaces):
+        return None
+    if not _DESKTOP_PAIRING_AGENT_RE.fullmatch(localpart):
+        return None
+    name = localpart.removeprefix(MANAGED_AGENT_USERNAME_PREFIX)
+    return name if name not in {"router", "user", "_shared"} else None
+
+
+def _list_desktop_shares(state: ProvisioningState, server: str, user_id: str) -> list[DesktopPairingShareOut]:
+    rows = state.db.execute(
+        "SELECT connection_id, namespace, user_id FROM desktop_pairing_shares "
+        "WHERE recipient_id = ? AND expires_at > ? ORDER BY user_id",
+        (user_id, _as_utc_iso(_now_utc())),
+    )
+    shares = {}
+    for connection_id, namespace, agent_id in rows:
+        link = state.connections.get(connection_id)
+        if link is None or link.revoked_at is not None or link.user_id == user_id or link.namespace != namespace:
+            continue
+        if (name := _desktop_share_name(agent_id, namespace, server, state.claimed_namespaces)) is not None:
+            shares[agent_id] = DesktopPairingShareOut(user_id=agent_id, agent_name=name, namespace=namespace)
+    return list(shares.values())
+
+
+async def _verify_desktop_share_proofs(config: ServiceConfig, shares: list[_DesktopShareIn]) -> None:
+    if not shares:
+        return
+    base = config.homeserver_api_url
+    try:
+        async with asyncio.timeout(8), httpx.AsyncClient(verify=config.matrix_ssl_verify) as client:
+            # Recheck subjects on both sides of the capability probe, like the bound OpenID session verifier.
+            for after_probe in (False, True):
+                if after_probe:
+                    response = await client.get(f"{base}/_matrix/client/versions")
+                    versions = response.json() if response.status_code == 200 else None
+                    features = versions.get("unstable_features") if isinstance(versions, dict) else None
+                    if not isinstance(features, dict) or features.get("io.mindroom.openid_audience") is not True:
+                        raise HTTPException(status_code=503, detail="Matrix OpenID audience binding is unavailable")
+                for share in shares:
+                    response = await client.get(
+                        f"{base}/_matrix/federation/v1/openid/userinfo",
+                        params={"access_token": share.openid_token, "io.mindroom.audience": _DESKTOP_SHARE_AUDIENCE},
+                    )
+                    if response.status_code == 429 or response.status_code >= 500:
+                        raise HTTPException(status_code=502, detail="Matrix agent OpenID verifier is unavailable")
+                    subject = response.json() if response.status_code == 200 else None
+                    if not isinstance(subject, dict) or subject.get("sub") != share.user_id:
+                        raise HTTPException(status_code=403, detail="Invalid Matrix agent OpenID proof")
+    except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError):
+        # Exceptions can contain a token-bearing URL or upstream data. Never propagate them.
+        raise HTTPException(status_code=502, detail="Matrix agent OpenID verification failed") from None
+
+
+async def _read_desktop_shares(request: Request) -> list[_DesktopShareIn]:
+    # Avoid FastAPI's automatic validation errors, which would echo the proof input.
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > _DESKTOP_SHARE_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="Desktop pairing share snapshot is too large")
+        body.extend(chunk)
+    try:
+        return _DesktopSharesIn.model_validate_json(body).shares
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="Invalid desktop pairing share snapshot") from None
+
+
+@router.put("/v1/local-mindroom/desktop-pairing-shares", status_code=204)
+async def replace_desktop_pairing_shares(
+    request: Request,
+    config: Annotated[ServiceConfig, Depends(_service_config_from_request)],
+    state: Annotated[ProvisioningState, Depends(_runtime_state_from_request)],
+    x_local_mindroom_client_id: Annotated[str | None, Header(alias="X-Local-MindRoom-Client-Id")] = None,
+    x_local_mindroom_client_secret: Annotated[str | None, Header(alias="X-Local-MindRoom-Client-Secret")] = None,
+) -> Response:
+    """Atomically replace one linked install's leased discovery, after proving each exact agent."""
+    credentials = (x_local_mindroom_client_id, x_local_mindroom_client_secret)
+    async with state.lock:
+        link = _require_local_client(state, *credentials)
+        remote = request.client.host if request.client else "unknown"
+        _enforce_rate_limit_unlocked(state, key=f"desktop-share:link:{link.id}", limit=10, window_seconds=60)
+        _enforce_rate_limit_unlocked(state, key=f"desktop-share:remote:{remote}", limit=30, window_seconds=60)
+        namespace = link.namespace
+
+    shares = await _read_desktop_shares(request)
+    if len({share.user_id for share in shares}) != len(shares):
+        raise HTTPException(status_code=422, detail="Duplicate desktop pairing share agents")
+    server = config.matrix_server_name
+    for share in shares:
+        if _desktop_share_name(share.user_id, namespace, server, state.claimed_namespaces) is None:
+            raise HTTPException(status_code=403, detail="Invalid agent for this desktop pairing share")
+        recipients = share.recipients
+        if len(recipients) != len(set(recipients)) or any(
+            (localpart := _canonical_localpart(user, server)) is None
+            or localpart.startswith(MANAGED_AGENT_USERNAME_PREFIX)
+            for user in recipients
+        ):
+            raise HTTPException(status_code=422, detail="Invalid desktop pairing share recipients")
+
+    await _verify_desktop_share_proofs(config, shares)
+    async with state.lock:
+        if _require_local_client(state, *credentials).namespace != namespace or any(
+            _desktop_share_name(share.user_id, namespace, server, state.claimed_namespaces) is None for share in shares
+        ):
+            raise HTTPException(status_code=403, detail="Desktop pairing share scope changed")
+        now = _now_utc()
+        expiry = _as_utc_iso(now + _DESKTOP_SHARE_LEASE)
+        with state.db:
+            state.db.execute("DELETE FROM desktop_pairing_shares WHERE expires_at <= ?", (_as_utc_iso(now),))
+            state.db.execute("DELETE FROM desktop_pairing_shares WHERE connection_id = ?", (link.id,))
+            state.db.executemany(
+                "INSERT INTO desktop_pairing_shares VALUES (?, ?, ?, ?, ?)",
+                (
+                    (link.id, namespace, share.user_id, recipient, expiry)
+                    for share in shares
+                    for recipient in share.recipients
+                    if recipient != link.user_id
+                ),
+            )
+    return Response(status_code=204)
 
 
 @router.post("/v1/local-mindroom/check-agents", response_model=CheckAgentsResponse)

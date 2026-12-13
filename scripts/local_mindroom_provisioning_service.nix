@@ -47,7 +47,7 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = ''
-        Absolute path to a private operator-managed JSON file of desktop pairing grants; null grants none.
+        Deprecated private JSON file of plain desktop pairing discovery grants; null disables this legacy input.
         Use a path outside home directories (hidden by ProtectHome) and the Nix store, such as
         /etc/mindroom-local-provisioning/desktop-pairing-grants.json.
         Ensure the mindroom-local-provisioning service user can read the file, for example with
