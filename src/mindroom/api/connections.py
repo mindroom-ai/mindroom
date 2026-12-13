@@ -554,10 +554,15 @@ async def connect(
             "Personal account linking is unavailable for this service",
             headers=CONNECTIONS_HEADERS,
         )
-    return await masked_oauth_call(
-        oauth.start_connect(request, provider_id, agent_name=agent_name),
-        "Could not start account connection",
-    )
+    try:
+        return await oauth.start_connect(request, provider_id, agent_name=agent_name)
+    except HTTPException as exc:
+        detail = (
+            "This service needs its OAuth client saved in the MindRoom dashboard before it can connect."
+            if isinstance(exc, oauth.OAuthClientSetupRequiredError)
+            else "Could not start account connection"
+        )
+        raise HTTPException(exc.status_code, detail, headers=CONNECTIONS_HEADERS) from exc
 
 
 async def _consent_group_members(

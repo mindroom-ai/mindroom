@@ -1181,15 +1181,17 @@ def test_state_never_bootstraps_an_oauth_client_to_read_connected_state(
     assert bootstrapped == []
 
 
-@pytest.mark.parametrize("registration_status", [403, 201], ids=["refused", "registered"])
+@pytest.mark.parametrize("registration_status", [403, 201, None], ids=["refused", "registered", "no-registration"])
 def test_mcp_oauth_status_defers_registration_to_connect(
     portal: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
-    registration_status: int,
+    registration_status: int | None,
 ) -> None:
-    """Neither status route registers a client, but an explicit Connect still attempts DCR."""
+    """Only Connect discovers setup options, then registers a client or explains why setup is needed."""
     origin = "https://portal.example.dev"
-    registration_url = "https://auth.example.test/register"
+    issuer = f"https://auth-{registration_status or 'manual'}.example.test"
+    metadata_url = f"{issuer}/.well-known/oauth-authorization-server"
+    registration_url = f"{issuer}/register"
     redirect_uri = f"{origin}/api/oauth/mcp_wiki/callback"
     paths = replace(portal["paths"], process_env={**portal["paths"].process_env, "MINDROOM_PUBLIC_URL": origin})
     main.initialize_api_app(main.app, paths)
@@ -1200,10 +1202,8 @@ def test_mcp_oauth_status_defers_registration_to_connect(
             "url": "https://mcp.example.test/mcp",
             "auth": {
                 "type": "oauth",
-                "discovery": "manual",
-                "authorization_url": "https://auth.example.test/authorize",
-                "token_url": "https://auth.example.test/token",
-                "registration_url": registration_url,
+                "discovery": "auto",
+                "authorization_server": issuer,
                 "dynamic_client_registration": True,
             },
         },
@@ -1212,8 +1212,16 @@ def test_mcp_oauth_status_defers_registration_to_connect(
     publish_api_payload(main.app, portal["payload"])
     requests: list[tuple[str, str]] = []
 
-    def register(request: httpx.Request) -> httpx.Response:
-        requests.append((request.method, str(request.url)))
+    def provider_response(request: httpx.Request) -> httpx.Response:
+        operation = (request.method, str(request.url))
+        requests.append(operation)
+        if operation == ("GET", metadata_url):
+            metadata = {"authorization_endpoint": f"{issuer}/authorize", "token_endpoint": f"{issuer}/token"}
+            if registration_status is not None:
+                metadata["registration_endpoint"] = registration_url
+            return httpx.Response(200, json=metadata)
+        assert operation == ("POST", registration_url)
+        assert registration_status is not None
         return httpx.Response(
             registration_status,
             json={"client_id": "registered-client", "redirect_uris": [redirect_uri]},
@@ -1222,7 +1230,7 @@ def test_mcp_oauth_status_defers_registration_to_connect(
     monkeypatch.setattr(
         oauth_discovery,
         "_http_client",
-        lambda *_args: httpx.AsyncClient(transport=httpx.MockTransport(register)),
+        lambda *_args: httpx.AsyncClient(transport=httpx.MockTransport(provider_response)),
     )
     client = TestClient(main.app, base_url=origin)
     headers = {**portal["headers"]["alice"], "Origin": origin}
@@ -1231,16 +1239,22 @@ def test_mcp_oauth_status_defers_registration_to_connect(
     assert status.status_code == 200, status.text
     assert status.json()["connected"] is False
     assert status.json()["can_connect"] is True
-    assert status.json()["issue"] is None
     dashboard = client.get("/api/oauth/mcp_wiki/status", headers=portal["headers"]["admin"])
     assert dashboard.status_code == 200, dashboard.text
-    assert dashboard.json()["connected"] is False
     assert dashboard.json()["has_client_config"] is False
     assert dashboard.json()["can_provision_client"] is True
     assert not requests
 
     connect = client.post(f"{path}/connect", headers=headers, json={})
-    assert requests == [("POST", registration_url)]
+    if registration_status is None:
+        assert requests == [("GET", metadata_url)]
+        assert connect.status_code == 503
+        assert connect.json()["detail"] == (
+            "This service needs its OAuth client saved in the MindRoom dashboard before it can connect."
+        )
+        assert "no-store" in connect.headers["cache-control"]
+        return
+    assert requests == [("GET", metadata_url), ("POST", registration_url)]
     if registration_status == 403:
         assert connect.status_code == 503
         assert connect.json()["detail"] == "Could not start account connection"

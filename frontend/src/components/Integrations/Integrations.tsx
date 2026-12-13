@@ -170,6 +170,9 @@ const discoveredOAuthCard = (
 const hasConfigFields = (integration: Integration) =>
   Boolean(integration.config_fields?.length);
 
+const oauthClientAvailable = (integration: Integration) =>
+  integration.oauth_can_provision_client || integration.oauth_client_configured;
+
 const usesDesktopPairing = (integration: Integration) =>
   integration.id === "desktop" || integration.config_service === "desktop";
 
@@ -629,8 +632,7 @@ export function Integrations() {
       }
 
       if (
-        integration.oauth_client_configured === false &&
-        !integration.oauth_can_provision_client &&
+        oauthClientAvailable(integration) === false &&
         openOAuthClientConfigDialog(integration)
       ) {
         return;
@@ -795,8 +797,7 @@ export function Integrations() {
 
     const canConfigureOAuthClient =
       integration.setup_type === "oauth" &&
-      (integration.oauth_client_configured === true ||
-        integration.oauth_can_provision_client === true) &&
+      oauthClientAvailable(integration) &&
       integration.oauth_service_account_configured !== true &&
       Boolean(integration.oauth_client_config_service);
     const oauthClientConfigButton = canConfigureOAuthClient ? (
@@ -1061,8 +1062,7 @@ export function Integrations() {
 
     if (
       integration.setup_type === "oauth" &&
-      integration.oauth_client_configured === false &&
-      !integration.oauth_can_provision_client &&
+      oauthClientAvailable(integration) === false &&
       integration.oauth_service_account_configured !== true
     ) {
       return (

@@ -127,6 +127,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import WorkerScope
 
 __all__ = [
+    "OAuthClientSetupRequiredError",
     "OAuthConnectResponse",
     "OAuthStatusResponse",
     "PersonalConnectionView",
@@ -210,6 +211,10 @@ class OAuthStatusResponse(BaseModel):
 
 class _UnknownOAuthProviderError(HTTPException):
     """The provider in the URL is not registered; its detail repeats the URL text, which browser pages never show."""
+
+
+class OAuthClientSetupRequiredError(HTTPException):
+    """Connection setup found no stored OAuth client and could not provision one."""
 
 
 def _load_provider(
@@ -438,7 +443,7 @@ async def _connect_context(
         detail = (
             f"{provider.display_name} needs its OAuth client saved in the MindRoom dashboard before it can connect."
         )
-        raise HTTPException(status_code=503, detail=detail)
+        raise OAuthClientSetupRequiredError(status_code=503, detail=detail)
     return context
 
 
