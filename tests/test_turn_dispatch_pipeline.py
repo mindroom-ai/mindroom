@@ -2875,22 +2875,36 @@ class TestAgentBot(AgentBotTestBase):
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("prompt_kind", ["text", "voice_transcript", "raw_audio_fallback"])
-    @pytest.mark.parametrize("action", ["ignore", "route", "individual", "team", "skip", "reject"])
+    @pytest.mark.parametrize(
+        ("action", "protected_caller"),
+        [
+            ("ignore", None),
+            ("route", None),
+            ("individual", None),
+            ("team", None),
+            ("skip", None),
+            ("reject", None),
+            ("individual", "calculator"),
+            ("team", "general"),
+        ],
+    )
     async def test_prompt_title_is_queued_before_execution_without_waiting(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
         prompt_kind: Literal["text", "voice_transcript", "raw_audio_fallback"],
         action: Literal["ignore", "route", "individual", "team", "skip", "reject"],
+        protected_caller: str | None,
     ) -> None:
-        """Turns this bot answers queue their prompt without waiting; others, and untranscribed audio, never do.
+        """Ordinary turns this bot answers queue a title without waiting; protected replies do not.
 
         A routed turn gets its title from its responder, never from the steward that routes it.
         """
         voice = prompt_kind != "text"
         config = self._config_for_storage(tmp_path)
         config.defaults.thread_summary_first_threshold = 1
-        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
+        paths = runtime_paths_for(config)
+        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=paths)
         _wrap_extracted_collaborators(bot)
         bot.client = _make_matrix_client_mock()
         room = _matrix_room()
@@ -2922,13 +2936,30 @@ class TestAgentBot(AgentBotTestBase):
         )
         started = asyncio.Event()
         release = asyncio.Event()
+        team = None
+        if action == "team":
+            ids = entity_ids(config, paths)
+            members = (bot.agent_name, "general")
+            team = TeamResolution.team(
+                intent=TeamIntent.EXPLICIT_MEMBERS,
+                requested_members=[ids[name] for name in members],
+                member_statuses=[TeamResolutionMember(ids[name], name, TeamMemberStatus.ELIGIBLE) for name in members],
+                mode=TeamMode.COORDINATE,
+            )
         plan = (
             DispatchPlan(kind=action)
             if action in {"ignore", "route"}
-            else DispatchPlan(kind="respond", response_action=ResponseAction(kind=action))
+            else DispatchPlan(kind="respond", response_action=ResponseAction(kind=action, form_team=team))
         )
-        queued = action in {"individual", "team"} and prompt_kind != "raw_audio_fallback"
-        replace_turn_deps(bot, turn_policy=MagicMock(spec=TurnPolicy, plan_turn=AsyncMock(return_value=plan)))
+        queued = protected_caller is None and action in {"individual", "team"} and prompt_kind != "raw_audio_fallback"
+        replace_turn_deps(
+            bot,
+            turn_policy=MagicMock(
+                spec=TurnPolicy,
+                plan_turn=AsyncMock(return_value=plan),
+                effective_response_action=lambda action: action,
+            ),
+        )
 
         async def summarize(*_args: object, **kwargs: object) -> None:
             assert kwargs["prompt"] == "Plan a trip"
@@ -2949,7 +2980,16 @@ class TestAgentBot(AgentBotTestBase):
                 new=AsyncMock(side_effect=summarize),
             ) as summary,
         ):
-            try:
+            async with AsyncExitStack() as stack:
+                if protected_caller is not None:
+                    installed = await stack.enter_async_context(
+                        memory_turn(tmp_path / "provider", requires_delivery_authorization=True),
+                    )
+                    config.plugins = installed.config.plugins
+                    config.agents[protected_caller].memory_backend = "plugin:notes"
+                    serving = await stack.enter_async_context(bound_memory_plugins(config, paths))
+                    publish_plugins(serving.generation)
+                stack.callback(release.set)
                 await dispatch_test_turn(
                     bot._turn_dispatcher,
                     room,
@@ -2965,8 +3005,6 @@ class TestAgentBot(AgentBotTestBase):
                     summary.assert_awaited_once()
                 else:
                     summary.assert_not_called()
-            finally:
-                release.set()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("case", ["first_threshold_after_first_reply", "thread_reply", "coalesced"])

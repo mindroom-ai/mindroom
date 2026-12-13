@@ -189,6 +189,7 @@ __all__ = [
     "FinalDeliveryRequest",
     "MatrixCompactionLifecycle",
     "ResponseIdentity",
+    "ResponseRunLink",
     "SendTextRequest",
     "StreamingDeliveryRequest",
 ]

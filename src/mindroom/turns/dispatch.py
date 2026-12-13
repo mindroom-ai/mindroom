@@ -556,6 +556,13 @@ class TurnDispatcher:
             prompt = turn.event.body
             if turn.payload.voice_transcript:
                 prompt = prompt.removeprefix(VOICE_PREFIX)
+        action = self.deps.turn_policy.effective_response_action(_action)
+        team = action.form_team if action.kind == "team" else None
+        if not self.deps.response_runner.allows_pre_final_progress(
+            prepared.dispatch.envelope,
+            team.eligible_member_names if team is not None else (),
+        ):
+            return
         create_background_task(
             maybe_generate_prompt_summary(
                 self._client(),
