@@ -16,7 +16,7 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from typing import TYPE_CHECKING, cast
 from weakref import WeakSet
 
@@ -291,6 +291,7 @@ def _build_logger_levels(
 
 # Several minutes of busy logging at tens of records a second, in a few tens of megabytes at most.
 _MAX_QUEUED_LOG_RECORDS = 10_000
+type _LogQueue = queue.SimpleQueue[logging.LogRecord | Event]
 
 
 # A dictConfig can close a handler while its logger still owns it and a drop warning is pending.
@@ -337,6 +338,17 @@ class _RotatingLogFile(logging.handlers.RotatingFileHandler):
             super().emit(record)
         except Exception:
             self.handleError(record)
+
+
+class _LogQueueListener(logging.handlers.QueueListener):
+    """Acknowledge flush markers without forwarding them to the output."""
+
+    def handle(self, record: logging.LogRecord | Event) -> None:
+        """Write a record or signal that all earlier records have been handled."""
+        if isinstance(record, Event):
+            record.set()
+        else:
+            super().handle(record)
 
 
 class _QueuedLogHandler(logging.handlers.QueueHandler):
@@ -399,14 +411,14 @@ class _QueuedLogHandler(logging.handlers.QueueHandler):
             self._drain()
             self._target.handle(record)
             return
-        queued_records = cast("queue.SimpleQueue[logging.LogRecord]", self.queue).qsize()
+        queued_records = cast("_LogQueue", self.queue).qsize()
         if queued_records >= _MAX_QUEUED_LOG_RECORDS or (self._dropped_records and queued_records):
             self._dropped_records += 1
             return
         if self.listener is None:
             # Any `dictConfig` closes every handler, even one it leaves on the root logger, and a closed `FileHandler`
             # reopens on its next record; this writer starts again the same way.
-            listener = logging.handlers.QueueListener(self.queue, self._target)
+            listener = _LogQueueListener(self.queue, self._target)
             listener.start()
             self.listener = listener
             # A later dictConfig drops this handler from the list logging.shutdown closes at exit.
@@ -451,10 +463,21 @@ class _QueuedLogHandler(logging.handlers.QueueHandler):
             self.listener = None
 
     def flush(self) -> None:
-        """Write every queued record; the next record starts the writer again."""
+        """Write records already accepted, without blocking producers of the shared rotating file."""
         assert self.lock is not None
         with self.lock:
-            self._drain()
+            if self._on_dropped_records is None:
+                self._drain()
+                return
+            flushed = None if self.listener is None else Event()
+            if flushed is not None:
+                self.queue.put_nowait(flushed)
+        # Queue the marker before any later records, but never hold the producer lock while waiting for it.
+        if flushed is not None:
+            flushed.wait()
+        with self.lock:
+            if cast("_LogQueue", self.queue).empty():
+                self._note_dropped_records()
             dropped, self._pending_drop_notice = self._pending_drop_notice, 0
         self._report_dropped_records(dropped)
 

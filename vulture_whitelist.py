@@ -453,8 +453,6 @@ _.voice_available  # Pydantic API response field (src/mindroom/voice_calls.py)
 _.calls_enabled  # Pydantic API response field (src/mindroom/voice_calls.py)
 
 # Module-local helpers called by tests or repository scripts, not runtime callers.
-flush_tool_call_logs  # Public drain API exercised by tests (src/mindroom/tool_system/tool_calls.py).
-_close_tool_call_logs  # Dynamically loaded by pytest teardown (src/mindroom/tool_system/tool_calls.py).
 _reset_reported_blocks  # Reset the blocked AI policy report cache between tests.
 _handle_dialog  # Exercise the standalone dialog adapter in browser tests.
 _build_chrome_web_store_zip  # Test deterministic Chrome extension packaging.

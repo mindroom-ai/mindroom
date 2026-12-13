@@ -123,7 +123,7 @@ from mindroom.tool_system.runtime_context import (
     HeadlessWorkflowHost,
     detached_authority_scope,
 )
-from mindroom.tool_system.tool_calls import aclose_tool_call_logs
+from mindroom.tool_system.tool_calls import aclose_tool_call_logs, flush_tool_call_logs
 from mindroom.tool_system.worker_routing import is_headless_session_id
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.usage.storage import carry_request_usage
@@ -891,6 +891,9 @@ async def _open_session(
             ).resolve()
         stack.enter_context(_reserve_conversation(database, session_id))
         plugins = load_and_check_plugins(config, paths, identity, local, minimal=minimal)
+        if storage is not None:
+            # The caller may remove its storage when we return, but other sessions may still share this writer.
+            stack.push_async_callback(run_blocking_until_complete, flush_tool_call_logs, paths)
         persist_offline_entity_accounts(config, paths)
         authority = await stack.enter_async_context(_requester_context(config, paths, identity, plugins=plugins))
         reachable = reachable_agents(config, name)
@@ -1860,11 +1863,11 @@ async def run_workflow(
         await _prepare_persistent_storage(paths)
         plugins = load_and_check_plugins(validated, paths, identity, local, workflow=True)
         persist_offline_entity_accounts(validated, paths)
-        with (
-            detached_child_run_scope(),
-            run_cost_budget_scope(cost_budget),
-            wall_time_budget_scope(effective_wall_budget),
-        ):
+        async with AsyncExitStack() as stack:
+            stack.push_async_callback(run_blocking_until_complete, flush_tool_call_logs, paths)
+            stack.enter_context(detached_child_run_scope())
+            stack.enter_context(run_cost_budget_scope(cost_budget))
+            stack.enter_context(wall_time_budget_scope(effective_wall_budget))
             async with (
                 _requester_context(validated, paths, identity, plugins=plugins) as authority,
                 _headless_http_connections(),

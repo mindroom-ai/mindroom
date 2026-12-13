@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging.config
+import queue
 import subprocess
 import sys
 import threading
@@ -433,6 +434,47 @@ async def test_closing_a_tool_log_leaves_other_roots_alone(tmp_path: Path) -> No
     await tool_calls.aclose_tool_call_logs(paths.storage_root)
     records = (tracking_dir(paths) / "tool_calls.jsonl").read_text().splitlines()
     assert [json.loads(line)["result"] for line in records] == [0, 2]
+
+
+@pytest.mark.asyncio
+async def test_flushing_a_shared_tool_log_does_not_block_another_producer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Producers sharing a writer can enqueue while a flush waits for earlier records."""
+    paths = test_runtime_paths(tmp_path)
+    stalled, flush_queued, release = threading.Event(), threading.Event(), threading.Event()
+    open_file = logging_config._RotatingLogFile._open
+
+    class _ObservedQueue(queue.SimpleQueue[logging.LogRecord | threading.Event]):
+        def put_nowait(self, item: logging.LogRecord | threading.Event) -> None:
+            super().put_nowait(item)
+            if isinstance(item, threading.Event):
+                flush_queued.set()
+
+    def stall_open(handler: logging_config._RotatingLogFile) -> TextIO:
+        stalled.set()
+        assert release.wait(10)
+        return open_file(handler)
+
+    [handler] = tool_calls._tool_call_logger(paths).handlers
+    assert isinstance(handler, logging_config._QueuedLogHandler)
+    handler.queue = _ObservedQueue()
+    monkeypatch.setattr(logging_config._RotatingLogFile, "_open", stall_open)
+    _record_test_call(paths, 0)
+    flushing = asyncio.create_task(asyncio.to_thread(flush_tool_call_logs, paths))
+    try:
+        assert await asyncio.to_thread(stalled.wait, 5)
+        assert await asyncio.to_thread(flush_queued.wait, 5)
+        await asyncio.wait_for(asyncio.to_thread(_record_test_call, paths, 1), timeout=3)
+        assert not flushing.done()
+    finally:
+        release.set()
+        await flushing
+
+    flush_tool_call_logs(paths)
+    records = (tracking_dir(paths) / "tool_calls.jsonl").read_text().splitlines()
+    assert [json.loads(line)["result"] for line in records] == [0, 1]
 
 
 @pytest.mark.asyncio
