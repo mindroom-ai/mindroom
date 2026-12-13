@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import importlib.metadata as importlib_metadata
 import importlib.util
+import json
 import os
 import shlex
 import shutil
@@ -180,6 +181,22 @@ def auto_install_enabled(runtime_paths: RuntimePaths) -> bool:
 def _has_lockfile() -> bool:
     """Check if uv.lock is available alongside pyproject.toml."""
     return (_PROJECT_ROOT / "uv.lock").exists()
+
+
+def _project_owns_current_environment() -> bool:
+    """Check whether the installed editable distribution points to this checkout."""
+    with suppress(importlib_metadata.PackageNotFoundError, OSError, ValueError):
+        # Local workers may find the distribution via PYTHONPATH outside their own virtualenv.
+        dist = importlib_metadata.distribution(_PACKAGE_NAME)
+        direct_url = json.loads(dist.read_text("direct_url.json") or "null")
+        if (
+            isinstance(direct_url, dict)
+            and isinstance(dir_info := direct_url.get("dir_info"), dict)
+            and dir_info.get("editable") is True
+            and isinstance(url := direct_url.get("url"), str)
+        ):
+            return Path.from_uri(url).resolve() == _PROJECT_ROOT.resolve()
+    return False
 
 
 @cache
@@ -431,6 +448,8 @@ def _install_via_uv_sync(extras: list[str], *, uv: str | None = None) -> bool:
     cmd = [uv, "sync", "--locked", "--inexact", "--no-dev"]
     env = {**os.environ, **vendor_telemetry_env_values()}
     if _in_virtualenv():
+        if not _project_owns_current_environment():
+            return False
         # Ensure uv targets the interpreter that is currently running MindRoom.
         cmd.extend(["--active", "--python", sys.executable])
         env["VIRTUAL_ENV"] = sys.prefix
@@ -456,7 +475,7 @@ def _install_optional_extras(extras: list[str]) -> bool:
     """Install one or more optional extras into the current environment.
 
     Prefers ``uv sync --locked`` when uv.lock is available (exact pinned versions).
-    Falls back to ``uv pip install`` or ``pip install`` otherwise.
+    Skips both sync and the pip fallback if a locked checkout doesn't own the active virtualenv.
     """
     with optional_dependency_environment(exclusive=True):
         if _is_uv_tool_install():
@@ -466,8 +485,12 @@ def _install_optional_extras(extras: list[str]) -> bool:
                 # Installing with a partial receipt could remove existing dependencies.
                 return False
             return _install_via_uv_tool(args, overrides)
-        if _has_lockfile() and _in_virtualenv() and (uv := _find_uv_binary()):
-            return _install_via_uv_sync(extras, uv=uv)
+        if _has_lockfile() and _in_virtualenv():
+            if not _project_owns_current_environment():
+                # A registry install could also overwrite MindRoom in the active virtualenv.
+                return False
+            if uv := _find_uv_binary():
+                return _install_via_uv_sync(extras, uv=uv)
         return _install_in_environment(extras)
 
 
