@@ -1554,6 +1554,11 @@ def record_redaction(transaction: Transaction, agent_name: str, *, room_id: str,
         "ON CONFLICT (agent_name, room_id, event_id) DO NOTHING",
         (agent_name, room_id, event_id),
     )
+    transaction.execute(
+        """DELETE FROM conversation_goals WHERE owner_entity=? AND room_id=?
+           AND goal_id IN (SELECT goal_id FROM conversation_goal_sources WHERE event_id=?)""",
+        (agent_name, room_id, event_id),
+    )
     room_turns = "SELECT turn_key FROM turns WHERE agent_name = ? AND room_id = ?"
     transaction.execute(
         f"""

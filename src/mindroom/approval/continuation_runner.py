@@ -174,6 +174,7 @@ __all__ = ["ApprovalContinuationRunner"]
 # The note a settled failure shows below its reply; an error's carries its reason.
 _FAILURE_NOTES = {
     ApprovalFailureKind.USER_STOP: NoteKind.CANCELLED,
+    ApprovalFailureKind.SUPERSEDED_BY_EDIT: NoteKind.CANCELLED,
     ApprovalFailureKind.RESTART: NoteKind.RESTART,
     ApprovalFailureKind.INTERRUPTED: NoteKind.INTERRUPTED,
 }

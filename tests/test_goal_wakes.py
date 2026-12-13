@@ -150,7 +150,7 @@ async def test_rejected_wakes_never_touch_the_slot(journal_store: EventJournalSt
         replace(envelope.origin, requester_id="@another:test"),
         replace(envelope.origin, trust=TurnTrust.EXTERNAL),
         replace(envelope.origin, trust=TurnTrust.EXTERNAL, intent=TurnIntent.JOB_FOLLOW_UP),
-        replace(envelope.origin, automation_origin="script_check_health"),
+        replace(envelope.origin, automation_origin="trigger_health"),
         *(
             replace(envelope.origin, intent=intent)
             for intent in (

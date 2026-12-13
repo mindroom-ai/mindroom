@@ -13,9 +13,11 @@ from mindroom.command_registry import BUILTIN_COMMAND_REGISTRY, command_has_side
 from mindroom.commands import goal_commands
 from mindroom.commands.parsing import CommandType
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
+from mindroom.event_journal.models import EventKind
 from mindroom.llm.messages import system_text
 from mindroom.turn_record import SourceDisposition
 from mindroom.turns.facts import IngressFacts, command_for, source_disposition_for
+from tests import test_event_journal_store as journal_tests
 from tests.authorization_helpers import make_test_command_handler_context
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.goal_helpers import goal_context
@@ -79,6 +81,49 @@ async def test_slash_stop_without_plugin_is_conversation(tmp_path: Path, monkeyp
     )
     await _send_goal(turn, 0, "/stop")
     assert turn.homeserver.bodies[-1] == "A path."
+
+
+@pytest.mark.asyncio
+async def test_goal_status_requires_the_responders_own_projection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sharing a room with the goal owner does not mean the command bot decrypted its source."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, seed_source=False, scripts={"default": []})
+    steward = turn.bot.journal_principal()
+    goal = await steward.goals.start(
+        _ROOM,
+        _SOURCE,
+        owner_entity="writer",
+        owner_entity_kind="team",
+        requester_id=_REQUESTER,
+        invocation="$private",
+        objective="secret objective",
+        reply_id="prior",
+    )
+    assert goal
+    assert await steward.goals.change(goal, "wait", "secret reason")
+    await _send_goal(turn, 0, "/goal")
+    hidden = turn.homeserver.bodies[-1]
+    assert "secret" not in hidden
+    assert "waiting" in hidden
+    assert "Owner: writer" in hidden
+    assert "Objective hidden" in hidden
+    await journal_tests.admit(steward, "$private", room_id=_ROOM, thread_id=_SOURCE)
+    await _send_goal(turn, 1, "/goal")
+    visible = turn.homeserver.bodies[-1]
+    assert "secret objective" in visible
+    assert "secret reason" in visible
+    await journal_tests.admit(
+        turn.bot.orchestrator.event_journal_store().principal("writer@other"),
+        "$delete",
+        kind=EventKind.REDACTION,
+        room_id=_ROOM,
+        redacts="$private",
+        content={},
+    )
+    await _send_goal(turn, 2, "/goal")
+    assert "No goal here" in turn.homeserver.bodies[-1]
 
 
 @pytest.mark.asyncio

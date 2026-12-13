@@ -53,7 +53,7 @@ def _goal_eligible(origin: TurnOrigin, thread_id: str | None, history_limit: int
         return False
     if origin.may_answer_interactive_prompt:
         return True
-    if not thread_id or origin.automation_origin in {"script_check_health", "thread_summary", "trigger_health"}:
+    if not thread_id or origin.automation_origin in {"thread_summary", "trigger_health"}:
         return False
     return origin.trust is TurnTrust.TRUSTED_INTERNAL and (
         origin.intent in {TurnIntent.JOB_FOLLOW_UP, TurnIntent.EXTERNAL_TRIGGER}
@@ -109,6 +109,7 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
             objective=objective,
             invocation=invocation,
             reply_id=reply_id,
+            sources=request.sources,
         )
         if not goal:
             return request, _CONFLICT

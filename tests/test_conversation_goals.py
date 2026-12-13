@@ -13,6 +13,7 @@ from mindroom.event_journal import replies
 from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.response_sources import ResponseSources
 from tests import test_event_journal_store as journal_tests
 from tests.approval_continuation_helpers import continuation_claim
 from tests.reply_span_helpers import pause_shown_reply, reply_shown_for_approval, seed_finished_reply
@@ -46,6 +47,39 @@ async def start(
         invocation=invocation,
         reply_id=reply_id,
     )
+
+
+@pytest.mark.parametrize("redacted", ["$task", "$edit"])
+async def test_redacted_goal_cannot_be_republished_or_recreated(
+    journal_store: EventJournalStore,
+    redacted: str,
+) -> None:
+    """The source tombstone wins on either side of a start, even after another turn rebound the goal."""
+    principal = journal_store.principal(PRINCIPAL)
+
+    async def edited_start() -> Goal | None:
+        return await principal.goals.start(
+            ROOM,
+            "$thread",
+            owner_entity="agent",
+            owner_entity_kind="agent",
+            requester_id="@human:test",
+            objective="secret",
+            invocation="$task:hash",
+            reply_id="original",
+            sources=ResponseSources(("$edit",), ("$task",)),
+        )
+
+    goal = await edited_start()
+    assert goal
+    rebound = await principal.goals.change(goal, "bind", reply_id="later")
+    assert rebound
+    await _delete(journal_store.principal("other@bob"), redacted)
+    assert await principal.goals.get(ROOM, "$thread") == rebound
+    await _delete(principal, redacted)
+    assert await principal.goals.get(ROOM, "$thread") is None
+    assert not await principal.goals.change(rebound, "bind", reply_id="wake")
+    assert not await edited_start()
 
 
 async def test_one_slot_across_principals(journal_store: EventJournalStore) -> None:
@@ -215,7 +249,7 @@ async def test_stop_only_pauses_the_bound_reply(journal_store: EventJournalStore
         (ApprovalFailureKind.ERROR, False, "turn_error"),
         (ApprovalFailureKind.INTERRUPTED, False, "turn_error"),
         (ApprovalFailureKind.USER_STOP, False, "stopped_by_user"),
-        (ApprovalFailureKind.USER_STOP, True, None),
+        (ApprovalFailureKind.SUPERSEDED_BY_EDIT, True, None),
         (ApprovalFailureKind.SHUTDOWN, False, None),
         (ApprovalFailureKind.RESTART, False, None),
     ],

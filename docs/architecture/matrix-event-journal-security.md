@@ -10,7 +10,7 @@ One database holds every bot in a runtime, and its content rows are owned by a p
 The Matrix account alone is not a sufficient owner, because two agents can be configured onto one account and neither should read the other's conversations.
 Room membership is not the boundary either, because two bots joined to the same room can hold different encryption keys and therefore decrypt different subsets of it.
 
-Approval coordination is the one place that deliberately crosses principals, because one principal keeps every approval card and grant while the responding entity owns the paused continuation.
+Approval coordination deliberately crosses principals, because one principal keeps every approval card and grant while the responding entity owns the paused continuation.
 It does so only by validating persisted card-to-continuation relationships inside the runtime, and it is not a way for ordinary conversation readers to select another principal.
 Turn rows and redactions are scoped to the agent name alone, so a re-login under a new Matrix ID neither answers every outstanding message again nor forgets a deletion, and turn rows still hold conversation-derived text.
 A redaction one login observes is applied to the projection, pending journal rows, and replies of every login of that agent, and never to another agent's rows; the logins share the deletion fact, not content.
@@ -42,7 +42,10 @@ A redaction one login observes is applied to the projection, pending journal row
   The context also keeps IDs of retained files produced in the paused turn so approval can resume with those files, but stores no file bytes or ephemeral media handles and does not publish those IDs as reply attachment metadata.
 - `approval_calls.reason` can hold the text of a human's denial reply to any approval card, and `tool_name`, `invoking_agent`, `approver_user_id`, and `resolved_by` name the call and the people involved.
   A paused reply's call is deleted with its continuation, or when the last card that shows it retires if that is later; a scheduled call's goes with its binding, and a script or job run's when retention prunes the run, never before its cards retire.
-- `conversation_goals` holds the current or last completed objective, requester and owner, thread and reply identifiers, wake counters, outcome, and wait, pause or completion text until cleared or replaced.
+- `conversation_goals` holds the current or last completed objective, requester and owner, thread and reply identifiers, wake counters, outcome, and wait, pause or completion text until cleared, replaced or redacted.
+  Goal status and control metadata are shared across responders, but `/goal` shows the objective and reason only to the owner or a bot whose own projection has readable content for every source.
+  `conversation_goal_sources` binds the goal to its original event IDs, including edits and coalesced sources, even after later replies take over.
+  A redaction of any source observed by the owner deletes the goal and its bindings in the same transaction; the owner's tombstone also prevents a late start.
 - `reply_messages.presentation_json` and `possibly_shown_json` hold what each AI reply shows and what its latest progress edit may have shown: visible text, tool trace, and team presentation state.
   `reply_messages.owed_write_json` can hold reply text and schedule attribution a Matrix write still owes, and `reply_spans.rollback_json` holds the presentation a claimed span restores if it rolls back.
   `reply_tool_calls.entry_json` records every tool call before it runs, with its redacted argument preview and, once it returns, its redacted result preview, whether or not the reply shows tool calls.

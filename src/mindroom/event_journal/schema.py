@@ -327,6 +327,13 @@ _TABLES = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS conversation_goal_sources (
+        goal_id TEXT NOT NULL REFERENCES conversation_goals(goal_id) ON DELETE CASCADE ON UPDATE CASCADE,
+        event_id TEXT NOT NULL,
+        PRIMARY KEY (goal_id, event_id)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS approval_grant_locks (
         principal_id TEXT PRIMARY KEY
     )

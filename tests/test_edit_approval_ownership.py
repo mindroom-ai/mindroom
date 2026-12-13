@@ -447,7 +447,7 @@ class TestEditApprovalOwnership:
         failing = await case.principal.approvals.approval_continuation(case.approval.approval_id)
         assert failing is not None
         assert failing.state == "failing"
-        assert failing.failure == ApprovalFailure(ApprovalFailureKind.USER_STOP)
+        assert failing.failure == ApprovalFailure(ApprovalFailureKind.SUPERSEDED_BY_EDIT)
         # The regeneration waits for the approval's settlement, which the Stop woke.
         assert await case.principal.is_pending("$newer-edit")
         assert ("$newer-edit",) not in retried

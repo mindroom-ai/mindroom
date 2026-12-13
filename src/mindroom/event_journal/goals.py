@@ -7,10 +7,12 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, get_args
 from uuid import uuid4
 
-from .identity import encode_thread_id
+from .identity import agent_of_principal, encode_thread_id
+from .turn_rows import redacted_events
 
 if TYPE_CHECKING:
     from mindroom.reply_lifecycle import Reply, SettleGoal
+    from mindroom.response_sources import ResponseSources
 
     from .backend import Transaction, TransactionBackend
 
@@ -112,6 +114,13 @@ def _reply_stopped(tx: Transaction, reply_id: str) -> bool:
     return row["state"] != "active" or (stop is not None and (applied is None or applied < stop))
 
 
+def _bind_sources(tx: Transaction, goal_id: str, ids: set[str]) -> None:
+    # An upsert or edited start replaces the ID; the foreign key carried the old bindings with it.
+    tx.execute("DELETE FROM conversation_goal_sources WHERE goal_id=?", (goal_id,))
+    for event_id in ids:
+        tx.execute("INSERT INTO conversation_goal_sources (goal_id, event_id) VALUES (?, ?)", (goal_id, event_id))
+
+
 def _read(tx: Transaction, room_id: str, thread_id: str) -> Goal | None:
     row = tx.fetchone("SELECT * FROM conversation_goals WHERE room_id=? AND thread_id=?", (room_id, thread_id))
     return Goal(**row) if row else None
@@ -175,6 +184,21 @@ class GoalStore:
         """Read the open or last completed goal."""
         return await self.backend.read(lambda tx: _read(tx, room_id, encode_thread_id(thread_id)))
 
+    async def can_show(self, goal: Goal, principal_id: str) -> bool:
+        """Only the owner or a principal that read every source may publish the goal text."""
+        if agent_of_principal(principal_id) == goal.owner_entity:
+            return True
+        rows = await self.backend.read(
+            lambda tx: tx.fetchall(
+                """SELECT EXISTS (SELECT 1 FROM visible_messages
+                WHERE principal_id=? AND room_id=? AND content_json IS NOT NULL
+                AND source.event_id IN (logical_event_id, revision_event_id)) AS readable
+                FROM conversation_goal_sources AS source WHERE goal_id=?""",
+                (principal_id, goal.room_id, goal.goal_id),
+            ),
+        )
+        return bool(rows) and all(row["readable"] for row in rows)
+
     async def start(
         self,
         room_id: str,
@@ -186,6 +210,7 @@ class GoalStore:
         objective: str,
         invocation: str,
         reply_id: str,
+        sources: ResponseSources | None = None,
     ) -> Goal | None:
         """Consume a reusable slot or recover the very same start after a crash."""
         objective = objective.strip()
@@ -206,7 +231,7 @@ class GoalStore:
             now,
         )
 
-        def write(tx: Transaction) -> Goal | None:
+        def claim(tx: Transaction) -> Goal | None:
             if _reply_stopped(tx, reply_id):
                 return None
             tx.execute(
@@ -232,6 +257,22 @@ class GoalStore:
             ):
                 return _save(tx, saved, goal)
             return None
+
+        def write(tx: Transaction) -> Goal | None:
+            # Keep the original sources across later wakes, including coalesced messages and edit events.
+            ids = (
+                {invocation}
+                if sources is None
+                else {
+                    *sources.logical_source_event_ids,
+                    *sources.discovery_event_ids,
+                    *sources.pending_event_ids,
+                }
+            )
+            saved = None if redacted_events(tx, owner_entity, room_id, ids) else claim(tx)
+            if saved and saved.goal_id == goal.goal_id:
+                _bind_sources(tx, goal.goal_id, ids)
+            return saved
 
         return await self.backend.write(write)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.replies import AppliedTransition, halt_goal
 from mindroom.matrix.client_room_admin import room_admin_power_user
 from mindroom.requester_identity import is_platform_administrator
@@ -33,10 +34,13 @@ async def handle_goal_command(  # noqa: PLR0911 - each command returns a single 
         return "No goal here. Use /goal <task> to start one."
     if action == "status":
         result = f" ({goal.outcome})" if goal.outcome else ""
-        reason = f"\nReason: {goal.reason}" if goal.reason else ""
+        principal = journal_principal_id(context.agent_name, context.client.user_id)
+        visible = await store.can_show(goal, principal)
+        objective = goal.objective if visible else "Objective hidden from this bot; check with the goal owner."
+        reason = f"\nReason: {goal.reason}" if visible and goal.reason else ""
         last = f" (last: {goal.last_wake_at})" if goal.last_wake_at else ""
         return (
-            f"Goal: {goal.status}{result} — {goal.objective}\nOwner: {goal.owner_entity}; requester: {goal.requester_id}"
+            f"Goal: {goal.status}{result} — {objective}\nOwner: {goal.owner_entity}; requester: {goal.requester_id}"
             f"\nAutomatic wakes: {goal.auto_wake_count}/{context.config.defaults.max_automatic_wakes}{last}{reason}"
         )
     if (

@@ -362,8 +362,7 @@ def approval_finished(
     assert reply is not None, "a continuation's paused reply exists while the continuation does"
     assert continuation.span_id is not None
     failure_kind = None if continuation.failure is None else continuation.failure.kind
-    # A pending Stop already settled the goal (or superseded the reply for an edit).
-    if failure_kind is rl.ApprovalFailureKind.USER_STOP and not reply.unapplied_stop:
+    if failure_kind is rl.ApprovalFailureKind.USER_STOP:
         goals.pause_bound(transaction, reply, "stopped_by_user")
     elif failure_kind in {rl.ApprovalFailureKind.ERROR, rl.ApprovalFailureKind.INTERRUPTED}:
         goals.pause_bound(transaction, reply, "turn_error")
@@ -561,7 +560,7 @@ def _apply_stop(
 ) -> AppliedTransition:
     """Apply a Stop to a reply, cancelling its span when this bot instance runs it and its jobs that await approval."""
     span_live = _runs_here(transaction, principal_id, reply, span)
-    facts = rl.StopFacts(receipt_order=receipt_order, span_live=span_live)
+    facts = rl.StopFacts(receipt_order=receipt_order, span_live=span_live, superseded_by_edit=superseded_by_edit)
     applied = apply(transaction, principal_id, rl.stop(reply, span, facts, now_ns=now_ns))
     if not applied.transition.applied:
         return applied

@@ -50,6 +50,7 @@ from mindroom.reply_presentation import Segment, decode_presentation, encode_pre
 from mindroom.reply_scope import current_span
 from mindroom.response_sources import Unclaimed, UnclaimedReason
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt, ResponsePausedForApproval
+from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
 from mindroom.streaming import _StreamingResponse
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import (
@@ -60,6 +61,7 @@ from mindroom.tool_system.events import (
 )
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
+from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY
 from tests.agent_tool_helpers import tool_policy
 from tests.approval_continuation_helpers import dispatch_approval
@@ -76,6 +78,7 @@ from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.test_reply_records_turns import (
     _admit_edit,
+    _answer,
     _coalesced_turn,
     _FlakyHomeserver,
     _model_stream,
@@ -442,6 +445,43 @@ async def test_stop_on_a_paused_reply_cancels_it_through_its_approval(tmp_path: 
     [ended] = [card for card in cards if card.stage is DeliveryStage.FINAL]
     assert ended.payload["status"] == "expired"
     assert ended.payload["resolution_reason"] == "Tool approval request ended because the reply was stopped."
+
+
+@pytest.mark.parametrize("edit", [True, False])
+async def test_goal_approval_stop_survives_note_replay(tmp_path: Path, *, edit: bool) -> None:
+    """The cancellation note can commit before the journal retries the continuation's finish."""
+    async with _approval_bot(tmp_path, requires_human=True) as bot:
+        request = replace(_plain_request(_target()), prompt="/goal reveiw", disposition=SourceDisposition.GOAL)
+        await _respond(bot, request=request)
+        principal = bot.journal_principal()
+        original = await principal.goals.get(request.room_id, None)
+        assert original
+        await principal.replies.stop(original.bound_reply_id, receipt_order=5, now_ns=100, superseded_by_edit=edit)
+        with patch.object(bot._reply_runtime, "finish_approval", AsyncMock(return_value=False)):
+            await _run_approval_wakes(bot, [("$event",)])
+        assert "Response cancelled" in _sent_bodies(bot)[-1]
+        assert not (await _reply(bot)).unapplied_stop
+        assert await principal.approvals.approval_continuation_for_source("$event")
+        await _run_approval_wakes(bot, [("$event",)])
+        assert not await principal.approvals.approval_continuation_for_source("$event")
+        saved = await principal.goals.get(request.room_id, None)
+        assert saved
+        if not edit:
+            assert saved.reason == "stopped_by_user"
+            return
+        assert saved == original
+        await _admit_edit(bot)
+        corrected = replace(
+            _regeneration(answer_event_id="$sent1"),
+            prompt="/goal review",
+            disposition=SourceDisposition.GOAL,
+            matrix_run_metadata={MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$event": [2, "$edit"]}},
+        )
+        await _answer(bot, corrected, AsyncMock(return_value="Reviewing."))
+        updated = await principal.goals.get(request.room_id, None)
+        assert updated
+        assert updated.goal_id != original.goal_id
+        assert updated.objective == "review"
 
 
 async def test_a_pending_approval_keeps_its_conversation_busy_until_it_ends(tmp_path: Path) -> None:
