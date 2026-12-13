@@ -384,10 +384,12 @@ def _main_log_is_queued() -> bool:
     """Check that structlog can hand records to queues without writing to a stream on the caller."""
     if not isinstance(structlog.get_config()["logger_factory"], structlog.stdlib.LoggerFactory):
         return False
+    if not _stdlib_logger.isEnabledFor(logging.WARNING):
+        return False
     handlers: list[logging.Handler] = []
     current: logging.Logger | None = _stdlib_logger
     while current is not None:
-        handlers.extend(current.handlers)
+        handlers.extend(h for h in current.handlers if h.level <= logging.WARNING)
         current = current.parent if current.propagate else None
     return bool(handlers) and all(isinstance(h, QueueHandler) and isinstance(h.queue, SimpleQueue) for h in handlers)
 

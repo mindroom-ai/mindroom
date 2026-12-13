@@ -11,11 +11,13 @@ import subprocess
 import sys
 import threading
 import traceback
+from logging.handlers import QueueHandler
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
+import structlog
 
 from mindroom import logging_config
 from mindroom.constants import tracking_dir
@@ -570,6 +572,49 @@ def test_tool_call_log_does_not_inspect_main_logging_without_notices(tmp_path: P
         flush_tool_call_logs()
 
     main_log_is_queued.assert_not_called()
+
+
+@pytest.mark.parametrize("muted_by", ["logger", "handler"])
+def test_tool_call_log_retains_notices_until_a_queue_can_receive_warnings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    muted_by: str,
+) -> None:
+    """Only handlers eligible for warnings determine whether notices can be reported."""
+    structlog.configure(
+        processors=[structlog.stdlib.render_to_log_kwargs],
+        logger_factory=structlog.stdlib.LoggerFactory(),
+    )
+    records = queue.SimpleQueue[logging.LogRecord]()
+    queued_handler = QueueHandler(records)
+    error_handler = logging.StreamHandler()
+    error_handler.setLevel(logging.ERROR)
+    logging.getLogger().handlers = [queued_handler, error_handler]
+    tool_logger = tool_calls._stdlib_logger
+    tool_logger.setLevel(logging.WARNING)
+    muted = tool_logger if muted_by == "logger" else queued_handler
+    paths = test_runtime_paths(tmp_path)
+    (tracking_dir(paths) / "tool_calls.jsonl").mkdir(parents=True)
+
+    with patch.object(error_handler, "emit") as emit:
+        muted.setLevel(logging.ERROR)
+        assert not tool_calls._main_log_is_queued()
+        _record_test_call(paths, 0)  # The log path is a directory, so the write fails.
+        monkeypatch.setattr(tool_calls, "_MAX_QUEUED_TOOL_CALL_RECORDS", 0)
+        _record_test_call(paths, 1)  # A zero cap makes the drop deterministic.
+        flush_tool_call_logs()
+        assert records.empty()
+
+        muted.setLevel(logging.WARNING)
+        assert tool_calls._main_log_is_queued()
+        flush_tool_call_logs()
+
+    emit.assert_not_called()
+    assert [(record.levelno, record.getMessage()) for record in (records.get_nowait(), records.get_nowait())] == [
+        (logging.WARNING, "Tool call log dropped records while its writes were stalled"),
+        (logging.WARNING, "Tool call log dropped records due to write errors"),
+    ]
+    assert records.empty()
 
 
 def test_tool_call_log_opens_on_the_first_record_on_the_writer_thread(
