@@ -16,7 +16,7 @@ import pytest
 from httpcore2._backends.anyio import AnyIOBackend
 from mcp import ClientSession, MCPError
 from mcp.server.mcpserver import MCPServer
-from mcp.types import INTERNAL_ERROR
+from mcp.types import CONNECTION_CLOSED, INTERNAL_ERROR, REQUEST_TIMEOUT
 
 import mindroom.mcp.transports as transport_module
 from mindroom.config.runtime import validate_config_with_runtime
@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mcp.client._transport import TransportStreams as _TransportStreams
-    from starlette.types import ASGIApp, Receive, Scope, Send
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from mindroom.constants import RuntimePaths
     from mindroom.mcp.config import MCPTransport
@@ -932,6 +932,62 @@ async def test_streamable_http_teardown_does_not_wait_for_stalled_delete(tmp_pat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["sse", "streamable-http"])
+async def test_stalled_remote_post_acknowledgment_closes_the_serial_writer(
+    tmp_path: Path,
+    transport: MCPTransport,
+) -> None:
+    """A stuck ACK fails the connection instead of leaving the next call waiting to start its SDK deadline."""
+    server = MCPServer("Stalled ACK")
+    stall_ack = asyncio.Event()
+    ack_started = asyncio.Event()
+    release = asyncio.Event()
+
+    @server.tool()
+    async def slow() -> str:
+        await release.wait()
+        return "too late"
+
+    mcp_app, path = (server.sse_app(), "/sse") if transport == "sse" else (server.streamable_http_app(), "/mcp")
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_with_stall(message: Message) -> None:
+            # SSE acknowledges the tool POST; legacy Streamable HTTP acknowledges its cancellation POST.
+            if stall_ack.is_set() and message["type"] == "http.response.start" and message["status"] == 202:
+                ack_started.set()
+                await release.wait()
+            await send(message)
+
+        await mcp_app(scope, receive, send_with_stall)
+
+    async def time_out_tool(session: ClientSession) -> None:
+        with pytest.raises(MCPError) as exc_info:
+            await session.call_tool("slow", {}, read_timeout_seconds=0.2)
+        assert exc_info.value.code == REQUEST_TIMEOUT
+
+    async with _serve_loopback(app, path) as url:
+        config = MCPServerConfig(transport=transport, url=url, allow_loopback=True, startup_timeout_seconds=1)
+        handle = build_transport_handle("demo", config, _runtime_paths(tmp_path))
+        async with (
+            asyncio.timeout(5),
+            handle.opener() as (read_stream, write_stream),
+            ClientSession(read_stream, write_stream) as session,
+            asyncio.TaskGroup() as calls,
+        ):
+            try:
+                await session.initialize()  # Negotiate the legacy wire so Streamable HTTP POSTs cancellations.
+                await session.list_tools()  # Let the initialized notification's ACK finish before stalling one.
+                stall_ack.set()
+                calls.create_task(time_out_tool(session))
+                await ack_started.wait()
+                with pytest.raises(MCPError) as exc_info:
+                    await session.call_tool("later", {}, read_timeout_seconds=0.2)
+                assert exc_info.value.code == CONNECTION_CLOSED
+            finally:
+                release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sse", "streamable-http"])
 async def test_remote_tool_timeout_preserves_parallel_call_with_longer_agent_override(
     tmp_path: Path,
     transport: MCPTransport,
@@ -966,6 +1022,7 @@ async def test_remote_tool_timeout_preserves_parallel_call_with_longer_agent_ove
                         "transport": transport,
                         "url": url,
                         "allow_loopback": True,
+                        "startup_timeout_seconds": 1,
                         "call_timeout_seconds": 0.5,
                         "max_concurrent_calls": 2,
                     },
@@ -986,8 +1043,11 @@ async def test_remote_tool_timeout_preserves_parallel_call_with_longer_agent_ove
             async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as group:
                 sibling = group.create_task(agent_toolkit.functions["demo_echo"]())
                 await echo_started.wait()
-                with pytest.raises(MCPTimeoutError, match="'slow' timed out after 1s; remote call outcome is unknown"):
-                    await manager.call_tool("demo", "slow", {}, timeout_seconds=1)
+                with pytest.raises(
+                    MCPTimeoutError,
+                    match=r"'slow' timed out after 1\.5s; remote call outcome is unknown",
+                ):
+                    await manager.call_tool("demo", "slow", {}, timeout_seconds=1.5)
                 assert not sibling.done()
                 release.set()
 

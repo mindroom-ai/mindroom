@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import ipaddress
+import json
 import re
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -114,6 +115,7 @@ def _server_fetch_mcp_http_client(
 
 
 def _tracked_mcp_http_client_factory(
+    server_config: MCPServerConfig,
     authorization_tracker: _MCPHTTPAuthorizationTracker,
     private_networks: tuple[_IPNetwork, ...],
     *,
@@ -121,13 +123,28 @@ def _tracked_mcp_http_client_factory(
 ) -> Callable[..., httpx2.AsyncClient]:
     """Bind one response-status latch and one server's network policy to one deferred remote transport."""
 
+    async def bound_serial_post_reads(request: httpx2.Request) -> None:
+        if request.method != "POST":
+            return
+        timeouts = request.extensions["timeout"]
+        if timeouts["read"] is not None:
+            return
+        if server_config.transport == "streamable-http":
+            # Only a JSON-RPC request (both method and id) carries its result on this POST.
+            message = json.loads(await request.aread())
+            if "method" in message and "id" in message:
+                return
+        # SSE message POSTs and Streamable HTTP notifications/replies only await an ACK.
+        # A stalled ACK must not block the SDK writer from accepting the next request.
+        request.extensions["timeout"] = {**timeouts, "read": server_config.startup_timeout_seconds}
+
     def factory(
         headers: dict[str, str] | None = None,
         timeout: httpx2.Timeout | None = None,
         auth: httpx2.Auth | None = None,
         **kwargs: object,
     ) -> httpx2.AsyncClient:
-        return _server_fetch_mcp_http_client(
+        client = _server_fetch_mcp_http_client(
             headers=headers,
             timeout=timeout,
             auth=auth,
@@ -136,6 +153,8 @@ def _tracked_mcp_http_client_factory(
             private_networks=private_networks,
             **kwargs,
         )
+        client.event_hooks["request"].append(bound_serial_post_reads)
+        return client
 
     return factory
 
@@ -172,7 +191,7 @@ async def _streamable_http_client(
     close_request: asyncio.Future[float] | None,
     httpx_client_factory: Callable[..., httpx2.AsyncClient],
 ) -> AsyncIterator[_TransportStreams]:
-    """Open streamable HTTP without an HTTP read deadline while the session is in use."""
+    """Open streamable HTTP with no HTTP read deadline for result streams."""
     http_timeout = httpx2.Timeout(startup_timeout_seconds, read=None)
     async with (
         httpx_client_factory(headers=headers, timeout=http_timeout) as http_client,
@@ -311,6 +330,7 @@ def build_transport_handle(
                 server_config,
                 runtime_paths,
                 httpx_client_factory=_tracked_mcp_http_client_factory(
+                    server_config,
                     authorization_tracker,
                     private_networks,
                     allow_loopback=allow_loopback,
