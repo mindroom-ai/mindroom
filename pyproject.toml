@@ -531,6 +531,7 @@ repository = "https://github.com/mindroom-ai/mindroom"
 [dependency-groups]
 dev = [
   "aioresponses>=0.7.8",
+  "hatchling==1.32.4",
   "hypothesis>=6.161.1",
   "license-expression>=30.4.4",
   "markdown>=3.10.2",
@@ -574,9 +575,10 @@ desktop-helper = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = [ "src/mindroom" ]
-[tool.hatch.build.targets.wheel.force-include]
-skills = "mindroom/_bundled_skills"
+dev-mode-dirs = [ "src" ]
+exclude = [ "/skills/mindroom-docs/references/llms-full.txt" ]
+only-include = [ "skills", "src/mindroom" ]
+sources = { skills = "mindroom/_bundled_skills", src = "" }
 [tool.hatch.build.targets.wheel.hooks.custom]
 [tool.hatch.version]
 source = "vcs"

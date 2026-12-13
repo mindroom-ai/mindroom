@@ -8,6 +8,7 @@ import types
 from pathlib import Path
 
 import pytest
+from hatchling.builders.wheel import WheelBuilder
 from packaging.requirements import Requirement
 from packaging.version import Version
 
@@ -260,7 +261,7 @@ def test_build_frontend_rejects_git_lfs_pointer_assets(
     ) -> None:
         if cmd[-2:] == ["--outDir", str(output_dir)]:
             output_dir.mkdir(exist_ok=True)
-            (output_dir / "logo.png").write_text(
+            (output_dir / "favicon.png").write_text(
                 "version https://git-lfs.github.com/spec/v1\n"
                 "oid sha256:4aab59a2761edf3b65c4f82cd0a0f13cb0ab782a4c1ef345034d1f9724cec4f1\n"
                 "size 685151\n",
@@ -278,16 +279,31 @@ def test_dashboard_shell_uses_canonical_logo_exports() -> None:
 
     assert 'href="/favicon.png"' in (repo_root / "frontend/index.html").read_text()
     assert 'src="/logo.svg"' in (repo_root / "frontend/src/App.tsx").read_text()
+    assert not (repo_root / "frontend/public/logo.png").exists()
+    assert not (repo_root / "frontend/public/logo-square.png").exists()
 
 
-def test_wheel_force_include_does_not_bundle_avatar_assets() -> None:
-    """Wheel builds should not ship repo avatar assets inside the package."""
-    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    data = tomllib.loads(pyproject.read_text())
+def test_wheel_bundles_skills_without_duplicate_docs_or_avatar_assets() -> None:
+    """Hatchling ships per-page docs but not the repo-only corpus or avatars."""
+    repo_root = Path(__file__).resolve().parents[1]
+    builder = WheelBuilder(str(repo_root))
+    included = {Path(file.distribution_path).as_posix() for file in builder.recurse_included_files()}
+    docs = "mindroom/_bundled_skills/mindroom-docs"
+    references = repo_root / "skills/mindroom-docs/references"
+    pages = list(references.glob("page__*.md"))
 
-    force_include = data["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
-
-    assert "avatars" not in force_include
+    assert pages
+    assert (references / "llms-full.txt").is_file()
+    assert f"{docs}/references/llms-full.txt" not in included
+    assert not any(path.startswith(("avatars/", "mindroom/avatars/")) for path in included)
+    assert {
+        "mindroom/__init__.py",
+        "mindroom/_bundled_skills/agent-conversations/SKILL.md",
+        f"{docs}/SKILL.md",
+        f"{docs}/references/llms.txt",
+        f"{docs}/references/reference-index.md",
+        *(f"{docs}/references/{page.name}" for page in pages),
+    } <= included
 
 
 def test_runtime_dependency_requires_released_durable_nio() -> None:
