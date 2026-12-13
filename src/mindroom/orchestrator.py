@@ -727,6 +727,10 @@ class _MultiAgentOrchestrator:
             return None
         return bot.running and bot.first_sync_complete
 
+    def applied_config(self) -> Config:
+        """Return the last fully applied policy, or the startup policy before initial publication."""
+        return self.config_reload.fully_applied_config or self.config
+
     def desktop_controller_identity(self, entity_name: str) -> DesktopControllerIdentity:
         """Resolve the current running bot's already-owned Matrix device pin."""
         return controller_identity_for_live_bot(

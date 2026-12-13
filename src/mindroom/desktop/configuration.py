@@ -9,8 +9,18 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 from mindroom.config.personal_agents import PersonalAgentRoster, read_personal_agent_roster_file
+from mindroom.constants import (
+    DEFAULT_MATRIX_HOMESERVER,
+    OWNER_MATRIX_USER_ID_ENV,
+    is_hosted_matrix_homeserver,
+    runtime_matrix_homeserver,
+)
 from mindroom.desktop.protocol import MAX_COMMAND_TTL_MS, DesktopComputerSummary
 from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.identity import parse_current_matrix_user_id
+from mindroom.matrix.provisioning_env import local_provisioning_client_credentials_from_env
+from mindroom.matrix_identifiers import has_agent_username
+from mindroom.requester_identity import is_human_requester_id
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
@@ -272,6 +282,40 @@ def desktop_pairing_owners(
     return ()
 
 
+def uses_public_desktop_pairing(runtime_paths: RuntimePaths) -> bool:
+    """Use public pairing policy only on the hosted Matrix homeserver."""
+    return is_hosted_matrix_homeserver(runtime_matrix_homeserver(runtime_paths))
+
+
+def public_desktop_pairing_requesters(config: Config, agent_name: str, paths: RuntimePaths) -> tuple[str, ...] | None:
+    """Return the linked owner first and exact eligible guests, or None for agents outside this policy."""
+    if not uses_public_desktop_pairing(paths) or config.generated_agent_owners(agent_name) is not None:
+        return None
+    domain = DEFAULT_MATRIX_HOMESERVER.removeprefix("https://")
+
+    def is_local_human(user_id: str) -> bool:
+        return (
+            user_id.partition(":")[2] == domain
+            and not has_agent_username(user_id)
+            and is_human_requester_id(user_id, config, paths)
+        )
+
+    owner = paths.env_value(OWNER_MATRIX_USER_ID_ENV)
+    try:
+        if owner is None or parse_current_matrix_user_id(owner) != owner or not is_local_human(owner):
+            return ()
+    except ValueError:
+        return ()
+    guests = config.agents[agent_name].desktop_pairing_users
+    if guests:
+        try:
+            if local_provisioning_client_credentials_from_env(paths) is not None:
+                return (owner, *(user for user in guests if user != owner and is_local_human(user)))
+        except ValueError:
+            pass  # Incomplete pairing credentials cannot enable guest pairing.
+    return (owner,)
+
+
 __all__ = [
     "COMPUTER_SELECTOR_DESCRIPTION",
     "DesktopComputer",
@@ -283,6 +327,8 @@ __all__ = [
     "desktop_pairing_error",
     "desktop_pairing_owners",
     "desktop_timeout_seconds",
+    "public_desktop_pairing_requesters",
     "read_desktop_pairing_roster",
     "resolve_desktop_computer",
+    "uses_public_desktop_pairing",
 ]

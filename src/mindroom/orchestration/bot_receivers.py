@@ -46,7 +46,7 @@ async def register_bot_receivers(
         agent_name=bot.agent_name,
         runtime_paths=runtime_paths,
         callback_wrapper=callback_wrapper,
-        config_getter=config_getter,
+        config_getter=lambda: bot.orchestrator.applied_config(),
         membership_index=membership_index,
     )
     register_model_catalog_receiver(

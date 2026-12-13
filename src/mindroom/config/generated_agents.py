@@ -55,6 +55,7 @@ def _generated_agent_data(
     """Build the raw agent entry of a generated agent and the chosen tool names the base does not offer."""
     creator_config = base.agents[base_agent]
     data = creator_config.model_dump(mode="json", exclude_unset=True)
+    data.pop("desktop_pairing_users", None)
     dropped: list[str] = []
     if edits is not None:
         for field in ("display_name", "role", "instructions"):

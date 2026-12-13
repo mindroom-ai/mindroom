@@ -21,7 +21,9 @@ from mindroom.desktop.configuration import (
     desktop_disconnect_error,
     desktop_pairing_error,
     desktop_pairing_owners,
+    public_desktop_pairing_requesters,
     resolve_desktop_computer,
+    uses_public_desktop_pairing,
 )
 from mindroom.desktop.credentials import (
     DesktopPairingPostConsumeError,
@@ -63,6 +65,7 @@ class DesktopCommandScope:
     agent_name: str
     requester_id: str
     controller_identity: Callable[[str], DesktopControllerIdentity]
+    sender_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,7 +192,7 @@ async def admits_desktop_revocation(
     if (
         parsed is None
         or parsed.operation != "disconnect"
-        or config.generated_agent_owners(agent_name) is None
+        or (config.generated_agent_owners(agent_name) is None and not uses_public_desktop_pairing(runtime_paths))
         or client is None
     ):
         return False
@@ -212,10 +215,20 @@ async def admits_desktop_revocation(
     return desktop_configuration_state(saved).status is DesktopConfigurationStatus.READY
 
 
-def _validate_desktop_scope(scope: DesktopCommandScope) -> None:
+def _validate_desktop_scope(scope: DesktopCommandScope) -> bool:
     eligibility_error = desktop_pairing_error(scope.config, scope.agent_name)
     if eligibility_error is not None:
         raise DesktopPairingError(eligibility_error)
+    requesters = public_desktop_pairing_requesters(scope.config, scope.agent_name, scope.runtime_paths)
+    if requesters is None:
+        return False
+    if not requesters:
+        msg = "This install has no linked owner. Ask its operator to run `mindroom connect` again."
+        raise DesktopPairingError(msg)
+    if scope.requester_id not in requesters or (scope.sender_id or scope.requester_id) != scope.requester_id:
+        msg = "This agent has not been shared with you for Desktop pairing."
+        raise DesktopPairingError(msg)
+    return scope.requester_id != requesters[0]
 
 
 def _configuration(scope: DesktopCommandScope) -> DesktopConfigurationState:
@@ -239,7 +252,7 @@ def _setup_response(
     explicit_agent: bool = False,
     rotation: DesktopComputerSummary | None = None,
 ) -> str:
-    _validate_desktop_scope(scope)
+    shared = _validate_desktop_scope(scope)
     controller = scope.controller_identity(scope.agent_name)
     pairing = create_desktop_pairing(
         scope.runtime_paths,
@@ -301,8 +314,13 @@ def _setup_response(
             f"🔐 **Desktop rotation started** for {name} (`{rotation.selector}`).\n\n"
             "Run this command on the replacement computer to claim this rotation code. "
         )
+    warning = (
+        "**Shared agent:** Only continue if you trust the operator of this agent with the access you grant.\n\n"
+        if shared
+        else ""
+    )
     return (
-        f"{intro}It logs in if needed, claims the pairing, and saves the terminal setup:\n\n"
+        f"{warning}{intro}It logs in if needed, claims the pairing, and saves the terminal setup:\n\n"
         f"```bash\n{setup_command}\n```\n\n"
         + (
             f"Then return here and run `/desktop confirm {scope.agent_name} <code> <verification>` "

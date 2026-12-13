@@ -154,6 +154,9 @@ class PersonalAgentTemplateConfig(BaseModel):
     def _validate_users(cls, value: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         validate_concrete_matrix_user_ids(list(value), field_name="users")
         for user_id, overrides in value.items():
+            if "desktop_pairing_users" in overrides:
+                msg = "desktop_pairing_users is not supported for personal agents"
+                raise ValueError(msg)
             if "allow_ai_tags" in overrides:
                 msg = f"users[{user_id!r}]: allow_ai_tags must be set on the personal agent template"
                 raise ValueError(msg)
@@ -170,6 +173,9 @@ class PersonalAgentTemplateConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_agent(self) -> Self:
+        if self.agent.desktop_pairing_users:
+            msg = "desktop_pairing_users is not supported for personal agents"
+            raise ValueError(msg)
         _reject_unsupported_fields(
             private=self.agent.private,
             allow_self_config=self.agent.allow_self_config,
