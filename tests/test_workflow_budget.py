@@ -215,6 +215,52 @@ async def test_recovered_workflow_enforces_remaining_cap_between_requests(
 
 
 @pytest.mark.skipif(not background_script_supervision_supported(), reason="Local scripts require process supervision.")
+@pytest.mark.parametrize("session", [False, True], ids=["agent", "session"])
+@pytest.mark.parametrize("schema", [None, {"type": "boolean"}], ids=["text", "structured"])
+@pytest.mark.parametrize("stop_reason", [None, "cost_limit"], ids=["clean", "wrap-up"])
+@pytest.mark.asyncio
+async def test_agent_stop_reason_survives_opt_in_on_resume(
+    local_stack: LocalWorkflowStack,  # noqa: F811 - pytest fixture
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    session: bool,
+    schema: dict[str, str] | None,
+    stop_reason: str | None,
+) -> None:
+    """Identical valid answers end either normally or at a budget wrap-up; opting in reuses the saved turn."""
+    local_stack.context.config.models["default"].pricing = ModelPricing(input=1, output=2)
+    local_stack.show()
+    local_stack.engine.agents = local_stack._agents
+    local_stack.script_agents(monkeypatch)
+    steps = [calls(tool_call("text", "inspect", size=1), metrics=_usd(0.092))] if stop_reason else []
+    model = local_stack.child_script(*steps, answer("false", _usd(0.005)))
+    source = """\
+from mindroom.workflow import agent, spawn
+
+def main(args):
+    include = False
+    options = {"schema": args["schema"]}
+    if include:
+        options["include_stop_reason"] = True
+    if args["session"]:
+        reply = spawn("reviewer", max_cost_usd=0.10).ask("Report", **options)
+    else:
+        reply = agent("Report", max_cost_usd=0.10, **options)
+    return [reply.answer, reply.stop_reason] if include else reply
+"""
+    run = await local_stack.start(source, args={"session": session, "schema": schema})
+    done = await local_stack.engine.wait(run.run_id)
+    expected = False if schema is not None else "false"
+    assert (done.state, done.result) == (WorkflowRunState.COMPLETED, expected), done.error
+    assert len(model.requests) == len(steps) + 1
+
+    await local_stack.resume(run.run_id, source=source.replace("include = False", "include = True"))
+    replayed = await local_stack.engine.wait(run.run_id)
+    assert (replayed.state, replayed.result) == (WorkflowRunState.COMPLETED, [expected, stop_reason]), replayed.error
+    assert len(model.requests) == len(steps) + 1
+
+
+@pytest.mark.skipif(not background_script_supervision_supported(), reason="Local scripts require process supervision.")
 @pytest.mark.parametrize("format_spec", ["", "d"], ids=["report", "format_error"])
 @pytest.mark.asyncio
 async def test_final_agent_over_budget_can_attempt_to_report(
@@ -1076,7 +1122,7 @@ async def test_node_budget_stop_does_not_replace_script_failure_or_carry_into_re
 
     await stack.resume(stack.run_id)
     cached = await stack.submit("@0", "agent", request)
-    assert (cached.cached, cached.result) == (True, "done")
+    assert (cached.cached, cached.result, cached.stop_reason) == (True, "done", "cost_limit")
     await stack.finish_attempt(result="Recovered report")
     await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.COMPLETED)
 

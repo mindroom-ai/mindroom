@@ -183,6 +183,7 @@ def receipt(node: WorkflowNode) -> NodeReceipt:
     """Return what the script is told about *node*; a result too large for the row is named, not inlined."""
     node_id = f"n{node.seq}"
     spilled = node.result_file is not None
+    raw = node.links.get("stop_reason")
     return NodeReceipt(
         id=node_id,
         state=node.state,
@@ -190,4 +191,5 @@ def receipt(node: WorkflowNode) -> NodeReceipt:
         result=None if spilled else node.result,
         error=node.error,
         result_ref=f"results/{node_id}" if spilled else None,
+        stop_reason=raw if isinstance(raw, str) and raw else None,
     )
