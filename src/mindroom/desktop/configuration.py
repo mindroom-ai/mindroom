@@ -9,15 +9,28 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 from mindroom.config.personal_agents import PersonalAgentRoster, read_personal_agent_roster_file
+from mindroom.constants import (
+    DEFAULT_MATRIX_HOMESERVER,
+    OWNER_MATRIX_USER_ID_ENV,
+    runtime_matrix_homeserver,
+)
 from mindroom.desktop.protocol import MAX_COMMAND_TTL_MS, DesktopComputerSummary
 from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.identity import parse_current_matrix_user_id
+from mindroom.matrix.provisioning_env import local_provisioning_client_credentials_from_env
+from mindroom.matrix_identifiers import has_agent_username
+from mindroom.requester_identity import is_human_requester_id, runtime_matrix_domain
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mindroom.config.main import Config
     from mindroom.config.personal_agents import CreatedAgentEntry, PersonalAgentRosterEntry
     from mindroom.constants import RuntimePaths
 
+_PUBLIC_MATRIX_DOMAIN = DEFAULT_MATRIX_HOMESERVER.removeprefix("https://")
 _IDENTITY_FIELDS = frozenset({"device_user_id", "device_id", "device_ed25519"})
+DESKTOP_PAIRING_LINK_REQUIRED = "This install is not linked. Ask its operator to run `mindroom connect`."
 COMPUTER_SELECTOR_DESCRIPTION = (
     "Computer from desktop_read(action='list_computers'): pair:<ref>, exact device ID, label, or hostname. "
     "Required when multiple computers are paired. Use the canonical selector from receipts for follow-ups."
@@ -272,8 +285,60 @@ def desktop_pairing_owners(
     return ()
 
 
+def uses_public_desktop_pairing(runtime_paths: RuntimePaths) -> bool:
+    """Use public pairing policy for the hosted service, including internal Matrix transport."""
+    return (
+        runtime_matrix_homeserver(runtime_paths) == DEFAULT_MATRIX_HOMESERVER
+        or runtime_matrix_domain(runtime_paths) == _PUBLIC_MATRIX_DOMAIN
+    )
+
+
+def public_desktop_share_config(
+    live_config: Config,
+    agent_name: str,
+    paths: RuntimePaths,
+    get_applied_config: Callable[[], Config] | None,
+) -> Config | None:
+    """Read the applied snapshot only for the public share policy of a live, ordinary agent."""
+    if (
+        agent_name not in live_config.agents
+        or not uses_public_desktop_pairing(paths)
+        or live_config.generated_agent_owners(agent_name) is not None
+    ):
+        return None
+    return get_applied_config() if get_applied_config is not None else live_config
+
+
+def public_desktop_pairing_requesters(config: Config, agent_name: str, paths: RuntimePaths) -> tuple[str, ...] | None:
+    """Return the linked owner first and exact eligible guests, or None for agents outside this policy."""
+    if not uses_public_desktop_pairing(paths) or config.generated_agent_owners(agent_name) is not None:
+        return None
+
+    def is_local_human(user_id: str) -> bool:
+        return (
+            user_id.partition(":")[2] == _PUBLIC_MATRIX_DOMAIN
+            and not has_agent_username(user_id)
+            and is_human_requester_id(user_id, config, paths)
+        )
+
+    owner = paths.env_value(OWNER_MATRIX_USER_ID_ENV)
+    try:
+        if (
+            local_provisioning_client_credentials_from_env(paths) is None
+            or owner is None
+            or parse_current_matrix_user_id(owner) != owner
+            or not is_local_human(owner)
+        ):
+            return ()
+        guests = config.agents[agent_name].desktop_pairing_users
+        return (owner, *(user for user in guests if user != owner and is_local_human(user)))
+    except ValueError:
+        return ()
+
+
 __all__ = [
     "COMPUTER_SELECTOR_DESCRIPTION",
+    "DESKTOP_PAIRING_LINK_REQUIRED",
     "DesktopComputer",
     "DesktopComputerError",
     "DesktopConfigurationState",
@@ -283,6 +348,9 @@ __all__ = [
     "desktop_pairing_error",
     "desktop_pairing_owners",
     "desktop_timeout_seconds",
+    "public_desktop_pairing_requesters",
+    "public_desktop_share_config",
     "read_desktop_pairing_roster",
     "resolve_desktop_computer",
+    "uses_public_desktop_pairing",
 ]

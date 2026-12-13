@@ -54,6 +54,7 @@ agents:
 | `timeout_seconds` | number | `30` | From 1 to 120; bounds each call and each shell-output download. `run_desktop_shell` command starts always wait up to 120 seconds so the person at the computer has time to decide. |
 
 By default, `defaults.desktop_pairing` is `self_service`, so authorized users can pair their computer with any concrete agent without statically listing `desktop` in `tools` (the tool activates automatically once paired).
+On `mindroom.chat`, `self_service` does not bypass the [linked-owner or explicit guest requirement](../deployment/hosted-matrix.md#share-a-linked-agent-for-desktop-pairing) for ordinary agents.
 Set `defaults.desktop_pairing: explicit_only` to restrict pairing to agents that explicitly configure `desktop`, or `disabled` to refuse new pairings while still allowing existing pairings to disconnect.
 
 Never put device identity fields in agent YAML for the `desktop` tool; each user pairs their own computer through chat.

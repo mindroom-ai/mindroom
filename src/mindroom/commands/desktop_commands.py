@@ -14,6 +14,7 @@ from mindroom.constants import runtime_matrix_homeserver
 from mindroom.credentials.manager import CredentialsUnreadableError, get_runtime_credentials_manager
 from mindroom.desktop import DESKTOP_PAIRING_GUIDANCE
 from mindroom.desktop.configuration import (
+    DESKTOP_PAIRING_LINK_REQUIRED,
     DesktopComputerError,
     DesktopConfigurationState,
     DesktopConfigurationStatus,
@@ -21,10 +22,14 @@ from mindroom.desktop.configuration import (
     desktop_disconnect_error,
     desktop_pairing_error,
     desktop_pairing_owners,
+    public_desktop_pairing_requesters,
+    public_desktop_share_config,
     resolve_desktop_computer,
+    uses_public_desktop_pairing,
 )
 from mindroom.desktop.credentials import (
     DesktopPairingPostConsumeError,
+    has_paired_desktop_computer,
     load_desktop_credentials,
     mutate_desktop_computer,
     pair_desktop_computer,
@@ -63,6 +68,8 @@ class DesktopCommandScope:
     agent_name: str
     requester_id: str
     controller_identity: Callable[[str], DesktopControllerIdentity]
+    sender_id: str | None = None
+    applied_share_config: Callable[[], Config] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,7 +196,7 @@ async def admits_desktop_revocation(
     if (
         parsed is None
         or parsed.operation != "disconnect"
-        or config.generated_agent_owners(agent_name) is None
+        or (config.generated_agent_owners(agent_name) is None and not uses_public_desktop_pairing(runtime_paths))
         or client is None
     ):
         return False
@@ -200,22 +207,33 @@ async def admits_desktop_revocation(
         return False
     if desktop_room_agent(config, runtime_paths, room, requester_id, args_text=args_text) != agent_name:
         return False
-    try:
-        saved = await asyncio.to_thread(
-            load_desktop_credentials,
-            get_runtime_credentials_manager(runtime_paths),
-            requester_id=requester_id,
-            agent_name=agent_name,
-        )
-    except CredentialsUnreadableError:
+    return await asyncio.to_thread(has_paired_desktop_computer, runtime_paths, agent_name, requester_id)
+
+
+def _validate_desktop_scope(scope: DesktopCommandScope) -> bool:
+    if (error := desktop_pairing_error(scope.config, scope.agent_name)) is not None:
+        raise DesktopPairingError(error)
+    share_config = public_desktop_share_config(
+        scope.config,
+        scope.agent_name,
+        scope.runtime_paths,
+        scope.applied_share_config,
+    )
+    if share_config is None:
         return False
-    return desktop_configuration_state(saved).status is DesktopConfigurationStatus.READY
-
-
-def _validate_desktop_scope(scope: DesktopCommandScope) -> None:
-    eligibility_error = desktop_pairing_error(scope.config, scope.agent_name)
-    if eligibility_error is not None:
-        raise DesktopPairingError(eligibility_error)
+    if (error := desktop_pairing_error(share_config, scope.agent_name)) is not None:
+        raise DesktopPairingError(error)
+    requesters = public_desktop_pairing_requesters(share_config, scope.agent_name, scope.runtime_paths)
+    if requesters == ():
+        raise DesktopPairingError(DESKTOP_PAIRING_LINK_REQUIRED)
+    if (
+        not requesters
+        or scope.requester_id not in requesters
+        or (scope.sender_id or scope.requester_id) != scope.requester_id
+    ):
+        msg = "This agent has not been shared with you for Desktop pairing."
+        raise DesktopPairingError(msg)
+    return scope.requester_id != requesters[0]
 
 
 def _configuration(scope: DesktopCommandScope) -> DesktopConfigurationState:
@@ -239,7 +257,7 @@ def _setup_response(
     explicit_agent: bool = False,
     rotation: DesktopComputerSummary | None = None,
 ) -> str:
-    _validate_desktop_scope(scope)
+    shared = _validate_desktop_scope(scope)
     controller = scope.controller_identity(scope.agent_name)
     pairing = create_desktop_pairing(
         scope.runtime_paths,
@@ -301,8 +319,13 @@ def _setup_response(
             f"🔐 **Desktop rotation started** for {name} (`{rotation.selector}`).\n\n"
             "Run this command on the replacement computer to claim this rotation code. "
         )
+    warning = (
+        "**Shared agent:** Only continue if you trust the operator of this agent with the access you grant.\n\n"
+        if shared
+        else ""
+    )
     return (
-        f"{intro}It logs in if needed, claims the pairing, and saves the terminal setup:\n\n"
+        f"{warning}{intro}It logs in if needed, claims the pairing, and saves the terminal setup:\n\n"
         f"```bash\n{setup_command}\n```\n\n"
         + (
             f"Then return here and run `/desktop confirm {scope.agent_name} <code> <verification>` "

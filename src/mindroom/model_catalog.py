@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 import nio
 
 from mindroom.logging_config import get_logger
-from mindroom.matrix.identity import valid_matrix_server_name
+from mindroom.matrix_identifiers import valid_matrix_server_name
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config

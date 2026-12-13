@@ -203,6 +203,7 @@ def test_a_created_agent_replaces_identity_fields(tmp_path: Path) -> None:
     raw = deepcopy(BASE)
     raw["agents"]["creator"].update(
         credential_managers=["@carol:localhost"],
+        desktop_pairing_users=["@carol:localhost"],
         automations=[],
         contacts={},
         matrix_username="jarvis",
@@ -215,6 +216,7 @@ def test_a_created_agent_replaces_identity_fields(tmp_path: Path) -> None:
     owners = [OWNER, CO_OWNER]
     assert data["access"] == {"users": owners, "members_of_rooms": []}
     assert data["credential_managers"] == ["@carol:localhost"]
+    assert "desktop_pairing_users" not in data
     assert data["accept_invites"] == owners
     assert data["rooms"] == []
     assert data["automations"] is None

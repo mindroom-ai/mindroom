@@ -2052,6 +2052,7 @@ def _update_helper(**fields: object) -> Callable[[dict[str, Any]], object]:
     ("change", "entity"),
     [
         pytest.param(_update_helper(instructions=["Be brief."]), "helper", id="instructions"),
+        pytest.param(_update_helper(desktop_pairing_users=["@guest:localhost"]), "helper", id="desktop-pairing-users"),
         pytest.param(_update_helper(model="fast"), "helper", id="model"),
         pytest.param(_update_helper(max_model_calls_per_turn=3), "helper", id="agent-model-call-limit"),
         pytest.param(_update_helper(tools=["shell", "calculator"]), "helper", id="tools"),

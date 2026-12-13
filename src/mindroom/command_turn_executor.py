@@ -228,6 +228,7 @@ class CommandTurnExecutor:
             admit_compaction=admit_compaction,
             plugins=plugins,
             current_config=lambda: self.deps.runtime.config,
+            applied_desktop_share_config=orchestrator.applied_config,
             agent_name=self.deps.agent_name,
         )
         delivered = await handle_command(

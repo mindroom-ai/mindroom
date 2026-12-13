@@ -76,8 +76,11 @@ With `--no-persist-env`, MindRoom prints the variables as `export` lines, includ
 
 ### Pair again
 
-Pairing a machine that is already connected creates a new connection and a new agent namespace: existing agents keep working, and new agents get the new namespace.
-In a terminal, `connect` asks `Pair again?` first.
+If the linked owner or pairing credentials are missing, recover the original `MINDROOM_OWNER_USER_ID` and credentials from the install's saved `.env` or a backup if possible.
+If you cannot recover the existing link, run `mindroom connect`, then restart MindRoom to use the new link.
+A fresh connection may assign a new namespace to new agents without changing existing agents' Matrix IDs.
+If the namespace changes, the new link cannot publish shares for agents in the old namespace.
+If this machine is already connected, `connect` asks `Pair again?` in a terminal.
 Without a terminal it does not pair and exits with code `3`, so scripts and the macOS app can tell this apart from a failure (exit code `1`).
 Add `--force` to pair again without asking.
 
@@ -91,14 +94,15 @@ Self-hosted servers without a provisioning service register agents with `MATRIX_
 ## Pairing Credentials
 
 `MINDROOM_LOCAL_CLIENT_ID` and `MINDROOM_LOCAL_CLIENT_SECRET` are **not Matrix access tokens**.
-They only authorize provisioning-service requests from this install: registering agent accounts and retrieving the [Google desktop OAuth client](google-services-user-oauth.md).
+They only authorize provisioning-service requests from this install: registering agent accounts, retrieving the [Google desktop OAuth client](google-services-user-oauth.md), sending heartbeats, and publishing or withdrawing Desktop pairing shares.
+A nonempty share publication also needs a short-lived Matrix OpenID token for each exact shared agent ID, bound to the Desktop pairing share audience (`https://mindroom.chat/local-mindroom/desktop-pairing-shares`); withdrawing all shares needs only the install credentials.
 The provisioning service never learns your agents' Matrix passwords, because MindRoom replaces each new account's one-time password with a locally generated one.
 Treat the pairing credentials as secrets anyway, because anyone who has them can make the same requests.
 `MINDROOM_NAMESPACE` is appended to managed agent usernames and room aliases so installs do not collide on the shared homeserver.
 
 Revoke a pairing in MindRoom Chat → Settings → Local MindRoom, which also shows when each install was last seen.
 Each account keeps at most 20 paired installs, revoked ones included; pairing another at the limit removes a revoked install first, otherwise the one seen least recently.
-A running install reports itself to the provisioning service at startup and every six hours, and the report carries no messages, configuration, or other content.
+A running install sends a heartbeat at startup and every six hours, carrying only the install credentials, not messages, configuration, or other content.
 If the service rejects the credentials as invalid or revoked, MindRoom logs a warning to run `mindroom connect` again.
 
 ## What the Hosted Server Can See
@@ -112,6 +116,8 @@ The homeserver can still see:
 - Metadata: room membership, timestamps, event IDs, sender IDs, and traffic patterns.
 - Plaintext of any room that is not encrypted.
 - Room state, which Matrix never encrypts: room names and topics, and MindRoom's scheduled tasks with their prompts, thread tags, and background job lists.
+
+Unlike the content-free heartbeat, Desktop pairing share publication lets the public provisioning service see the shared agent and recipient Matrix IDs.
 
 Model and tool providers see whatever prompts and data you send them.
 See the [Matrix E2EE guide](https://matrix.org/docs/matrix-concepts/end-to-end-encryption/) for device discovery and verification.
@@ -131,22 +137,45 @@ To register agent accounts directly with the homeserver without pairing, set `MA
 On the provisioning service itself, set `MINDROOM_PROVISIONING_APPROVE_URL=https://chat.your-matrix.example.com/connect` so pairing links open your own chat UI.
 It defaults to `https://chat.mindroom.chat/connect` and is not read by the local `mindroom` process.
 
-### Allow desktop pairing for a shared agent
+## Share a linked agent for desktop pairing
 
-On the provisioning service, optionally set `MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE` (`services.mindroom-local-provisioning.desktopPairingGrantsFile` on NixOS) to a private JSON file mapping exact human Matrix IDs to arrays of exact agent Matrix IDs.
-Keep the file outside home directories and the Nix store, readable by the service and writable only by trusted operators.
-The `example.org` IDs below illustrate the generic file format; MindRoom Chat uses these grants only for `mindroom.chat` accounts, and shared invitations require updated versions of both the browser client and the Mac app.
+On an installation linked to `mindroom.chat`, set [`desktop_pairing_users`](../configuration/agents.md#configuration-options) on the specific agent you want to share:
 
-```json
-{"@alice:example.org": ["@mindroom_lark:example.org"]}
+```yaml
+agents:
+  lark:
+    display_name: Lark
+    desktop_pairing_users: ["@guest:mindroom.chat"]
 ```
 
-List only independently run agents you control, on the provisioning service's Matrix server along with the approved humans.
-Use the plain `mindroom_<agent_name>` account, where `<agent_name>` is the actual configured agent key and matches `[a-z0-9_]{1,128}`; `router` and custom IDs that do not match the key are not supported.
-The service accepts otherwise valid entries at startup but omits them when listing grants if the suffix after the last underscore in `<agent_name>` is a claimed namespace or matches `[abcdefghjkmnpqrstuvwxyz23456789]{8}` (generated) or `[0-9a-f]{8}` (legacy).
-A grant makes the agent eligible for desktop pairing even without a paired local MindRoom install; it does not confer ownership, registration privileges, or runtime access rights.
-The agent's existing runtime authorization and consent on the local desktop are still required.
+Keep the guest's normal [conversation access](../authorization.md) and the deployment's [Desktop pairing policy](../tools/desktop.md) enabled for that agent.
+For ordinary agents on `mindroom.chat`, new Desktop pairing requires the linked owner or an explicitly listed guest; being an administrator is not enough.
+Send manual `!desktop setup`, `!desktop confirm`, and `!desktop rotate` commands directly from your Matrix account, not through an agent or a sender alias.
+If the install has no linked owner, [recover or replace the link](#pair-again) before trying to pair.
+Personal and user-created agents keep their own owner rules, and this setting does not change pairing on custom homeservers.
 
-The service reads the file at startup and refuses to start if the configured file is missing or invalid.
-Remove an entry and restart the provisioning service to withdraw a grant, or unset the setting (use `null` on NixOS) and restart to disable all grants.
-Neither action automatically unpairs an already paired desktop.
+Supported agents appear as shared, not owned, in compatible versions of MindRoom Chat.
+Discovery requires both the effective Matrix homeserver and provisioning URLs to be `https://mindroom.chat`.
+An install using an internal Matrix URL for `mindroom.chat` can still enforce hosted pairing policy, but it does not advertise shares.
+Discovery supports the standard `mindroom_<agent_name>_<namespace>` identity and the plain `mindroom_<agent_name>` identity on an explicitly namespace-exempt install; agent keys must match `[a-z0-9_]{1,128}` (1–128 characters: lowercase ASCII letters, digits, or underscores).
+Plain discovery excludes agent keys with an underscore suffix that is a claimed namespace or matches the generated (`[abcdefghjkmnpqrstuvwxyz23456789]{8}`) or legacy (`[0-9a-f]{8}`) namespace format.
+If a plain ID with a claimed namespace suffix is submitted, the service rejects the whole share snapshot and leaves the previous snapshot unchanged.
+Sharing neither grants conversation access nor gives the agent access to a computer: the computer owner still has to approve pairing and choose what access to grant.
+Only pair with an agent whose operator you trust with that access.
+
+Remove a user from the list to stop new pairing, including confirmation or rotation of a pending pairing, as soon as the edit applies.
+This does not delete or disable any device already paired, or change what the Mac has allowed.
+To stop an existing pairing, the computer owner can use Stop, disconnect, or Revoke on their own device.
+An offline install's shared entries disappear from discovery after a few minutes.
+
+### Coordinate the Desktop pairing upgrade
+
+Upgrade the provisioning service first, then upgrade the MindRoom backend and recipients' MindRoom Chat clients together.
+Remove any operator grant-file setting from the provisioning configuration before upgrading; configure sharing with `desktop_pairing_users` on each agent instead.
+
+If an existing namespace-exempt install has lost its linked owner or credentials, [recover that same link](#pair-again) to keep sharing its plain IDs.
+
+If the install was never linked, run `mindroom connect` and restart MindRoom.
+Connecting and restarting do not rename existing agents.
+With a namespaced link, provision and share a new agent in the assigned namespace rather than reusing an existing plain-ID agent.
+To share an existing plain ID, use a trusted link that the provisioning operator has explicitly made namespace-exempt and unset `MINDROOM_NAMESPACE` before restarting MindRoom.

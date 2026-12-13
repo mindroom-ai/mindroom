@@ -16,14 +16,19 @@ from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.constants import runtime_matrix_homeserver
 from mindroom.credentials.manager import CredentialsUnreadableError, get_runtime_credentials_manager
 from mindroom.desktop.configuration import (
+    DESKTOP_PAIRING_LINK_REQUIRED,
     DesktopComputerError,
     desktop_configuration_state,
     desktop_disconnect_error,
     desktop_pairing_error,
     desktop_pairing_owners,
+    public_desktop_pairing_requesters,
+    public_desktop_share_config,
+    uses_public_desktop_pairing,
 )
 from mindroom.desktop.credentials import (
     DesktopPairingPostConsumeError,
+    has_paired_desktop_computer,
     load_desktop_credentials,
     mutate_desktop_computer,
     pair_desktop_computer,
@@ -106,11 +111,15 @@ class _DesktopPairingReceiver:
     runtime_paths: RuntimePaths
     config: Config | None = None
     config_getter: Callable[[], Config] | None = None
+    applied_config_getter: Callable[[], Config] | None = None
     eligibility_error: Callable[[], str | None] | None = None
     membership_index: AgentReplyMembershipIndex | None = None
 
     def _current_config(self) -> Config | None:
         return self.config_getter() if self.config_getter is not None else self.config
+
+    def _public_share_config(self, live_config: Config) -> Config | None:
+        return public_desktop_share_config(live_config, self.agent_name, self.runtime_paths, self.applied_config_getter)
 
     async def _is_sender_authorized(self, sender_id: str, *, event_type: str) -> bool:
         if event_type == DESKTOP_PAIRING_CLAIM_EVENT_TYPE:
@@ -121,12 +130,17 @@ class _DesktopPairingReceiver:
             return True
         if self.agent_name not in config.agents or not is_human_requester_id(sender_id, config, self.runtime_paths):
             return False
-        if config.generated_agent_owners(self.agent_name) is None:
-            return self._is_shared_sender_authorized(sender_id, config)
-        if event_type in _DISCONNECT_REQUESTS:
-            return True  # Former owners can still revoke their own credentials.
-        owners = await asyncio.to_thread(desktop_pairing_owners, config, self.agent_name, self.runtime_paths)
-        return sender_id in (owners or ())
+        if config.generated_agent_owners(self.agent_name) is not None:
+            if event_type in _DISCONNECT_REQUESTS:
+                return True  # Former generated-agent owners can still revoke their own credentials.
+            owners = await asyncio.to_thread(desktop_pairing_owners, config, self.agent_name, self.runtime_paths)
+            return sender_id in (owners or ())
+        # A former guest can revoke an existing pairing, but cannot create a new credential store.
+        return self._is_shared_sender_authorized(sender_id, config) or (
+            event_type in _DISCONNECT_REQUESTS
+            and uses_public_desktop_pairing(self.runtime_paths)
+            and await asyncio.to_thread(has_paired_desktop_computer, self.runtime_paths, self.agent_name, sender_id)
+        )
 
     def _is_shared_sender_authorized(self, sender_id: str, config: Config) -> bool:
         membership_index = self.membership_index if self.membership_index is not None else AgentReplyMembershipIndex()
@@ -158,13 +172,26 @@ class _DesktopPairingReceiver:
             sender_id in room.users and sender_id not in getattr(room, "invited_users", ()) for room in rooms.values()
         )
 
-    def _check_eligibility(self) -> str | None:
+    def _check_eligibility(self, requester: str | None = None) -> str | None:
         if self.eligibility_error is not None:
             return self.eligibility_error()
         config = self._current_config()
         if config is None:
             return None
-        return desktop_pairing_error(config, self.agent_name)
+        if (error := desktop_pairing_error(config, self.agent_name)) is not None:
+            return error
+        if (share_config := self._public_share_config(config)) is not None:
+            if (error := desktop_pairing_error(share_config, self.agent_name)) is not None:
+                return error
+            if requester is not None:
+                allowed = public_desktop_pairing_requesters(share_config, self.agent_name, self.runtime_paths)
+                if requester not in (allowed or ()):
+                    return (
+                        DESKTOP_PAIRING_LINK_REQUIRED
+                        if allowed == ()
+                        else "This agent has not been shared with you for Desktop pairing."
+                    )
+        return None
 
     async def _send_reply(
         self,
@@ -257,9 +284,15 @@ class _DesktopPairingReceiver:
             logger.warning("desktop_pairing_claim_ineligible", agent=self.agent_name, reason=error)
             return
         config = self._current_config()
+        requesters = None
+        if config is not None and (share_config := self._public_share_config(config)) is not None:
+            shared = public_desktop_pairing_requesters(share_config, self.agent_name, self.runtime_paths)
+            requesters = tuple(user for user in shared or () if self._is_shared_sender_authorized(user, config))
 
         def _claim() -> None:
-            owners = desktop_pairing_owners(config, self.agent_name, self.runtime_paths) if config is not None else None
+            allowed = requesters
+            if allowed is None and config is not None:
+                allowed = desktop_pairing_owners(config, self.agent_name, self.runtime_paths)
             claim_desktop_pairing(
                 self.runtime_paths,
                 token=claim.token,
@@ -267,7 +300,7 @@ class _DesktopPairingReceiver:
                 device_user_id=target.user_id,
                 device_id=target.device_id,
                 device_ed25519=target.ed25519,
-                allowed_requester_ids=owners,
+                allowed_requester_ids=allowed,
                 metadata=claim.metadata,
             )
 
@@ -301,7 +334,7 @@ class _DesktopPairingReceiver:
                 f"Desktop setup request targets agent '{request.agent_name}', not '{self.agent_name}'.",
             )
             return
-        if (error := self._check_eligibility()) is not None:
+        if (error := self._check_eligibility(target.user_id)) is not None:
             await self._reply_setup_error(target, request.nonce, error)
             return
         try:
@@ -349,7 +382,7 @@ class _DesktopPairingReceiver:
         except DesktopProtocolError as exc:
             logger.warning("desktop_pairing_confirm_malformed", agent=self.agent_name, reason=str(exc))
             return
-        if (error := self._check_eligibility()) is not None:
+        if (error := self._check_eligibility(target.user_id)) is not None:
             await self._reply_pairing_confirmed(target, confirm.nonce, ok=False, error=error)
             return
         try:
@@ -480,6 +513,7 @@ def register_desktop_pairing_receiver(
         Callable[..., Awaitable[None]],
     ],
     config_getter: Callable[[], Config] | None = None,
+    applied_config_getter: Callable[[], Config] | None = None,
     membership_index: AgentReplyMembershipIndex | None = None,
 ) -> None:
     """Register a pairing receiver for any concrete agent and check policy dynamically."""
@@ -491,6 +525,7 @@ def register_desktop_pairing_receiver(
         runtime_paths=runtime_paths,
         config=config,
         config_getter=config_getter,
+        applied_config_getter=applied_config_getter,
         membership_index=membership_index,
     )
     client.add_to_device_callback(

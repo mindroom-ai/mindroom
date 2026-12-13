@@ -815,6 +815,21 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def validate_desktop_pairing_users(self, info: ValidationInfo) -> Config:
+        """Reject foreign or configured bot recipients in the deployment's pairing policy."""
+        paths = _context_runtime_paths(info)
+        domain = self.get_domain(paths) if paths is not None else None
+        if sum(bool(agent.desktop_pairing_users) for agent in self.agents.values()) > 16:
+            msg = "desktop_pairing_users may be configured on at most 16 agents"
+            raise ValueError(msg)
+        for name, agent in self.agents.items():
+            for user_id in agent.desktop_pairing_users:
+                if user_id in self.bot_accounts or (domain is not None and user_id.partition(":")[2] != domain):
+                    msg = f"agents.{name}.desktop_pairing_users must contain only same-server human Matrix user IDs"
+                    raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
     def validate_membership_access_room_references(self, info: ValidationInfo) -> Config:
         """Require membership grants to reference configured managed-room keys."""
         configured_managed_room_keys = self.managed_room_keys()

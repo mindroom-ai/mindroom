@@ -54,6 +54,7 @@ from mindroom.config.runtime import validate_tool_registry
 from mindroom.constants import ROUTER_AGENT_NAME, tracking_dir
 from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.desktop.identity import controller_identity_for_live_bot
+from mindroom.desktop.share_publication import run_desktop_pairing_share_publication
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.embeddings.embedder_health import check_embedder_health, handle_embedder_config_reload
 from mindroom.event_journal.approval_signals import DecidedCard
@@ -410,6 +411,7 @@ class _MultiAgentOrchestrator:
     _stopping: bool = field(default=False, init=False, repr=False)
     _runtime_shutdown_event: asyncio.Event | None = field(default=None, init=False, repr=False)
     _runtime_ready_event: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
+    _desktop_shares_changed: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _computer_runtime: ComputerRuntimeCoordinator = field(init=False, repr=False)
     _external_trigger_runtime: ExternalTriggerRuntimeCoordinator = field(init=False, repr=False)
     _external_trigger_heartbeat: ExternalTriggerHeartbeatMonitor = field(init=False, repr=False)
@@ -632,7 +634,7 @@ class _MultiAgentOrchestrator:
             before_runtime_replacement=self._thread_export_runner.prepare_runtime_replacement,
             rebind_published_config_consumers=lambda: self._bind_trigger_runtimes(),
             finish_reload=self._script_runtime.finish_reload,
-            after_reload=self._rooms.publish_room_state,
+            after_reload=self._after_config_reload,
             config_update_lock=self._config_update_lock,
         )
         self._approval_hook_events = ApprovalHookEvents(self)
@@ -726,6 +728,10 @@ class _MultiAgentOrchestrator:
         if bot is None:
             return None
         return bot.running and bot.first_sync_complete
+
+    def applied_config(self) -> Config:
+        """Return the last fully applied policy, or the startup policy before initial publication."""
+        return self.config_reload.fully_applied_config or self.config
 
     def desktop_controller_identity(self, entity_name: str) -> DesktopControllerIdentity:
         """Resolve the current running bot's already-owned Matrix device pin."""
@@ -1312,8 +1318,23 @@ class _MultiAgentOrchestrator:
             return
         logger.info("All agent bots started successfully")
 
+    async def _after_config_reload(self) -> None:
+        self._desktop_shares_changed.set()
+        await self._rooms.publish_room_state()
+
+    async def publish_desktop_shares(self) -> None:
+        """Run the paired install's discovery publication without blocking startup or reload."""
+        await self.wait_until_runtime_ready()
+        await run_desktop_pairing_share_publication(
+            self.runtime_paths,
+            applied_config=self.applied_config,
+            running_bots=lambda: self.agent_bots,
+            changed=self._desktop_shares_changed,
+        )
+
     async def handle_bot_ready(self, bot: AgentBot) -> None:
         """Handle bot-ready notifications through the public runtime protocol."""
+        self._desktop_shares_changed.set()
         if self.config.personal_agent_instance(bot.agent_name) is not None:
             for observer in self.agent_bots.values():
                 observer.personal_room_target_ready()
@@ -2478,6 +2499,7 @@ def _start_auxiliary_tasks(
     # The heartbeat ends by itself for unpaired or rejected installs, so it must not be restarted;
     # create_background_task logs an unexpected failure as soon as it happens.
     tasks.append(create_background_task(run_provisioning_heartbeat(runtime_paths), name="provisioning_heartbeat"))
+    tasks.append(create_background_task(orchestrator.publish_desktop_shares(), name="desktop_pairing_shares"))
     tasks.extend(heap_tasks)
     return tasks
 

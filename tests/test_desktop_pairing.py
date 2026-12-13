@@ -19,9 +19,16 @@ from nio.durable import RecordKind, SyncBatch, SyncRecord
 
 import mindroom.tools  # noqa: F401
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.commands.desktop_commands import DesktopCommandScope, desktop_room_agent, handle_desktop_command
+from mindroom.bot import AgentBot
+from mindroom.commands.desktop_commands import (
+    DesktopCommandScope,
+    admits_desktop_revocation,
+    desktop_room_agent,
+    handle_desktop_command,
+)
 from mindroom.commands.handler import handle_command
 from mindroom.commands.parsing import Command, CommandType
+from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.config.personal_agents import (
     CreatedAgentEntry,
@@ -80,12 +87,15 @@ from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.orchestration.bot_receivers import register_bot_receivers
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.personal_agents import _write_personal_agent_roster
 from tests.access_schema_support import joined_members_response, refresh_memberships
 from tests.authorization_helpers import make_test_bot_for_entity, make_test_command_handler_context
 from tests.desktop_roster_helpers import seed_desktop_document
 from tests.identity_helpers import entity_ids, persist_entity_accounts
 from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
+from tests.support.config_reload import install_bots, published_config_load
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -2775,3 +2785,426 @@ def test_desktop_commands_select_one_computer_for_rotate_rename_and_disconnect(t
     assert "Desktop disconnected" in command('disconnect --computer "Travel Mac" confirm')
     assert "Office Mac" in command("status")
     assert "NEW" in command("status")
+
+
+_PUBLIC_OWNER = "@owner:mindroom.chat"
+_PUBLIC_GUEST = "@guest:mindroom.chat"
+
+
+def _public_paths(tmp_path: Path) -> RuntimePaths:
+    return replace(
+        test_runtime_paths(tmp_path),
+        process_env={
+            "MATRIX_HOMESERVER": "https://mindroom.chat",
+            "MINDROOM_OWNER_USER_ID": _PUBLIC_OWNER,
+            "MINDROOM_LOCAL_CLIENT_ID": "example-install",
+            "MINDROOM_LOCAL_CLIENT_SECRET": "example-install-secret",
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "requester", "error"),
+    [
+        ({"MATRIX_HOMESERVER": "https://matrix.internal.test"}, _PUBLIC_GUEST, "has not been shared"),
+        ({"MINDROOM_LOCAL_CLIENT_ID": "", "MINDROOM_LOCAL_CLIENT_SECRET": ""}, _PUBLIC_OWNER, "mindroom connect"),
+        ({"MINDROOM_LOCAL_CLIENT_SECRET": ""}, _PUBLIC_OWNER, "mindroom connect"),
+    ],
+    ids=["internal-transport", "missing-link", "partial-link"],
+)
+@pytest.mark.asyncio
+async def test_public_pairing_rejects_unshared_or_unlinked_requesters(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, str],
+    requester: str,
+    error: str,
+) -> None:
+    """Manual and Olm setup enforce hosted policy independent of the transport URL."""
+    paths = _public_paths(tmp_path)
+    paths = replace(paths, process_env={**paths.process_env, "MATRIX_SERVER_NAME": "mindroom.chat", **overrides})
+    config = _desktop_config(paths)
+    scope = DesktopCommandScope(
+        config,
+        paths,
+        "computer",
+        requester,
+        lambda _: DesktopControllerIdentity("computer", "@mindroom_computer:mindroom.chat", "CLOUD", "cloud-key"),
+    )
+    devices = {requester: {"CHAT": _olm_device("chat-key")}}
+    receiver, sent = _olm_receiver(paths, monkeypatch, devices=devices, config=config)
+    await receiver.on_event(
+        _olm_event(
+            sender=requester,
+            device_id="CHAT",
+            ed25519="chat-key",
+            event_type=DESKTOP_SETUP_REQUEST_EVENT_TYPE,
+            content=DesktopSetupRequest("public-test-nonce", "computer").to_content(),
+        ),
+    )
+    offer = DesktopSetupOffer.from_content(sent.pop()[2])
+    assert error in handle_desktop_command("setup", scope=scope)
+    assert not offer.eligible
+    assert error in (offer.error or "")
+
+
+def test_public_manual_setup_requires_linked_owner_or_agent_share(tmp_path: Path) -> None:
+    """Pairing is agent-specific, exact-sender, and requires a public install owner."""
+    paths = _public_paths(tmp_path)
+    config = _desktop_config(paths)
+    guest = DesktopCommandScope(
+        config,
+        paths,
+        "computer",
+        "@guest:mindroom.chat",
+        lambda _: DesktopControllerIdentity("computer", "@mindroom_computer:mindroom.chat", "CLOUD", "cloud-key"),
+    )
+    assert "Desktop pairing started" not in handle_desktop_command("setup", scope=guest)
+    owner = replace(guest, requester_id="@owner:mindroom.chat")
+    assert "Desktop pairing started" in handle_desktop_command("setup", scope=owner)
+    config.agents["computer"].desktop_pairing_users = [_PUBLIC_GUEST]
+    offer = handle_desktop_command("setup", scope=guest)
+    assert "Shared agent" in offer
+    assert "Desktop pairing started" in offer
+    assert "Shared agent" not in handle_desktop_command("setup", scope=owner)
+    assert "has not been shared" in handle_desktop_command("setup", scope=replace(guest, agent_name="notes"))
+    assert "has not been shared" in handle_desktop_command(
+        "setup",
+        scope=replace(guest, sender_id="@other:mindroom.chat"),
+    )
+    no_owner = replace(paths, process_env={k: v for k, v in paths.process_env.items() if k != "MINDROOM_OWNER_USER_ID"})
+    assert "mindroom connect" in handle_desktop_command("setup", scope=replace(guest, runtime_paths=no_owner))
+    unlinked = replace(
+        paths,
+        process_env={"MATRIX_HOMESERVER": "https://mindroom.chat", "MINDROOM_OWNER_USER_ID": _PUBLIC_OWNER},
+    )
+    assert "mindroom connect" in handle_desktop_command("setup", scope=replace(guest, runtime_paths=unlinked))
+    custom = replace(paths, process_env={**paths.process_env, "MATRIX_HOMESERVER": "https://example.org"})
+    assert "Desktop pairing started" in handle_desktop_command("setup", scope=replace(guest, runtime_paths=custom))
+
+
+@pytest.mark.parametrize(
+    "recipients",
+    [
+        ["@g*:mindroom.chat"],
+        ["@guest:example.org"],
+        ["@Guest:mindroom.chat"],
+        ["@mindroom_lark:mindroom.chat"],
+        ["!room:mindroom.chat"],
+        [_PUBLIC_GUEST, _PUBLIC_GUEST],
+    ],
+)
+def test_desktop_pairing_users_reject_noncanonical_recipients(tmp_path: Path, recipients: list[str]) -> None:
+    """Runtime validation accepts only a unique list of canonical local human IDs."""
+    paths = _public_paths(tmp_path)
+    with pytest.raises(ValueError, match="desktop_pairing_users"):
+        validate_config_with_runtime(
+            {"agents": {"lark": {"display_name": "Lark", "desktop_pairing_users": recipients}}},
+            paths,
+        )
+
+
+@pytest.mark.parametrize("field", ["template", "user_override", "team"])
+def test_desktop_pairing_users_cannot_be_inherited(tmp_path: Path, field: str) -> None:
+    """Templates, per-user template overrides, and teams cannot authorize desktop sharing."""
+    paths = _public_paths(tmp_path)
+    grant = {"desktop_pairing_users": [_PUBLIC_GUEST]}
+    if field == "team":
+        data = {"teams": {"studio": {"display_name": "Studio", "agents": [], **grant}}}
+    else:
+        template = {"agent": {"display_name": "Lark", **(grant if field == "template" else {})}}
+        if field == "user_override":
+            template["users"] = {_PUBLIC_OWNER: grant}
+        data = {"personal_agents": {"studio": template}}
+    with pytest.raises(ValueError, match="desktop_pairing_users"):
+        validate_config_with_runtime(data, paths)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_public_pairing_rechecks_the_requester_on_applied_removal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Removing a share blocks ongoing setup, not the existing guest's paired computer or its revocation."""
+    paths = _public_paths(tmp_path)
+    config = _desktop_config(paths)
+    outsider, blocked, bridge = (f"@{name}:mindroom.chat" for name in ("outsider", "blocked", "bridge"))
+    config.agents["computer"].access = ResponderAccessConfig(users=[_PUBLIC_OWNER, _PUBLIC_GUEST, outsider])
+    config.agents["computer"].desktop_pairing_users = [_PUBLIC_GUEST, blocked]
+    current = config
+    devices = {user: {"CHAT": _olm_device("chat-key")} for user in (_PUBLIC_OWNER, _PUBLIC_GUEST, outsider, blocked)}
+    devices[_PUBLIC_GUEST]["MAC"] = _olm_device("mac-key")
+    devices[bridge] = {"MAC": _olm_device("mac-key")}
+    receiver, sent = _olm_receiver(paths, monkeypatch, devices=devices, config=config)
+    receiver = replace(receiver, config_getter=lambda: current)
+    nonce = "public-test-nonce"
+
+    async def call(user: str, kind: str, content: dict[str, object], device: str = "CHAT") -> dict[str, object] | None:
+        await receiver.on_event(
+            _olm_event(
+                sender=user,
+                device_id=device,
+                ed25519=f"{device.lower()}-key",
+                event_type=kind,
+                content=content,
+            ),
+        )
+        return sent.pop()[2] if sent else None
+
+    setup = DesktopSetupRequest(nonce, "computer").to_content()
+    assert DesktopSetupOffer.from_content(await call(_PUBLIC_OWNER, DESKTOP_SETUP_REQUEST_EVENT_TYPE, setup)).eligible
+    assert not DesktopSetupOffer.from_content(await call(outsider, DESKTOP_SETUP_REQUEST_EVENT_TYPE, setup)).eligible
+    assert await call(blocked, DESKTOP_SETUP_REQUEST_EVENT_TYPE, setup) is None
+    forbidden = create_desktop_pairing(paths, requester_id=blocked, agent_name="computer")
+    assert (
+        await call(bridge, DESKTOP_PAIRING_CLAIM_EVENT_TYPE, DesktopPairingClaim(forbidden.token).to_content(), "MAC")
+        is None
+    )
+
+    # A dedicated bridge claims a manual guest code, while the guest still gives separate consent.
+    guest = DesktopCommandScope(
+        config,
+        paths,
+        "computer",
+        _PUBLIC_GUEST,
+        lambda _: DesktopControllerIdentity("computer", "@mindroom_computer:mindroom.chat", "CLOUD", "cloud-key"),
+    )
+    manual_offer = re.search(r"--code ([A-Za-z0-9_-]+)", handle_desktop_command("setup", scope=guest))
+    assert manual_offer is not None
+    manual = manual_offer.group(1)
+    claimed = await call(bridge, DESKTOP_PAIRING_CLAIM_EVENT_TYPE, DesktopPairingClaim(manual).to_content(), "MAC")
+    verification = DesktopPairingAccepted.from_content(claimed).verification
+    assert "Desktop paired" in handle_desktop_command(f"confirm {manual} {verification}", scope=guest)
+
+    offer = DesktopSetupOffer.from_content(await call(_PUBLIC_GUEST, DESKTOP_SETUP_REQUEST_EVENT_TYPE, setup))
+    assert offer.code is not None
+    claim = DesktopPairingClaim(offer.code).to_content()
+    accepted = await call(_PUBLIC_GUEST, DESKTOP_PAIRING_CLAIM_EVENT_TYPE, claim, "MAC")
+    confirm = DesktopPairingConfirm(
+        nonce,
+        offer.code,
+        DesktopPairingAccepted.from_content(accepted).verification,
+        "MAC",
+        "mac-key",
+    ).to_content()
+    roster = {"requester_id": _PUBLIC_GUEST, "agent_name": "computer"}
+    manager = get_runtime_credentials_manager(paths)
+    before = load_desktop_credentials(manager, **roster)
+    pending = create_desktop_pairing(paths, **roster)
+    current = config.model_copy(deep=True)
+    current.agents["computer"].desktop_pairing_users = []
+    guest = replace(guest, config=current)
+    assert (
+        await call(bridge, DESKTOP_PAIRING_CLAIM_EVENT_TYPE, DesktopPairingClaim(pending.token).to_content(), "MAC")
+        is None
+    )
+    assert not DesktopPairingConfirmed.from_content(
+        await call(_PUBLIC_GUEST, DESKTOP_PAIRING_CONFIRM_EVENT_TYPE, confirm),
+    ).ok
+    assert "has not been shared" in handle_desktop_command(f"confirm {manual} {verification}", scope=guest)
+    assert "has not been shared" in handle_desktop_command("rotate", scope=guest)
+    assert load_desktop_credentials(manager, **roster) == before
+    assert "Desktop is configured" in handle_desktop_command("list", scope=guest)
+    assert "Desktop renamed" in handle_desktop_command('rename --label "Travel Mac"', scope=guest)
+    current.agents["computer"].access = ResponderAccessConfig(users=[_PUBLIC_OWNER])
+    assert DesktopDisconnectConfirmed.from_content(
+        await call(
+            _PUBLIC_GUEST,
+            DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
+            DesktopDisconnectRequest(nonce, "computer").to_content(),
+        ),
+    ).ok
+    assert not desktop_configuration_state(load_desktop_credentials(manager, **roster)).devices
+
+
+@pytest.mark.parametrize("targeted", [False, True], ids=["legacy", "targeted"])
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_public_disconnect_for_an_unpaired_unauthorized_requester_does_not_create_storage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    targeted: bool,
+) -> None:
+    """The disconnect exception requires a paired computer in this exact requester-agent scope."""
+    paths = _public_paths(tmp_path)
+    config = _desktop_config(paths)
+    config.agents["computer"].access = ResponderAccessConfig(users=[_PUBLIC_OWNER])
+    receiver, sent = _olm_receiver(
+        paths,
+        monkeypatch,
+        devices={_PUBLIC_GUEST: {"CHAT": _olm_device("chat-key")}},
+        config=config,
+    )
+    before = set(paths.storage_root.rglob("*"))
+    nonce = "disconnect-test-nonce"
+    await receiver.on_event(
+        _olm_event(
+            sender=_PUBLIC_GUEST,
+            device_id="CHAT",
+            ed25519="chat-key",
+            event_type=DESKTOP_DISCONNECT_REQUEST_V2_EVENT_TYPE if targeted else DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
+            content=(
+                DesktopTargetedDeviceRequest(nonce, "computer", "MAC", "example-pairing-ref").to_content()
+                if targeted
+                else DesktopDisconnectRequest(nonce, "computer").to_content()
+            ),
+        ),
+    )
+    assert set(paths.storage_root.rglob("*")) == before
+    assert not sent
+
+
+@pytest.mark.asyncio
+async def test_manual_public_disconnect_probe_does_not_create_a_roster(tmp_path: Path) -> None:
+    """Manual disconnect, too, checks the existing requester-agent roster without creating storage."""
+    paths = _public_paths(tmp_path)
+    config = _desktop_config(paths)
+    persist_entity_accounts(config, paths, usernames={"computer": "mindroom_computer"})
+    user_id = "@mindroom_computer:mindroom.chat"
+    room = nio.MatrixRoom(room_id="!desktop:mindroom.chat", own_user_id=user_id)
+    for member in (_PUBLIC_GUEST, user_id):
+        room.add_member(member, None, None)
+    room.members_synced = True
+    client = make_matrix_client_mock(user_id=user_id)
+    scope = {"requester_id": _PUBLIC_GUEST, "agent_name": "computer"}
+    before = set(paths.storage_root.rglob("*"))
+    assert not await admits_desktop_revocation(config, paths, room, client=client, args_text="disconnect", **scope)
+    assert set(paths.storage_root.rglob("*")) == before
+    seed_desktop_document(
+        get_runtime_credentials_manager(paths),
+        {"device_user_id": _PUBLIC_GUEST, "device_id": "MAC", "device_ed25519": "mac-key"},
+        **scope,
+    )
+    assert await admits_desktop_revocation(config, paths, room, client=client, args_text="disconnect", **scope)
+
+
+async def _confirm_in_private_room(bot: AgentBot, requester_id: str, confirmation: str) -> str:
+    computer_id = bot.agent_user.user_id
+    room = nio.MatrixRoom(room_id="!pairing:example.org", own_user_id=computer_id)
+    for member in (requester_id, computer_id):
+        room.add_member(member, None, None)
+    room.members_synced = True
+    send_response = AsyncMock(return_value="$reply")
+    context = make_test_command_handler_context(
+        client=make_matrix_client_mock(user_id=computer_id),
+        config=bot.config,
+        runtime_paths=bot.runtime_paths,
+        logger=Mock(),
+        stable_target=MessageTarget.resolve(room.room_id, None, "$confirm"),
+        record_handled_turn=AsyncMock(),
+        record_command_result=AsyncMock(),
+        send_response=send_response,
+        controller_identity=lambda name: DesktopControllerIdentity(name, computer_id, "CLOUD", "cloud-key"),
+        current_config=lambda: bot.config,
+        applied_desktop_share_config=bot.orchestrator.applied_config,
+    )
+    await handle_command(
+        context=context,
+        room=room,
+        event=SimpleNamespace(sender=requester_id, event_id="$confirm", source={}),
+        command=Command(
+            type=CommandType.DESKTOP,
+            args={"args_text": confirmation},
+            raw_text=f"/desktop {confirmation}",
+        ),
+        requester_user_id=requester_id,
+    )
+    return send_response.await_args.args[0]
+
+
+@pytest.mark.parametrize("public", [False, True], ids=["custom", "public"])
+@pytest.mark.parametrize("disabled", [False, True], ids=["enabled", "disabled"])
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_desktop_pairing_respects_live_policy_after_partial_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    public: bool,
+    disabled: bool,
+) -> None:
+    """A partial reload preserves live access and disablement without applying proposed public shares."""
+    paths = _public_paths(tmp_path) if public else test_runtime_paths(tmp_path)
+    removed, retained = "@alice:mindroom.chat", "@bob:mindroom.chat"
+    config = _desktop_config(paths)
+    del config.agents["notes"]
+    config.agents["computer"].access = ResponderAccessConfig(users=[removed, retained])
+    if public:
+        config.agents["computer"].desktop_pairing_users = [removed, retained]
+    proposed = config.model_copy(deep=True)
+    proposed.agents["computer"].access = ResponderAccessConfig(users=[retained])
+    proposed.agents["computer"].desktop_pairing_users = []
+    if disabled:
+        proposed.defaults.desktop_pairing = "disabled"
+    persist_entity_accounts(config, paths, usernames={"computer": "mindroom_computer"})
+    computer_id = f"@mindroom_computer:{config.get_domain(paths)}"
+    scope = {"requester_id": retained, "agent_name": "computer"}
+    pending = create_desktop_pairing(paths, **scope)
+    claim_desktop_pairing(
+        paths,
+        token=pending.token,
+        agent_name="computer",
+        device_user_id=retained,
+        device_id="MAC",
+        device_ed25519="mac-key",
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+    orchestrator.running = True
+    bot = AgentBot(
+        AgentMatrixUser("computer", computer_id, "Computer", None),
+        rooms=[],
+        orchestrator=orchestrator,
+    )
+    router = AgentBot(
+        AgentMatrixUser("router", "@mindroom_router:mindroom.chat", "Router", None),
+        rooms=[],
+        orchestrator=orchestrator,
+    )
+    bot.running = True
+    router.running = True
+    install_bots(orchestrator, {"computer": bot, "router": router})
+    receiver, sent = _olm_receiver(
+        paths,
+        monkeypatch,
+        devices={user: {"CHAT": _olm_device("chat-key")} for user in (removed, retained)},
+    )
+    client = Mock(olm=receiver.client.olm, rooms={})
+    await register_bot_receivers(bot, client, callback_wrapper=lambda callback: callback)
+    callback = client.add_to_device_callback.call_args_list[0].args[0]
+
+    async def setup(user: str) -> None:
+        await callback(
+            _olm_event(
+                sender=user,
+                device_id="CHAT",
+                ed25519="chat-key",
+                event_type=DESKTOP_SETUP_REQUEST_EVENT_TYPE,
+                content=DesktopSetupRequest("reload-test-nonce", "computer").to_content(),
+            ),
+        )
+
+    await setup(removed)
+    assert DesktopSetupOffer.from_content(sent.pop()[2]).eligible
+    monkeypatch.setattr(orchestrator.config_reload, "load_config", lambda: published_config_load(proposed))
+    monkeypatch.setattr(
+        orchestrator,
+        "_reconcile_post_update_rooms",
+        AsyncMock(side_effect=RuntimeError("room setup failed")),
+    )
+    monkeypatch.setattr(orchestrator, "_finalize_config_reload", AsyncMock())
+    with pytest.raises(RuntimeError, match="room setup failed"):
+        await orchestrator.config_reload._update_config()
+    assert orchestrator.applied_config() is config
+    assert bot.config is proposed
+    await setup(removed)
+    assert not sent
+    await setup(retained)
+    assert DesktopSetupOffer.from_content(sent.pop()[2]).eligible is not disabled
+
+    confirmation = f"confirm {pending.token} {desktop_pairing_verification(pending.token, 'mac-key')}"
+    reply = await _confirm_in_private_room(bot, retained, confirmation)
+    assert ("Desktop paired" in reply) is not disabled
+    saved = load_desktop_credentials(get_runtime_credentials_manager(paths), **scope)
+    assert (saved is None) is disabled

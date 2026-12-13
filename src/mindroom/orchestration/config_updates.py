@@ -79,6 +79,7 @@ _AGENT_LIVE_FIELDS = frozenset(
         "created_agents_per_owner",
         "credential_managers",
         "dedicated_subagent_workers",
+        "desktop_pairing_users",
         "default_subagent_model",
         "allowed_subagent_models",
         "delegate_to",

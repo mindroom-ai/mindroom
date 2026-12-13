@@ -117,6 +117,7 @@ _NON_CATALOG_AGENT_FIELDS = frozenset(
         "cheap_model",
         "cold_cache",
         "default_subagent_model",
+        "desktop_pairing_users",
         "display_name",
         "instructions",
         "markdown",

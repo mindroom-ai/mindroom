@@ -259,6 +259,7 @@ def _mock_runtime_orchestrator() -> MagicMock:
     orchestrator._bind_event_journal = AsyncMock()
     orchestrator._runtime_ready_event = asyncio.Event()
     orchestrator.wait_until_runtime_ready = orchestrator._runtime_ready_event.wait
+    orchestrator.publish_desktop_shares = AsyncMock(side_effect=orchestrator.wait_until_runtime_ready)
     return orchestrator
 
 
