@@ -182,6 +182,7 @@ from .delivery_gateway import (
     FinalDeliveryRequest,
     MatrixCompactionLifecycle,
     ResponseIdentity,
+    ResponseRunLink,
     SendTextRequest,
     StreamingDeliveryRequest,
 )
@@ -2894,6 +2895,14 @@ class ResponseRunner:
                 extra_content=final_extra_content(),
                 empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
                 run_succeeded=recorder.outcome == "completed",
+                run_link=ResponseRunLink(
+                    session_id=request.response_envelope.target.session_id,
+                    run_id=recorder.run_id or turn.run_id,
+                    scope=turn.history_scope,
+                    execution_identity=turn.execution_identity,
+                )
+                if binding is not None
+                else None,
             ),
             progress,
             runtime.tool_context if request.contact is None else None,

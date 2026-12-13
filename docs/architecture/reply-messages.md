@@ -120,8 +120,9 @@ Delivery and recovery:
 - A message that already waited for the conversation's lock when the reply before it paused for an approval is answered while that approval waits; it is still answered once.
 - A room departure and a removed entity end their replies without writing to Matrix, so those messages keep what they last showed: the bot has left the room, or the entity has no bot; a removed entity's reply still delivers the notes and redactions it owes if the entity comes back.
 - An unprotected minimal-mode CLI reply that continues in place after an approval can repeat run-only effects such as conversation-memory writes if its final answer is still owed when the live response ends.
-  A protected reply in the same situation leaves completion effects to approval recovery.
+  A protected reply in the same situation leaves completion effects to approval recovery, which records the run's outcome even if delivery is permanently refused.
   Protected replies never trigger automatic skill learning, even after successful delivery.
+- Live and recovered acknowledgements of protected answers link the visible event to the stored run. An edit links the original response event, not the replacement event.
 - A note Matrix refused for good is not sent again (I15).
 - An interactive selection whose acknowledgement Matrix refuses for good stays unanswered without a note: the acknowledgement is smaller than the question MindRoom already delivered, so only a room-wide refusal such as lost send permission can refuse it, and that would refuse the note too.
 

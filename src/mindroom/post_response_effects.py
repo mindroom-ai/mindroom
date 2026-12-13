@@ -225,9 +225,11 @@ def _notify_response_finished(
     if deps.notify_response_finished is None:
         return
     try:
-        # An owed answer is already committed to the outbox; only delivery is still pending.
+        # A protected run can complete even if its answer is withheld. An owed answer also finished generation.
         succeeded = outcome.run_succeeded and (
-            final_delivery_outcome.completed or isinstance(final_delivery_outcome.ending, Owed)
+            outcome.protected_reply
+            or final_delivery_outcome.completed
+            or isinstance(final_delivery_outcome.ending, Owed)
         )
         deps.notify_response_finished(final_delivery_outcome.response_cost_usd, succeeded)
     except Exception:
@@ -258,12 +260,12 @@ def _mark_delivered_thread(
     return target.room_id, target.resolved_thread_id
 
 
-async def _persist_response(
+async def _link_response_event(
     response_event_id: str | None,
     outcome: ResponseOutcome,
     deps: PostResponseEffectsDeps,
 ) -> None:
-    """Link the response event to its run and save conversation memory."""
+    """Link the response event to its run for replies that do not link during outbox settlement."""
     if (
         outcome.response_run_id is not None
         and response_event_id is not None
@@ -279,6 +281,9 @@ async def _persist_response(
                 response_event_id=response_event_id,
             )
 
+
+def _queue_memory(outcome: ResponseOutcome, deps: PostResponseEffectsDeps) -> None:
+    """Save conversation memory for a completed run, independently of its Matrix delivery."""
     if outcome.run_succeeded and deps.queue_memory_persistence is not None:
         try:
             deps.queue_memory_persistence()
@@ -303,7 +308,7 @@ async def apply_post_response_effects(
     _notify_response_finished(final_delivery_outcome, outcome, deps)
     # FINAL is the only publication for a protected reply. Skill learning can publish file diffs too.
     if outcome.protected_reply:
-        await _persist_response(response_event_id, outcome, deps)
+        _queue_memory(outcome, deps)
         return
 
     if (
@@ -330,7 +335,8 @@ async def apply_post_response_effects(
             interactive_metadata_is_none=final_delivery_outcome.interactive_metadata is None,
         )
 
-    await _persist_response(response_event_id, outcome, deps)
+    await _link_response_event(response_event_id, outcome, deps)
+    _queue_memory(outcome, deps)
 
     if outcome.run_succeeded and deps.queue_skill_review is not None and outcome.response_run_id is not None:
         try:

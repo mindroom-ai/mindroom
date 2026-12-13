@@ -40,7 +40,8 @@ A redaction one login observes is applied to the projection, pending journal row
 - `approval_continuations.context_json` can hold the original `request_body`, `memory_prompt`, and `memory_thread_history[*].body` needed to resume an approved call, and `failure_detail` can hold the unredacted text of the error that failed a paused reply, which is redacted only where it is shown; both are deleted with the continuation after terminal delivery or cleanup.
   For a buffered reply, that context can also hold its unshown partial answer and the original origin and delivery binding.
   Memory exposure references can live in both the continuation and the FINAL outbox result (along with its binding), so providers must use non-secret references, never memory text or credentials.
-  The FINAL outbox result also holds the reserved wire event type and may hold a fixed refusal reason while an unacknowledged attempt is reconciled.
+  The protected FINAL outbox result also holds the reserved wire event type and the local address of the run that produced the answer, so recovery can link it to the acknowledged event.
+  It may hold a fixed refusal reason while an unacknowledged attempt is reconciled.
   The context also keeps IDs of retained files produced in the paused turn so approval can resume with those files, but stores no file bytes or ephemeral media handles and does not publish those IDs as reply attachment metadata.
 - `approval_calls.reason` can hold the text of a human's denial reply to any approval card, and `tool_name`, `invoking_agent`, `approver_user_id`, and `resolved_by` name the call and the people involved.
   A paused reply's call is deleted with its continuation, or when the last card that shows it retires if that is later; a scheduled call's goes with its binding, and a script or job run's when retention prunes the run, never before its cards retire.

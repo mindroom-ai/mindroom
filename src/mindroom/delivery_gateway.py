@@ -55,6 +55,7 @@ from mindroom.final_delivery import (
     Suppression,
     hook_failure_reason,
 )
+from mindroom.history.types import HistoryScope
 from mindroom.hooks.state import build_hook_room_state_snapshot_querier
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY
 from mindroom.logging_config import get_logger
@@ -139,6 +140,10 @@ from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
 from mindroom.stop import send_stop_button
 from mindroom.streaming import ProgressState, send_streaming_response, stream_progress_edits
 from mindroom.tool_system.events import build_tool_trace_content, tool_markers_in_text
+from mindroom.tool_system.worker_routing import (
+    parse_tool_execution_identity_payload,
+    serialize_tool_execution_identity,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
@@ -148,6 +153,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
+    from mindroom.conversation_state_writer import ConversationStateWriter
     from mindroom.event_journal.matrix_delivery import RecoveryReason
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.event_journal.replies import Decide, PostCommitEffect
@@ -173,6 +179,7 @@ if TYPE_CHECKING:
     )
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_restrictions import TurnRestrictions
 
 __all__ = [
@@ -431,6 +438,7 @@ def _shown_before(reply: rl.Reply, handle: SpanHandle | None) -> Presentation:
 
 _MEMORY_DELIVERY_KEY = "memory_delivery"
 _MEMORY_DELIVERY_WIRE_TYPE_KEY = "memory_delivery_wire_type"
+_RUN_LINK_RESULT_KEY = "run_link"
 _INVALID_MEMORY_DELIVERY = "Invalid protected Matrix reply metadata"
 _UNSUPPORTED_MEMORY_DELIVERY = "Protected Matrix replies require one inline text event"
 
@@ -554,6 +562,25 @@ class EditTextRequest:  # noqa: D101
     failed_deliveries: _FailedDeliveries | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ResponseRunLink:
+    """The locally stored run a protected FINAL answers, not part of the Matrix payload."""
+
+    session_id: str
+    run_id: str
+    scope: HistoryScope
+    execution_identity: ToolExecutionIdentity
+
+    def to_metadata(self) -> dict[str, object]:
+        """Record the exact run address for acknowledgement by either the live sender or recovery."""
+        return {
+            "session_id": self.session_id,
+            "run_id": self.run_id,
+            "scope": self.scope.to_metadata(),
+            "execution_identity": serialize_tool_execution_identity(self.execution_identity),
+        }
+
+
 @dataclass(frozen=True)
 class FinalDeliveryRequest:  # noqa: D101
     target: MessageTarget
@@ -570,6 +597,7 @@ class FinalDeliveryRequest:  # noqa: D101
     empty_reply_text: str = ""
     # The run's outcome must survive a shutdown before the FINAL is acknowledged.
     run_succeeded: bool | None = None
+    run_link: ResponseRunLink | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -683,6 +711,7 @@ class DeliveryGatewayDeps:
     reply_row_resolved: Callable[[str], None] | None = None
     # Whether a finalized reply should suppress push notifications.
     should_suppress_final_push: Callable[[MessageTarget, ResponseIdentity], Awaitable[bool]] | None = None
+    state_writer: ConversationStateWriter | None = None
 
 
 _MATRIX_DELIVERY_FAILURE_REASONS: dict[MatrixDeliveryFailureKind, str] = {
@@ -1010,8 +1039,9 @@ class DeliveryGateway:
         )
 
     async def _observe_delivered(self, claimed: MatrixDelivery, event_id: str) -> tuple[ProjectedEvent, ...]:
-        """Return the target and result one delivered outbox row made visible."""
+        """Observe the visible events and link a protected run before the row can be acknowledged."""
         if not claimed.needs_delivery_projections:
+            await self._link_delivered_run(claimed, event_id)
             return ()
         projections: list[ProjectedEvent] = []
         if claimed.edits_event_id is not None:
@@ -1029,7 +1059,26 @@ class DeliveryGateway:
         if delivered is None:
             return ()
         projections.append(delivered)
+        await self._link_delivered_run(claimed, claimed.edits_event_id or event_id)
         return tuple(projections)
+
+    async def _link_delivered_run(self, claimed: MatrixDelivery, visible_event_id: str) -> None:
+        """Idempotently attach the original visible event (not the replacement event) to its run."""
+        state_writer = self.deps.state_writer
+        link = (claimed.result or {}).get(_RUN_LINK_RESULT_KEY)
+        if state_writer is None or not _requires_memory_authorization(claimed) or not isinstance(link, dict):
+            return
+        scope = HistoryScope.from_metadata(link.get("scope"))
+        session_id, run_id = link.get("session_id"), link.get("run_id")
+        if scope is None or not isinstance(session_id, str) or not isinstance(run_id, str):
+            return
+        await state_writer.apersist_response_event_id_in_session_run(
+            execution_identity=parse_tool_execution_identity_payload(link.get("execution_identity")),
+            scope=scope,
+            session_id=session_id,
+            run_id=run_id,
+            response_event_id=visible_event_id,
+        )
 
     def _response_delivery(
         self,
@@ -1148,6 +1197,7 @@ class DeliveryGateway:
         under the original transaction ID while it still has the same deduplication namespace. A protected write
         needs fresh authorization for every send attempt and must not retry an inconclusive old attempt outside that
         namespace. A denied write is withheld; a transient failure remains pending and is reported in the outcome.
+        Acknowledging a protected FINAL links its stored run without replaying post-response effects.
         """
         outcome = await self._recovery_worker().recover()
         audit = await self._silent_run_worker().recover()
@@ -2379,6 +2429,8 @@ class DeliveryGateway:
                     "span_id": handle.span_id,
                 },
             }
+            if request.run_link is not None:
+                result[_RUN_LINK_RESULT_KEY] = request.run_link.to_metadata()
 
         self._add_final_metadata(request, handle, extra_content, edited_existing=edited_event_id is not None)
         try:

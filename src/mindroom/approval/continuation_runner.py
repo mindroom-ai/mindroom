@@ -60,6 +60,7 @@ from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.delivery_gateway import (
     EditTextRequest,
     FinalDeliveryRequest,
+    ResponseRunLink,
     SendTextRequest,
 )
 from mindroom.error_handling import StructuredReplyError, describe_reply_error, model_error_labels
@@ -69,6 +70,7 @@ from mindroom.event_journal.approval_continuations import (
     ApprovalFailure,
     ApprovalMemoryTurn,
 )
+from mindroom.event_journal.outbox import RUN_SUCCEEDED_RESULT_KEY
 from mindroom.final_delivery import (
     AwaitingApproval,
     Cancelled,
@@ -109,7 +111,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_PENDING,
 )
 from mindroom.memory.contracts import MemoryExposure, MemoryPolicyError
-from mindroom.post_response_effects import ResponseOutcome
+from mindroom.post_response_effects import ResponseOutcome, apply_post_response_effects
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_presentation import (
     AGENT_PLACEHOLDER,
@@ -1099,6 +1101,14 @@ class ApprovalContinuationRunner:
                     live_checkpoint=progress.live_checkpoint if progress is not None else None,
                     empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
                     run_succeeded=True,
+                    run_link=ResponseRunLink(
+                        session_id=claimed.session_id,
+                        run_id=(recorder.run_id if recorder is not None else None) or claimed.run_id,
+                        scope=claimed.history_scope,
+                        execution_identity=claimed.execution_identity,
+                    )
+                    if claimed.memory_reply_binding is not None and claimed.history_scope is not None
+                    else None,
                 ),
             )
             return replace(outcome, login_fallback=result.login_fallback), current
@@ -2023,11 +2033,6 @@ class ApprovalContinuationRunner:
             final, span_outcome = await read_final(store, continuation)
         return final, span_outcome
 
-    async def _answer_stands(self, continuation: ApprovalContinuation) -> bool:
-        """Return whether the run's own completed answer is queued or delivered, which no failure may replace."""
-        final, span_outcome = await self._read_final(continuation)
-        return final is not None and not final.permanently_failed and span_outcome is rl.SpanOutcome.COMPLETED
-
     async def _request_failure(
         self,
         continuation: ApprovalContinuation,
@@ -2057,12 +2062,15 @@ class ApprovalContinuationRunner:
         current = await self.deps.approval_store.approval_continuation(observed.approval_id)
         if current is None:
             return True
-        if await self._answer_stands(current):
+        final, span_outcome = await self._read_final(current)
+        if final is not None and not final.permanently_failed and span_outcome is rl.SpanOutcome.COMPLETED:
             return False
         current = await self._prepare_failure(current if current.state == "failing" else observed, failure)
         if current is None:
             return False
         if await self.deps.replies.finish_approval(current.approval_id):
+            if current.protected_reply and not current.invalid_memory_reply and final is not None:
+                await self._complete_refused_protected_final(current, final)
             return True
         if current.response_event_id is None or current.protected_reply:
             return False
@@ -2079,6 +2087,25 @@ class ApprovalContinuationRunner:
         )
         # The reply's records show the note; the finish ends the reply.
         return written and await self.deps.replies.finish_approval(current.approval_id)
+
+    async def _complete_refused_protected_final(
+        self,
+        continuation: ApprovalContinuation,
+        final: MatrixDelivery,
+    ) -> None:
+        """Apply the private effects an owed protected answer left to approval recovery, even on refusal."""
+        run_succeeded = (final.result or {}).get(RUN_SUCCEEDED_RESULT_KEY)
+        if not final.permanently_failed or not isinstance(run_succeeded, bool):
+            return
+        await apply_post_response_effects(
+            FinalDeliveryOutcome(ending=Failed(FailureCause.DELIVERY_FAILED)),
+            ResponseOutcome(
+                run_succeeded=run_succeeded,
+                response_target=continuation_target(continuation),
+                protected_reply=True,
+            ),
+            self._approval_post_response_deps(continuation, _restore_exposures(continuation)),
+        )
 
     async def _release_to_replay(self, continuation: ApprovalContinuation, failure: ApprovalFailure) -> None:
         """End an interrupted continuation's cards and release it: its sources go back to replay unless a Stop ends the reply."""

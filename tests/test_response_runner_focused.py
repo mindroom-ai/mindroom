@@ -123,7 +123,7 @@ from mindroom.matrix_content_keys import (
 )
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory import functions as memory
-from mindroom.memory.contracts import MemoryAddResult, MemoryBackendUnavailableError, MemoryExposure
+from mindroom.memory.contracts import MemoryAddResult, MemoryBackendUnavailableError, MemoryExposure, MemoryPolicyError
 from mindroom.memory_reply_binding import MemoryReplyBinding, decode_reply_binding
 from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
@@ -8140,10 +8140,11 @@ async def test_final_response_only_publishes_ancillary_effects_when_unprotected(
     if protected:
         buttons.assert_not_awaited()
         summary.assert_not_called()
+        persist.assert_not_awaited()  # The outbox links protected runs before acknowledgement.
     else:
         buttons.assert_awaited_once_with("$response", question.interactive_metadata)
         assert summary.call_args.args[-1].body == question.formatted_text
-    persist.assert_awaited_once_with("run-1", "$response")
+        persist.assert_awaited_once_with("run-1", "$response")
     memory_saved.assert_called_once_with()
     finished.assert_called_once_with(0.0, True)
 
@@ -9812,17 +9813,25 @@ async def _approve_cli_call_in_place(request: ResponseRequest) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cli_approval", [False, True], ids=["standalone", "cli-approved"])
-@pytest.mark.parametrize("delivery", ["accepted", "unavailable", "projection-retry"])
-async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  # noqa: PLR0915
+@pytest.mark.parametrize(
+    ("cli_approval", "delivery"),
+    [
+        pytest.param(approved, delivery, id=f"{'cli-approved' if approved else 'standalone'}-{delivery}")
+        for approved in (False, True)
+        for delivery in ("accepted", "unavailable", "projection-retry")
+    ]
+    + [pytest.param(True, "unavailable-then-denied", id="cli-approved-unavailable-then-denied")],
+)
+async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  # noqa: C901, PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    journal_store: EventJournalStore,
     *,
     cli_approval: bool,
     delivery: str,
 ) -> None:
     """Protected live and recovered replies only publish FINAL, but still run private effects once."""
-    bot = _bot(tmp_path)
+    bot = _bot(tmp_path, journal_store=journal_store)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     request = _plain_request(_target(thread_id="$thread", reply_to_event_id="$source"), source_event_id="$source")
     session_id = request.response_envelope.target.session_id
@@ -9834,7 +9843,8 @@ async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  
     automations = _RecordedAutomations()
     monkeypatch.setattr(bot.orchestrator, "_automations", automations)
     question = '```interactive\n{"question":"Choose","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```'
-    steps = answer(question)
+    plain = not cli_approval and delivery == "unavailable"
+    steps = answer("A plain protected answer." if plain else question)
     if cli_approval:
         start_auto_approve(
             runner.deps.runtime_paths,
@@ -9848,6 +9858,8 @@ async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  
     install_model_providers(monkeypatch, {"default": model})
     sent: list[dict[str, object]] = []
     reads = 0
+    denied = delivery == "unavailable-then-denied"
+    unavailable = delivery == "unavailable" or denied
 
     async def plaintext(_http: web.Request) -> web.Response:
         return web.json_response({"errcode": "M_NOT_FOUND", "error": "no encryption state"}, status=404)
@@ -9872,10 +9884,14 @@ async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  
             },
         )
 
+    async def messages(_http: web.Request) -> web.Response:
+        return web.json_response({"start": "start", "chunk": []})
+
     app = web.Application()
     app.router.add_get("/{path:.*}/state/m.room.encryption", plaintext)
     app.router.add_put("/{path:.*}/send/{event_type}/{tx}", send)
     app.router.add_get("/{path:.*}/event/$accepted", observe)
+    app.router.add_get("/{path:.*}/messages", messages)
     async with memory_turn(
         tmp_path / "provider",
         requires_delivery_authorization=True,
@@ -9886,7 +9902,7 @@ async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  
         async with bound_memory_plugins(bot.config, runner.deps.runtime_paths) as serving, TestServer(app) as server:
             publish_plugins(serving.generation)
             provider = memory_provider(serving)
-            if delivery == "unavailable":
+            if unavailable:
                 original_authorize = provider.authorize_delivery
                 provider.authorize_delivery = AsyncMock(side_effect=MemoryBackendUnavailableError)
             client = MindRoomAsyncClient(str(server.make_url("")), bot.matrix_id.full_id)
@@ -9902,11 +9918,13 @@ async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  
                 assert await store.acknowledged_response_outcomes(source_ids) == (
                     {"$source": True} if delivery == "accepted" else {}
                 )
-                if delivery == "unavailable":
+                if unavailable:
                     provider.authorize_delivery.assert_awaited_once()
                     provider.authorize_delivery = original_authorize
                     assert sent == provider.authorizations == []
                     assert reads == 0
+                    if denied:
+                        provider.authorize_delivery = AsyncMock(side_effect=MemoryPolicyError)
                 else:
                     assert len(sent) == reads == len(provider.authorizations) == 1
                 assert [action for action, _ in reviews.calls] == ["cancel"]
@@ -9920,23 +9938,39 @@ async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  
                     assert claimed is not None
                     assert claimed.state == "claimed"
                     # Dispatch recovers the protected FINAL without replaying the model.
-                    assert await runner.generate_response(request) == Owned()
+                    expire_cards = AsyncMock(return_value=True)
+                    with patch(
+                        "mindroom.approval.response.approval_manager.get_approval_store",
+                        return_value=MagicMock(expire_continuation_cards=expire_cards),
+                    ):
+                        assert await runner.generate_response(request) == Owned()
                     assert await store.approvals.approval_continuation_for_source("$source") is None
                     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=runner.deps.runtime)
+                    if denied:
+                        provider.authorize_delivery.assert_awaited_once()
+                        expire_cards.assert_awaited_once()
+                        final = await store.load_matrix_delivery(
+                            delivery_id=claimed.final_delivery_id,
+                            stage=DeliveryStage.FINAL,
+                        )
+                        assert final is not None
+                        assert final.permanently_failed
                 else:
                     assert claimed is None
                     assert (await gateway.recover_deliveries()).recovered == (delivery != "accepted")
-                assert await store.acknowledged_response_outcomes(source_ids) == {"$source": True}
+                assert await store.acknowledged_response_outcomes(source_ids) == ({} if denied else {"$source": True})
                 assert (await gateway.recover_deliveries()).recovered == 0
-                assert reads == (2 if delivery == "projection-retry" else 1)
-                assert len(model.requests) == len(sent) == len(provider.authorizations) == 1
+                assert len(model.requests) == 1
+                assert len(sent) == (0 if denied else 1)
+                assert reads == (0 if denied or plain else 2 if delivery == "projection-retry" else 1)
+                assert len(provider.authorizations) == (0 if denied else 1)
                 assert automations.finished == [(source_ids, True)]
-                assert [call[0] for call in provider.calls].count("store") == 1
+                [(_, saved, _)] = [call for call in provider.calls if call[0] == "store"]
+                assert saved.turn_id == request.turn_id
                 assert [action for action, _ in reviews.calls] == ["cancel"]
-                if delivery == "accepted" or cli_approval:
-                    [run] = stored_runs(bot.config, runner.deps.runtime_paths, session_id)
-                    assert run.metadata is not None
-                    assert run.metadata[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] == "$accepted"
+                [run] = stored_runs(bot.config, runner.deps.runtime_paths, session_id)
+                assert run.metadata is not None
+                assert run.metadata.get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY) == (None if denied else "$accepted")
             finally:
                 await client.close()
 
