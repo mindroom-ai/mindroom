@@ -41,7 +41,12 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
-__all__ = ["EventLoopStallDetector", "shorten_gil_switch_interval", "start_event_loop_stall_detector"]
+__all__ = [
+    "EventLoopStallDetector",
+    "event_loop_stall_stack_threshold_seconds",
+    "shorten_gil_switch_interval",
+    "start_event_loop_stall_detector",
+]
 
 logger = get_logger(__name__)
 
@@ -72,7 +77,7 @@ def _event_loop_stall_threshold_seconds(runtime_paths: RuntimePaths) -> float:
     return float(raw)
 
 
-def _event_loop_stall_stack_seconds(runtime_paths: RuntimePaths) -> float | None:
+def event_loop_stall_stack_threshold_seconds(runtime_paths: RuntimePaths) -> float | None:
     """Return the sub-second stack-sampling threshold; zero or negative disables sampling."""
     raw = (runtime_paths.env_value(_EVENT_LOOP_STALL_STACK_ENV) or "").strip()
     seconds = float(raw) if raw else _DEFAULT_EVENT_LOOP_STALL_STACK_SECONDS
@@ -507,7 +512,7 @@ def start_event_loop_stall_detector(runtime_paths: RuntimePaths) -> EventLoopSta
         return None
     detector = EventLoopStallDetector(
         threshold_seconds=threshold_seconds,
-        stack_threshold_seconds=_event_loop_stall_stack_seconds(runtime_paths),
+        stack_threshold_seconds=event_loop_stall_stack_threshold_seconds(runtime_paths),
     )
     detector.start()
     return detector

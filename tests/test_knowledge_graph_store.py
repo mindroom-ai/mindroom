@@ -11,12 +11,14 @@ from collections.abc import Mapping
 from concurrent.futures import Future
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
+import relate
 from graphiti_core import Graphiti
 from graphiti_core.driver.relate import RelateStore, Vector
 from graphiti_core.driver.relate._session._errors import TransactionOutcomeIndeterminateError
@@ -30,6 +32,7 @@ from graphiti_core.prompts.extract_nodes import ExtractedEntities, SummarizedEnt
 from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF
 from graphiti_core.search.search_filters import ComparisonOperator, DateFilter, SearchFilters
 from graphiti_core.utils.maintenance import edge_operations
+from structlog.testing import capture_logs
 
 from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope
 from mindroom.config.agent import AgentConfig
@@ -37,6 +40,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.knowledge_graph import clients as clients_module
 from mindroom.knowledge_graph import store as store_module
 from mindroom.knowledge_graph.async_support import run_on_loop
 from mindroom.knowledge_graph.clients import MindRoomEmbedder, MindRoomLLMClient, MindRoomRelateDriver
@@ -841,6 +845,115 @@ async def test_an_entity_summary_can_be_rewritten(store: GraphitiStore) -> None:
     entity = await store.entity(ALPHA, alice)
     assert entity is not None
     assert entity.summary == "Alice leads Project Atlas."
+
+
+@pytest.mark.asyncio
+async def test_relate_logs_each_slow_native_operation_once(tmp_path: Path) -> None:
+    """Time the cold open and each ordinary or transactional call without logging database content."""
+    now = 0.0
+    step = 0.25
+
+    def clock() -> float:
+        nonlocal now
+        now += step
+        return now
+
+    with capture_logs() as logs, patch.object(clients_module, "monotonic", side_effect=clock):
+        driver = await MindRoomRelateDriver.open(tmp_path / "scope", slow_operation_threshold_seconds=0.25)
+        try:
+            native = driver._store
+            assert isinstance(native, RelateStore)
+            step = 0.125
+            await native.execute("RETURN 1")
+
+            step = 0.25
+            query = "CREATE (:Entity {name: 'private literal', summary: $summary})"
+            parameters = {"summary": "private parameter"}
+            await native.execute(query, parameters)
+            async with native.transaction() as tx:
+                await tx.execute(query, parameters)
+            async with native.transaction() as tx:
+                await tx.execute(query, parameters)
+                await tx.rollback()
+        finally:
+            step = 0.5
+            await driver.close()
+
+    assert [entry for entry in logs if entry["event"] == "Slow RelateDB operation"] == [
+        {
+            "event": "Slow RelateDB operation",
+            "log_level": "warning",
+            "operation": operation,
+            "store": "scope",
+            "elapsed_ms": 500.0 if operation == "close" else 250.0,
+            "outcome": "ok",
+        }
+        for operation in ("open", "execute", "commit", "execute", "commit", "execute", "rollback", "close")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_relate_logs_a_failed_cold_open_without_replacing_the_error() -> None:
+    """Even a failed native open reports its duration, but not the exception message."""
+    error = OSError("private details from RelateDB")
+    with (
+        capture_logs() as logs,
+        patch.object(clients_module, "monotonic", side_effect=[0.0, 0.5]),
+        patch.object(relate, "connect", side_effect=error),
+        pytest.raises(OSError, match="private details from RelateDB") as raised,
+    ):
+        await MindRoomRelateDriver.open(slow_operation_threshold_seconds=0.25)
+
+    assert raised.value is error
+    assert logs == [
+        {
+            "event": "Slow RelateDB operation",
+            "log_level": "warning",
+            "operation": "open",
+            "store": ":memory:",
+            "elapsed_ms": 500.0,
+            "outcome": "error",
+            "error_type": "OSError",
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_relate_telemetry_cannot_fail_database_calls() -> None:
+    """A broken log handler must not turn a successful native commit into an indeterminate write."""
+    with patch.object(clients_module, "monotonic", side_effect=count(0.0, 0.5)):
+        driver = await MindRoomRelateDriver.open(slow_operation_threshold_seconds=0.25)
+        try:
+            with patch.object(clients_module.logger, "warning", side_effect=RuntimeError("broken handler")) as warn:
+                records, _, _ = await driver.execute_query("RETURN 1 AS value")
+            assert records == [{"value": 1}]
+            assert not driver.failed
+            assert [call.kwargs["operation"] for call in warn.call_args_list] == ["execute", "commit"]
+        finally:
+            await driver.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("threshold", "should_warn"), [("0.5", True), ("1.0", False), ("0", False)])
+async def test_relate_uses_runtime_stack_threshold(tmp_path: Path, threshold: str, should_warn: bool) -> None:
+    """GraphitiStore shares the runtime's event-loop stack threshold, including the off switch."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path,
+        process_env={"MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS": threshold},
+    )
+    graph_store = GraphitiStore(Config, paths, asyncio.get_running_loop())
+    with capture_logs() as logs, patch.object(clients_module, "monotonic", side_effect=count(0.0, 0.5)):
+        try:
+            await _opened_client(graph_store, ALPHA)
+        finally:
+            await graph_store.close()
+
+    slow_ops = [entry for entry in logs if entry["event"] == "Slow RelateDB operation"]
+    if should_warn:
+        assert [entry["store"] for entry in slow_ops if entry["operation"] == "open"] == [ALPHA.graph_name]
+    else:
+        assert not slow_ops
 
 
 def _holds_embedding(value: object) -> bool:

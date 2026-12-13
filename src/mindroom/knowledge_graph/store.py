@@ -26,6 +26,7 @@ from mindroom.ai_policy import (
 from mindroom.background_tasks import retry_delay_seconds, run_coroutine_until_complete
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
+from mindroom.event_loop_stall import event_loop_stall_stack_threshold_seconds
 from mindroom.knowledge_graph.async_support import run_on_loop
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, EXCLUDED_ENTITY_TYPES, extraction_instructions
 from mindroom.knowledge_graph.names import entity_names
@@ -517,7 +518,11 @@ class GraphitiStore:
         # Relate's clone(database=...) returns the same driver. UUID and raw Cypher reads have no group filter.
         root = self._runtime_paths.storage_root / "knowledge_graph" / "relate"
         root.mkdir(parents=True, exist_ok=True)
-        driver = await MindRoomRelateDriver.open(root / name)
+        slow_operation_threshold_seconds = event_loop_stall_stack_threshold_seconds(self._runtime_paths)
+        driver = await MindRoomRelateDriver.open(
+            root / name,
+            slow_operation_threshold_seconds=slow_operation_threshold_seconds,
+        )
         try:
             graphiti = MindRoomGraphiti(
                 graph_driver=driver,
