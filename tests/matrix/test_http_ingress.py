@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import os
+import sqlite3
 from contextlib import nullcontext
 from threading import Event
 from typing import TYPE_CHECKING
@@ -26,33 +26,48 @@ from tests.matrix.http_wire_fixtures import MXC_BODY, POST_REQUEST
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from nio.durable import DurableSync
 
-def _hold_wal_fsync(monkeypatch: pytest.MonkeyPatch, wal_fd: int, release: Event, *, fail: bool) -> asyncio.Event:
+
+def _hold_sqlite_commit(
+    monkeypatch: pytest.MonkeyPatch,
+    durable: DurableSync,
+    release: Event,
+    *,
+    fail: bool,
+) -> asyncio.Event:
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
-    fsync = os.fsync
+    writer = durable._store._writer
+    commit = writer._commit
 
-    def hold(fd: int) -> None:
-        if fd == wal_fd:
-            loop.call_soon_threadsafe(started.set)
-            assert release.wait(10), "test did not release WAL fsync"
-            if fail:
-                msg = "WAL writeback failed"
-                raise OSError(msg)
-        fsync(fd)
+    def hold(connection: sqlite3.Connection) -> None:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(10), "test did not release SQLite commit"
+        if fail:
+            msg = "SQLite commit failed"
+            raise sqlite3.OperationalError(msg)
+        commit(connection)
 
-    monkeypatch.setattr(os, "fsync", hold)
+    monkeypatch.setattr(writer, "_commit", hold)
     return started
 
 
+def _assert_no_cleartext(directory: Path, *secrets: str) -> None:
+    for path in directory.iterdir():
+        if path.is_file():
+            stored = path.read_bytes()
+            assert all(secret.encode() not in stored for secret in secrets), path.name
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["deliver", "fsync-error", "durable-close", "client-close", "rollback"])
+@pytest.mark.parametrize("outcome", ["deliver", "commit-error", "durable-close", "client-close", "rollback"])
 async def test_durable_ingress_keeps_inline_audio_and_mxc_keys_out_of_sqlite(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     outcome: str,
 ) -> None:
-    """Real Olm envelopes stay volatile and are delivered FIFO only after WAL fsync succeeds."""
+    """Real Olm envelopes stay volatile and are delivered FIFO only after SQLite commits."""
     client = MindRoomAsyncClient("https://example.org", BOT_ID, device_id="BOT")
     client.user_id = BOT_ID
     client.access_token = "test"  # noqa: S105
@@ -60,6 +75,7 @@ async def test_durable_ingress_keeps_inline_audio_and_mxc_keys_out_of_sqlite(  #
     skip_crypto_maintenance(durable)
     sender = nio.AsyncClient("https://example.org", USER_ID, device_id="CHAT", store_path=str(tmp_path))
     sender.restore_login(USER_ID, "CHAT", "test")
+    assert sender.store is not None
     assert sender.olm is not None
     assert client.olm is not None
     assert client.store is not None
@@ -72,11 +88,19 @@ async def test_durable_ingress_keeps_inline_audio_and_mxc_keys_out_of_sqlite(  #
         {**POST_REQUEST, "path": "/api/follow-up"},
     ]
     release = Event()
+    capturing = closing = None
     unhandled = Mock()
     monkeypatch.setattr(asyncio.get_running_loop(), "call_exception_handler", unhandled)
 
     async def capture(cursor: str, events: list[dict]) -> None:
         await durable._capture_response(json.dumps({"next_batch": cursor, "to_device": {"events": events}}).encode())
+
+    async def ack_completion() -> None:
+        batch = await durable.next_batch()
+        assert batch is not None
+        assert batch.completes_sync
+        assert not batch.records
+        await durable.ack(batch)
 
     try:
         with durable._outbound.transaction():
@@ -96,56 +120,60 @@ async def test_durable_ingress_keeps_inline_audio_and_mxc_keys_out_of_sqlite(  #
             }
             for request in requests
         ]
-        wal = durable._store._wal
-        assert wal._fd is not None
-        started = _hold_wal_fsync(monkeypatch, wal._fd, release, fail=outcome == "fsync-error")
         if outcome == "rollback":
             monkeypatch.setattr(durable, "_complete_input", Mock(side_effect=RuntimeError("abort capture")))
-        with pytest.raises(RuntimeError, match="abort capture") if outcome == "rollback" else nullcontext():
-            await capture("s1", events[:2])
-        assert typed_events == []  # application delivery is deferred out of the transaction
-        if outcome != "rollback":
-            wal.flush()
+            with pytest.raises(RuntimeError, match="abort capture"):
+                await capture("s1", events[:2])
+            await asyncio.sleep(0)  # let the delivery task observe the rollback
+        else:
+            started = _hold_sqlite_commit(monkeypatch, durable, release, fail=outcome == "commit-error")
+            capturing = asyncio.create_task(capture("s1", events[:2]))
             await asyncio.wait_for(started.wait(), timeout=5)
-            assert typed_events == []  # a committed but unsynced Olm ratchet isn't enough
-        if outcome == "deliver":
-            await capture("s2", events[2:])
-            assert typed_events == []
             delivery = client._matrix_http_delivery
             assert delivery is not None
+            assert not delivery.done()
+            assert not capturing.done()
+            assert typed_events == []  # decrypted, but the Olm ratchet isn't durable yet
+            if outcome == "durable-close":
+                closing = asyncio.create_task(durable.close())
+                await asyncio.sleep(0)
+                assert durable.closing
+                assert not closing.done()
+            elif outcome == "client-close":
+                await client.close()
+                assert delivery.cancelled()
             release.set()
-            batch = await durable.next_batch()
-            assert batch is not None
-            assert batch.completes_sync
-            assert not batch.records
-            await delivery
-        elif outcome == "fsync-error":
-            release.set()
-            with pytest.raises(OSError, match="WAL writeback failed"):
-                await durable.next_batch()
-        elif outcome == "durable-close":
-            closing = asyncio.create_task(durable.close())
-            await asyncio.sleep(0)
-            assert durable.closing
-            release.set()
-            await closing
-        elif outcome == "client-close":
-            await client.close()
-            release.set()
-            await durable._make_durable()
-        await asyncio.sleep(0)
+            expected = (
+                pytest.raises(sqlite3.OperationalError, match="SQLite commit failed")
+                if outcome == "commit-error"
+                else nullcontext()
+            )
+            with expected:
+                await capturing
+            if outcome != "client-close":
+                await delivery  # the RPC task must not propagate the capture's failure
+            if closing is not None:
+                await closing
+        if outcome == "deliver":
+            assert [event.source["content"] for event in typed_events] == requests[:2]
+            await ack_completion()
+            # Captures are serialized; the follow-up starts after the first commit.
+            await capture("s2", events[2:])
+            if (delivery := client._matrix_http_delivery) is not None:
+                await delivery
+            await ack_completion()
         assert [event.source["content"] for event in typed_events] == (requests if outcome == "deliver" else [])
-        assert durable.poisoned is (outcome in {"fsync-error", "rollback"})
+        assert durable.poisoned is (outcome in {"commit-error", "rollback"})
+        assert client._matrix_http_pending is None
         assert client._matrix_http_delivery is None
-        unhandled.assert_not_called()
+        _assert_no_cleartext(tmp_path, inline, MXC_BODY["key"]["k"])  # includes any live SQLite WAL
     finally:
         release.set()
+        await asyncio.gather(*(task for task in (capturing, closing) if task is not None), return_exceptions=True)
         await durable.close()
         await client.close()
         await sender.close()
+        sender.store.database.close()
 
-    for path in tmp_path.iterdir():
-        if path.is_file():
-            stored = path.read_bytes()
-            assert inline.encode() not in stored
-            assert MXC_BODY["key"]["k"].encode() not in stored
+    unhandled.assert_not_called()
+    _assert_no_cleartext(tmp_path, inline, MXC_BODY["key"]["k"])

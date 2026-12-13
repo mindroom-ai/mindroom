@@ -323,6 +323,38 @@ async def test_live_durable_drain_retires_abandoned_scoped_put(tmp_path: Path, d
 
 
 @pytest.mark.asyncio
+async def test_retirement_rechecks_pending_request_at_transaction_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with olm_transport(durable_path=tmp_path) as (client, _, requests, _):
+        source = client._durable_session
+        assert source is not None
+        outbound = source._outbound
+        transaction = outbound.async_transaction
+        async with transaction():
+            old = outbound.crypto.enqueue_to_device("m.room.encrypted", {}, request_id="old")
+
+        @asynccontextmanager
+        async def replace_before_entry() -> AsyncIterator[None]:
+            # Settle another operation before the retirement transaction can enter.
+            async with transaction():
+                outbound.crypto.discard_unsent_to_device(old)
+                outbound.crypto.enqueue_to_device("m.room.encrypted", {}, request_id="replacement")
+            async with transaction():
+                yield
+
+        monkeypatch.setattr(outbound, "async_transaction", replace_before_entry)
+        await client.retire_pending_encrypted_to_device(old.request_id)
+
+        pending = outbound.crypto._pending()
+        assert pending is not None
+        assert pending[0].request_id == "replacement"
+        assert not source.poisoned
+        assert not requests
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scoped", [False, True], ids=["legacy", "tagged"])
 async def test_open_desktop_client_retires_ciphertext_only_after_validating_stream(
     tmp_path: Path,

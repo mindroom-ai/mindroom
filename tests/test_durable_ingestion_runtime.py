@@ -334,7 +334,7 @@ async def test_real_poisoned_sync_recovers_on_the_same_store(tmp_path: Path, mon
     runtime.on_session_poisoned = notified
     bot.running = True
 
-    def disk_full() -> None:
+    def disk_full(_connection: sqlite3.Connection) -> None:
         msg = "disk full"
         raise sqlite3.OperationalError(msg)
 
@@ -342,7 +342,7 @@ async def test_real_poisoned_sync_recovers_on_the_same_store(tmp_path: Path, mon
         stream_id = session.stream_id
         skip_crypto_maintenance(session)
         session._transport.request = AsyncMock(return_value=b'{"next_batch":"retry-me"}')
-        monkeypatch.setattr(session._store.database, "commit", disk_full)
+        monkeypatch.setattr(session._store._writer, "_commit", disk_full)
         try:
             runtime.fleet.start_sync([bot])
             sync_task = runtime.fleet._slots[bot.agent_name].sync_task
