@@ -346,6 +346,17 @@ def test_failed_tool_call_is_an_error_row() -> None:
     assert (item.state, item.tool.type, item.tool.is_error) == ("error", "tool_call_completed", True)
 
 
+def test_retired_tool_activity_keeps_the_outcome_without_previews() -> None:
+    """The child feed does not publish previews retained for the child's own continuation."""
+    a = _activity()
+    call = ReportedCall("c1", "sharing_read", {"action": "get_item"}, result="fixture-error", is_error=True)
+    a.tool_completed(ToolCompleted(call=call), now=2.0)
+    (item,) = a.snapshot().items
+    assert item.tool is not None
+    assert item.tool.is_error
+    assert (item.tool.args_preview, item.tool.result_preview) == (None, None)
+
+
 def test_text_past_6000_characters_is_cut_to_the_newest_5000() -> None:
     """The oldest text loses its head first; the order of items stays."""
     a = _activity()

@@ -149,8 +149,9 @@ def _cut_oldest_text(items: list[_SubagentItem], excess: int) -> int:
 
 def _public_entry(entry: ToolTraceEntry) -> ToolTraceEntry:
     """Return a new entry with only the public fields a shown tool trace carries, with previews cut to 300 characters."""
-    args_preview, args_cut = _cut_preview(entry.args_preview)
-    result_preview, result_cut = _cut_preview(entry.result_preview)
+    args, result = entry.public_previews()
+    args_preview, args_cut = _cut_preview(args)
+    result_preview, result_cut = _cut_preview(result)
     return ToolTraceEntry(
         type=entry.type,
         tool_name=entry.tool_name,

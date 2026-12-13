@@ -259,9 +259,10 @@ def format_stream_tool_event(
         if started
         else format_tool_completed_event(event.call, preview_limits=tool_state.preview_limits)
     )
-    message = f"{escape(trace.tool_name, quote=True)}({escape(trace.args_preview or '', quote=True)})"
+    args, result = trace.public_previews()
+    message = f"{escape(trace.tool_name, quote=True)}({escape(args or '', quote=True)})"
     if not started:
-        message += f"\n{escape(trace.result_preview or '', quote=True)}"
+        message += f"\n{escape(result or '', quote=True)}"
     return f'<tool id="{tool_id}" state="{"start" if started else "done"}">{message}</tool>'
 
 

@@ -29,6 +29,7 @@ from mindroom.delegation import lifecycle as delegation_lifecycle
 from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.continuation import _calls_account
 from mindroom.delegation.hooks import before_delegation as hooks_before_delegation
 from mindroom.delegation.lifecycle import reserve_child_turn
 from mindroom.delegation.recovery import read_child_run
@@ -40,7 +41,7 @@ from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.replies import ReplyStopped
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT
 from mindroom.live_frames.subagents import _run_meta
-from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.orchestration import tool_job_runtime as tool_job_coordinator
 from mindroom.prompts import BACKGROUND_JOBS_CONTINUED_NOTICE, SUBAGENT_RESTART_CONTINUATION_PROMPT
 from mindroom.reactive_triggers.store import ReactiveTriggerStoreError
@@ -749,6 +750,38 @@ async def test_a_continued_subagent_is_told_its_calls_when_its_history_limits_le
             assert "contents of a" not in json.dumps(asdict(replace(job, adapter={"child": job.adapter["child"]})))
         finally:
             await conversation.close()
+
+
+def test_subagent_continuation_recovers_bounded_previews_for_retired_calls() -> None:
+    """The child account keeps outcomes even when full tool history is disabled."""
+    config = delegating_config()
+    config.agents["code"].max_tool_calls_from_history = 0
+    config.defaults.tool_trace_preview.max_result_chars = 64
+    run = RunRecord(
+        run_id="child",
+        tools=[
+            ToolExecution(
+                tool_call_id="read",
+                tool_name="sharing_read",
+                tool_args={"action": "get_item", "item_id": "fixture-input"},
+                result="x" * 100,
+            ),
+            ToolExecution(
+                tool_call_id="write",
+                tool_name="call_tool",
+                tool_args={"name": "sharing_write", "arguments": {"action": "stage_item", "title": "fixture-input"}},
+                result="fixture-validation-error",
+                is_error=True,
+            ),
+        ],
+    )
+
+    account = _calls_account(run, config)
+    assert f'finished with input preview "action=get_item" and output preview "{"x" * 63}…"' in account
+    assert "failed with input preview" in account
+    assert "stage_item" in account
+    assert 'error preview "Private sharing call failed; details are hidden."' in account
+    assert "fixture-" not in account
 
 
 @pytest.mark.asyncio
