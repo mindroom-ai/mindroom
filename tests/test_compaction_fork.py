@@ -10,7 +10,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Never
 from uuid import uuid4
 
 import httpx2
@@ -1948,6 +1948,31 @@ async def test_warm_fork_auth_failure_does_not_retry_cold_without_an_eligible_fa
     assert len(warm.requests) == 1
     assert not primary.requests
     assert not backup.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["dispatch", "load"])
+async def test_warm_fork_auth_failure_does_not_retry_cold_after_backup_fails(failure: str) -> None:
+    auth = AuthenticationFailed("bad key", provider="openai")
+    quota = ProviderError("Backup quota exhausted", provider="openai", code=QUOTA_EXHAUSTED)
+    primary = summary_model("Unexpected cold retry", model_id=_ID.id, provider=_ID.provider)
+    backup = summary_model(quota, default=None)
+    warm, summarizer, fork, runs = _fork_case([_raise_step(auth)], primary, xml_fallback=backup)
+    if failure == "load":
+
+        def fail_to_load() -> Never:
+            raise quota
+
+        [route] = summarizer.fallbacks
+        summarizer = replace(summarizer, fallbacks=(replace(route, model=None, loader=fail_to_load),))
+
+    with pytest.raises(ProviderError) as raised:
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert raised.value is (auth if failure == "load" else quota)
+    assert len(warm.requests) == 1
+    assert not primary.requests
+    assert len(backup.requests) == int(failure == "dispatch")
 
 
 @pytest.mark.parametrize("backup_fails", [False, True], ids=["backup-serves", "primary-xml-last"])

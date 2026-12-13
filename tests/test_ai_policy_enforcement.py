@@ -497,6 +497,89 @@ async def test_summary_skips_bound_active_fallback_when_policy_scope_narrows(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    ["allow-existing-tag", "replace-destination", "add-unpinned-tag", "narrow-agent-cap"],
+)
+async def test_lazy_compaction_fallback_build_uses_live_policy(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A new grant still requires a pinned tag, an unchanged route, and permission from the live agent cap."""
+    config = Config.model_validate(
+        {
+            "ai_policy": {"default": ["local"]},
+            "agents": {"agent": {"display_name": "Agent", "model": "primary", "allow_ai_tags": ["local", "cloud"]}},
+            "models": {
+                name: {"provider": "openai", "id": name, "context_window": 48_000} for name in ("primary", "backup")
+            },
+        },
+    )
+    config.models["primary"].fallbacks = ["backup"]
+    config.models["primary"].tags = ["local"]
+    config.models["backup"].tags = [] if change == "add-unpinned-tag" else ["cloud"]
+    reloaded = config.model_copy(deep=True)
+    reloaded.ai_policy = AIPolicyConfig(default=["local", "cloud"])
+    reloaded.models["backup"].tags = ["cloud"]
+    if change == "replace-destination":
+        reloaded.models["backup"].id = "replacement"
+    if change == "narrow-agent-cap":
+        reloaded.agents["agent"].allow_ai_tags = ["local"]
+    live = config
+    refusal = ModelSafeguardRefusal(provider="OpenAI")
+    built: list[str] = []
+
+    async def refuse_after_reload() -> None:
+        nonlocal live
+        assert built == ["primary"]
+        live = reloaded
+        raise refusal
+
+    primary = summary_model([Await(refuse_after_reload)], model_id="primary", provider="OpenAI")
+    backup = summary_model("Backup summary", model_id="backup", provider="OpenAI")
+    adapters = {provider.identity.id: provider for provider in (primary, backup)}
+
+    def build(model: ModelConfig, *_args: object, **_kwargs: object) -> ScriptedModel:
+        built.append(model.id)
+        return adapters[model.id]
+
+    monkeypatch.setattr(registry, "_build_adapter", build)
+    settings = config.resolve_scope("agent").history_settings
+    plan = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="primary")
+    with agent_ai_policy_scope(config, "agent"), live_config_context(lambda: live):
+        summarizer = load_summarizer(
+            plan.execution_plan,
+            settings,
+            config=config,
+            runtime_paths=runtime_paths,
+            session_id="session",
+            scope=HistoryScope(kind="agent", scope_id="agent"),
+            on_usage=None,
+        )
+        [route] = summarizer.fallbacks
+        assert route.model is None
+        assert route.loader is not None
+        assert route.eligible is not None
+        assert not route.eligible()
+        runs = [_completed_run("old", agent_id="agent")]
+        if change == "allow-existing-tag":
+            assert await summarize_runs(summarizer, None, runs) == ("Backup summary", "backup")
+            assert route.eligible()
+            assert built == ["primary", "backup"]
+            assert len(backup.requests) == 1
+        else:
+            with pytest.raises(ModelSafeguardRefusal) as raised:
+                await summarize_runs(summarizer, None, runs)
+            assert raised.value is refusal
+            assert not route.eligible()
+            with pytest.raises(AIPolicyError, match=r"models\.backup"):
+                route.load()
+            assert built == ["primary"]
+            assert not backup.requests
+
+
+@pytest.mark.asyncio
 async def test_embedder_probe_build_gate_and_mem0(
     runtime_paths: RuntimePaths,
     tmp_path: Path,

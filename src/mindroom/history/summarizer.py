@@ -135,17 +135,17 @@ class ChunkState:
     fork: SummaryFork | None = None
     shrunk_budget_tokens: int | None = None
     fork_only: bool = False
-    warm_failure: str | None = field(default=None, init=False)
+    warm_failure: Exception | None = field(default=None, init=False)
 
     def _xml_models(self) -> Iterator[SummaryModel]:
-        """After a failed warm fork try the remaining routes before considering cold XML on primary."""
+        """Try backups first after a failed warm fork, and never revisit a primary that rejected authentication."""
         current = self.current_model
         if self.warm_failure is None:
             yield current
         while self.fallbacks:
             fallback, self.fallbacks = self.fallbacks[0], self.fallbacks[1:]
             yield fallback
-        if self.warm_failure is not None:
+        if self.warm_failure is not None and not isinstance(self.warm_failure, AuthenticationFailed):
             yield current
 
 
@@ -437,11 +437,12 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
         if state.fork_only:
             log_outcome("Compaction fork failed", compaction_strategy="fork", error=failure_text(exc))
             raise
-        state.warm_failure = _fork_fallback_reason(exc)
+        state.warm_failure = exc
+        fork_fallback_reason = _fork_fallback_reason(exc)
         log_outcome(
             "Compaction fork failed; falling back to XML summary",
             compaction_strategy="xml",
-            fork_fallback_reason=state.warm_failure,
+            fork_fallback_reason=fork_fallback_reason,
             error=failure_text(exc),
         )
         return None
@@ -495,10 +496,10 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         return _BuiltInput("", [], original)
 
     first = st.current_model
-    last_error: Exception | None = None
+    last_error: Exception | None = st.warm_failure if isinstance(st.warm_failure, AuthenticationFailed) else None
     reusable: _BuiltInput | None = None
     for route in st._xml_models():
-        if route is first and st.warm_failure == "safeguard_refusal" and last_error is not None:
+        if route is first and isinstance(st.warm_failure, ModelSafeguardRefusal) and last_error is not None:
             # A distinct route was actually tried; don't send the history back to the refusing route.
             break
         if route.eligible is not None and not route.eligible():
@@ -530,7 +531,11 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         if not xml.text:
             continue
         retry = DEFAULT_SUMMARY_RETRY_POLICY
-        if candidate is first and st.warm_failure in {"safeguard_refusal", "timeout"}:
+        if (
+            candidate is first
+            and st.warm_failure is not None
+            and (isinstance(st.warm_failure, ModelSafeguardRefusal) or is_summary_timeout(st.warm_failure))
+        ):
             retry = replace(retry, max_attempts=1)
 
         source = xml.source

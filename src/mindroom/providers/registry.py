@@ -543,8 +543,9 @@ def _build_single_provider(
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
-    with rebind_ai_policy_scope(bound_scope):
-        if denial := _model_denial(config, model_name, purpose, site="model_provider"):
+    live = live_runtime_config() or config
+    with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
+        if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
             raise denial
     model_config = configured_model(config, runtime_paths, model_name)
     adapter = _build_adapter(model_config, config, runtime_paths, execution_identity=execution_identity)
