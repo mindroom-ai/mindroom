@@ -9825,6 +9825,9 @@ async def test_protected_reply_projection_recovery_preserves_completed_run_effec
     request = _plain_request(_target(thread_id="$thread", reply_to_event_id="$source"), source_event_id="$source")
     store = runner.deps.replies.store
     await _admit_approval_source(store)
+    bot.config.agents["general"].skill_learning.enabled = True
+    reviews = _RecordedSkillReviews()
+    monkeypatch.setattr(bot.orchestrator, "_skill_reviews", reviews)
     automations = _RecordedAutomations()
     monkeypatch.setattr(bot.orchestrator, "_automations", automations)
     question = '```interactive\n{"question":"Choose","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```'
@@ -9914,6 +9917,8 @@ async def test_protected_reply_projection_recovery_preserves_completed_run_effec
                 assert automations.finished == [(source_ids, True)]
                 assert [call[0] for call in provider.calls].count("store") == 1
                 assert notices_before_recovery == writes_before_recovery == (0 if cli_approval else 1)
+                assert [action for action, _ in reviews.calls] == ["cancel", "maybe_review"]
+                assert reviews.calls[-1][1]["session_id"] == request.response_envelope.target.session_id
             finally:
                 await client.close()
 

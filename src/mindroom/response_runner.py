@@ -46,7 +46,6 @@ from mindroom.final_delivery import (
     Failed,
     FailureCause,
     FinalDeliveryOutcome,
-    Owed,
     Suppressed,
     Suppression,
     TurnProgress,
@@ -2492,19 +2491,11 @@ class ResponseRunner:
         # message:before_response, has a completed record but did not deliver it.
         generated = False
 
-        def build_post_response_outcome(final: FinalDeliveryOutcome) -> ResponseOutcome:
-            # A live CLI approval still owns this protected FINAL after enqueue. Dispatch will run
-            # the completion effects once it acknowledges the answer, as for a separate resume span.
-            approval_owns_effects = (
-                lifecycle.identity._memory_reply_binding is not None
-                and isinstance(final.ending, Owed)
-                and (handle := current_span()) is not None
-                and handle.reply.approval_id is not None
-            )
+        def build_post_response_outcome(_final_delivery_outcome: FinalDeliveryOutcome) -> ResponseOutcome:
             return ResponseOutcome(
                 response_run_id=recorder.run_id or turn.run_id,
                 # A turn that never returned a delivery was cut short, even when its record completed first.
-                run_succeeded=generated and recorder.outcome == "completed" and not approval_owns_effects,
+                run_succeeded=generated and recorder.outcome == "completed",
                 response_target=turn.runtime.tool_context.target,
                 thread_summary_message_count_hint=self.locked.thread_summary_message_count_hint(request),
                 thread_summary_entity_name=self.deps.agent_name,

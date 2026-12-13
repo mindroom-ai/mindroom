@@ -682,11 +682,24 @@ class LockedTurns:
                     contact_turn=request.contact is not None or protected,
                 )
             progress.ending = outcome.ending
+
+            def live_effects_deps() -> PostResponseEffectsDeps:
+                deps = post_response_deps()
+                if (
+                    protected
+                    and isinstance(outcome.ending, Owed)
+                    and handle is not None
+                    and handle.reply.approval_id is not None
+                ):
+                    # Approval recovery runs these effects once FINAL settles; skill review stays with the live run.
+                    return replace(deps, queue_memory_persistence=None, notify_response_finished=None)
+                return deps
+
             await self._finalize_locked_outcome(
                 lifecycle,
                 outcome,
                 post_response_outcome=build_post_response_outcome(outcome),
-                post_response_deps=post_response_deps,
+                post_response_deps=live_effects_deps,
             )
             if cancelled is not None:
                 raise cancelled

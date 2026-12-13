@@ -39,7 +39,7 @@ from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import patch_response_runner_module
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
     from mindroom.response_turn import TurnSinks
@@ -98,9 +98,13 @@ class _FakeHomeserver:
         operation: str = "send_message",
         transaction_id: str | None = None,
         transient_failure_recoverable: bool = False,
+        wire_event_type: str | None = None,
+        authorize_attempt: Callable[[], Awaitable[None]] | None = None,
+        write_allowed: Callable[[], bool] | None = None,
     ) -> MatrixSendOutcome:
-        """Accept one send, deduplicating on transaction ID like a homeserver."""
+        """Accept one ordinary send, deduplicating on transaction ID like a homeserver."""
         del operation, transient_failure_recoverable
+        assert (wire_event_type, authorize_attempt, write_allowed) == (None, None, None)
         assert message_type == "m.room.message"
         if content.get("body") == "Thinking...":
             self.placeholder_sends.append((transaction_id, content.get(STREAM_STATUS_KEY)))
