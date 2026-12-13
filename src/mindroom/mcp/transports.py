@@ -6,7 +6,7 @@ import asyncio
 import functools
 import ipaddress
 import re
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -167,15 +167,15 @@ async def _streamable_http_client(
     url: str,
     *,
     headers: dict[str, str],
-    timeout: float,  # noqa: ASYNC109 - Signature must match sse_client.
-    sse_read_timeout: float,
+    startup_timeout_seconds: float,
     close_timeout_seconds: float,
     close_request: asyncio.Future[float] | None,
     httpx_client_factory: Callable[..., httpx2.AsyncClient],
 ) -> AsyncIterator[_TransportStreams]:
-    """Open streamable HTTP on a factory-built client, matching `sse_client`'s client construction."""
+    """Open streamable HTTP without an HTTP read deadline while the session is in use."""
+    http_timeout = httpx2.Timeout(startup_timeout_seconds, read=None)
     async with (
-        httpx_client_factory(headers=headers, timeout=httpx2.Timeout(timeout, read=sse_read_timeout)) as http_client,
+        httpx_client_factory(headers=headers, timeout=http_timeout) as http_client,
         # Tool results may exceed the SDK's default 1 MiB per-event cap, which 1.x did not have.
         streamable_http_client(url, http_client=http_client, max_sse_event_size=None) as streams,
     ):
@@ -187,7 +187,7 @@ async def _streamable_http_client(
             if close_request is not None and close_request.done() and not close_request.cancelled():
                 remaining = close_request.result() - asyncio.get_running_loop().time()
             budget = max(0.001, remaining)
-            http_client.timeout = httpx2.Timeout(min(timeout, budget), read=min(sse_read_timeout, budget))
+            http_client.timeout = httpx2.Timeout(min(startup_timeout_seconds, budget), read=budget)
 
 
 @contextmanager
@@ -242,24 +242,41 @@ async def _open_remote_transport(
         **_interpolate_mcp_headers(server_config.headers, runtime_paths),
         **(dict(extra_headers) if extra_headers is not None else {}),
     }
-    client = (
-        sse_client
-        if transport == "sse"
-        else functools.partial(
-            _streamable_http_client,
-            close_timeout_seconds=server_config.close_timeout_seconds,
-            close_request=close_request,
-        )
-    )
+    startup_timeout_seconds = server_config.startup_timeout_seconds
     async with AsyncExitStack() as sessions:
-        # Limit the override to the SDK's open, not code that runs in the caller while the transport is in use.
-        with _unbounded_sse_events() if transport == "sse" else nullcontext():
+        if transport == "sse":
+
+            def sse_httpx_client_factory(
+                headers: dict[str, str] | None = None,
+                timeout: httpx2.Timeout | None = None,
+                auth: httpx2.Auth | None = None,
+            ) -> httpx2.AsyncClient:
+                # The shared SSE stream must not expire while the SDK is tracking per-call deadlines.
+                timeout = timeout if timeout is not None else httpx2.Timeout(startup_timeout_seconds)
+                return httpx_client_factory(
+                    headers=headers,
+                    timeout=httpx2.Timeout(connect=timeout.connect, read=None, write=timeout.write, pool=timeout.pool),
+                    auth=auth,
+                )
+
+            # Limit the override to the SDK's open, not code that runs in the caller while the transport is in use.
+            with _unbounded_sse_events():
+                streams = await sessions.enter_async_context(
+                    sse_client(
+                        url,
+                        headers=headers,
+                        timeout=startup_timeout_seconds,
+                        httpx_client_factory=sse_httpx_client_factory,
+                    ),
+                )
+        else:
             streams = await sessions.enter_async_context(
-                client(
+                _streamable_http_client(
                     url,
                     headers=headers,
-                    timeout=server_config.startup_timeout_seconds,
-                    sse_read_timeout=server_config.call_timeout_seconds,
+                    startup_timeout_seconds=startup_timeout_seconds,
+                    close_timeout_seconds=server_config.close_timeout_seconds,
+                    close_request=close_request,
                     httpx_client_factory=httpx_client_factory,
                 ),
             )

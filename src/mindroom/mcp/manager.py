@@ -1156,6 +1156,8 @@ class MCPServerManager:
                         ),
                     )
                     raise rejection from dispatch_error
+            if isinstance(dispatch_error, MCPTimeoutError) and _session_is_alive(state):
+                raise
             if state.last_error is not None or not state.config.auto_reconnect:
                 raise
             ambiguous_dispatch_error = dispatch_error
@@ -1320,7 +1322,7 @@ class MCPServerManager:
             msg = f"MCP server '{state.server_id}' is not connected"
             raise MCPConnectionError(state.server_id, msg)
 
-    async def _call_tool_once(
+    async def _call_tool_once(  # noqa: C901 - Translate SDK errors at the dispatch boundary.
         self,
         state: MCPServerState,
         remote_tool_name: str,
@@ -1364,6 +1366,12 @@ class MCPServerManager:
                     raise MCPConnectionError(state.server_id, msg) from owner_error  # noqa: TRY301 - normalize SDK errors at one boundary
             result = await call_task
         except SdkMCPError as exc:
+            if exc.code == mcp_types.REQUEST_TIMEOUT:
+                msg = (
+                    f"MCP tool call '{remote_tool_name}' timed out after {timeout_seconds:g}s; "
+                    "remote call outcome is unknown"
+                )
+                raise MCPTimeoutError(state.server_id, msg) from exc
             # Invalid params is always the server's own answer; the SDK raises other codes for transport failures too.
             if exc.code != mcp_types.INVALID_PARAMS:
                 self._raise_runtime_exception(state.server_id, exc)
@@ -2148,6 +2156,8 @@ class MCPServerManager:
         if isinstance(exc, MCPError):
             raise exc
         message = self._runtime_exception_message(exc)
-        if isinstance(exc, TimeoutError | asyncio.TimeoutError):
+        if isinstance(exc, TimeoutError | asyncio.TimeoutError) or (
+            isinstance(exc, SdkMCPError) and exc.code == mcp_types.REQUEST_TIMEOUT
+        ):
             raise MCPTimeoutError(server_id, f"MCP operation timed out: {message}") from exc
         raise MCPConnectionError(server_id, f"MCP operation failed: {message}") from exc

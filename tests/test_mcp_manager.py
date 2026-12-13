@@ -1542,14 +1542,20 @@ async def test_terminal_oauth_refresh_rejection_disconnects_and_evicts_cached_se
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dispatch_error",
+    [BrokenPipeError("Connection closed"), SdkMCPError(mcp_types.REQUEST_TIMEOUT, "Request 'tools/call' timed out")],
+    ids=["connection-closed", "request-timeout"],
+)
 async def test_mcp_http_401_disconnects_without_replaying_ambiguous_tool_call(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    dispatch_error: Exception,
 ) -> None:
-    """A structured bearer rejection becomes reconnect-required without dispatch replay."""
+    """A structured bearer rejection takes precedence even when only the request timed out."""
     _patch_manager(monkeypatch)
     _FakeClientSession.tool_list = [_tool("echo")]
-    _FakeClientSession.planned_tool_results = [BrokenPipeError("Connection closed")]
+    _FakeClientSession.planned_tool_results = [dispatch_error]
     runtime_paths = _runtime_paths(tmp_path)
     worker_target = _worker_target("@alice:example.test")
     _save_mcp_oauth_credentials(runtime_paths, worker_target, "rejected-token")
@@ -1574,6 +1580,9 @@ async def test_mcp_http_401_disconnects_without_replaying_ambiguous_tool_call(
         )
 
     assert exc_info.value.reason == "access_rejected"
+    expected_cause = MCPTimeoutError if isinstance(dispatch_error, SdkMCPError) else MCPConnectionError
+    assert isinstance(exc_info.value.__cause__, expected_cause)
+    assert exc_info.value.__cause__.__cause__ is dispatch_error
     assert _FakeClientSession.call_tool_invocation_count == 1
     assert cached_session.closed is True
     assert manager._scoped_states == {}
@@ -3479,12 +3488,12 @@ async def test_mcp_call_timings_classify_unavailable_tools_as_protocol_errors(
     "dispatch_error",
     [
         BrokenPipeError("transport closed"),
+        httpx2.ReadTimeout("transport read timed out"),
         # The SDK raises these codes for transport failures too, so they stay ambiguous.
         SdkMCPError(mcp_types.CONNECTION_CLOSED, "Connection closed"),
         SdkMCPError(mcp_types.INTERNAL_ERROR, "Server returned an error response"),
-        SdkMCPError(mcp_types.REQUEST_TIMEOUT, "Request 'tools/call' timed out"),
     ],
-    ids=["transport", "connection-closed", "internal-error", "request-timeout"],
+    ids=["transport", "http-read-timeout", "connection-closed", "internal-error"],
 )
 async def test_mcp_manager_reconnects_for_future_calls_without_replaying_ambiguous_failure(
     monkeypatch: pytest.MonkeyPatch,
@@ -3507,6 +3516,85 @@ async def test_mcp_manager_reconnects_for_future_calls_without_replaying_ambiguo
     assert str(raised.value) == f"MCP server 'demo' remote call outcome is unknown; retry manually ({reason})"
     assert _FakeClientSession.call_tool_invocation_count == 1
     assert len(_FakeClientSession.sessions) == 2
+
+
+@pytest.mark.asyncio
+async def test_mcp_request_timeout_keeps_live_session_for_parallel_and_later_calls(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An SDK timeout is an ambiguous outcome for one call, not a session failure."""
+    _patch_manager(monkeypatch)
+    _FakeClientSession.tool_list = [_tool("echo")]
+    _FakeClientSession.parallel_call_gate = asyncio.Event()
+    _FakeClientSession.parallel_call_target_count = 2
+    sdk_timeout = SdkMCPError(mcp_types.REQUEST_TIMEOUT, "Request 'tools/call' timed out")
+    pong = CallToolResult(content=[mcp_types.TextContent(type="text", text="pong")])
+    _FakeClientSession.planned_tool_results = [sdk_timeout, pong, pong]
+    manager = MCPServerManager(_runtime_paths(tmp_path))
+    server = MCPServerConfig(transport="stdio", command="npx", max_concurrent_calls=2)
+
+    try:
+        await manager.sync_servers(_ConfigStub({"demo": server}))
+        session = _FakeClientSession.sessions[0]
+        catalog = manager.get_catalog("demo")
+
+        async def timed_call() -> None:
+            message = "'echo' timed out after 2s; remote call outcome is unknown"
+            with pytest.raises(MCPTimeoutError, match=message) as exc:
+                await manager.call_tool("demo", "echo", {}, timeout_seconds=2)
+            assert exc.value.__cause__ is sdk_timeout
+
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            group.create_task(timed_call())
+            sibling = group.create_task(manager.call_tool("demo", "echo", {}))
+        assert sibling.result().content == "pong"
+        assert (await manager.call_tool("demo", "echo", {})).content == "pong"
+        assert _FakeClientSession.sessions == [session]
+        assert not session.closed
+        assert manager.get_catalog("demo") is catalog
+        assert _FakeClientSession.call_tool_invocation_count == 3
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_mcp_request_timeout_reconnects_if_session_owner_has_exited(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """When a timeout and owner exit coincide, repair the session without replaying the call."""
+    _patch_manager(monkeypatch)
+    _FakeClientSession.tool_list = [_tool("echo")]
+    pong = CallToolResult(content=[mcp_types.TextContent(type="text", text="pong")])
+    _FakeClientSession.planned_tool_results = [pong]
+    manager = MCPServerManager(_runtime_paths(tmp_path))
+    server = MCPServerConfig(transport="stdio", command="npx")
+
+    try:
+        await manager.sync_servers(_ConfigStub({"demo": server}))
+        state = manager._states["demo"]
+        owner, close_request = state.session_owner_task, state.session_close_request
+        assert owner is not None
+        assert close_request is not None
+        sdk_timeout = SdkMCPError(mcp_types.REQUEST_TIMEOUT, "Request 'tools/call' timed out")
+
+        async def timeout_as_owner_exits(*_args: object, **_kwargs: object) -> CallToolResult:
+            _FakeClientSession.call_tool_invocation_count += 1
+            close_request.set_result(asyncio.get_running_loop().time() + server.close_timeout_seconds)
+            await owner
+            raise sdk_timeout
+
+        monkeypatch.setattr(_FakeClientSession.sessions[0], "call_tool", timeout_as_owner_exits)
+        with pytest.raises(MCPConnectionError, match="outcome is unknown; retry manually") as exc:
+            await manager.call_tool("demo", "echo", {})
+        assert isinstance(exc.value.__cause__, MCPTimeoutError)
+        assert exc.value.__cause__.__cause__ is sdk_timeout
+        assert _FakeClientSession.call_tool_invocation_count == 1
+        assert len(_FakeClientSession.sessions) == 2
+        assert (await manager.call_tool("demo", "echo", {})).content == "pong"
+    finally:
+        await manager.shutdown()
 
 
 @pytest.mark.asyncio
@@ -3544,6 +3632,14 @@ def test_mcp_manager_wraps_exception_group_with_inner_message(tmp_path: Path) ->
 
     assert "unhandled errors in a TaskGroup" in str(raised.value)
     assert "transport handshake failed" in str(raised.value)
+    assert raised.value.__cause__ is exc
+
+
+def test_mcp_manager_classifies_sdk_timeout_outside_tool_dispatch(tmp_path: Path) -> None:
+    """Non-tool requests use the same timeout category and retain the SDK cause."""
+    exc = SdkMCPError(mcp_types.REQUEST_TIMEOUT, "Request 'tools/list' timed out")
+    with pytest.raises(MCPTimeoutError, match="MCP operation timed out:") as raised:
+        MCPServerManager(_runtime_paths(tmp_path))._raise_runtime_exception("demo", exc)
     assert raised.value.__cause__ is exc
 
 
@@ -3647,8 +3743,9 @@ async def test_mcp_manager_does_not_retry_explicit_tool_errors(
         (SdkMCPError(mcp_types.INVALID_PARAMS, "invalid arguments"), None),
         (BrokenPipeError("transport closed"), MCPConnectionError),
         (TimeoutError("no response"), MCPTimeoutError),
+        (SdkMCPError(mcp_types.REQUEST_TIMEOUT, "Request 'tools/call' timed out"), MCPTimeoutError),
     ],
-    ids=["application-error", "invalid-params", "connection-error", "timeout"],
+    ids=["application-error", "invalid-params", "connection-error", "timeout", "sdk-timeout"],
 )
 async def test_mcp_tool_failure_breaker_distinguishes_application_and_transport_errors(
     monkeypatch: pytest.MonkeyPatch,
