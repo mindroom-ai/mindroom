@@ -8,7 +8,6 @@ import json
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from contextvars import Context
 from dataclasses import asdict, dataclass
-from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any, NoReturn, Protocol, cast, runtime_checkable
 from uuid import uuid4
@@ -42,7 +41,7 @@ from mindroom.mcp.errors import (
 from mindroom.mcp.oauth import mcp_oauth_provider, mcp_oauth_provider_id
 from mindroom.mcp.registry import mcp_tool_name
 from mindroom.mcp.results import tool_value_from_call_result
-from mindroom.mcp.transports import build_transport_handle, call_with_streamable_http_cleanup
+from mindroom.mcp.transports import build_transport_handle
 from mindroom.mcp.types import (
     MCPDiscoveredTool,
     MCPOAuthCredentialScope,
@@ -1345,7 +1344,7 @@ class MCPServerManager:
             msg = f"MCP server '{state.server_id}' is not connected"
             raise MCPConnectionError(state.server_id, msg)
 
-    async def _call_tool_once(  # noqa: C901 - Translate SDK errors at the dispatch boundary.
+    async def _call_tool_once(
         self,
         state: MCPServerState,
         remote_tool_name: str,
@@ -1360,17 +1359,15 @@ class MCPServerManager:
             msg = f"MCP server '{state.server_id}' is not connected"
             raise MCPConnectionError(state.server_id, msg)
         try:
-            call = partial(
-                session.call_tool,
-                remote_tool_name,
-                arguments=arguments,
-                read_timeout_seconds=timeout_seconds,
-                progress_callback=progress_callback,
-            )
             # The SDK keeps the context each request is sent from until the session's next message, and a
             # turn's contextvars hold its Agent and tools.
             call_task = asyncio.create_task(
-                call_with_streamable_http_cleanup(call) if state.config.transport == "streamable-http" else call(),
+                session.call_tool(
+                    remote_tool_name,
+                    arguments=arguments,
+                    read_timeout_seconds=timeout_seconds,
+                    progress_callback=progress_callback,
+                ),
                 context=Context(),
             )
             if owner_task is not None:
@@ -1391,18 +1388,7 @@ class MCPServerManager:
                     raise MCPConnectionError(state.server_id, msg) from owner_error  # noqa: TRY301 - normalize SDK errors at one boundary
             result = await call_task
         except SdkMCPError as exc:
-            if exc.code == mcp_types.REQUEST_TIMEOUT:
-                msg = (
-                    f"MCP tool call '{remote_tool_name}' timed out after {timeout_seconds:g}s; "
-                    "remote call outcome is unknown"
-                )
-                raise MCPTimeoutError(state.server_id, msg) from exc
-            # Invalid params is always the server's own answer; the SDK raises other codes for transport failures too.
-            if exc.code != mcp_types.INVALID_PARAMS:
-                self._raise_runtime_exception(state.server_id, exc)
-            msg = f"MCP error {exc.code}: {exc.message}"
-            schema = self._sent_input_schema(state, remote_tool_name)
-            raise MCPToolCallError(state.server_id, msg, input_schema=schema) from exc
+            self._raise_sdk_tool_error(state, remote_tool_name, timeout_seconds, exc)
         except Exception as exc:
             self._raise_runtime_exception(state.server_id, exc)
         try:
@@ -1410,6 +1396,26 @@ class MCPServerManager:
         except MCPToolCallError as exc:
             exc.input_schema = self._sent_input_schema(state, remote_tool_name)
             raise
+
+    def _raise_sdk_tool_error(
+        self,
+        state: MCPServerState,
+        remote_tool_name: str,
+        timeout_seconds: float,
+        exc: SdkMCPError,
+    ) -> NoReturn:
+        if exc.code == mcp_types.REQUEST_TIMEOUT:
+            msg = (
+                f"MCP tool call '{remote_tool_name}' timed out after {timeout_seconds:g}s; "
+                "remote call outcome is unknown"
+            )
+            raise MCPTimeoutError(state.server_id, msg) from exc
+        # Invalid params is always the server's own answer; the SDK raises other codes for transport failures too.
+        if exc.code != mcp_types.INVALID_PARAMS:
+            self._raise_runtime_exception(state.server_id, exc)
+        msg = f"MCP error {exc.code}: {exc.message}"
+        schema = self._sent_input_schema(state, remote_tool_name)
+        raise MCPToolCallError(state.server_id, msg, input_schema=schema) from exc
 
     @staticmethod
     def _sent_input_schema(state: MCPServerState, remote_tool_name: str) -> dict[str, Any] | None:

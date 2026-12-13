@@ -10,9 +10,8 @@ import re
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
-import anyio
 import httpx2
 import mcp.client.sse as mcp_sse_client
 from mcp.client.sse import sse_client
@@ -24,7 +23,7 @@ from mindroom.server_fetch_httpx2 import ServerFetchAsyncHTTPX2Transport
 from mindroom.server_fetch_url import validate_server_fetch_url
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
     from contextlib import AbstractAsyncContextManager
     from typing import Any
 
@@ -35,12 +34,10 @@ if TYPE_CHECKING:
 
     _IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
-__all__ = ["build_transport_handle", "call_with_streamable_http_cleanup"]
+__all__ = ["build_transport_handle"]
 
 _ENV_REFERENCE_PATTERN = re.compile(r"\$\{([^}]+)\}")
 _UNBOUNDED_SSE_EVENTS: ContextVar[bool] = ContextVar("mindroom_unbounded_sse_events", default=False)
-_TOOL_POST: ContextVar[_StreamableHTTPToolPost | None] = ContextVar("mindroom_streamable_http_tool_post", default=None)
-_TOOL_POST_EXTENSION = "mindroom_tool_post"
 _installed_sse_opener: Callable[..., AbstractAsyncContextManager[httpx2.EventSource]] | None = None
 
 # The private networks a server with `allow_private_network` may reach: RFC 1918 and IPv6 unique-local addresses.
@@ -75,89 +72,6 @@ class _MCPHTTPAuthorizationTracker:
         return self.rejected
 
 
-class _StreamableHTTPToolPost:
-    """Tie a tool call to its own HTTP exchange, not the session or the SDK's cancel notification."""
-
-    def __init__(self) -> None:
-        self._io: anyio.CancelScope | None = None
-        self.abandoned = False
-
-    def abandon(self) -> None:
-        """Release an exchange whose caller no longer needs its response."""
-        self.abandoned = True
-        if self._io is not None:
-            self._io.cancel()
-
-    @contextmanager
-    def interruptible_io(self) -> Iterator[None]:
-        """Allow local cancellation to end I/O without escaping into the SDK task group."""
-        # Cancellation must not escape into the SDK task group, which also owns sibling POSTs.
-        with anyio.CancelScope() as scope:
-            self._io = scope
-            try:
-                if self.abandoned:
-                    scope.cancel()
-                yield
-            finally:
-                self._io = None
-
-
-class _ToolPostResponseStream(httpx2.AsyncByteStream):
-    def __init__(self, response: httpx2.Response, post: _StreamableHTTPToolPost) -> None:
-        self._stream = cast("httpx2.AsyncByteStream", response.stream)
-        self._post = post
-        self._is_sse = response.is_success and (
-            response.headers.get("content-type", "").lower().startswith("text/event-stream")
-        )
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        chunks = self._stream.__aiter__()
-        while not self._post.abandoned:
-            chunk = None
-            with self._post.interruptible_io():
-                chunk = await anext(chunks, None)
-            if chunk is None:
-                break
-            yield chunk
-        if self._post.abandoned and self._is_sse:
-            # A clean EOF on an SSE response with an event ID would make the SDK try to resume it.
-            msg = "MCP tool POST abandoned"
-            raise httpx2.SSEError(msg)
-
-    async def aclose(self) -> None:
-        """Release the original HTTP response stream."""
-        await self._stream.aclose()
-
-
-class _StreamableHTTPTransport(ServerFetchAsyncHTTPX2Transport):
-    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        """Allow only the tagged tool exchange to be abandoned by its caller."""
-        post = request.extensions.get(_TOOL_POST_EXTENSION)
-        if not isinstance(post, _StreamableHTTPToolPost):
-            return await super().handle_async_request(request)
-        response = None
-        if not post.abandoned:
-            with post.interruptible_io():
-                response = await super().handle_async_request(request)
-        if response is None:
-            # The SDK has already abandoned the request. End its POST bookkeeping without failing siblings.
-            return httpx2.Response(202)
-        response.stream = _ToolPostResponseStream(response, post)
-        return response
-
-
-async def call_with_streamable_http_cleanup[ResultT](call: Callable[[], Awaitable[ResultT]]) -> ResultT:
-    """Release a tool's HTTP POST when the SDK call exits, including after advisory cancellation."""
-    post = _StreamableHTTPToolPost()
-    # The SDK copies the sender's context to the HTTP request task. No wire IDs or shared state are needed.
-    token = _TOOL_POST.set(post)
-    try:
-        return await call()
-    finally:
-        _TOOL_POST.reset(token)
-        post.abandon()
-
-
 def _interpolate_value(value: str, runtime_paths: RuntimePaths) -> str:
     def replace(match: re.Match[str]) -> str:
         return runtime_paths.env_value(match.group(1), default="")
@@ -182,14 +96,12 @@ def _server_fetch_mcp_http_client(
     authorization_tracker: _MCPHTTPAuthorizationTracker | None = None,
     allow_loopback: bool = False,
     private_networks: tuple[_IPNetwork, ...] = (),
-    streamable_http: bool = False,
     **_ignored: object,
 ) -> httpx2.AsyncClient:
     """Create an MCP HTTP client that validates requests, redirects, and dialed addresses."""
-    transport_cls = _StreamableHTTPTransport if streamable_http else ServerFetchAsyncHTTPX2Transport
     kwargs: dict[str, Any] = {
         "follow_redirects": True,
-        "transport": transport_cls(allow_loopback=allow_loopback, private_networks=private_networks),
+        "transport": ServerFetchAsyncHTTPX2Transport(allow_loopback=allow_loopback, private_networks=private_networks),
     }
     if timeout is not None:
         kwargs["timeout"] = timeout
@@ -219,10 +131,11 @@ def _tracked_mcp_http_client_factory(
             return
         if server_config.transport == "streamable-http":
             # Only a JSON-RPC request (both method and id) carries its result on this POST.
-            message = json.loads(await request.aread())
-            if "method" in message and "id" in message:
-                if message["method"] == "tools/call" and (post := _TOOL_POST.get()) is not None:
-                    request.extensions[_TOOL_POST_EXTENSION] = post
+            try:
+                message = json.loads(await request.aread())
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                message = None
+            if isinstance(message, dict) and "method" in message and "id" in message:
                 return
         # SSE message POSTs and Streamable HTTP notifications/replies only await an ACK.
         # A stalled ACK must not block the SDK writer from accepting the next request.
@@ -241,7 +154,6 @@ def _tracked_mcp_http_client_factory(
             authorization_tracker=authorization_tracker,
             allow_loopback=allow_loopback,
             private_networks=private_networks,
-            streamable_http=server_config.transport == "streamable-http",
             **kwargs,
         )
         client.event_hooks["request"].append(bound_serial_post_reads)

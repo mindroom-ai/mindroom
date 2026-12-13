@@ -17,8 +17,7 @@ from httpcore2._backends.anyio import AnyIOBackend
 from mcp import ClientSession, MCPError
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CONNECTION_CLOSED, INTERNAL_ERROR, REQUEST_TIMEOUT
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import Response
 
 import mindroom.mcp.transports as transport_module
 from mindroom.config.runtime import validate_config_with_runtime
@@ -44,8 +43,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mcp.client._transport import TransportStreams as _TransportStreams
-    from starlette.middleware.base import RequestResponseEndpoint
-    from starlette.requests import Request
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from mindroom.constants import RuntimePaths
@@ -752,10 +749,14 @@ async def test_streamable_http_401_is_latched_through_the_sdk(
 ) -> None:
     """A bearer rejection the SDK reports only as a per-request JSON-RPC error still marks the handle rejected."""
 
-    async def unauthorized(_transport: ServerFetchAsyncHTTPX2Transport, request: httpx2.Request) -> httpx2.Response:
+    def unauthorized(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(401, text="secret provider response", request=request)
 
-    monkeypatch.setattr(ServerFetchAsyncHTTPX2Transport, "handle_async_request", unauthorized)
+    monkeypatch.setattr(
+        transport_module,
+        "ServerFetchAsyncHTTPX2Transport",
+        lambda **_kwargs: httpx2.MockTransport(unauthorized),
+    )
     handle = build_transport_handle(
         "demo",
         MCPServerConfig(transport="streamable-http", url="https://mcp.example/mcp"),
@@ -1029,93 +1030,6 @@ async def test_manager_recovers_after_one_sse_message_post_fails(tmp_path: Path)
             assert result.content.startswith("next call")
             assert calls == ["next call"]
         finally:
-            await manager.shutdown()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("send_headers", [False, True], ids=["before-headers", "during-stream"])
-async def test_abandoned_legacy_tool_post_closes_without_disrupting_sibling(  # noqa: PLR0915 - Exercise one full session.
-    tmp_path: Path,
-    send_headers: bool,
-) -> None:
-    """Release a legacy POST even when the server acknowledges but ignores advisory cancellation."""
-    server = MCPServer("Advisory cancellation")
-    echo_started = asyncio.Event()
-    release_echo = asyncio.Event()
-    cancel_acknowledged = asyncio.Event()
-    post_closed = asyncio.Event()
-    slow_request_id: int | str | None = None
-
-    @server.tool()
-    async def echo() -> str:
-        echo_started.set()
-        await release_echo.wait()
-        return "pong"
-
-    @server.tool()
-    def slow() -> str:
-        return "unexpected result"
-
-    async def stalled_stream() -> AsyncIterator[bytes]:
-        try:
-            yield b"id: waiting\nevent: message\ndata:\n\n"
-            await asyncio.Future[None]()
-        finally:
-            post_closed.set()
-
-    async def ignore_cancellation(request: Request, call_next: RequestResponseEndpoint) -> Response:
-        nonlocal slow_request_id
-        if request.method == "POST":
-            message = await request.json()
-            if message["method"] == "notifications/cancelled" and message["params"]["requestId"] == slow_request_id:
-                cancel_acknowledged.set()
-                return Response(status_code=202)
-            if message["method"] == "tools/call" and message["params"]["name"] == "slow":
-                assert request.headers["mcp-protocol-version"] == "2025-11-25"
-                slow_request_id = message["id"]
-                if send_headers:
-                    return StreamingResponse(stalled_stream(), media_type="text/event-stream")
-                assert (await request.receive())["type"] == "http.disconnect"
-                post_closed.set()
-                return Response()
-        return await call_next(request)
-
-    app = server.streamable_http_app()
-    app.add_middleware(BaseHTTPMiddleware, dispatch=ignore_cancellation)
-    async with _serve_loopback(app, "/mcp") as url:
-        runtime_paths = _runtime_paths(tmp_path)
-        config = validate_config_with_runtime(
-            {
-                "models": {"default": {"provider": "openai", "id": "test-model"}},
-                "mcp_servers": {
-                    "demo": {
-                        "transport": "streamable-http",
-                        "url": url,
-                        "allow_loopback": True,
-                        "max_concurrent_calls": 2,
-                    },
-                },
-            },
-            runtime_paths,
-        )
-        manager = MCPServerManager(runtime_paths)
-        try:
-            await manager.sync_servers(config)
-            session = manager._states["demo"].session
-            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as group:
-                sibling = group.create_task(manager.call_tool("demo", "echo", {}))
-                await echo_started.wait()
-                with pytest.raises(MCPTimeoutError, match="remote call outcome is unknown"):
-                    await manager.call_tool("demo", "slow", {}, timeout_seconds=0.3)
-                async with asyncio.timeout(2):
-                    await cancel_acknowledged.wait()
-                    await post_closed.wait()
-                assert not sibling.done()
-                release_echo.set()
-            assert sibling.result().content.startswith("pong")
-            assert manager._states["demo"].session is session
-        finally:
-            release_echo.set()
             await manager.shutdown()
 
 
