@@ -17,18 +17,14 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import httpx
 import httpx2
 import openai
 import pytest
 from openai.types.chat import ChatCompletionChunk
-from openai.types.responses import (
-    ResponseOutputItemAddedEvent,
-    ResponseReasoningSummaryTextDeltaEvent,
-    ResponseStreamEvent,
-    ResponseToolSearchOutputItem,
-)
+from openai.types.responses import ResponseOutputItem, ResponseToolSearchOutputItem
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
@@ -90,14 +86,15 @@ from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, checkpoint_items, native_compaction_route
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.openai import build as openai_build
+from mindroom.providers.openai import responses_wire
 from mindroom.providers.openai.build import ProviderRuntime, accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
-from mindroom.providers.openai.chat_wire import ChatStream, ChatWire, is_empty_keepalive_chunk
+from mindroom.providers.openai.chat_wire import _CHAT_CHUNK_FIELDS, ChatStream, ChatWire, is_empty_keepalive_chunk
 from mindroom.providers.openai.codex_auth import CODEX_BASE_URL, borrow_codex_key
 from mindroom.providers.openai.errors import provider_error
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
-from mindroom.providers.openai.responses_wire import ResponsesStream, is_heartbeat_event
+from mindroom.providers.openai.responses_wire import ResponsesStream, _replay_item, is_heartbeat_event, usage_report
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE
 from mindroom.providers.pipeline.media import _ANSWERED_AUDIO_MARKER, _FALLBACK_MARKER
@@ -374,7 +371,7 @@ def test_groq_compound_executed_tools_mark_hosted_work() -> None:
         x_groq={"usage": {**_USAGE, "server_tool_use": {"tool_search_requests": 1}}},
     )
 
-    events = stream.add(ChatCompletionChunk.model_validate(payload["data"]))
+    events = stream.add(payload["data"])
 
     assert [event for event in events if isinstance(event, StreamProgress)] == [
         StreamProgress(commits=True, hosted_tool=True),
@@ -539,13 +536,43 @@ async def test_chat_stream_tolerates_sparse_tool_call_indexes(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_chat_stream_places_calls_streamed_without_an_index_by_their_position(tmp_path: Path) -> None:
-    """A server that sends no index keeps parallel calls apart by their place in the delta, and continues each there."""
+@pytest.mark.parametrize(("first_index", "second_index"), [(0.0, 1.0), ("0", "1")], ids=["floats", "strings"])
+async def test_chat_stream_keeps_coerced_tool_call_indexes_separate(
+    tmp_path: Path,
+    first_index: float | str,
+    second_index: float | str,
+) -> None:
+    second = {"id": "call_2", "type": "function", "function": {"name": "get_time", "arguments": '{"city": "Rome"}'}}
+    reply = _chat_reply(
+        _chunk({"tool_calls": [{**_CALL, "index": first_index}]}),
+        _chunk({"tool_calls": [{**second, "index": second_index}]}, finish_reason="tool_calls"),
+    )
+    built = _Built(tmp_path, _OPENAI_CHAT, reply)
+
+    turn = await _adapter_turn(built, ModelRequest(messages=[_user()]))
+
+    assert turn.tool_calls == [_CALL, second]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fallback",
+    [{}, {"index": False}, {"index": 0.5}, {"index": "invalid"}],
+    ids=["missing", "boolean", "fractional", "invalid-string"],
+)
+async def test_chat_stream_places_calls_by_explicit_index_or_position(tmp_path: Path, fallback: dict[str, Any]) -> None:
+    """An explicit zero wins over position; a missing or invalid index uses its position after a malformed entry."""
     calls = [
         {"id": f"call_{city}", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": '}}
         for city in ("paris", "rome")
     ]
-    more = {"tool_calls": [{"function": {"arguments": f'"{city}"}}'}} for city in ("Paris", "Rome")]}
+    more = {
+        "tool_calls": [
+            None,
+            {**fallback, "function": {"arguments": '"Rome"}'}},
+            {"index": 0, "function": {"arguments": '"Paris"}'}},
+        ],
+    }
     reply = _chat_reply(_chunk({"tool_calls": calls}), _chunk(more, finish_reason="tool_calls"))
     built = _Built(tmp_path, _OPENAI_CHAT, reply)
 
@@ -554,8 +581,8 @@ async def test_chat_stream_places_calls_streamed_without_an_index_by_their_posit
     assert [event for event in events if isinstance(event, StreamProgress)] == [
         StreamProgress(produced_work=True, tool_args='{"city": ', tool_call_key=0),
         StreamProgress(produced_work=True, tool_args='{"city": ', tool_call_key=1),
-        StreamProgress(produced_work=True, tool_args='"Paris"}', tool_call_key=0),
         StreamProgress(produced_work=True, tool_args='"Rome"}', tool_call_key=1),
+        StreamProgress(produced_work=True, tool_args='"Paris"}', tool_call_key=0),
     ]
     tool_calls = completed(events).message.tool_calls
     assert tool_calls is not None
@@ -614,13 +641,74 @@ def _openrouter_choice_chunk(
         (_chunk({"executed_tools": _GROQ_EXECUTED_TOOLS}), False),
         (_chunk(x_groq={"usage": _USAGE}), False),
         (_chunk(usage=_USAGE), False),
+        (_chunk(usage={}), False),
+        (_chunk(x_groq={"usage": {}}), False),
+        (_chunk(usage=[]), True),
         (_chunk({}, finish_reason="stop"), False),
         (_openrouter_choice_chunk({}, native_finish_reason="RECITATION"), False),
     ],
 )
 def test_only_empty_chat_chunks_are_keepalives(payload: dict[str, Any], keepalive: bool) -> None:
     """A choice's progress, usage, and finish reasons make otherwise empty chunks semantic."""
-    assert is_empty_keepalive_chunk(ChatCompletionChunk.model_validate(payload["data"])) is keepalive
+    assert is_empty_keepalive_chunk(payload["data"]) is keepalive
+
+
+@pytest.mark.parametrize(
+    "chunk",
+    [None, "proxy", [], {"choices": {}}, {"choices": [None]}, _chunk({"tool_calls": {"bad": "shape"}})["data"]],
+)
+def test_chat_malformed_frames_are_ignored(chunk: Any) -> None:  # noqa: ANN401
+    stream = ChatStream(ChatWire(route="openai", system_role="system"))
+
+    assert stream.add(chunk) == []
+    assert is_empty_keepalive_chunk(chunk)
+
+
+@pytest.mark.parametrize(("route", "report"), [("openai", {"usage": {}}), ("groq", {"x_groq": {"usage": {}}})])
+def test_chat_empty_usage_is_a_zero_report(route: str, report: dict[str, Any]) -> None:
+    stream = ChatStream(ChatWire(route=route, system_role="system"))
+
+    assert stream.add(report) == [UsageReported(MessageMetrics(tokens=TokenCounts()), final=False)]
+
+
+@pytest.mark.parametrize("route", ["openai", "groq"])
+def test_chat_usage_normalizes_wire_integers(route: str) -> None:
+    stream = ChatStream(ChatWire(route=route, system_role="system"))
+    usage = {
+        "prompt_tokens": "12",
+        "completion_tokens": 3.0,
+        "total_tokens": "15",
+        "prompt_tokens_details": {"cached_tokens": 8.0, "cache_write_tokens": "1", "audio_tokens": "2"},
+        "completion_tokens_details": {"reasoning_tokens": "1", "audio_tokens": 2.0},
+    }
+    chunk = {"x_groq": {"usage": usage}} if route == "groq" else {"usage": usage}
+
+    [report] = stream.add(chunk)
+
+    counts = TokenCounts(
+        input_tokens=12,
+        output_tokens=3,
+        total_tokens=15,
+        cache_read_tokens=8,
+        cache_write_tokens=1,
+        reasoning_tokens=1,
+        audio_input_tokens=2,
+        audio_output_tokens=2,
+        audio_total_tokens=4,
+    )
+    assert isinstance(report, UsageReported)
+    assert report == UsageReported(MessageMetrics(tokens=counts), final=False)
+    assert all(type(count) is int for count in report.usage.tokens.to_dict().values())
+
+
+def test_chat_metadata_excludes_declared_sdk_fields() -> None:
+    stream = ChatStream(ChatWire(route="openrouter", system_role="system"))
+    chunk = _chunk({"content": "Hi"}, moderation={}, obfuscation="pad", provider="upstream", x_groq={})["data"]
+
+    stream.add(chunk)
+
+    assert frozenset(ChatCompletionChunk.model_fields) == _CHAT_CHUNK_FIELDS
+    assert stream.parts.provider_data == {"id": "chatcmpl-1", "model_extra": {"provider": "upstream", "x_groq": {}}}
 
 
 @pytest.mark.asyncio
@@ -1369,13 +1457,13 @@ def test_chat_reasoning_carries_when_its_call_or_last_text_began() -> None:
     time.sleep(0.01)
 
     def delta(fields: dict[str, Any]) -> ReasoningDelta:
-        [event] = stream.add(ChatCompletionChunk.model_validate(_chunk(fields)["data"]))
+        [event] = stream.add(_chunk(fields)["data"])
         assert isinstance(event, ReasoningDelta)
         return event
 
     # OpenRouter's reasoning chunks carry an empty ``content`` beside the reasoning.
     first = delta({"reasoning": "Plan.", "content": ""})
-    stream.add(ChatCompletionChunk.model_validate(_chunk({"content": "Checking."})["data"]))
+    stream.add(_chunk({"content": "Checking."})["data"])
     text_sent = time.monotonic()
     time.sleep(0.01)
     second = delta({"reasoning": "Next.", "content": ""})
@@ -1390,7 +1478,7 @@ def test_chat_reasoning_streamed_as_written_starts_when_it_arrives() -> None:
     """Routes other than OpenRouter stream reasoning as the model writes it, so a thought starts at its first piece."""
     stream = ChatStream(ChatWire(route="deepseek", system_role="system"))
 
-    [event] = stream.add(ChatCompletionChunk.model_validate(_chunk({"reasoning_content": "Plan."})["data"]))
+    [event] = stream.add(_chunk({"reasoning_content": "Plan."})["data"])
 
     assert event == ReasoningDelta("Plan.")
 
@@ -1402,8 +1490,7 @@ def test_chat_typed_content_parts_split_into_text_and_reasoning() -> None:
         {"type": "thinking", "thinking": [{"type": "text", "text": "Plan."}], "closed": True},
         {"type": "text", "text": "pong"},
     ]
-    # The SDK builds stream chunks without validation, so the list reaches ``delta.content`` as sent.
-    chunk = openai._models.construct_type(type_=ChatCompletionChunk, value=_chunk({"content": content})["data"])
+    chunk = _chunk({"content": content})["data"]
 
     events = stream.add(chunk)
     stream.finish()
@@ -2451,6 +2538,9 @@ async def test_codex_cache_routing_checks_the_account_at_assessment_and_borrow(
 @pytest.mark.parametrize(
     ("fields", "heartbeat"),
     [
+        (None, True),
+        ([], True),
+        ("proxy", True),
         ({}, True),
         ({"type": None}, True),
         ({"type": 123}, True),
@@ -2475,11 +2565,50 @@ async def test_codex_cache_routing_checks_the_account_at_assessment_and_borrow(
         ({"type": "error"}, False),
     ],
 )
-def test_responses_heartbeats_are_not_response_activity(fields: dict[str, Any], heartbeat: bool) -> None:
+def test_responses_heartbeats_are_not_response_activity(fields: object, heartbeat: bool) -> None:
     """The SDK can decode unrecognized or untyped frames, alongside semantic events and errors."""
-    event = openai._models.construct_type(type_=ResponseStreamEvent, value=fields)
+    assert is_heartbeat_event(fields) is heartbeat
 
-    assert is_heartbeat_event(event) is heartbeat
+
+def test_responses_empty_usage_is_a_zero_report() -> None:
+    stream = ResponsesStream("openai", None, False, None, "")
+    event = {"type": "response.completed", "response": {"status": "completed", "usage": {}}}
+
+    for malformed in (None, [], {"type": []}, {"type": "response.output_item.added", "item": []}):
+        assert stream.add(malformed) == []
+        assert usage_report(malformed) is None
+    assert usage_report(event) == UsageReported(MessageMetrics(tokens=TokenCounts()), final=False)
+    stream.add(event)
+    assert stream.finish().usage == MessageMetrics(tokens=TokenCounts())
+
+
+def test_responses_usage_normalizes_wire_integers() -> None:
+    stream = ResponsesStream("openai", None, False, None, "")
+    usage = {
+        "input_tokens": "12",
+        "output_tokens": 3.0,
+        "total_tokens": "15.0",
+        "input_tokens_details": {"cached_tokens": 8.0, "cache_write_tokens": "1"},
+        "output_tokens_details": {"reasoning_tokens": "1"},
+    }
+    event = {"type": "response.completed", "response": _response(usage=usage)}
+    metrics = MessageMetrics(
+        tokens=TokenCounts(
+            input_tokens=12,
+            output_tokens=3,
+            total_tokens=15,
+            cache_read_tokens=8,
+            cache_write_tokens=1,
+            reasoning_tokens=1,
+        ),
+    )
+
+    report = usage_report(event)
+    assert report is not None
+    assert report == UsageReported(metrics, final=False)
+    assert all(type(count) is int for count in report.usage.tokens.to_dict().values())
+    stream.add(event)
+    assert stream.finish().usage == metrics
 
 
 @pytest.mark.asyncio
@@ -2508,7 +2637,7 @@ async def test_failed_response_reports_its_usage_before_raising(
     failed = {
         "type": "response.failed",
         "sequence_number": 2,
-        "response": _response("failed", error={"code": code, "message": "Rejected"}),
+        "response": _response("failed", error={"code": code, "message": "Rejected", "resets_in_seconds": 3}),
     }
     built = _Built(tmp_path, _OPENAI_RESPONSES, _responses_reply(_text_events("")[0], failed))
     events: list[Any] = []
@@ -2523,9 +2652,10 @@ async def test_failed_response_reports_its_usage_before_raising(
         async for event in built.provider.stream(request):
             events.append(event)  # noqa: PERF401 - the events before the raise are the subject
 
-    with pytest.raises(error_type):
+    with pytest.raises(error_type) as error:
         await drain()
 
+    assert error.value.retry_after_seconds == 3
     assert [event.usage.tokens.input_tokens for event in events if isinstance(event, UsageReported)] == [42]
     model = ModelConfig(**_OPENAI_RESPONSES, pricing=ModelPricing(input=1, output=1))
     priced, unknown = price_provider_calls(attempts, model_prices(Config(models={"default": model})))
@@ -2566,11 +2696,11 @@ _FUNCTION_CALL = {
 _SERVER_ERROR = {"type": "error", "sequence_number": 8, "code": "server_error", "message": "boom", "param": None}
 
 
-def _item_event(kind: str, item: dict[str, Any], *, output_index: int = 0) -> dict[str, Any]:
+def _item_event(kind: str, item: dict[str, Any], *, output_index: float = 0) -> dict[str, Any]:
     return {"type": f"response.output_item.{kind}", "sequence_number": 1, "output_index": output_index, "item": item}
 
 
-def _argument_delta(delta: str, *, output_index: int = 0, item_id: str = "fc_1") -> dict[str, Any]:
+def _argument_delta(delta: str, *, output_index: float = 0, item_id: str = "fc_1") -> dict[str, Any]:
     return {
         "type": "response.function_call_arguments.delta",
         "sequence_number": 2,
@@ -2578,6 +2708,26 @@ def _argument_delta(delta: str, *, output_index: int = 0, item_id: str = "fc_1")
         "output_index": output_index,
         "delta": delta,
     }
+
+
+def test_responses_tool_call_accepts_integral_float_output_index() -> None:
+    stream = ResponsesStream("openai", None, False, None, "")
+    arguments = '{"city": "Paris"}'
+    finished = {**_FUNCTION_CALL, "arguments": arguments, "status": "completed"}
+
+    assert stream.add(_item_event("added", _FUNCTION_CALL, output_index=0.0)) == [StreamProgress(produced_work=True)]
+    assert stream.add(_argument_delta("stray", output_index=0.5)) == []
+    assert stream.add(_argument_delta(arguments, output_index=0.0)) == [
+        StreamProgress(produced_work=True, tool_args=arguments, tool_call_key="fc_1"),
+    ]
+    [ready] = stream.add(_item_event("done", finished, output_index=0.0))
+    assert isinstance(ready, ToolCallReady)
+    assert ready.call["function"]["arguments"] == arguments
+
+    assert stream.add(_completed()) == []
+    parts = stream.finish()
+    assert parts.tool_calls == [ready.call]
+    assert parts.provider_data[RESPONSE_OUTPUT_KEY] == [finished]
 
 
 @pytest.mark.asyncio
@@ -2832,11 +2982,37 @@ _UNSTORED_OUTPUT = [
 ]
 
 
+@pytest.mark.parametrize(
+    "item",
+    [
+        {
+            "id": "mcp_1",
+            "type": "mcp_list_tools",
+            "server_label": "catalog",
+            "error": None,
+            "tools": [{"name": "lookup", "description": None, "input_schema": {"default": None}}],
+        },
+        {"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": None},
+        {"type": "function_call", "name": "lookup"},
+        {"type": "future_item", "payload": {"value": None}},
+    ],
+)
+def test_responses_replay_item_matches_sdk_dump(item: dict[str, Any]) -> None:
+    sdk_item = openai._models.construct_type(type_=ResponseOutputItem, value=item)
+    assert isinstance(sdk_item, BaseModel)
+
+    replay = _replay_item(item)
+    assert replay == sdk_item.model_dump(mode="json", exclude_none=True)
+    if item["type"] == "mcp_list_tools":
+        assert replay["tools"] == [{"name": "lookup", "input_schema": {"default": None}}]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("store", [True, False], ids=["stored", "unstored"])
 @pytest.mark.parametrize("listed", [True, False], ids=["listed-by-the-ended-response", "only-streamed"])
 async def test_a_response_keeps_its_output_for_replay_without_its_compaction_item(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     *,
     listed: bool,
     store: bool,
@@ -2845,9 +3021,15 @@ async def test_a_response_keeps_its_output_for_replay_without_its_compaction_ite
 
     It does on every route, whatever the route stores, and the compaction item stays out of that output.
     """
+    normalize = Mock(wraps=_replay_item)
+    monkeypatch.setattr(responses_wire, "_replay_item", normalize)
     done = [
-        {"type": "response.output_item.done", "sequence_number": 2 + index, "output_index": index, "item": item}
-        for index, item in enumerate(_UNSTORED_OUTPUT)
+        {
+            "type": "response.output_item.done",
+            "output_index": index,
+            "item": {**item, "id": "streamed"} if listed else item,
+        }
+        for index, item in reversed(list(enumerate(_UNSTORED_OUTPUT)))
     ]
     ended = _completed(_UNSTORED_OUTPUT if listed else None)
     reply = _responses_reply(*_text_events("Pack"), *done, ended)
@@ -2857,6 +3039,7 @@ async def test_a_response_keeps_its_output_for_replay_without_its_compaction_ite
 
     reasoning, _compaction, message = _UNSTORED_OUTPUT
     assert turn.message.provider_data[RESPONSE_OUTPUT_KEY] == [reasoning, message]
+    assert [call.args[0] for call in normalize.call_args_list] == _UNSTORED_OUTPUT
 
 
 def test_responses_native_compaction_settings_match_the_claude_contract(tmp_path: Path) -> None:
@@ -4569,13 +4752,11 @@ def test_a_reasoning_summary_carries_when_the_model_began_reasoning() -> None:
     )
     reasoning_item = {"id": "rs_1", "type": "reasoning", "summary": []}
     stream.add(
-        ResponseOutputItemAddedEvent.model_validate(
-            {"type": "response.output_item.added", "sequence_number": 0, "output_index": 0, "item": reasoning_item},
-        ),
+        {"type": "response.output_item.added", "sequence_number": 0, "output_index": 0, "item": reasoning_item},
     )
     summary_arrives = time.monotonic()
 
-    [delta] = stream.add(ResponseReasoningSummaryTextDeltaEvent.model_validate(_PACK_SUMMARY_DELTA))
+    [delta] = stream.add(_PACK_SUMMARY_DELTA)
 
     assert isinstance(delta, ReasoningDelta)
     assert delta.text == "Think. "
@@ -4598,15 +4779,13 @@ def test_each_reasoning_summary_part_starts_a_paragraph() -> None:
         delta.text
         for index, (item_id, summary_index, text) in enumerate(parts)
         for delta in stream.add(
-            ResponseReasoningSummaryTextDeltaEvent.model_validate(
-                {
-                    **_PACK_SUMMARY_DELTA,
-                    "sequence_number": index,
-                    "item_id": item_id,
-                    "summary_index": summary_index,
-                    "delta": text,
-                },
-            ),
+            {
+                **_PACK_SUMMARY_DELTA,
+                "sequence_number": index,
+                "item_id": item_id,
+                "summary_index": summary_index,
+                "delta": text,
+            },
         )
     ]
 

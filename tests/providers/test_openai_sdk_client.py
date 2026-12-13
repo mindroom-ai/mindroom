@@ -1,17 +1,37 @@
-"""The SDK client of the OpenAI-family routes encodes each JSON request body off the event loop, as the SDK would."""
+"""OpenAI-family SDK request encoding and per-stream raw response decoding."""
 
 from __future__ import annotations
 
+import json
+from contextlib import aclosing
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import httpx2
 import openai
 import pytest
 from openai._models import FinalRequestOptions
 from openai._utils._json import openapi_dumps
+from openai.types import Model
+from openai.types.chat import ChatCompletion, ChatCompletionChunk
+from openai.types.responses import CompactedResponse, Response
 
-from mindroom.providers.openai.adapter_common import with_large_fields_untyped
+from mindroom.config.models import ModelConfig
+from mindroom.constants import resolve_runtime_paths
+from mindroom.llm.errors import ProviderUnavailable
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import ModelRequest, TextDelta
+from mindroom.providers.openai.adapter_common import raw_stream, with_large_fields_untyped
+from mindroom.providers.openai.build import build_provider
 from mindroom.providers.openai.sdk_client import AsyncOpenAI, _encoded_body
+from tests.providers.bare_adapter import completed
+from tests.providers.openai_family_support import provider_runtime, write_cli_logins
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+    from pathlib import Path
+    from typing import Literal
 
 
 def test_an_encoded_body_is_the_one_the_sdk_encodes() -> None:
@@ -132,3 +152,138 @@ async def test_a_request_is_the_one_the_sdks_own_client_sends(api: str) -> None:
         sdk.content,
     )
     assert b"Message 2" in ours.content
+
+
+_CHAT_CHUNK = {
+    "id": "chatcmpl_1",
+    "created": 1,
+    "model": "gpt-test",
+    "object": "chat.completion.chunk",
+    "choices": [{"index": 0, "delta": {"content": "pong"}}],
+}
+
+
+def _sse(*frames: object) -> bytes:
+    return b"".join(f"data: {json.dumps(frame)}\n\n".encode() for frame in frames)
+
+
+class _SSEBody(httpx2.AsyncByteStream):
+    """A single-pass body whose remaining bytes can be drained by a new iterator."""
+
+    def __init__(self, *chunks: bytes) -> None:
+        self._chunks = iter(chunks)
+        self.drained = False
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            yield chunk
+        self.drained = True
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    ("provider", "api", "path", "ending"),
+    [
+        ("openai", "chat_completions", "/v1/chat/completions", "done"),
+        ("openai", "responses", "/v1/responses", "done"),
+        ("azure", "chat_completions", "/openai/deployments/gpt-test/chat/completions", "done"),
+        ("codex", "responses", "/backend-api/codex/responses", "done"),
+        ("openai", "chat_completions", "/v1/chat/completions", "error"),
+        ("openai", "responses", "/v1/responses", "early-close"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_adapters_bypass_stream_model_construction_and_preserve_sdk_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    provider: str,
+    api: Literal["chat_completions", "responses"],
+    path: str,
+    ending: str,
+) -> None:
+    """Streaming still honors [DONE], drains HTTP/1.1, propagates SDK errors, and closes the response."""
+    if provider == "azure":
+        options = {"azure_endpoint": "https://azure.example.test"}
+    elif provider == "codex":
+        options = {"codex_home": write_cli_logins(tmp_path)["<codex_home>"]}
+    else:
+        options = {"base_url": "https://api.example.test/v1"}
+    if api == "chat_completions":
+        frames = [_CHAT_CHUNK]
+    else:
+        frames = [
+            {"type": "response.output_text.delta", "delta": "pong"},
+            {"type": "response.completed", "response": {"status": "completed", "output": []}},
+        ]
+    end = (
+        _sse({"error": {"message": "backend stopped", "code": "server_error"}})
+        if ending == "error"
+        else b"data: [DONE]\n\n"
+    )
+    # The null and list frames are heartbeats. The SDK must drain, not decode, the bytes after [DONE].
+    body = _SSEBody(_sse(None, [], *frames), end, b"data: not JSON\n\n")
+    response = httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == path
+        return response
+
+    monkeypatch.setattr(
+        openai._base_client,
+        "construct_type",
+        Mock(side_effect=AssertionError("constructed an SSE model")),
+    )
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http:
+        runtime = provider_runtime(
+            resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={}),
+            http_client=http,
+        )
+        config = ModelConfig(
+            provider=provider,
+            api=api if provider == "openai" else None,
+            id="gpt-test",
+            api_key="test-key",
+            extra_kwargs=options,
+        )
+        adapter = build_provider(config, runtime)
+        request = ModelRequest(messages=[Message(role="user", content="ping")])
+        async with aclosing(adapter.stream(request)) as stream:
+            assert await anext(stream) == TextDelta("pong")
+            if ending == "error":
+                with pytest.raises(ProviderUnavailable, match="backend stopped") as failure:
+                    await anext(stream)
+                assert isinstance(failure.value.__cause__, openai.APIError)
+            elif ending == "done":
+                assert completed([event async for event in stream]).message.content == "pong"
+        assert response.is_closed
+        assert body.closed
+        assert body.drained is (ending == "done")
+
+
+@pytest.mark.asyncio
+async def test_raw_stream_leaves_other_sdk_returns_typed() -> None:
+    """Only the opted-in stream yields raw frames, even on the same client used for typed calls."""
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "GET":
+            return httpx2.Response(200, json={"object": "list", "data": [{"id": "gpt-test", "object": "model"}]})
+        if json.loads(request.content).get("stream"):
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=_sse(_CHAT_CHUNK))
+        return httpx2.Response(200, json={"id": "reply_1", "output": [], "choices": []})
+
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    async with AsyncOpenAI(api_key="test-key", base_url="https://api.example.test/v1", http_client=http) as client:
+        chat = client.chat.completions
+        async with await chat.create(model="gpt-test", messages=[], stream=True) as sdk_stream:
+            assert [frame async for frame in raw_stream(sdk_stream)] == [_CHAT_CHUNK]
+        async with await chat.create(model="gpt-test", messages=[], stream=True) as sdk_stream:
+            [chunk] = [frame async for frame in sdk_stream]
+            assert isinstance(chunk, ChatCompletionChunk)
+        assert isinstance(await chat.create(model="gpt-test", messages=[], stream=False), ChatCompletion)
+        assert isinstance(await client.responses.create(model="gpt-test", input="ping", stream=False), Response)
+        assert isinstance((await client.models.list()).data[0], Model)
+        assert isinstance(await client.responses.compact(model="gpt-test", input=[]), CompactedResponse)
