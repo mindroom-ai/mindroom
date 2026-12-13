@@ -11,9 +11,10 @@ import ssl
 import stat
 from collections.abc import Iterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from threading import Barrier
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from uuid import UUID
 
 import aiohttp
@@ -40,7 +41,7 @@ from mindroom.constants import (
 from mindroom.event_journal.models import IngestionConsumer
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.hooks.sender import send_matrix_message
-from mindroom.matrix import _owned_session, client_session
+from mindroom.matrix import _owned_session, client_session, server_features
 from mindroom.matrix.client_delivery import send_frozen_outcome, send_message_result, send_room_event_result
 from mindroom.matrix.client_session import (
     MatrixRoomSendAbortedError,
@@ -52,6 +53,7 @@ from mindroom.matrix.client_session import (
     login_flows,
     matrix_client_config,
 )
+from mindroom.matrix.history_visibility import read_authorization_room_state
 from mindroom.matrix.large_messages import MatrixSidecarUploadError, prepare_large_message, upload_json_sidecar
 from mindroom.matrix.provenance import FrozenContent, TurnOutput, stamped
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
@@ -63,6 +65,7 @@ from mindroom.turn_restrictions import (
     GitHubPRScope,
     TurnRestrictions,
 )
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.support.delivery import legacy_default_store_client
 from tests.support.matrix_http import matrix_http_client, matrix_identity
 
@@ -72,6 +75,234 @@ if TYPE_CHECKING:
 
 _CLIENT_SESSIONS_HEALTH_PATH = "/api/client-sessions/health"
 _CLIENT_ORIGIN = "https://chat.example.org"
+_STRICT_FEATURE = server_features.STRICT_FILTERED_STATE_FEATURE
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+@pytest.mark.parametrize("initial", [True, False, None])
+async def test_strict_state_capability_ttl_and_url_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+    initial: bool | None,
+) -> None:
+    """Both definitive answers live for ten minutes; a failed check recovers in thirty seconds."""
+    url = "https://matrix.example.org"
+    now = 100.0
+    monkeypatch.setattr(server_features, "monotonic", lambda: now)
+    fetch = AsyncMock(
+        side_effect=[None if initial is None else {_STRICT_FEATURE: initial}, {_STRICT_FEATURE: not initial}],
+    )
+    monkeypatch.setattr(server_features, "homeserver_unstable_features", fetch)
+
+    assert await server_features.homeserver_supports_strict_filtered_state(url + "///") is bool(initial)
+    expires_at = now + (30 if initial is None else 600)
+    now = expires_at - 0.01
+    assert await server_features.homeserver_supports_strict_filtered_state(url) is bool(initial)
+    assert [args.args for args in fetch.await_args_list] == [(url,)]
+    now = expires_at
+    assert await server_features.homeserver_supports_strict_filtered_state(url) is (not initial)
+    assert fetch.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+async def test_strict_state_capability_evicts_the_least_recently_used_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hit refreshes LRU order; inserting the 65th URL evicts the next-oldest entry."""
+    fetch = AsyncMock(return_value={_STRICT_FEATURE: True})
+    monkeypatch.setattr(server_features, "homeserver_unstable_features", fetch)
+    supports = server_features.homeserver_supports_strict_filtered_state
+    urls = [f"https://matrix-{n}.example.org" for n in range(65)]
+    for url in [*urls[:64], urls[0], urls[64], urls[0], urls[1]]:
+        assert await supports(url)
+    assert [args.args[0] for args in fetch.await_args_list] == [*urls, urls[1]]
+    server_features.clear_strict_filtered_state_cache()
+    assert await supports(urls[0])
+    assert fetch.await_count == 67
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+async def test_strict_state_probe_survives_a_waiter_cancelling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first caller does not own the singleflight task or cancel other callers' result."""
+    url = "https://matrix.example.org"
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def probe(_url: str, **_kwargs: object) -> dict[str, bool]:
+        started.set()
+        await release.wait()
+        return {_STRICT_FEATURE: True}
+
+    fetch = AsyncMock(side_effect=probe)
+    monkeypatch.setattr(server_features, "homeserver_unstable_features", fetch)
+    supports = server_features.homeserver_supports_strict_filtered_state
+    first = asyncio.create_task(supports(url))
+    async with asyncio.timeout(5):
+        await started.wait()
+        second = asyncio.create_task(supports(url + "/"))
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        release.set()
+        assert await second
+        assert await supports(url)
+    fetch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+async def test_strict_state_cold_probes_are_not_shared_across_event_loops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """While the same URL is still cold, each loop can run its own probe."""
+    both_started = Barrier(2, timeout=5)
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    async def probe(_url: str, **_kwargs: object) -> dict[str, bool]:
+        loops.append(asyncio.get_running_loop())
+        await asyncio.to_thread(both_started.wait)
+        return {_STRICT_FEATURE: True}
+
+    async def discover() -> bool:
+        return await server_features.homeserver_supports_strict_filtered_state("https://matrix.example.org")
+
+    monkeypatch.setattr(server_features, "homeserver_unstable_features", probe)
+    assert all(await asyncio.gather(discover(), asyncio.to_thread(lambda: asyncio.run(discover()))))
+    assert len(loops) == 2
+    assert loops[0] is not loops[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+async def test_strict_state_discovery_prepares_headers_and_forwards_ssl(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Discovery forwards the client's TLS configuration and routing headers but never Authorization."""
+    received: list[tuple[str | None, str | None]] = []
+
+    class Headers(dict[str, str]):
+        async def prepare(self) -> None:
+            self["X-Proxy"] = "prepared"
+
+    async def versions(request: web.Request) -> web.Response:
+        received.append((request.headers.get("X-Proxy"), request.headers.get("Authorization")))
+        return web.json_response({"unstable_features": {_STRICT_FEATURE: True}})
+
+    app = web.Application()
+    app.router.add_get("/_matrix/client/versions", versions)
+    config = nio.AsyncClientConfig(custom_headers=Headers({"aUtHoRiZaTiOn": "not-for-discovery"}))
+    tls = ssl.create_default_context()
+    async with TestServer(app) as server:
+        url = str(server.make_url(""))
+        client = MindRoomAsyncClient(url, "@bot:localhost", config=config, ssl=tls)
+        client.access_token = "token"  # noqa: S105
+        send = AsyncMock(return_value=nio.RoomGetStateError("unused test state"))
+        monkeypatch.setattr(client, "_send", send)
+        with patch.object(aiohttp.ClientSession, "get", autospec=True, side_effect=aiohttp.ClientSession.get) as get:
+            await client.room_get_authorization_state("!room:localhost")
+            features = await server_features.homeserver_unstable_features(
+                url,
+                failure_message="versions failed",
+                ssl=False,
+                headers={"AUTHORIZATION": "also-private", "X-Proxy": "static"},
+            )
+    assert features == {_STRICT_FEATURE: True}
+    assert received == [("prepared", None), ("static", None)]
+    assert [args.kwargs["ssl"] for args in get.call_args_list] == [tls, False]
+    assert get.call_args_list[0].kwargs["headers"] == {"X-Proxy": "prepared"}
+    send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_unstable_features_remain_uncached_bounded_and_do_not_follow_redirects() -> None:
+    """The raw /versions reader keeps its existing freshness, redirect and body limits."""
+    bodies = iter(
+        [
+            web.Response(status=302, headers={"Location": "/redirect"}),
+            web.json_response({"padding": "x" * 16384}),
+            web.json_response({"unstable_features": {_STRICT_FEATURE: True}}),
+            web.json_response({"unstable_features": {_STRICT_FEATURE: False}}),
+        ],
+    )
+
+    async def versions(_request: web.Request) -> web.Response:
+        return next(bodies)
+
+    app = web.Application()
+    app.router.add_get("/_matrix/client/versions", versions)
+    app.router.add_get("/redirect", versions)
+    async with TestServer(app) as server:
+        url = str(server.make_url(""))
+        actual = [
+            await server_features.homeserver_unstable_features(url, failure_message="versions failed") for _ in range(4)
+        ]
+    assert actual == [None, None, {_STRICT_FEATURE: True}, {_STRICT_FEATURE: False}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+async def test_shared_authorization_reader_uses_only_full_state_on_mock_clients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neither mock specs nor synthetic instance attributes opt a client into discovery."""
+    probe = AsyncMock()
+    monkeypatch.setattr(server_features, "homeserver_unstable_features", probe)
+    room_id = "!room:localhost"
+    response = nio.RoomGetStateResponse([], room_id)
+    for client in (
+        make_matrix_client_mock(),
+        AsyncMock(spec=nio.AsyncClient),
+        MagicMock(spec=MindRoomAsyncClient),
+        AsyncMock(),
+        SimpleNamespace(),
+    ):
+        client.homeserver = "https://matrix.example.org"
+        client.room_get_state = AsyncMock(return_value=response)
+        assert await read_authorization_room_state(client, room_id) is response
+        client.room_get_state.assert_awaited_once_with(room_id)
+    probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("homeserver", [None, "not-a-homeserver"])
+async def test_authorization_state_skips_discovery_without_http_homeserver(
+    monkeypatch: pytest.MonkeyPatch,
+    homeserver: str | None,
+) -> None:
+    """A client with no usable URL still delegates to its normal state reader."""
+    discovery = AsyncMock()
+    monkeypatch.setattr(client_session, "homeserver_supports_strict_filtered_state", discovery)
+    client = MindRoomAsyncClient("https://matrix.example.org", "@bot:localhost")
+    client.homeserver = homeserver
+    client.access_token = "token"  # noqa: S105
+    room_id = "!room:localhost"
+    full_state = AsyncMock(return_value=nio.RoomGetStateResponse([], room_id))
+    monkeypatch.setattr(client, "room_get_state", full_state)
+    assert await client.room_get_authorization_state(room_id) is full_state.return_value
+    full_state.assert_awaited_once_with(room_id)
+    discovery.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["wrong-room", "redirect-history"])
+async def test_strict_state_rejects_inconsistent_success_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """A valid-looking snapshot for another room or reached by a redirect is not authoritative."""
+    monkeypatch.setattr(client_session, "homeserver_supports_strict_filtered_state", AsyncMock(return_value=True))
+    client = MindRoomAsyncClient("https://matrix.example.org", "@bot:localhost")
+    client.access_token = "token"  # noqa: S105
+    room_id = "!room:localhost"
+    response = nio.RoomGetStateResponse(
+        [{"type": "m.room.create", "state_key": "", "content": {}}],
+        "!other:localhost" if failure == "wrong-room" else room_id,
+    )
+    transport = Mock(
+        spec=aiohttp.ClientResponse,
+        status=200,
+        history=(Mock(),) if failure == "redirect-history" else (),
+    )
+    response.transport_response = transport
+    monkeypatch.setattr(client, "_send", AsyncMock(return_value=response))
+    error = await client.room_get_authorization_state(room_id)
+    assert isinstance(error, nio.RoomGetStateError)
+    assert (error.room_id, error.http_status, error.transport_response) == (room_id, 200, transport)
 
 
 def test_client_sessions_health_is_public_and_independent_of_matrix_sync(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -533,8 +764,11 @@ async def test_process_shutdown_transport_fence_stops_retry_before_session_recre
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("authorization_state", [False, True])
 async def test_process_shutdown_transport_fence_stops_send_after_header_preparation(
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    authorization_state: bool,
 ) -> None:
     """Header renewal cannot resume into a new request after shutdown starts."""
     prepare_started = asyncio.Event()
@@ -567,13 +801,18 @@ async def test_process_shutdown_transport_fence_stops_send_after_header_preparat
             raise AssertionError(message)
 
     monkeypatch.setattr("nio.client.async_client.ClientSession", ReplacementSession)
+    discovery = AsyncMock(return_value=True)
+    monkeypatch.setattr(client_session, "homeserver_supports_strict_filtered_state", discovery)
     client = MindRoomAsyncClient(
         "https://example.org",
         "@mindroom_agent:example.org",
         config=matrix_client_config(http_headers=BlockingHeaders()),
     )
+    client.access_token = "token"  # noqa: S105
     request = asyncio.create_task(
-        client.send("GET", "/_matrix/client/v3/account/whoami"),
+        client.room_get_authorization_state("!room:localhost")
+        if authorization_state
+        else client.send("GET", "/_matrix/client/v3/account/whoami"),
     )
     await asyncio.wait_for(prepare_started.wait(), timeout=1.0)
 
@@ -584,6 +823,7 @@ async def test_process_shutdown_transport_fence_stops_send_after_header_preparat
     with pytest.raises(RuntimeError, match="transport is fenced for process shutdown"):
         await asyncio.wait_for(request, timeout=1.0)
     assert replacement_sessions == []
+    discovery.assert_not_awaited()
 
 
 @pytest.mark.asyncio

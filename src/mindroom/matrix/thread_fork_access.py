@@ -12,7 +12,11 @@ import nio
 from mindroom.constants import ORIGINAL_SENDER_KEY
 from mindroom.contacts.store import is_contact_room
 from mindroom.matrix.client_delivery import cached_room
-from mindroom.matrix.history_visibility import RoomHistoryState, is_valid_history_timestamp
+from mindroom.matrix.history_visibility import (
+    RoomHistoryState,
+    is_valid_history_timestamp,
+    read_authorization_room_state,
+)
 from mindroom.matrix.thread_forks import (
     CrossRoomForkAuthorization,
     CrossRoomForkDecision,
@@ -65,7 +69,7 @@ def _involves_contact_room(runtime_paths: RuntimePaths, hop: CrossRoomForkHop, o
 
 @dataclass(frozen=True)
 class _ForkRoomState:
-    """Authorization inputs from one full room-state response."""
+    """Authorization inputs from one room-state response."""
 
     history: RoomHistoryState
     members: frozenset[str]
@@ -74,7 +78,7 @@ class _ForkRoomState:
 
 async def _read_fork_room_state(client: nio.AsyncClient, room_id: str) -> _ForkRoomState | None:
     try:
-        response = await client.room_get_state(room_id)
+        response = await read_authorization_room_state(client, room_id)
         if (
             not isinstance(response, nio.RoomGetStateResponse)
             or response.room_id != room_id

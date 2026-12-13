@@ -7971,6 +7971,7 @@ depends_on = [
     "mindroom.matrix.encrypted_event_metadata",
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.http_protocol",
+    "mindroom.matrix.server_features",
     "mindroom.tls_trust",
     "mindroom.logging_config",
     "mindroom.startup_errors",
@@ -20774,6 +20775,15 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix.server_features"
 depends_on = ["mindroom.bounded_bytes", "mindroom.logging_config"]
+
+[[interfaces]]
+from = ["mindroom.matrix.server_features"]
+expose = [
+    "STRICT_FILTERED_STATE_FEATURE",
+    "clear_strict_filtered_state_cache",
+    "homeserver_supports_strict_filtered_state",
+    "homeserver_unstable_features",
+]
 
 [[modules]]
 path = "mindroom.matrix.sync_diagnostics"
