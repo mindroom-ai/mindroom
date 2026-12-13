@@ -24,6 +24,7 @@ from mindroom.agent_loop.model_loop import (
     LoopState,
     ModelCallBudget,
     SendRequest,
+    StopText,
     StreamSteerHook,
     TurnLoopControl,
 )
@@ -113,6 +114,16 @@ pytestmark = pytest.mark.asyncio
 
 def _prompt() -> list[Message]:
     return [Message(role="system", content="You are Code."), Message(role="user", content="hi")]
+
+
+def _with_refusing_primary(backup: ScriptedModel) -> tuple[WrappedProvider, ScriptedModel]:
+    async def refuse() -> None:
+        raise ModelSafeguardRefusal(provider=SYNTHETIC.provider, usage=usage(3, 1))
+
+    primary = ScriptedModel([[Await(refuse)], answer("Primary answers.")])
+    chain = (ChainModel("backup", None, lambda: backup, "sticky-refusal-backup"),)
+    stage = partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="sticky-refusal-primary")
+    return WrappedProvider(primary, stage), primary
 
 
 def _names(events: Sequence[LoopEvent]) -> list[str]:
@@ -529,6 +540,40 @@ async def test_parallel_calls_complete_as_they_finish_and_answer_the_next_reques
     assert second_request.messages == tuple(messages[:6])
     assert record.metrics is not None
     assert (record.metrics.tokens.input_tokens, record.metrics.tokens.output_tokens) == (30, 6)
+
+
+async def test_refusal_demotes_the_primary_for_one_tool_loop_only() -> None:
+    backup = ScriptedModel(
+        [
+            calls(tool_call("echo", "c1", text="first"), metrics=usage(5, 2)),
+            calls(tool_call("echo", "c2", text="second"), metrics=usage(7, 3)),
+            answer("Backup done.", usage(9, 4)),
+        ],
+        identity=replace(SYNTHETIC, id="backup-id"),
+    )
+    model, primary = _with_refusing_primary(backup)
+    agent = spec(model, toolkit(echo))
+    messages = _prompt()
+
+    async def before_request(state: LoopState) -> SendRequest:
+        assert state.request_template.refused_routes is None
+        return SendRequest()
+
+    _, record = await run_loop(agent, messages, hooks=LoopHooks(before_request=(before_request,)))
+
+    assert (len(primary.requests), len(backup.requests)) == (1, 3)
+    assert [m.content for m in messages if m.role == "tool"] == ["first", "second"]
+    assert [m.meta.fallback_model for m in messages if m.role == "assistant"] == ["backup"] * 3
+    assert (record.model_name, record.model, record.content) == ("backup", "backup-id", "Backup done.")
+    assert record.metrics is not None
+    assert {entry.id: entry.tokens for entry in (record.metrics.details or {})["model"]} == {
+        SYNTHETIC.id: usage(3, 1).tokens,
+        backup.identity.id: usage(21, 9).tokens,
+    }
+
+    _, fresh = await run_loop(agent, _prompt())
+    assert fresh.content == "Primary answers."
+    assert (len(primary.requests), len(backup.requests)) == (2, 3)
 
 
 async def test_unknown_tools_and_bad_arguments_answer_the_model_in_call_order() -> None:
@@ -2180,6 +2225,26 @@ def _empty_output_limit(*, reasoning: bool = True) -> list[ScriptStep]:
             stop_reason="output_limit",
         ),
     ]
+
+
+async def test_refusal_demotion_survives_empty_output_retry_and_text_continuation() -> None:
+    backup = ScriptedModel([_empty_output_limit(), answer("First."), answer("Done.")])
+    model, primary = _with_refusing_primary(backup)
+
+    async def continue_after_text(_state: LoopState, turn: TurnCompleted) -> ContinueText | StopText:
+        return ContinueText() if turn.message.content == "First." else StopText()
+
+    _, record = await run_loop(
+        spec(model),
+        _prompt(),
+        hooks=LoopHooks(
+            retry_empty_output=OutputLimitPolicy().retry_empty_output,
+            continue_after_text=(continue_after_text,),
+        ),
+    )
+
+    assert (len(primary.requests), len(backup.requests)) == (1, 3)
+    assert record.content == "First.\n\nDone."
 
 
 @pytest.mark.parametrize("reasoning", [True, False], ids=["reasoning", "empty"])

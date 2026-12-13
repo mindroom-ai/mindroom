@@ -20,6 +20,7 @@ from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
+from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.budgets.pricing import model_prices
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -394,9 +395,11 @@ async def test_a_failure_any_model_would_repeat_never_fails_over(error: Provider
 async def test_refusal_never_switches_after_committed_output(committed: StreamEvent) -> None:
     primary = _Model("primary", [[committed, ModelSafeguardRefusal(provider="P")]])
     fallback = _Model("fallback", [_answer("fallback")])
+    refused: set[str] = set()
     with pytest.raises(ModelSafeguardRefusal):
-        await drain(_with_fallbacks(primary, fallback), _request())
+        await drain(_with_fallbacks(primary, fallback), _request(refused_routes=refused))
     assert not fallback.requests
+    assert not refused
 
 
 @pytest.mark.asyncio
@@ -425,13 +428,105 @@ async def test_refusal_never_sets_cooldown_or_invokes_sticky_recovery(*, typed: 
 
 
 @pytest.mark.asyncio
+async def test_refused_routes_go_last_in_configured_order_until_they_recover() -> None:
+    refusal = ModelSafeguardRefusal(provider="P")
+    refusal.retry_after_seconds = 3_600
+    primary = _Model("primary", [[refusal], [refusal], _answer("primary", "independent")])
+    first = _Model("fb1", [[ModelSafeguardRefusal(provider="F1")], _answer("fb1", "recovered")])
+    second = _Model("fb2", [_answer("fb2", "initial answer"), [_quota()]])
+    provider = _with_fallbacks(primary, first, second)
+    refused: set[str] = set()
+
+    assert _text(await drain(provider, _request(refused_routes=refused))) == "initial answer"
+    assert refused == {"primary", "fb1"}
+    assert not fallback_stage._COOLDOWN_UNTIL
+
+    events = await drain(provider, _request(refused_routes=refused))
+    assert [event.model_name for event in events if isinstance(event, ModelSelected)] == ["fb2", "primary", "fb1"]
+    assert refused == {"primary"}
+    assert _text(await drain(provider, _request(refused_routes=refused))) == "recovered"
+    assert _text(await drain(provider, _request())) == "independent"
+    assert refused == {"primary"}
+    assert not fallback_stage._COOLDOWN_UNTIL
+    assert all(req.refused_routes is None for model in (primary, first, second) for req in model.requests)
+
+
+@pytest.mark.asyncio
+async def test_sticky_refusal_order_respects_global_cooldowns() -> None:
+    models = [_Model(name, [[_quota()]]) for name in ("primary", "fb1", "fb2", "fb3")]
+    until = time.monotonic() + 3_600
+    cooldowns = {"primary": until, "fb1": until}
+    fallback_stage._COOLDOWN_UNTIL.update(cooldowns)
+    request = _request(refused_routes={"primary", "fb2"})
+    events: list[StreamEvent] = []
+
+    with pytest.raises(ProviderError, match="usage limit"):
+        await drain_into(events, _with_fallbacks(models[0], *models[1:]), request)
+
+    assert [event.model_name for event in events if isinstance(event, ModelSelected)] == [
+        "fb3",
+        "fb2",
+        "fb1",
+        "primary",
+    ]
+    assert cooldowns == fallback_stage._COOLDOWN_UNTIL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skip", ["context_window", "ineligible", "pre_output_policy"])
+async def test_a_demoted_primary_still_answers_if_the_fallback_is_skipped(skip: str) -> None:
+    primary = _Model("primary", [_answer("primary", "last resort")])
+    denial = AIPolicyError("chat", "backup", ("cloud",), frozenset({"local"}), None)
+    backup = _Model("backup", [[denial]] if skip == "pre_output_policy" else [_answer("backup")])
+    chain = _chain(backup, context_window=1 if skip == "context_window" else None)
+    provider = WrappedProvider(
+        primary,
+        partial(
+            fallback_stream,
+            model_name="primary",
+            chain=chain,
+            cooldown_key="primary",
+            allow_fallback=lambda _: skip != "ineligible",
+        ),
+    )
+    refused = {"primary"}
+    request = ModelRequest(messages=(Message(role="user", content="long " * 100),), refused_routes=refused)
+    events = await drain(provider, request)
+
+    assert [event.model_name for event in events if isinstance(event, ModelSelected)] == ["primary"]
+    assert _text(events) == "last resort"
+    assert len(backup.requests) == int(skip == "pre_output_policy")
+    assert not refused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pin", ["warm_cache_only", "compact_on_demand"])
+async def test_pinned_requests_do_not_use_or_clear_sticky_refusal(pin: str) -> None:
+    primary = _Model("primary", [_answer("primary", "pinned")])
+    backup = _Model("backup", [_answer("backup")])
+    refused = {"primary"}
+    request = _request(
+        refused_routes=refused,
+        overrides=RequestOverrides(warm_cache_only=pin == "warm_cache_only"),
+        compact_on_demand=pin == "compact_on_demand",
+    )
+    assert _text(await drain(_with_fallbacks(primary, backup), request)) == "pinned"
+    assert not backup.requests
+    assert refused == {"primary"}
+    assert primary.requests[0].refused_routes is None
+
+
+@pytest.mark.asyncio
 async def test_allow_fallbacks_false_bypasses_cooldown_and_selection() -> None:
     fallback_stage._COOLDOWN_UNTIL["primary"] = time.monotonic() + 3_600
     primary = _Model("primary", [_answer("primary", "Pinned route")])
     fallback = _Model("fallback", [_answer("fallback")])
-    request = _request(overrides=RequestOverrides(allow_fallbacks=False))
+    refused = {"primary"}
+    request = _request(overrides=RequestOverrides(allow_fallbacks=False), refused_routes=refused)
     assert await drain(_with_fallbacks(primary, fallback), request) == primary.attempts[0]
     assert primary.requests == [request]
+    assert primary.requests[0].refused_routes is None
+    assert refused == {"primary"}
     assert not fallback.requests
 
 

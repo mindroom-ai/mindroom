@@ -449,6 +449,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     earlier_prose = False
     retry_notice: Message | None = None
     continuation: ContinueText | None = None
+    refused_routes: set[str] = set()
     completed = False
     try:
         if resumed is not None:
@@ -483,11 +484,12 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 )
                 retrying_without_tail = False
                 while True:
+                    attempt_refused_routes = set(refused_routes)
                     tracker = StreamTracker(identity)
                     turn: _TurnResult | None = None
                     events = _stream_turn(
                         model,
-                        request,
+                        replace(request, refused_routes=attempt_refused_routes),
                         state,
                         tracker,
                         hooks,
@@ -506,11 +508,12 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                             else:
                                 turn = streamed
                     if not isinstance(turn, _RetryWithoutOptionalInput):
+                        refused_routes = attempt_refused_routes
                         break
                     if _interrupted(hooks):
                         turn = _StoppedBeforeOutput()
                         break
-                    # Retry the prepared request, not the model step that selected and sized the optional input.
+                    # Retry the prepared request without keeping refusals observed with the optional input.
                     request = request.without_optional_tail()
                     retrying_without_tail = True
             if isinstance(turn, _StoppedBeforeOutput):
