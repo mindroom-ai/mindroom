@@ -10,16 +10,16 @@ Always back up configuration and persistent storage before replacing the running
 
 ## Room Files, share queue, and standing sharing rules removal
 
-Before upgrading, use the old client and backend to restore needed files from Room Files Trash, then download the files and versions you want to keep.
-Stop all writers and copy the full `tracking/room_files/` and `sharing/` directories from the storage root, including the index, blobs, and any SQLite companion files.
+Before upgrading or recovering data, stop all writers and make offline copies of the full `tracking/room_files/` and `sharing/` directories from the storage root, including the index, blobs, and any SQLite companion files.
+Recover from the copies. Do not restart the old backend against the original data to recover files: startup maintenance can purge expired Trash.
 The upgrade leaves both stores untouched; the new backend no longer serves or cleans them up, and standing rules no longer send anything automatically.
 For offline file recovery, use the copied `index.sqlite3`: join `entries` and `versions` on `room_id` and `entry_id`, and use `versions.sha256` to find the file at `blobs/<first two hex digits>/<full digest>`.
-For drafts, open the copied `sharing.db` with `sqlite3 -readonly` and read `title`, `content_markdown`, `status`, `shared_event_id`, `target_room_id`, and `target_thread_id` from `share_items`, filtering `owner_user_id` by the owner's Matrix ID.
+For drafts, open the copied `sharing.db` with `sqlite3 -readonly` and read `title`, `content_markdown`, `status`, `shared_event_id`, `target_room_id`, and `target_thread_id` from `share_items`, filtering `owner_user_id` by the verified owner's Matrix ID and any aliases configured for that owner.
 Both `sending` and `failed` can mean delivery is unconfirmed: `failed` can indicate an expired deduplication window, not a failed delivery.
 Check the original Matrix room or thread for delivery before resending; never replay an unconfirmed send.
 Remove `room_files` and `sharing` from toolkit lists and delete approval rules specific to their functions.
 In each agent's `listen.tools`, remove both toolkit IDs and any `room_files.<function>` or `sharing.<function>` entries.
-If `listen.tools` becomes empty, remove the whole `listen` block; omitting just `listen.tools` defaults to `memory` and `react`.
+If `listen.tools` becomes empty, remove the whole `listen` block to stop listening in all its configured rooms, or explicitly list another permitted tool the agent already has to keep listening. Omitting just `listen.tools` defaults to `memory` and `react`.
 If `defaults.tools` becomes empty, keep `tools: []` under `defaults`; omitting it restores `scheduler`.
 Remove the `room-files` and `sharing` package extras if used, then run the new release's `mindroom config validate`.
 Per-agent workspace files, Matrix attachments, and message forwarding are unaffected.
