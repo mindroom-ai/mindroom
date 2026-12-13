@@ -76,18 +76,19 @@ Set these fields under `defaults.compaction`, an agent's `compaction`, or a team
 | `replay_window_tokens` | int, >= 1 | `null` | Cap replayed history and compaction planning below the model's real `context_window` without lowering the provider request limit. The smaller of the two applies; when the model window is unknown, this value alone sets the replay window |
 | `reserve_tokens` | int, >= 0 | `16384` | Headroom kept free for the current prompt, tool definitions, and output; set it at least to the model's maximum output tokens, including any thinking budget |
 | `model` | string | `null` | Model config name used to write summaries; `null` uses the active model. Must define its own `context_window` |
-| `fallback_model` | string | `null` | Model config to try first if the summary model fails after retries or refuses. Must define its own `context_window` |
 | `timeout_seconds` | float, > 0 | `600` | Maximum seconds for each summary request; a shorter provider timeout still applies |
 
 An agent or team `compaction` block overrides `defaults.compaction` field by field, and setting a field to `null` clears the inherited value.
 Setting either threshold in an override replaces an inherited value of the other.
 A `compaction` block that sets any field enables compaction for that scope, even when `defaults.compaction` disables it, unless it sets `enabled` to `false` or `null`.
-A block that only clears `model` or `fallback_model` with `null` keeps the inherited enabled state.
+A block that only clears `model` with `null` keeps the inherited enabled state.
 Set `defaults.compaction: null` or `enabled: false` to turn compaction off everywhere that does not override it.
 
-`model` and `fallback_model` must name entries under `models:` that define `context_window`; otherwise config validation fails with `Compaction model references unknown models: ...` or `Explicit compaction model references require a model with context_window: ...`.
-If no explicit fallback succeeds, compaction tries the active model if it has enough context for summary input.
-Compaction skips duplicate provider/model targets, and a successful compaction fallback handles the remaining chunks.
+A dedicated `model` must name an entry under `models:` that defines `context_window`; otherwise config validation fails with `Compaction model references unknown models: ...` or `Explicit compaction model references require a model with context_window: ...`.
+After a failed or refused summary, compaction tries the summary model's `models.<name>.fallbacks` in order, skipping routes without a usable `context_window` or routes excluded by AI policy or budgets.
+With a dedicated summary model, the active model is tried last if it has enough context and was not already in the chain.
+Each fallback sizes the XML history for its own window. A successful fallback handles the remaining chunks.
+A warm-cache fork stays on its original route; if it fails, any fallback uses a fresh XML summary request rather than the warm prompt.
 
 Text compaction needs more than 2,000 tokens of summary input after `reserve_tokens` and prompt overhead are subtracted from the summary model's `context_window`.
 With the default `reserve_tokens`, a summary model with a context window of roughly 10,000 tokens or less cannot compact; lower `reserve_tokens` to make it work.

@@ -7,6 +7,7 @@ Provider errors propagate as ``mindroom.llm.errors`` exceptions instead of becom
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 from time import perf_counter
 from typing import TYPE_CHECKING
@@ -19,13 +20,20 @@ from mindroom.agent_loop.structured import output_format_prompt, parse_structure
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, ProviderCallSink, RequestOverrides, complete, count_turn_usage
-from mindroom.llm.usage import HelperUsage, MessageMetrics, RequestUsage, RunMetrics
+from mindroom.llm.provider import (
+    ModelRequest,
+    ProviderCallSink,
+    RequestOverrides,
+    StreamTracker,
+    complete,
+    count_turn_usage,
+)
+from mindroom.llm.usage import HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.usage.evidence import unsplit_boundary
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from mindroom.llm.provider import ModelProvider, StopReason, ToolChoice
     from mindroom.llm.usage import ProviderCall
@@ -49,24 +57,40 @@ class HelperResult[T: BaseModel]:
     fallback_model: str | None = None
 
 
-def _refusal_usage(error: ModelSafeguardRefusal, default_model: str, run_id: str, started_at: float) -> HelperUsage:
-    model, provider = error.model_id or default_model, error.provider
-    calls, usage = error.provider_calls, error.usage
+def _failed_usage(
+    tracker: StreamTracker,
+    error: BaseException,
+    calls: tuple[ProviderCall, ...],
+    run_id: str,
+    started_at: float,
+) -> HelperUsage | None:
+    model, provider = tracker.identity.id, tracker.identity.provider
+    prior, usage = tracker.prior_usage, tracker.reported.received
+    if isinstance(error, ModelSafeguardRefusal):
+        model, provider = error.model_id or model, error.provider
+        prior = error.prior_usage  # complete() has already prepended the tracker's prior reports.
+        usage = error.usage if error.usage.reported else usage
     metrics = RunMetrics()
-    metrics.add(usage, model_id=model, provider=provider)
-    # The last completed dispatch may already report the refusal's counters.
-    prior = calls
-    if (
-        calls
-        and (last := calls[-1]).outcome == "completed"
-        and (last.provider, last.model_id, last.tokens) == (provider, model, usage.tokens)
-    ):
-        prior = calls[:-1]
-    for call in prior:
-        if call.tokens is not None and call.model_id is not None:
-            metrics.add(MessageMetrics(tokens=call.tokens), model_id=call.model_id, provider=call.provider)
+    for identity, billed in prior:
+        metrics.add(billed, model_id=identity.id, provider=identity.provider)
+    if usage is not None and usage.reported:
+        metrics.add(usage, model_id=model, provider=provider)
+    observed = {(entry.provider, entry.id): entry.tokens for entry in (metrics.details or {}).get("model", ())}
+    dispatched: defaultdict[tuple[str, str], TokenCounts] = defaultdict(TokenCounts)
+    seen: set[str] = set()
+    for call in calls:
+        if call.provider_attempt_id not in seen and call.tokens is not None and call.model_id is not None:
+            dispatched[call.provider, call.model_id] += call.tokens
+            seen.add(call.provider_attempt_id)
+    # Stream usage can already sum several dispatches, including failed ones. Only add the ledger's remainder.
+    for (route, model_id), tokens in dispatched.items():
+        missing = tokens - observed.get((route, model_id), TokenCounts())
+        if remainder := {key: value for key, value in missing.to_dict().items() if value > 0}:
+            metrics.add(MessageMetrics(tokens=TokenCounts(**remainder)), model_id=model_id, provider=route)
+    if not metrics.reported and not calls:
+        return None
     requests = ()
-    if not calls and usage.reported and unsplit_boundary(provider) == "request":
+    if not calls and usage is not None and usage.reported and unsplit_boundary(provider) == "request":
         requests = (RequestUsage(created_at=started_at, metrics=usage, model=ModelProvenance(model, provider)),)
     return HelperUsage(
         run_id=run_id,
@@ -92,11 +116,33 @@ async def complete_prompt[T: BaseModel](
     """Send ``prompt`` as one request under a system message of the caller's ``instructions``, each as written.
 
     The instructions join with one blank line between them. Returns the answer with the call's usage, under ``run_id``
-    when given, which the caller records (``helper_usage.py``). A safeguard refusal raises with the same accounting
-    input on the exception.
+    when given, which the caller records (``helper_usage.py``).
     ``schema`` asks for structured output the way ``provider`` supports it: a ``forced_tool`` route answers with a
     forced tool call, and a JSON-mode route also gets the JSON prompt at the end of the system message.
     """
+    return await complete_prompt_with_failed_usage(
+        provider,
+        prompt,
+        instructions=instructions,
+        schema=schema,
+        overrides=overrides,
+        tool_choice=tool_choice,
+        run_id=run_id,
+    )
+
+
+async def complete_prompt_with_failed_usage[T: BaseModel](
+    provider: ModelProvider,
+    prompt: str,
+    *,
+    instructions: Sequence[str] = (),
+    schema: type[T] | None = None,
+    overrides: RequestOverrides = _NO_OVERRIDES,
+    tool_choice: ToolChoice | None = None,
+    run_id: str | None = None,
+    on_failed_usage: Callable[[HelperUsage], None] | None = None,
+) -> HelperResult[T]:
+    """Complete a helper request, reporting usage or dispatch evidence before re-raising a failure."""
     system = join_sections((*instructions, output_format_prompt(provider.capabilities, schema)))
     messages = (*([Message(role="system", content=system)] if system else []), Message(role="user", content=prompt))
     usage_id = run_id or str(uuid4())
@@ -109,11 +155,17 @@ async def complete_prompt[T: BaseModel](
         overrides=overrides,
         provider_call_sink=ProviderCallSink(record=provider_calls.append, run_id=usage_id),
     )
+    tracker = StreamTracker(provider.identity)
     try:
-        turn = await complete(provider, request)
-    except ModelSafeguardRefusal as error:
-        error.provider_calls = tuple(provider_calls) or error.provider_calls
-        error.helper_usage = _refusal_usage(error, provider.identity.id, usage_id, messages[-1].created_at)
+        turn = await complete(provider, request, tracker=tracker)
+    except BaseException as error:
+        calls = tuple(provider_calls)
+        if isinstance(error, ModelSafeguardRefusal):
+            error.provider_calls = calls = calls or error.provider_calls
+        if on_failed_usage is not None:
+            failed_usage = _failed_usage(tracker, error, calls, usage_id, messages[-1].created_at)
+            if failed_usage is not None:
+                on_failed_usage(failed_usage)
         raise
     reply = turn.message
     capabilities = turn.capabilities or provider.capabilities
@@ -144,4 +196,4 @@ async def complete_prompt[T: BaseModel](
     )
 
 
-__all__ = ["HelperResult", "complete_prompt"]
+__all__ = ["HelperResult", "complete_prompt", "complete_prompt_with_failed_usage"]

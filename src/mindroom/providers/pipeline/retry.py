@@ -16,6 +16,8 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.llm.errors import (
+    DLP_BLOCKED,
+    SAFEGUARD_REFUSAL,
     STREAM_DEGENERATE,
     STREAM_STALLED,
     ProviderError,
@@ -156,6 +158,8 @@ def retrying_stream(
     transient = partial(_reissue, request=request, budget=budget, model_id=identity.id)
 
     def reissue(error: ProviderError) -> Retry | None:
+        if error.code in {SAFEGUARD_REFUSAL, DLP_BLOCKED}:
+            return None
         error.retry_budget = budget
         retry = transient(error)
         if retry is not None or error.replay_stripped or recover is None:

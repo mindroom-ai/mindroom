@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -45,7 +45,6 @@ __all__ = [
     "agent_knowledge_base_ids",
     "agent_policy",
     "agent_tool_facts",
-    "authored_compaction_model_fields",
     "authored_tool_entries",
     "automation_block_reason",
     "cheap_model",
@@ -74,47 +73,15 @@ _APPROVED_EGRESS_TOOL_NAME = "approved_egress"
 _MEMORY_BACKEND = TypeAdapter(MemoryBackend)
 
 
-@dataclass(frozen=True)
-class _AuthoredOptionalModel:
-    """Static authored semantics for an optional model override field."""
-
-    kind: Literal["unset", "clear", "value"]
-    value: str | None = None
-
-
-def _authored_optional_model(model_name: str | None, *, field_is_set: bool) -> _AuthoredOptionalModel:
-    if not field_is_set:
-        return _AuthoredOptionalModel(kind="unset")
-    if model_name is None:
-        return _AuthoredOptionalModel(kind="clear")
-    return _AuthoredOptionalModel(kind="value", value=model_name)
-
-
-def authored_compaction_model_fields(
-    compaction: CompactionConfig | CompactionOverrideConfig,
-) -> dict[str, _AuthoredOptionalModel]:
-    """Return authored tri-state semantics for every optional compaction model field."""
-    return {
-        "model": _authored_optional_model(compaction.model, field_is_set="model" in compaction.model_fields_set),
-        "fallback_model": _authored_optional_model(
-            compaction.fallback_model,
-            field_is_set="fallback_model" in compaction.model_fields_set,
-        ),
-    }
-
-
 def _compaction_enabled(override: CompactionOverrideConfig, *, defaults_enabled: bool) -> bool:
     """Return whether an authored override block turns text compaction on.
 
-    An authored ``enabled`` decides. Clearing model fields or setting ``idle`` alone keeps the defaults' choice;
+    An authored ``enabled`` decides. Clearing the model or setting ``idle`` alone keeps the defaults' choice;
     setting any other field turns compaction on.
     """
     if "enabled" in override.model_fields_set:
         return override.enabled is True
-    cleared = {
-        name for name, authored in authored_compaction_model_fields(override).items() if authored.kind == "clear"
-    }
-    non_enabling = cleared | {"idle"}
+    non_enabling = {"idle", "model"} if override.model is None else {"idle"}
     return defaults_enabled if override.model_fields_set <= non_enabling else True
 
 

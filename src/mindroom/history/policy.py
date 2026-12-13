@@ -25,6 +25,7 @@ __all__ = [
     "describe_compaction_unavailability",
     "fork_input_limit_tokens",
     "resolve_history_preparation_inputs",
+    "static_compaction_fallbacks",
 ]
 
 
@@ -52,6 +53,7 @@ def _resolve_history_execution_plan(
     active_model_name: str,
     active_context_window: int | None = None,
     pin_active_context_window: bool = False,
+    active_config: Config | None = None,
 ) -> ResolvedHistoryExecutionPlan:
     """Resolve all history-budget policy for one run scope in one place.
 
@@ -111,6 +113,7 @@ def _resolve_history_execution_plan(
             compaction_model_name,
             active_model_name,
             effective_active_window,
+            active_config or config,
         ),
         compaction_context_window=compaction_context_window,
         active_model_name=active_model_name,
@@ -126,8 +129,12 @@ def resolve_history_preparation_inputs(
     active_model_name: str,
     active_context_window: int | None = None,
     pin_active_context_window: bool = False,
+    active_config: Config | None = None,
 ) -> HistoryPreparationInputs:
-    """Resolve history policy for one run scope, optionally preserving even an unknown active window."""
+    """Resolve history policy for one run scope, optionally preserving even an unknown active window.
+
+    On reload, ``active_config`` describes the turn's retained provider rather than the live routes in ``config``.
+    """
     return HistoryPreparationInputs(
         history_settings=history_settings,
         execution_plan=_resolve_history_execution_plan(
@@ -136,6 +143,7 @@ def resolve_history_preparation_inputs(
             active_model_name=active_model_name,
             active_context_window=active_context_window,
             pin_active_context_window=pin_active_context_window,
+            active_config=active_config,
         ),
     )
 
@@ -234,27 +242,63 @@ def _resolve_summary_input_budget(
     return summary_input_budget_tokens, None
 
 
+def static_compaction_fallbacks(
+    config: Config,
+    compaction: CompactionConfig,
+    primary: str,
+    active: str,
+) -> tuple[str, ...]:
+    """List compaction fallback references that fit the configured summary budget, without live eligibility checks."""
+    candidates = _resolve_compaction_fallbacks(
+        config,
+        compaction,
+        primary,
+        active,
+        config.get_model_context_window(active),
+        config,
+    )
+    return tuple(candidate.model_name for candidate in candidates)
+
+
 def _resolve_compaction_fallbacks(
     config: Config,
     compaction: CompactionConfig,
     primary: str,
     active: str,
     active_context_window: int | None,
+    active_config: Config,
 ) -> tuple[CompactionFallbackCandidate, ...]:
-    candidates: list[CompactionFallbackCandidate] = []
-
-    def add(name: str, window: int | None, *, authored: bool = False) -> None:
+    refs = config.fallback_references(primary) if primary in config.models else []
+    active_reference = active_config.effective_model_reference(active)
+    bound_name: str | None = active
+    for name in (primary, *refs):
+        equivalent = config.effective_model_reference(name) == active_reference
+        if name != active and not equivalent:
+            continue
+        # Keep the authored position, but don't reuse the turn's provider for a changed route.
+        pinned, live = active_config.models.get(active), config.models.get(name)
+        bound_name = (
+            name
+            if equivalent
+            and pinned is not None
+            and live is not None
+            and pinned.configured_destination() == live.configured_destination()
+            else None
+        )
+        break
+    else:
+        refs.append(active)
+    candidates = []
+    for name in refs:
+        use_bound_route = name == bound_name
         budget, reason = _resolve_summary_input_budget(
-            compaction_context_window=window,
+            compaction_context_window=active_context_window
+            if use_bound_route
+            else config.get_model_context_window(name),
             reserve_tokens=compaction.reserve_tokens,
         )
         if budget is not None and reason is None:
-            candidates.append(CompactionFallbackCandidate(name, budget, authored=authored))
-
-    if (explicit := compaction.fallback_model) is not None:
-        add(explicit, config.get_model_context_window(explicit), authored=True)
-    if primary != active:
-        add(active, active_context_window)
+            candidates.append(CompactionFallbackCandidate(name, budget, use_bound_active_route=use_bound_route))
     return tuple(candidates)
 
 

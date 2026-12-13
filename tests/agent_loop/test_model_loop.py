@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
 
@@ -54,6 +55,7 @@ from mindroom.llm.provider import (
     DeferredTools,
     ModelRequest,
     ReasoningDelta,
+    ReasoningReset,
     StreamProgress,
     TextDelta,
     ToolCallReady,
@@ -66,6 +68,8 @@ from mindroom.llm.request_identity import request_prefixes, v2_digest
 from mindroom.llm.runs import FailingTool, RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, RunMetrics
 from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import build_tool_trace_content, format_tool_completed_event
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT, ToolCall, ToolNext
@@ -1780,6 +1784,38 @@ async def test_optional_input_after_tool_response_is_checkpointable(interrupted_
         if interrupted_reply is not None:
             assert saved.content == interrupted_reply
             assert not saved.tool_calls
+
+
+async def test_optional_tail_is_retried_after_fallback_overflows_following_a_reasoning_reset() -> None:
+    tail = Message(role="user", content="A detail from a peer")
+
+    async def optional_input(_state: LoopState) -> Message:
+        return tail
+
+    async def refuse() -> None:
+        raise ModelSafeguardRefusal(provider="Primary")
+
+    async def overflow() -> None:
+        msg = "Context exceeded"
+        raise ContextWindowExceeded(msg, provider="Backup")
+
+    thought = ReasoningDelta("Abandoned thought.")
+    primary = ScriptedModel([[thought, Await(refuse)], answer("Fits now.")])
+    backup = ScriptedModel([[Await(overflow)]])
+    chain = (ChainModel("backup", None, lambda: backup, "optional-tail-backup"),)
+    model = WrappedProvider(
+        primary,
+        partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="optional-tail-primary"),
+    )
+    messages = _prompt()
+
+    events, record = await run_loop(spec(model), messages, hooks=LoopHooks(optional_input=optional_input))
+
+    assert events[:2] == [thought, ReasoningReset()]
+    assert [request.optional_tail_id for request in backup.requests] == [tail.id]
+    assert [request.optional_tail_id for request in primary.requests] == [tail.id, None]
+    assert tail not in primary.requests[-1].messages
+    assert record.content == "Fits now."
 
 
 async def test_discarding_an_interrupted_tool_only_reply_preserves_sent_compaction_results() -> None:

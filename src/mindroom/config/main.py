@@ -68,6 +68,8 @@ from mindroom.config.models import (
     ModelConfig,
     ModelTable,
     RouterConfig,
+    effective_model_reference,
+    fallback_references,
     reject_unmergeable_spellings,
     split_model_reference,
     unsupported_level_message,
@@ -83,7 +85,6 @@ from mindroom.config.resolution import (
     ResolvedScope,
     agent_policy,
     agent_tool_facts,
-    authored_compaction_model_fields,
     authored_tool_entries,
     automation_block_reason,
     configured_entity,
@@ -898,16 +899,14 @@ class Config(BaseModel):
             *((f"teams.{team_name}", team_config.compaction) for team_name, team_config in self.teams.items()),
         ]
         return [
-            (f"{scope_label}.compaction.{field_name}", authored_model.value)
+            (f"{scope_label}.compaction.model", compaction.model)
             for scope_label, compaction in scoped_compactions
-            if compaction is not None
-            for field_name, authored_model in authored_compaction_model_fields(compaction).items()
-            if authored_model.value is not None
+            if compaction is not None and compaction.model is not None
         ]
 
     @model_validator(mode="after")
     def validate_compaction_model_references(self) -> Config:
-        """Ensure explicit compaction model and fallback_model references are statically valid."""
+        """Ensure explicit compaction model references are statically valid."""
         references = self._explicit_compaction_model_references()
         for label, model in references:
             if reason := unsupported_level_message(self.models, model):
@@ -1454,6 +1453,14 @@ class Config(BaseModel):
         """Return the configured context window for one model name, when known."""
         model_config = self.models.get(model_name)
         return model_config.context_window if model_config and model_config.context_window else None
+
+    def fallback_references(self, model_name: str) -> list[str]:
+        """Return the configured chain of fallback model references in order."""
+        return fallback_references(self.models, model_name)
+
+    def effective_model_reference(self, model_name: str) -> tuple[str, str | None]:
+        """Return the model alias and its effective reasoning level."""
+        return effective_model_reference(self.models, model_name)
 
     def get_worker_grantable_credentials(self) -> frozenset[str]:
         """Return shared credential service names allowed inside isolated workers."""

@@ -395,7 +395,7 @@ class CompactionFallbackCandidate:
 
     model_name: str
     input_budget_tokens: int
-    authored: bool = False
+    use_bound_active_route: bool = False
 
 
 @dataclass(frozen=True)

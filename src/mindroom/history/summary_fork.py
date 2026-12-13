@@ -297,6 +297,7 @@ def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequ
         overrides=replace(
             base.overrides,
             transient_retries="caller",
+            allow_fallbacks=False,
             warm_cache_only=base.overrides.warm_cache_only or warm_only,
         ),
         prompt_hold_pin=hold_pin,

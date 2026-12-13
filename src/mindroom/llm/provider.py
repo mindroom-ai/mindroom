@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from mindroom.llm.errors import incomplete_stream_error
+from mindroom.llm.errors import ModelSafeguardRefusal, incomplete_stream_error
 from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE, PromptCachePolicy
 from mindroom.llm.usage import add_usage
 
@@ -142,7 +142,7 @@ def structured_output_tools(
     )
 
 
-type TransientRetries = Literal["pipeline", "caller", "fallback"]
+type TransientRetries = Literal["pipeline", "caller"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -152,10 +152,8 @@ class RequestOverrides:
     ``transient_retries`` selects who handles transient retryable failures (the SDK clients' configurable retries stay
     off): ``"pipeline"`` (default) lets the pipeline's retry stage reissue the request and advances the fallback chain
     once exhausted; ``"caller"`` bypasses the pipeline retry stage and defers retryable errors to the caller's own
-    retry loop while still failing over immediately on non-retryable availability errors (quota, credentials);
-    ``"fallback"`` bypasses the pipeline retry stage and advances the fallback chain immediately on retryable errors
-    too (such as compaction's final attempt). ``excluded_fallbacks`` skips configured fallback models by canonical
-    ``(provider_route, model_id)`` without changing the primary. ``warm_cache_only`` lets the pipeline send only on the
+    retry loop. ``allow_fallbacks=False`` pins the request to its selected route, skipping the fallback chain and
+    cooldown ordering. ``warm_cache_only`` lets the pipeline send only on the
     selected model and with the route's expected cache policy. ``prompt_cache=False`` turns configured prompt caching off
     for the request. ``prompt_cache_ttl`` overrides only automatic Claude cache markers; None inherits the route TTL.
     ``omit_thinking_setting`` sends a Claude request no thinking setting, neither the authored one nor
@@ -166,7 +164,7 @@ class RequestOverrides:
 
     temperature: float | None = None
     transient_retries: TransientRetries = "pipeline"
-    excluded_fallbacks: frozenset[tuple[str, str]] = frozenset()
+    allow_fallbacks: bool = True
     prompt_cache: bool = True
     prompt_cache_ttl: PromptCacheTtl | None = None
     omit_thinking_setting: bool = False
@@ -311,6 +309,11 @@ class ReasoningDelta:
 
 
 @dataclass(frozen=True, slots=True)
+class ReasoningReset:
+    """Discard the open reasoning segment of an attempt abandoned before it committed output."""
+
+
+@dataclass(frozen=True, slots=True)
 class ToolCallReady:
     """A complete tool call in the stored shape ``{"id", "type": "function", "function": {"name", "arguments"}}``."""
 
@@ -403,7 +406,14 @@ class TurnCompleted:
 
 
 type StreamEvent = (
-    TextDelta | ReasoningDelta | ToolCallReady | UsageReported | StreamProgress | ModelSelected | TurnCompleted
+    TextDelta
+    | ReasoningDelta
+    | ReasoningReset
+    | ToolCallReady
+    | UsageReported
+    | StreamProgress
+    | ModelSelected
+    | TurnCompleted
 )
 
 
@@ -595,18 +605,32 @@ class ModelProvider(Protocol):
         ...
 
 
-async def complete(provider: ModelProvider, request: ModelRequest) -> ModelTurn:
+async def complete(
+    provider: ModelProvider,
+    request: ModelRequest,
+    *,
+    tracker: StreamTracker | None = None,
+) -> ModelTurn:
     """Drain one request's stream and return its finished turn.
 
     The request pipeline already turns a stream that ends without its turn into ``incomplete_stream_error``; a bare
-    adapter's stream raises it here.
+    adapter's stream raises it here. Callers can supply a tracker to read usage even if the stream fails.
     """
     completed: TurnCompleted | None = None
-    tracker = StreamTracker(provider.identity)
-    async for event in provider.stream(request):
-        tracker.observe(event)
-        if isinstance(event, TurnCompleted):
-            completed = event
+    if tracker is None:
+        tracker = StreamTracker(provider.identity)
+    try:
+        async for event in provider.stream(request):
+            tracker.observe(event)
+            if isinstance(event, TurnCompleted):
+                completed = event
+    except ModelSafeguardRefusal as error:
+        error.prior_usage = (*tracker.prior_usage, *error.prior_usage)
+        if error.model_id is None and tracker.model_name is not None:
+            error.model_id = tracker.identity.id
+        if not error.usage.reported and (received := tracker.reported.received) is not None:
+            error.usage = received
+        raise
     if completed is None:
         raise incomplete_stream_error(provider=tracker.identity.provider)
     return ModelTurn(
@@ -651,6 +675,7 @@ __all__ = [
     "PromptCacheTtl",
     "ProviderCallSink",
     "ReasoningDelta",
+    "ReasoningReset",
     "ReportedUsage",
     "RequestOverrides",
     "StopReason",

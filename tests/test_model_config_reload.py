@@ -210,25 +210,25 @@ async def test_model_reload_updates_next_response_without_restarting_bots(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_field", ["model", "fallback_model"])
+@pytest.mark.parametrize("model_name", ["summary", "fallback"])
 @pytest.mark.parametrize("inherited", [True, False])
 async def test_compaction_model_reload_updates_effective_budgets(
     runtime: _MultiAgentOrchestrator,
-    model_field: str,
+    model_name: str,
     *,
     inherited: bool,
 ) -> None:
     """Explicit and inherited summary/fallback definitions update both agent and team scopes."""
     old = runtime.config
     assert old is not None
-    compaction = {"model": "summary", "fallback_model": "fallback"}
+    compaction = {"model": "summary"}
+    old.models["summary"].fallbacks = ["fallback"]
     if inherited:
         old.defaults.compaction = CompactionConfig.model_validate(compaction)
     else:
         old.agents["general"].compaction = CompactionOverrideConfig.model_validate(compaction)
         old.teams["team"].compaction = CompactionOverrideConfig.model_validate(compaction)
     before = {name: _history_plan(old, runtime.runtime_paths, name) for name in ("general", "team")}
-    model_name = compaction[model_field]
     new = old.model_copy(deep=True)
     new.models[model_name].context_window = 96000
     new.models[model_name].id = "updated-summary-model"
@@ -241,7 +241,7 @@ async def test_compaction_model_reload_updates_effective_budgets(
     for name in ("general", "team"):
         after = _history_plan(runtime.config, runtime.runtime_paths, name)
         assert after.replay_window_tokens == before[name].replay_window_tokens
-        if model_field == "model":
+        if model_name == "summary":
             assert after.summary_input_budget_tokens == _compaction_input_budget(
                 96000,
                 reserve_tokens=after.reserve_tokens,

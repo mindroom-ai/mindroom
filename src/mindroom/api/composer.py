@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, Self
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from mindroom.agent_loop.helper import complete_prompt
+from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
 from mindroom.ai_policy import AIPolicyError, is_model_allowed
 from mindroom.api.app_state import app_state
 from mindroom.api.composer_access import authorize_composer_user
@@ -328,6 +328,12 @@ async def rewrite_composer_text(
     with state.composer_limiter.slot(editor.requester_id):
         model_name, *fallbacks = editor.rewrite_models()
         started_at = datetime.now(UTC)
+        failed_usage: HelperUsage | None = None
+
+        def capture_failed_usage(usage: HelperUsage) -> None:
+            nonlocal failed_usage
+            failed_usage = usage
+
         try:
             async with asyncio.timeout(_REWRITE_TIMEOUT_SECONDS):
                 provider = await registry.abuild_composer_model_provider(
@@ -342,24 +348,26 @@ async def rewrite_composer_text(
                     budget_monitor=editor.monitor,
                     fallback_models=fallbacks,
                 )
-                result = await complete_prompt(
+                result = await complete_prompt_with_failed_usage(
                     provider,
                     _prompt(payload),
                     instructions=(_INSTRUCTIONS, _FIX if payload.mode == "fix" else _PROMPT),
                     tool_choice="none",
                     overrides=_REWRITE_OVERRIDES,
+                    on_failed_usage=capture_failed_usage,
                 )
         except AIPolicyError:
             raise HTTPException(403, _POLICY_BLOCKED) from None
-        except ModelSafeguardRefusal as error:
-            if error.helper_usage is not None:
-                await editor.record_usage(error.helper_usage, started_at)
+        except ModelSafeguardRefusal:
             raise HTTPException(502, "Could not rewrite the draft.") from None
         except Exception as error:
             if isinstance(error, ProviderError) and error.code == PROVIDER_LOGIN_REQUIRED:
                 raise HTTPException(503, _CODEX_SIGN_IN) from None
             logger.warning("composer_rewrite_failed", model=model_name, error_type=type(error).__name__)
             raise HTTPException(502, "Could not rewrite the draft.") from None
+        finally:
+            if failed_usage is not None:
+                await editor.record_usage(failed_usage, started_at)
         await editor.record_usage(result.usage, started_at)
         if result.stop_reason not in (None, "end"):
             raise HTTPException(502, "Model returned an incomplete rewrite")

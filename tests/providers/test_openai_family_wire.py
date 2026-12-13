@@ -16,6 +16,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
@@ -69,6 +70,7 @@ from mindroom.llm.provider import (
     NativeCompactionReplay,
     ProviderCallSink,
     ReasoningDelta,
+    ReasoningReset,
     RequestOverrides,
     StreamProgress,
     TextDelta,
@@ -96,8 +98,10 @@ from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.openai.responses_wire import ResponsesStream, _replay_item, is_heartbeat_event, usage_report
 from mindroom.providers.pipeline import retry as retry_stage
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE
 from mindroom.providers.pipeline.media import _ANSWERED_AUDIO_MARKER, _FALLBACK_MARKER
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.providers.registry import check_extra_kwargs, configured_model
 from mindroom.redaction import redact_sensitive_data
@@ -2708,6 +2712,66 @@ def _argument_delta(delta: str, *, output_index: float = 0, item_id: str = "fc_1
         "output_index": output_index,
         "delta": delta,
     }
+
+
+@pytest.mark.asyncio
+async def test_responses_cyber_policy_rolls_back_thinking_after_a_proposed_tool_call(tmp_path: Path) -> None:
+    message = "This content was flagged for possible cybersecurity risk."
+    failed = {
+        "type": "response.failed",
+        "sequence_number": 5,
+        "response": _response("failed", error={"code": "cyber_policy", "message": message}),
+    }
+    built = _Built(
+        tmp_path,
+        _OPENAI_RESPONSES,
+        _responses_reply(
+            _text_events("")[0],
+            {"type": "response.reasoning_summary_text.delta", "delta": "Abandoned thought."},
+            _item_event("added", _FUNCTION_CALL),
+            _item_event("done", {**_FUNCTION_CALL, "arguments": "{}", "status": "completed"}),
+            failed,
+        ),
+    )
+    request = ModelRequest(messages=[_user()])
+    with pytest.raises(ModelSafeguardRefusal) as refused:
+        await complete(built.adapter, request)
+    assert str(refused.value) == message
+    assert refused.value.provider_code == "cyber_policy"
+    assert refused.value.usage.tokens.input_tokens == 42
+
+    backup_path = tmp_path / "backup"
+    backup_path.mkdir()
+    backup = _Built(backup_path, _OPENAI_RESPONSES, _responses_reply(*_text_events("Fallback answer."), _completed()))
+    provider = WrappedProvider(
+        built.provider,
+        partial(
+            fallback_stream,
+            model_name="responses",
+            cooldown_key="responses:cyber-policy-test",
+            chain=(ChainModel("backup", None, lambda: backup.provider, "responses:backup-test"),),
+        ),
+    )
+    calls: list[ProviderCall] = []
+    events = await drain(provider, replace(request, provider_call_sink=ProviderCallSink(record=calls.append)))
+    assert [
+        type(event)
+        for event in events
+        if isinstance(event, ReasoningDelta | ToolCallReady | ReasoningReset | TextDelta)
+    ] == [
+        ReasoningDelta,
+        ToolCallReady,
+        ReasoningReset,
+        TextDelta,
+    ]
+    assert isinstance(turn := events[-1], TurnCompleted)
+    assert turn.message.get_content_string() == "Fallback answer."
+    assert turn.message.tool_calls is None
+    assert [(call.outcome, call.tokens.input_tokens) for call in calls if call.tokens] == [
+        ("failed", 42),
+        ("completed", 42),
+    ]
+    assert len(built.requests) == 2  # Bare call and configured call, neither retried.
 
 
 def test_responses_tool_call_accepts_integral_float_output_index() -> None:

@@ -55,6 +55,7 @@ from mindroom.llm.provider import (
     ModelSelected,
     ProviderCallSink,
     ReasoningDelta,
+    ReasoningReset,
     StreamProgress,
     StreamTracker,
     TextDelta,
@@ -375,7 +376,7 @@ class LoopEnded:
     stop_reason: LoopStopReason | None = None
 
 
-type LoopEvent = TextDelta | ReasoningDelta | ToolStarted | ToolProgress | ToolCompleted | LoopEnded
+type LoopEvent = TextDelta | ReasoningDelta | ReasoningReset | ToolStarted | ToolProgress | ToolCompleted | LoopEnded
 
 
 @dataclass
@@ -500,7 +501,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                             if isinstance(streamed, TextDelta) and streamed.text and not started_prose:
                                 started_prose = True
                                 yield replace(streamed, separate=True) if earlier_prose else streamed
-                            elif isinstance(streamed, TextDelta | ReasoningDelta):
+                            elif isinstance(streamed, TextDelta | ReasoningDelta | ReasoningReset):
                                 yield streamed
                             else:
                                 turn = streamed
@@ -1230,7 +1231,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     steer: StreamSteerHook | None,
     retry_notice: Message | None,
     retrying_without_tail: bool,
-) -> AsyncIterator[TextDelta | ReasoningDelta | _TurnResult]:
+) -> AsyncIterator[TextDelta | ReasoningDelta | ReasoningReset | _TurnResult]:
     """Stream one request, yielding its deltas and then its finished turn.
 
     The finished turn records the identity of ``request`` (``llm.request_identity``), unless a pipeline stage answered
@@ -1238,7 +1239,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
 
     When the stream is cut off by cancellation, a provider error, or a consumer that stops reading, the active attempt's
     reported usage is kept under its billing identity and the run record updates its answering model whenever the active
-    attempt emitted output or usage.
+    attempt emitted output or usage. A terminal provider error identifies its route even without output or usage.
     """
     record, budget, control = state.record, state.model_call_budget, hooks.turn_control
 
@@ -1254,6 +1255,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     turn: TurnCompleted | None = None
     steered: _StoppedBeforeOutput | None = None
     handed_off = False
+    stamped_model = False
     committed = False
     committed_hosted_work = False
     shown: list[str] = []
@@ -1274,9 +1276,11 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
                 elif isinstance(event, TextDelta):
                     shown.append(event.text)
                     yield event
-                elif isinstance(event, ReasoningDelta):
+                elif isinstance(event, ReasoningDelta | ReasoningReset):
                     yield event
                 elif isinstance(event, ModelSelected):
+                    # A new route can follow reasoning that a refused attempt rolled back.
+                    committed = False
                     committed_hosted_work = False
                 elif isinstance(event, StreamProgress) and event.commits:
                     committed_hosted_work = True
@@ -1318,8 +1322,25 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         yield replace(turn, omitted_optional_tail=True) if retrying_without_tail else turn
         # The consumer asked for more, so it holds the turn and accepts it before its next suspension point.
         handed_off = True
-    except (ContextWindowExceeded, RequiredInputUnavailableError):
+    except ModelSafeguardRefusal as error:
+        stamped_model = True
+        _stamp_answering_model(
+            record,
+            replace(
+                tracker.identity,
+                id=error.model_id or tracker.identity.id,
+                provider=error.provider or tracker.identity.provider,
+            ),
+            tracker.model_name,
+        )
+        if error.usage.reported and tracker.reported.received is None:
+            tracker.reported.observe(UsageReported(error.usage))
+        raise
+    except (ContextWindowExceeded, RequiredInputUnavailableError) as error:
         if request.optional_tail_id is None or committed or (turn is not None and turn.message.tool_calls):
+            if isinstance(error, ProviderError):
+                _stamp_answering_model(record, tracker.identity, tracker.model_name)
+                stamped_model = True
             raise
         # Keep usage from declined routes without changing the answering model or replay history.
         billing_messages = []
@@ -1329,8 +1350,19 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         if recorded_usage:
             _notify_usage_updated(hooks, state)
         yield _StoppedBeforeOutput() if request.requires_optional_tail else _RetryWithoutOptionalInput()
+    except ProviderError:
+        _stamp_answering_model(record, tracker.identity, tracker.model_name)
+        stamped_model = True
+        raise
     finally:
-        if not handed_off and _keep_unaccepted(state.messages, record, turn, tracker, "".join(shown)):
+        if not handed_off and _keep_unaccepted(
+            state.messages,
+            record,
+            turn,
+            tracker,
+            "".join(shown),
+            stamp_model=not stamped_model,
+        ):
             _notify_usage_updated(hooks, state)
 
 

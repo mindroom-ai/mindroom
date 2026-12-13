@@ -5529,7 +5529,6 @@ depends_on = [
     "mindroom.history.summary_input",
     "mindroom.llm",
     "mindroom.native_compaction",
-    "mindroom.providers.names",
     "mindroom.providers.registry",
     "mindroom.token_counting.counts",
     "mindroom.logging_config",
@@ -5640,9 +5639,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.history.policy"
-depends_on = [
-    "mindroom.history.types",
-]
+depends_on = ["mindroom.history.types"]
 
 [[modules]]
 path = "mindroom.history.native"
@@ -13946,9 +13943,9 @@ depends_on = [
     "mindroom.config.judgment",
     "mindroom.config.judgment_resolution",
     "mindroom.config.knowledge",
-    "mindroom.config.models",
     "mindroom.config.resolution",
     "mindroom.embeddings.embedder_health",
+    "mindroom.history.policy",
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.declarations",
     "mindroom.tool_system.registry",
@@ -21482,6 +21479,7 @@ expose = [
     "HeadlessConfigError",
     "HeadlessEvent",
     "HeadlessReasoningDelta",
+    "HeadlessReasoningReset",
     "HeadlessTextDelta",
     "HeadlessToolCompleted",
     "HeadlessToolProgress",

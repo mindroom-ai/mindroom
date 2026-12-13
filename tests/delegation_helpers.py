@@ -212,6 +212,7 @@ class ScriptedAgents:
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Serve the scripted models from the seam every configured model builds at."""
         monkeypatch.setattr(provider_registry, "build_model_provider", self._build)
+        monkeypatch.setattr(provider_registry, "build_single_model_provider", self._build)
 
     def _build(
         self,

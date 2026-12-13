@@ -122,6 +122,7 @@ async def test_the_summary_request_is_one_call_without_provider_retries_a_thinki
     assert request.tool_choice is None
     assert request.overrides == RequestOverrides(
         transient_retries="caller",
+        allow_fallbacks=False,
         prompt_cache=False,
         omit_thinking_setting=True,
     )
@@ -165,9 +166,11 @@ async def test_a_compaction_model_at_off_keeps_its_thinking_switch(
         on_usage=None,
     )
 
+    provider = summarizer.model.model
+    assert provider is not None
     with pytest.raises(ProviderError):
         await generate_compaction_summary(
-            model=summarizer.model.model,
+            model=provider,
             summary_input="Current prompt",
             summary_prompt=COMPACTION_SUMMARY_PROMPT,
             timeout_seconds=42.0,

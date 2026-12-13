@@ -537,7 +537,7 @@ async def test_compaction_fallback_uses_the_active_codex_login(
 ) -> None:
     config, paths = _make_config(
         tmp_path,
-        defaults_compaction=CompactionConfig(model="summary", fallback_model=fallback, reserve_tokens=500),
+        defaults_compaction=CompactionConfig(model="summary", reserve_tokens=500),
         models={
             "default": _CODEX.model_copy(update={"context_window": 48_000}),
             "codex-alias": _CODEX.model_copy(update={"context_window": 48_000}),
@@ -549,7 +549,7 @@ async def test_compaction_fallback_uses_the_active_codex_login(
                 provider="anthropic",
                 id="summary-model",
                 context_window=48_000,
-                fallbacks=["default"] if overlap else [],
+                fallbacks=["default"] if overlap else ([fallback] if fallback else []),
             ),
         },
     )
@@ -567,8 +567,8 @@ async def test_compaction_fallback_uses_the_active_codex_login(
     assert session is not None
     set_force_compaction(storage, session=session, forced=True)
     accounts: list[str] = []
-    build_model = Mock(wraps=registry.build_model_provider)
-    monkeypatch.setattr(registry, "build_model_provider", build_model)
+    build_model = Mock(wraps=registry.build_single_model_provider)
+    monkeypatch.setattr(registry, "build_single_model_provider", build_model)
 
     def upstream(request: httpx2.Request) -> httpx.Response:
         accounts.append(request.headers["chatgpt-account-id"])
@@ -609,7 +609,7 @@ async def test_compaction_fallback_uses_the_active_codex_login(
     assert prepared.compaction_reply_outcome == "success"
     assert accounts == ["personal", "personal"]
     # An authored alias builds its own per-user provider; only the bound alias can reuse the active one.
-    expected_builds = ["default", "summary"] if fallback in {None, "default"} else ["default", "summary", fallback]
+    expected_builds = ["summary"] if fallback in {None, "default"} else ["summary", fallback]
     assert [call.args[2] for call in build_model.call_args_list] == expected_builds
     assert all(call.kwargs["execution_identity"] is identity for call in build_model.call_args_list)
 

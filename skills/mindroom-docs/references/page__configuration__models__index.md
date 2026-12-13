@@ -49,7 +49,7 @@ Composer edits count toward the signed-in user's [budget](https://docs.mindroom.
 | `host` | No | `null` | Host URL for self-hosted models (e.g., Ollama) |
 | `api_key` | No | `null` | Model-specific API key used instead of the provider's shared key; equivalent to `extra_kwargs.api_key` |
 | `extra_kwargs` | No | `null` | Additional provider-specific parameters (see [Extra Kwargs](#extra-kwargs)) |
-| `context_window` | No | `null` | Provider context window in tokens, at least 1; budgets history replay and compaction (see [Context Window](https://docs.mindroom.chat/configuration/history/#context-window)); a `compaction.model` or `compaction.fallback_model` needs its own value |
+| `context_window` | No | `null` | Provider context window in tokens, at least 1; budgets history replay and compaction (see [Context Window](https://docs.mindroom.chat/configuration/history/#context-window)); a `compaction.model` needs its own value |
 | `pricing` | No | `null` | Prices in USD per million tokens for [Budgets](https://docs.mindroom.chat/budgets/) and [reply costs](https://docs.mindroom.chat/usage/#reply-cost): `input` and `output` (both required), plus `cache_read` and `cache_write`, which default to the `input` price; set `cache_write` for Claude models, whose cache writes cost more than input; optional [`tiers`](#long-context-pricing) set long-context rates |
 | `stream_idle_timeout_seconds` | No | `null` | Seconds a streamed request may go without a provider event before it counts as stalled, at least 0; `0` disables the limit (see [Stalled Streams](#stalled-streams)) |
 | `reasoning` | No | `null` | Reasoning levels the model offers: `levels` (non-empty, no repeats) and `default` (one of `levels`), each one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (see [Reasoning Levels](#reasoning-levels)) |
@@ -865,9 +865,10 @@ models:
     id: anthropic.claude-opus-5-5
 ```
 
-A request moves to the next model when its provider reports a reached quota, credit, or usage limit (such as a Claude subscription or Codex plan limit), stays rate limited or unavailable after its automatic retries, or has no working sign-in or key.
-It never moves on an invalid request, a conversation larger than the context window, a safeguard refusal, or a reply the user stopped, since another model would fail the same way.
-A request switches models only before it has streamed any text or tool call, so nothing is written or run twice; a failure after that ends the reply as it would without fallbacks.
+A request moves to the next model when its provider reports a reached quota, credit, or usage limit (such as a Claude subscription or Codex plan limit), stays rate limited or unavailable after its automatic retries, has no working sign-in or key, or refuses under the model's safeguards.
+It never moves on an invalid request, context-window overflow, an enterprise data loss prevention block, or a reply the user stopped.
+A request never switches models after visible answer text or side-effecting provider tool work. A safeguard refusal can still switch after the model proposes a local tool call: local tools only run when the turn completes.
+Thinking can stream live before a switch; the unfinished thinking is cleared, and earlier tool steps are kept. A refusal is not retried on the same model and does not put it on cooldown.
 A fallback that has `fallbacks` of its own tries them right after itself, and when every model fails the reply reports the last model's error.
 When a provider says when its limit resets, as Codex and Claude subscriptions do, MindRoom tries that model last until then; an uncommitted unavailability failure without a reset time also moves that model last for 2 minutes.
 If MindRoom stops a stream because the model is repeating itself, the current request can still switch models before any output has been committed, but the next request can try the same model immediately.

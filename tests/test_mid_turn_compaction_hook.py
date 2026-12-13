@@ -16,6 +16,7 @@ from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.budgets.run_budget import RunCostBudget, WallTimeBudget, run_cost_budget_scope, wall_time_budget_scope
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, receiving_subagent_cost
 from mindroom.delegation.lifecycle import child_own_usage
@@ -296,7 +297,8 @@ def _reloaded_compaction_config(config: Config, change: str) -> Config:
         reloaded.defaults.compaction = CompactionConfig(enabled=False, reserve_tokens=500)
     if change == "ad-hoc-team":
         reloaded.models["emergency"] = ModelConfig(provider="openai", id="team-backup", context_window=48_000)
-        reloaded.defaults.compaction = CompactionConfig(reserve_tokens=500, fallback_model="emergency")
+        reloaded.defaults.compaction = CompactionConfig(reserve_tokens=500)
+        reloaded.models["local"].fallbacks = ["emergency"]
     if change.startswith("deny-"):
         reloaded.agents["test_agent"].allow_ai_tags = ["local"]
     return reloaded
@@ -335,7 +337,6 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
     uses_pinned_window = change in {"explicit-window", "inherit-runtime-window", "retag-active"}
     compaction = CompactionConfig(
         reserve_tokens=500,
-        fallback_model="backup",
         replay_window_tokens=8_000 if change == "enable" else None,
     )
     config, paths = _make_config(
@@ -343,7 +344,13 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         defaults_compaction=compaction,
         models={
             "default": ModelConfig(provider="openai", id="reply"),
-            "local": ModelConfig(provider="openai", id="old-primary", context_window=window, tags=["cloud"]),
+            "local": ModelConfig(
+                provider="openai",
+                id="old-primary",
+                context_window=window,
+                tags=["cloud"],
+                fallbacks=["backup"],
+            ),
             "backup": ModelConfig(provider="openai", id="old-backup", context_window=48_000),
         },
     )
@@ -431,21 +438,31 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
 
 
 @pytest.mark.asyncio
-async def test_mid_turn_implicit_fallback_stays_bound_to_the_turn_after_reload(
+@pytest.mark.parametrize("fallback", ["implicit", "authored", "authored-with-policy"])
+async def test_mid_turn_active_fallback_resolves_the_right_route_after_reload(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    fallback: str,
 ) -> None:
-    """A live alias replacement cannot inherit the turn-start provider's summary budget or history."""
+    """Only an implicit fallback stays bound to the old endpoint after the alias changes."""
+    authored = fallback != "implicit"
     config, paths = _make_config(
         tmp_path,
         defaults_compaction=CompactionConfig(model="summary", reserve_tokens=500, replay_window_tokens=8_000),
         models={
-            "default": ModelConfig(provider="openai", id="turn-start", context_window=48_000),
-            "summary": ModelConfig(provider="anthropic", id="summary-model", context_window=48_000),
+            "default": ModelConfig(provider="openai", id="reply", context_window=48_000, tags=["old"]),
+            "summary": ModelConfig(provider="anthropic", id="summary-model", context_window=48_000, tags=["local"]),
         },
     )
     reloaded = config.model_copy(deep=True)
-    reloaded.models["default"] = ModelConfig(provider="openai", id="replacement", context_window=4_000)
+    if authored:
+        reloaded.models["summary"].fallbacks = ["default"]
+    reloaded.models["default"].host = "https://replacement.example.test/v1"
+    reloaded.models["default"].tags = ["local"]
+    replacement_window = 8_000 if authored else 4_000
+    reloaded.models["default"].context_window = replacement_window
+    if fallback == "authored-with-policy":
+        reloaded.ai_policy = AIPolicyConfig(default=["local"])
     current = config
 
     def reload_config() -> str:
@@ -454,12 +471,23 @@ async def test_mid_turn_implicit_fallback_stays_bound_to_the_turn_after_reload(
         return probe()
 
     model = ScriptedModel(
-        [calls(tool_call("reload_config", "reload")), answer("PINNED SUMMARY"), answer("done")],
-        identity=ModelIdentity(provider="OpenAI", id="turn-start"),
+        [
+            calls(tool_call("reload_config", "reload")),
+            *([] if authored else [answer("PINNED SUMMARY")]),
+            answer("done"),
+        ],
+        identity=ModelIdentity(provider="OpenAI", id="reply"),
     )
-    primary = summary_model(ModelSafeguardRefusal(provider="anthropic", usage=MessageMetrics()), provider="Anthropic")
-    replacement = summary_model("REPLACEMENT SUMMARY", provider="OpenAI", model_id="replacement")
-    install_model_providers(monkeypatch, {"summary": primary, "default": replacement})
+    primary = summary_model(ModelSafeguardRefusal(provider="anthropic"), provider="Anthropic")
+    replacement = summary_model(default="REPLACEMENT SUMMARY", provider="OpenAI", model_id="reply")
+
+    def build_adapter(model: ModelConfig, *_args: object, **_kwargs: object) -> ModelProvider:
+        if model.id == "summary-model":
+            return primary
+        assert model.host == reloaded.models["default"].host
+        return replacement
+
+    monkeypatch.setattr(provider_registry, "_build_adapter", build_adapter)
     with live_config_context(lambda: current):
         _, record = await collect(
             run_agent(
@@ -472,14 +500,23 @@ async def test_mid_turn_implicit_fallback_stays_bound_to_the_turn_after_reload(
             ),
         )
 
-    assert not replacement.requests
     assert record.content == "done"
-    _, fallback, continued = model.requests
-    assert [message.content for message in fallback.messages] == [
-        message.content for message in primary.requests[0].messages
-    ]
-    assert model.request_tokens(fallback) > 4_000
-    assert any("PINNED SUMMARY" in message.get_content_string() for message in continued.messages)
+    [first_summary_request] = primary.requests
+    if authored:
+        _, continued = model.requests
+        assert replacement.requests
+        assert model.request_tokens(first_summary_request) > replacement_window
+        assert all(replacement.request_tokens(request) <= replacement_window for request in replacement.requests)
+        expected_summary = "REPLACEMENT SUMMARY"
+    else:
+        assert not replacement.requests
+        _, fallback_request, continued = model.requests
+        assert [message.content for message in fallback_request.messages] == [
+            message.content for message in first_summary_request.messages
+        ]
+        assert model.request_tokens(fallback_request) > replacement_window
+        expected_summary = "PINNED SUMMARY"
+    assert any(expected_summary in message.get_content_string() for message in continued.messages)
 
 
 @pytest.mark.asyncio
@@ -515,7 +552,7 @@ async def test_failed_automatic_compaction_retries_after_config_reload(
         assert execution_identity is identity
         return summaries[cfg.models[name].id]
 
-    monkeypatch.setattr(provider_registry, "build_model_provider", build_provider)
+    monkeypatch.setattr(provider_registry, "build_single_model_provider", build_provider)
     model = ScriptedModel(
         [
             calls(tool_call("probe", "first")),

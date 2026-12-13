@@ -10,7 +10,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Never
 from uuid import uuid4
 
 import httpx2
@@ -21,6 +21,7 @@ from structlog.testing import capture_logs
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
+from mindroom.ai_policy import AIPolicyError
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.history.compaction import compact_scope_history
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
@@ -41,6 +42,8 @@ from mindroom.history.summarizer import (
 )
 from mindroom.history.summary_call import (
     CompactionForkToolCallError,
+    CompactionSummaryIncompleteError,
+    CompactionSummaryOutputLimitError,
     _CompactionSummaryTimeoutError,
     request_compaction_summary,
 )
@@ -83,9 +86,10 @@ from mindroom.llm.provider import (
     Capabilities,
     ModelIdentity,
     ModelRequest,
-    ModelSelected,
     NativeCompactionReplay,
     RequestOverrides,
+    StreamProgress,
+    TextDelta,
     ToolCallReady,
     ToolSpec,
     TurnCompleted,
@@ -135,7 +139,7 @@ if TYPE_CHECKING:
 
     import httpx
 
-    from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.provider import ModelProvider, StopReason
     from tests.providers.golden_support import SentRequest
 
 _ID = ModelIdentity(id="scripted-model", provider="Synthetic")
@@ -1698,7 +1702,7 @@ async def test_promoted_fallback_uses_its_own_provider_even_with_a_warm_fork(
     config, paths, _ = _fork_config(tmp_path, model="other", reserve_tokens=500)
     config.models["backup"] = config.models["default"].model_copy()
     assert config.defaults.compaction is not None
-    config.defaults.compaction.fallback_model = alias
+    config.models["other"].fallbacks = [alias]
     active = ScriptedModel([summary_steps("Active fork summary")])
     backup = summary_model("Backup XML summary", model_id=active.identity.id, provider=active.identity.provider)
     install_model_providers(monkeypatch, {"default": active, "backup": backup})
@@ -1807,6 +1811,56 @@ async def test_fork_fallback_to_primary_xml() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [True, False], ids=["hosted-work", "buffered-text"])
+async def test_warm_fork_refusal_falls_back_only_before_committed_work(*, committed: bool) -> None:
+    refusal = ModelSafeguardRefusal(provider=_ID.provider)
+    xml_primary = summary_model("unused", model_id=_ID.id, provider=_ID.provider)
+    xml_fallback = summary_model("fallback summary")
+    first_event = StreamProgress(commits=True) if committed else TextDelta("discardable summary")
+    fork_model, summarizer, fork, runs = _fork_case(
+        [first_event, _raise_step(refusal)],
+        xml_primary,
+        xml_fallback=xml_fallback,
+    )
+
+    if committed:
+        with pytest.raises(ModelSafeguardRefusal) as raised:
+            await summarize_runs(summarizer, None, runs, fork=fork)
+        assert raised.value is refusal
+        assert not xml_fallback.requests
+    else:
+        assert await summarize_runs(summarizer, None, runs, fork=fork) == ("fallback summary", "fallback")
+        assert len(xml_fallback.requests) == 1
+    assert len(fork_model.requests) == 1
+    assert not xml_primary.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_reason", "error"),
+    [("output_limit", CompactionSummaryOutputLimitError), ("incomplete", CompactionSummaryIncompleteError)],
+)
+async def test_warm_fork_rejects_invalid_completion_without_fallback_after_committed_work(
+    stop_reason: StopReason,
+    error: type[Exception],
+) -> None:
+    xml_primary = summary_model("unused", model_id=_ID.id, provider=_ID.provider)
+    xml_fallback = summary_model("fallback summary")
+    fork_model, summarizer, fork, runs = _fork_case(
+        [StreamProgress(commits=True), summary_turn("unfinished", stop_reason=stop_reason)],
+        xml_primary,
+        xml_fallback=xml_fallback,
+    )
+
+    with pytest.raises(error):
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert len(fork_model.requests) == 1
+    assert not xml_primary.requests
+    assert not xml_fallback.requests
+
+
+@pytest.mark.asyncio
 async def test_fork_fallback_refusal_and_timeout_budget() -> None:
     refusal = ModelSafeguardRefusal(
         provider="anthropic",
@@ -1847,10 +1901,11 @@ async def test_fork_fallback_refusal_and_timeout_budget() -> None:
     [
         AuthenticationFailed("bad key", provider="openai"),
         ProviderError("no quota", provider="openai", code=QUOTA_EXHAUSTED),
+        ModelSafeguardRefusal(provider="openai"),
     ],
-    ids=["auth", "quota"],
+    ids=["auth", "quota", "refusal"],
 )
-async def test_warm_fork_reserves_the_outer_fallback_for_xml(error: ProviderError) -> None:
+async def test_warm_fork_pins_the_primary_and_uses_fallback_only_for_cold_xml(error: ProviderError) -> None:
     primary = summary_model(error, error, model_id=_ID.id, provider=_ID.provider, default=None)
     fallback = summary_model("Fallback summary", model_id="outer-fallback", provider="openai", default=None)
     chain = (ChainModel("fallback", None, lambda: fallback, "fork-outer-backup"),)
@@ -1873,88 +1928,135 @@ async def test_warm_fork_reserves_the_outer_fallback_for_xml(error: ProviderErro
     [request] = fallback.requests
     assert "<new_conversation>" in request.messages[-1].get_content_string()
     assert not request.portable_replay  # Direct XML dispatch, not the primary model's provider fallback.
-    if isinstance(error, AuthenticationFailed):
-        assert len(primary.requests) == 1
+    assert len(primary.requests) == 1
+    assert not primary.requests[0].overrides.allow_fallbacks
+    assert not request.overrides.allow_fallbacks
 
 
 @pytest.mark.asyncio
-async def test_warm_fork_remembers_failed_routes_before_a_provider_fallback_refuses() -> None:
-    auth_error = AuthenticationFailed("bad key", provider=_ID.provider)
-    primary = summary_model(auth_error, auth_error, model_id=_ID.id, provider=_ID.provider, default=None)
-    inner = summary_model(
-        ModelSafeguardRefusal(provider="openai", usage=MessageMetrics()),
-        model_id="inner-fallback",
-        provider="openai",
-        default=None,
-    )
-    outer = summary_model("XML fallback summary", model_id="outer-fallback", provider="openai", default=None)
-    chain = (ChainModel("inner", None, lambda: inner, "fork-auth-refusal-inner"),)
-    wrapped = WrappedProvider(
-        primary,
-        partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="fork-auth-refusal-primary"),
-    )
-    run = _warm_run(primary, ModelRequest(messages=()), 1_000)
-    fork = SummaryFork(
-        RequestSizer(wrapped, "openai"),
-        ModelRequest(messages=(*_SYS, *run.messages)),
-        100_000,
-        4_096,
-        False,
-    )
+async def test_warm_fork_auth_failure_does_not_retry_cold_without_an_eligible_fallback() -> None:
+    error = AuthenticationFailed("bad key", provider="openai")
+    primary = summary_model("Unexpected cold retry", model_id=_ID.id, provider=_ID.provider)
+    backup = summary_model("Blocked fallback")
+    warm, summarizer, fork, runs = _fork_case([_raise_step(error)], primary, xml_fallback=backup)
+    [route] = summarizer.fallbacks
+    summarizer = replace(summarizer, fallbacks=(replace(route, eligible=lambda: False),))
 
-    assert await summarize_runs(_summarizer(wrapped, fallback=outer), None, [run], fork=fork) == (
-        "XML fallback summary",
-        "fallback",
-    )
-    assert len(primary.requests) == len(inner.requests) == 1
-    assert is_transient_context(primary.requests[0].messages[-1].content)
-    [request] = outer.requests
-    assert "<new_conversation>" in request.messages[-1].get_content_string()
+    with pytest.raises(AuthenticationFailed) as raised:
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert raised.value is error
+    assert len(warm.requests) == 1
+    assert not primary.requests
+    assert not backup.requests
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refused", [False, True])
-async def test_fork_attributes_an_inner_fallback_without_disqualifying_the_xml_primary(*, refused: bool) -> None:
-    primary = summary_model("Primary XML", model_id=_ID.id, provider=_ID.provider)
-    fallback = summary_model("Outer fallback", model_id="outer-fallback", provider=_ID.provider)
-    selected = ModelSelected(
-        identity=ModelIdentity(id="inner-fallback", provider=_ID.provider),
-        model_name="inner",
-        capabilities=primary.capabilities,
-    )
-    refusal = ModelSafeguardRefusal(provider=_ID.provider, usage=MessageMetrics(), model_id=selected.identity.id)
-    steps = [_raise_step(refusal)] if refused else summary_steps("Inner fork summary")
-    _, summarizer, fork, runs = _fork_case([selected, *steps], primary, xml_fallback=fallback)
-    state = ChunkState(summarizer.model, summarizer.fallbacks, fork=fork)
+@pytest.mark.parametrize("failure", ["dispatch", "load"])
+async def test_warm_fork_auth_failure_does_not_retry_cold_after_backup_fails(failure: str) -> None:
+    auth = AuthenticationFailed("bad key", provider="openai")
+    quota = ProviderError("Backup quota exhausted", provider="openai", code=QUOTA_EXHAUSTED)
+    primary = summary_model("Unexpected cold retry", model_id=_ID.id, provider=_ID.provider)
+    backup = summary_model(quota, default=None)
+    warm, summarizer, fork, runs = _fork_case([_raise_step(auth)], primary, xml_fallback=backup)
+    if failure == "load":
 
-    chunk = await summarize_chunk(summarizer, None, runs, state=state)
+        def fail_to_load() -> Never:
+            raise quota
 
-    assert chunk is not None
-    assert (chunk.model_name, chunk.model_id) == (("primary", _ID.id) if refused else ("inner", selected.identity.id))
-    assert len(primary.requests) == int(refused)
-    assert not fallback.requests
+        [route] = summarizer.fallbacks
+        summarizer = replace(summarizer, fallbacks=(replace(route, model=None, loader=fail_to_load),))
+
+    with pytest.raises(ProviderError) as raised:
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert raised.value is (auth if failure == "load" else quota)
+    assert len(warm.requests) == 1
+    assert not primary.requests
+    assert len(backup.requests) == int(failure == "dispatch")
 
 
+@pytest.mark.parametrize("backup_fails", [False, True], ids=["backup-serves", "primary-xml-last"])
 @pytest.mark.asyncio
-async def test_fork_timeout_caps_primary_xml_retries_but_does_not_block_fallback() -> None:
-    primary = summary_model(
-        ProviderUnavailable("primary XML failed", provider=_ID.provider),
-        model_id=_ID.id,
-        provider=_ID.provider,
-        default=None,
+async def test_fork_timeout_downgrades_to_cold_xml(*, backup_fails: bool) -> None:
+    primary = summary_model("primary XML", model_id=_ID.id, provider=_ID.provider)
+    fallback = summary_model(
+        ProviderError("no quota", provider="openai", code=QUOTA_EXHAUSTED) if backup_fails else "fallback XML",
+        model_id="fallback-model",
     )
-    fallback = summary_model("fallback XML", model_id="fallback-model")
     fork_model, summarizer, fork, runs = _fork_case(
         [_wait_step(asyncio.Event())],
         primary,
         xml_fallback=fallback,
         timeout_s=0.01,
     )
+    attempts: list[str] = []
+    summarizer = replace(summarizer, on_model_attempt=attempts.append)
 
     summary, served = await summarize_runs(summarizer, None, runs, fork=fork)
 
-    assert len(fork_model.requests) == 1
-    assert (summary, served, len(primary.requests), len(fallback.requests)) == ("fallback XML", "fallback", 1, 1)
+    assert len(fork_model.requests) == len(fallback.requests) == 1
+    assert is_transient_context(fork_model.requests[0].messages[-1].content)
+    for request in [*fallback.requests, *primary.requests]:
+        assert "<new_conversation>" in request.messages[-1].get_content_string()
+    if backup_fails:
+        assert (summary, served) == ("primary XML", summarizer.model.name)
+        assert attempts == [summarizer.model.name, "fallback", summarizer.model.name]
+        assert len(primary.requests) == 1
+    else:
+        assert (summary, served) == ("fallback XML", "fallback")
+        assert attempts == [summarizer.model.name, "fallback"]
+        assert not primary.requests
+
+
+@pytest.mark.asyncio
+async def test_fork_refusal_does_not_revisit_primary_after_cold_fallback_fails() -> None:
+    primary = summary_model("unexpected primary XML", model_id=_ID.id, provider=_ID.provider)
+    fallback = summary_model(ProviderError("no quota", provider="openai", code=QUOTA_EXHAUSTED))
+    fork_model, summarizer, fork, runs = _fork_case(
+        [_raise_step(ModelSafeguardRefusal(provider="openai"))],
+        primary,
+        xml_fallback=fallback,
+    )
+
+    with pytest.raises(ProviderError, match="no quota"):
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    [warm_request] = fork_model.requests
+    [cold_request] = fallback.requests
+    assert is_transient_context(warm_request.messages[-1].content)
+    assert "<new_conversation>" in cold_request.messages[-1].get_content_string()
+    assert not primary.requests
+
+
+@pytest.mark.parametrize("warm", [True, False], ids=["warm-refusal", "cold-refusal"])
+@pytest.mark.asyncio
+async def test_pre_dispatch_policy_block_on_xml_fallback_does_not_replace_the_primary_failure(*, warm: bool) -> None:
+    refusal = ModelSafeguardRefusal(provider="openai")
+    primary = summary_model("Cold primary summary" if warm else refusal, model_id=_ID.id, provider=_ID.provider)
+    backup = summary_model("Unexpected backup summary")
+    warm_model, summarizer, fork, runs = _fork_case([_raise_step(refusal)], primary, xml_fallback=backup)
+    policy_error = AIPolicyError("chat", "models.fallback", ("cloud",), frozenset({"local"}), None)
+    denied: list[ModelRequest] = []
+
+    def deny_backup(_inner: ModelProvider, request: ModelRequest) -> Never:
+        denied.append(request)
+        raise policy_error
+
+    [route] = summarizer.fallbacks
+    guarded = replace(route, model=WrappedProvider(backup, deny_backup), eligible=lambda: True)
+    summarizer = replace(summarizer, fallbacks=(guarded,))
+
+    if warm:
+        assert await summarize_runs(summarizer, None, runs, fork=fork) == ("Cold primary summary", "primary")
+    else:
+        with pytest.raises(ModelSafeguardRefusal) as raised:
+            await summarize_runs(summarizer, None, runs)
+        assert raised.value is refusal
+
+    assert len(warm_model.requests) == int(warm)
+    assert len(primary.requests) == len(denied) == 1
+    assert not backup.requests
 
 
 @pytest.mark.asyncio

@@ -190,6 +190,7 @@ class _MidTurnCompaction:
                 # The reply provider did not change. Only the summary model gets its window from live config.
                 active_context_window=self.initial_inputs.execution_plan.active_context_window,
                 pin_active_context_window=True,
+                active_config=self.config,
             )
             name = inputs.execution_plan.compaction_model_name
             # A removed model cannot summarize, and a replacement cannot inherit the pinned provider's window.

@@ -149,7 +149,6 @@ export interface CompactionConfig {
   reserve_tokens?: number;
   timeout_seconds?: number | null;
   model?: string | null;
-  fallback_model?: string | null;
 }
 
 const DEFAULT_INHERITED_TOOLS = ["scheduler"] as const;
@@ -175,18 +174,14 @@ function hasAuthoredNonModelCompactionField(
 }
 
 function isPureCompactionModelClear(compaction: CompactionConfig): boolean {
-  const modelFields = [compaction.model, compaction.fallback_model];
   return (
-    modelFields.some((value) => value === null) &&
-    modelFields.every((value) => value === null || value === undefined) &&
-    !hasAuthoredNonModelCompactionField(compaction)
+    compaction.model === null && !hasAuthoredNonModelCompactionField(compaction)
   );
 }
 
 function isEmptyCompactionOverride(compaction: CompactionConfig): boolean {
   return (
     compaction.model === undefined &&
-    compaction.fallback_model === undefined &&
     !hasAuthoredNonModelCompactionField(compaction)
   );
 }
@@ -470,7 +465,6 @@ function normalizeCompactionConfig(
   const normalizedCompaction: CompactionConfig = {
     ...compaction,
     model: normalizeModelName(compaction.model),
-    fallback_model: normalizeModelName(compaction.fallback_model),
   };
 
   if (

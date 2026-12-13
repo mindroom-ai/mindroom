@@ -26,10 +26,10 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelIdentity,
     ModelRequest,
-    ModelSelected,
     ModelTurn,
     ProviderCallSink,
     RequestOverrides,
+    StreamProgress,
     StreamTracker,
     TurnCompleted,
     answering_identity,
@@ -43,7 +43,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import turn_disallows_tools
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable
 
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.usage import ProviderCall
@@ -66,8 +66,6 @@ __all__ = [
 logger = get_logger(__name__)
 
 _COMPACTION_CANCEL_DRAIN_TIMEOUT_SECONDS = 1.0
-
-type _SummaryUsage = tuple[ModelIdentity, MessageMetrics, tuple[ProviderCall, ...]]
 
 
 class SummaryUsageRecorder(Protocol):
@@ -234,7 +232,7 @@ def _summary_usage_entry(
     completed: TurnCompleted | None = None,
     failure: BaseException | None = None,
 ) -> tuple[ModelIdentity, MessageMetrics]:
-    """Return the counters billed by the active model, not earlier fallback-chain members."""
+    """Return the counters billed by this pinned summary request."""
     if completed is not None:
         return answering_identity(completed.message, tracker.identity), completed.message.metrics
     if (received := tracker.reported.received) is not None and received.reported:
@@ -244,65 +242,42 @@ def _summary_usage_entry(
     return tracker.identity, MessageMetrics()
 
 
-async def _persist_summary_usage(
-    entries: list[_SummaryUsage],
-    on_usage: SummaryUsageRecorder,
-    *,
-    cancelled: bool,
-) -> None:
-    """Keep attempt detail with its usage; cancellation retains only the attempt detail."""
-    for identity, billed, calls in entries:
-        if cancelled and not calls:
-            continue
-        usage = MessageMetrics() if cancelled else billed
-        try:
-            if calls:
-                await on_usage(identity, usage, provider_calls=calls)
-            else:
-                await on_usage(identity, usage)
-        except Exception as error:
-            logger.warning("compaction_summary_usage_save_failed", error_type=type(error).__name__, exc_info=True)
-
-
 async def _request_summary(
     model: ModelProvider,
     request: ModelRequest,
     provider_done: asyncio.Future[None],
     on_usage: SummaryUsageRecorder | None,
-    on_model_selected: Callable[[ModelSelected], None] | None,
+    committed_work: asyncio.Event | None,
 ) -> ModelTurn:
-    """Send a summary in its own attempt scope, then persist its attempts and billed usage."""
+    """Send a pinned summary, persisting dispatch evidence even when it is cancelled."""
     tracker = StreamTracker(model.identity)
     completed: TurnCompleted | None = None
     failure: BaseException | None = None
     calls: list[ProviderCall] = []
-    entries: list[_SummaryUsage] = []
-
-    def collect_usage(identity: ModelIdentity, usage: MessageMetrics) -> None:
-        if usage.reported or calls:
-            entries.append((identity, usage, tuple(calls)))
-            calls.clear()
-
     request = replace(request, provider_call_sink=ProviderCallSink(record=calls.append))
     try:
         events = model.stream(request)
         async with closing_async_stream(events):
             async for event in events:
-                if on_usage is not None and isinstance(event, ModelSelected):
-                    # The preceding model's stream has closed and logged all its attempts before this switch.
-                    collect_usage(*_summary_usage_entry(tracker))
                 tracker.observe(event)
-                if isinstance(event, ModelSelected) and on_model_selected is not None:
-                    on_model_selected(event)
                 if isinstance(event, TurnCompleted):
                     completed = event
+                elif committed_work is not None and isinstance(event, StreamProgress) and event.commits:
+                    committed_work.set()
     except (Exception, asyncio.CancelledError) as error:
         failure = error
     finally:
         provider_done.set_result(None)
     if on_usage is not None:
-        collect_usage(*_summary_usage_entry(tracker, completed=completed, failure=failure))
-        await _persist_summary_usage(entries, on_usage, cancelled=isinstance(failure, asyncio.CancelledError))
+        identity, usage = _summary_usage_entry(tracker, completed=completed, failure=failure)
+        usage = MessageMetrics() if isinstance(failure, asyncio.CancelledError) else usage
+        try:
+            if calls:
+                await on_usage(identity, usage, provider_calls=tuple(calls))
+            elif usage.reported:
+                await on_usage(identity, usage)
+        except Exception as error:
+            logger.warning("compaction_summary_usage_save_failed", error_type=type(error).__name__, exc_info=True)
     if failure is not None or completed is None:
         raise failure if failure is not None else incomplete_stream_error(provider=tracker.identity.provider)
     return ModelTurn(message=completed.message, stop_reason=completed.stop_reason, identity=tracker.identity)
@@ -315,15 +290,16 @@ async def _request_compaction_turn(
     request: ModelRequest,
     timeout_seconds: float,
     on_usage: SummaryUsageRecorder | None,
-    on_model_selected: Callable[[ModelSelected], None] | None = None,
+    committed_work: asyncio.Event | None = None,
 ) -> ModelTurn:
     """Bound one compaction request and persist usage before the caller validates the result."""
-    # Portable summaries build a fresh request, and any fallback may have its own hosted tools.
+    request = replace(request, overrides=replace(request.overrides, allow_fallbacks=False))
+    # Portable summaries build a fresh request that must respect the turn's tool policy.
     if turn_disallows_tools():
         request = request.without_tools()
     provider_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     response_task = asyncio.create_task(
-        _request_summary(model, request, provider_done, on_usage, on_model_selected),
+        _request_summary(model, request, provider_done, on_usage, committed_work),
         name="compaction_summary_request",
     )
     try:
@@ -375,7 +351,7 @@ async def request_compaction_summary(
     timeout_seconds: float,
     on_usage: SummaryUsageRecorder | None,
     reject_tool_calls: bool = False,
-    on_model_selected: Callable[[ModelSelected], None] | None = None,
+    committed_work: asyncio.Event | None = None,
 ) -> str:
     """Return a completed text summary, never a provider-native checkpoint."""
     turn = await _request_compaction_turn(
@@ -383,7 +359,7 @@ async def request_compaction_summary(
         request=request,
         timeout_seconds=timeout_seconds,
         on_usage=on_usage,
-        on_model_selected=on_model_selected,
+        committed_work=committed_work,
     )
     if native_checkpoint_id(turn.message) is not None:
         msg = "provider compacted during a text summary request; refusing to persist its output"
@@ -427,16 +403,11 @@ async def generate_compaction_summary(
     timeout_seconds: float,
     on_usage: SummaryUsageRecorder | None,
     keep_thinking_setting: bool = False,
-    allow_transient_fallback: bool = False,
-    excluded_fallbacks: frozenset[tuple[str, str]] = frozenset(),
-    on_model_selected: Callable[[ModelSelected], None] | None = None,
+    committed_work: asyncio.Event | None = None,
 ) -> str:
     """Bound the provider request, then persist returned usage before validating the summary text it returns.
 
     ``keep_thinking_setting`` sends the model's thinking setting, which the request omits otherwise.
-    ``allow_transient_fallback`` lets a configured fallback chain take over on transient errors on the final retry.
-    ``excluded_fallbacks`` keeps the provider chain off models the caller already exhausted.
-    ``on_model_selected`` observes provider-chain dispatches for deduplication and reporting.
     """
     request = ModelRequest(
         messages=build_summary_request_messages(summary_prompt=summary_prompt, summary_input=summary_input),
@@ -445,8 +416,7 @@ async def generate_compaction_summary(
         overrides=RequestOverrides(
             prompt_cache=False,
             omit_thinking_setting=not keep_thinking_setting,
-            transient_retries="fallback" if allow_transient_fallback else "caller",
-            excluded_fallbacks=excluded_fallbacks,
+            transient_retries="caller",
         ),
     )
     return await request_compaction_summary(
@@ -454,7 +424,7 @@ async def generate_compaction_summary(
         request=request,
         timeout_seconds=timeout_seconds,
         on_usage=on_usage,
-        on_model_selected=on_model_selected,
+        committed_work=committed_work,
     )
 
 

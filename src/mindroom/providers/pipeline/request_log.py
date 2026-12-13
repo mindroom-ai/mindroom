@@ -16,9 +16,10 @@ from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import llm_request_log_dir
-from mindroom.llm.errors import MALFORMED_TOOL_CALL, ProviderError, ProviderUnavailable
+from mindroom.llm.errors import MALFORMED_TOOL_CALL, ModelSafeguardRefusal, ProviderError, ProviderUnavailable
 from mindroom.llm.provider import (
     ReasoningDelta,
+    ReasoningReset,
     ReportedUsage,
     StreamProgress,
     TextDelta,
@@ -320,6 +321,8 @@ class _RequestAttempt:
         model_name: str,
     ) -> StreamEvent:
         """Snapshot mutable usage and attach live-only evidence when it describes a single attempt."""
+        if isinstance(event, ReasoningReset):
+            return event
         self.saw_response = True
         if isinstance(event, UsageReported):
             self.reported.observe(replace(event, usage=replace(event.usage)))
@@ -337,7 +340,10 @@ class _RequestAttempt:
                 )
                 return replace(event, in_flight_call=call)
         elif isinstance(event, TurnCompleted):
-            self.outcome = "completed"
+            refused = event.stop_reason in {"refusal", "content_filter"}
+            self.outcome = "failed" if refused else "completed"
+            if refused:
+                self._bill_refusal(event.message.metrics)
             self.served_provider = _served_provider(event.message.provider_data)
             self.stop_reason = event.stop_reason
             self.raw_stop_reason = event.raw_stop_reason
@@ -349,6 +355,12 @@ class _RequestAttempt:
                 self.time_to_first_token_ms = (monotonic() - self.started_monotonic) * 1000
         return event
 
+    def _bill_refusal(self, usage: MessageMetrics) -> None:
+        received = self.reported.received
+        if usage.reported and (received is None or not received.reported):
+            self.reported.observe(UsageReported(usage))
+            self.unmetered_work = False
+
     def fail(self, error: Exception) -> None:
         """Separate a transport interruption from an explicit failure that may still have incurred spend."""
         disconnected = isinstance(error, ConnectionError | TimeoutError) or (
@@ -357,6 +369,8 @@ class _RequestAttempt:
         if self.saw_response and disconnected:
             return
         self.outcome = "failed"
+        if isinstance(error, ModelSafeguardRefusal):
+            self._bill_refusal(error.usage)
         if isinstance(error, ProviderError) and error.code == MALFORMED_TOOL_CALL and self.reported.received is None:
             self.unmetered_work = True
 

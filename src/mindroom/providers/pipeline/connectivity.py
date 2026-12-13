@@ -127,6 +127,7 @@ class _AttemptState:
 
     def observe(self, event: StreamEvent) -> None:
         if isinstance(event, ModelSelected):
+            self.committed = False
             self.selected_count += 1
             self.model_id = event.identity.id
             self.provider = event.identity.provider

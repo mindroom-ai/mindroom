@@ -318,7 +318,7 @@ async def test_prepare_history_for_run_required_compaction_edits_failure_when_mo
     seed_session(storage, session)
     lifecycle = RecordingCompactionLifecycle()
 
-    with patch("mindroom.providers.registry.build_model_provider", side_effect=ValueError("bad summary model")):
+    with patch("mindroom.providers.registry.build_single_model_provider", side_effect=ValueError("bad summary model")):
         prepared = await prepare_history_for_run_for_test(
             agent_name="test_agent",
             full_prompt="Current prompt",
@@ -1464,7 +1464,7 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
         # Holds each summary message.
         limit_history=100,
         summary_input_budget=summary_input_budget,
-        compaction_fallbacks=(CompactionFallbackCandidate("fallback-model", summary_input_budget, authored=True),),
+        compaction_fallbacks=(CompactionFallbackCandidate("fallback-model", summary_input_budget),),
     )
     # Chunk 1: primary refuses, the fallback serves the retry; chunk 2 then
     # fails hard on the fallback.
@@ -1479,7 +1479,7 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
 
     with (
         patch(
-            "mindroom.providers.registry.build_model_provider",
+            "mindroom.providers.registry.build_single_model_provider",
             side_effect=lambda _config, _paths, name, **_kwargs: summary_model(model_id=f"{name}-id"),
         ),
         patch(
@@ -1515,10 +1515,10 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
 
 
 @pytest.mark.asyncio
-async def test_prepare_history_for_run_compacts_on_primary_when_fallback_construction_fails(
+async def test_prepare_history_for_run_skips_a_fallback_that_fails_to_load(
     tmp_path: Path,
 ) -> None:
-    """A fallback that fails to load is logged and unavailable; the healthy primary still compacts."""
+    """A reached fallback that fails to load is logged, and the next route still compacts."""
     config, runtime_paths = _make_config(
         tmp_path,
         compaction=CompactionOverrideConfig(enabled=True),
@@ -1533,22 +1533,25 @@ async def test_prepare_history_for_run_compacts_on_primary_when_fallback_constru
         # Holds the summary message.
         limit_history=100,
         summary_input_budget=16_000,
-        compaction_fallbacks=(CompactionFallbackCandidate("fallback-model", 16_000, authored=True),),
+        compaction_fallbacks=(
+            CompactionFallbackCandidate("missing-sdk", 16_000),
+            CompactionFallbackCandidate("fallback-model", 16_000),
+        ),
     )
 
     def _load_model(_config: object, _paths: object, name: str = "default", **_kwargs: object) -> ScriptedSummaryModel:
-        if name == "fallback-model":
+        if name == "missing-sdk":
             message = "fallback provider SDK unavailable"
             raise RuntimeError(message)
         return summary_model(model_id=f"{name}-id")
 
     summary_mock = AsyncMock(
-        return_value="primary summary",
+        side_effect=[ModelSafeguardRefusal(provider="fake"), "fallback summary"],
     )
     lifecycle = RecordingCompactionLifecycle()
 
     with (
-        patch("mindroom.providers.registry.build_model_provider", side_effect=_load_model),
+        patch("mindroom.providers.registry.build_single_model_provider", side_effect=_load_model),
         patch("mindroom.history.summarizer.generate_compaction_summary", new=summary_mock),
         patch("mindroom.history.summarizer.logger.warning") as warning_mock,
     ):
@@ -1566,21 +1569,23 @@ async def test_prepare_history_for_run_compacts_on_primary_when_fallback_constru
         )
 
     assert prepared.compaction_reply_outcome == "success"
-    assert completed_outcome(lifecycle).summary_model == "summary-model"
-    assert summary_mock.await_count == 1
-    assert summary_mock.await_args.kwargs["model"].identity.id == "summary-model-id"
+    assert completed_outcome(lifecycle).summary_model == "fallback-model"
+    assert [call.kwargs["model"].identity.id for call in summary_mock.await_args_list] == [
+        "summary-model-id",
+        "fallback-model-id",
+    ]
     fallback_warnings = [
         call
         for call in warning_mock.call_args_list
         if call.args[0] == "Compaction model failed to load; trying any remaining candidates"
     ]
     assert len(fallback_warnings) == 1
-    assert fallback_warnings[0].kwargs["model_name"] == "fallback-model"
+    assert fallback_warnings[0].kwargs["model_name"] == "missing-sdk"
     assert not any(isinstance(event, CompactionLifecycleFailure) for event in lifecycle.events)
     persisted = storage.load_session("session-1")
     assert persisted is not None
     assert persisted.summary is not None
-    assert persisted.summary.text == "primary summary"
+    assert persisted.summary.text == "fallback summary"
 
 
 @pytest.mark.asyncio
@@ -2100,7 +2105,7 @@ async def _prepare_reply(
     sizer = _RecordingSizer(model=model, configured_provider=None)
     with (
         patch(
-            "mindroom.providers.registry.build_model_provider",
+            "mindroom.providers.registry.build_single_model_provider",
             return_value=summary_model(),
         ),
         patch(

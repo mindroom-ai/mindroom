@@ -31,7 +31,7 @@ from mindroom.hooks.context import MessageEnvelope
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted
-from mindroom.llm.provider import TextDelta
+from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, build_edit_event_content, edit_message_result
 from mindroom.matrix.identity import MatrixID
@@ -4991,3 +4991,37 @@ async def test_streaming_tool_calls_only_progress_edit_sends_thinking_placeholde
         new_content=prepared.content,
         new_text=prepared.display_text,
     )
+
+
+@pytest.mark.asyncio
+async def test_reasoning_reset_discards_only_the_unfinished_tool_step(tmp_path: Path) -> None:
+    """A live reset removes the aborted text and its elapsed time, not earlier tool-step reasoning."""
+    config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
+    streaming = _StreamingResponse(
+        provenance=UNRESTRICTED_OUTPUT,
+        target=MessageTarget.resolve("!room:localhost", None, "$src"),
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        show_tool_calls=True,
+        **reply_hooks(),
+    )
+    call = ToolExecution(tool_call_id="call-1", tool_name="read", tool_args={}, result="ok").call
+
+    async def chunks() -> AsyncIterator[object]:
+        yield ReasoningDelta("Inspect 🔎")
+        yield ToolStarted(call)
+        yield ToolCompleted(call)
+        committed = streaming._reasoning_content()
+        yield ReasoningDelta("Discard this thought", started_at=time.monotonic() - 100)
+        assert streaming.reasoning_text == "Inspect 🔎\n\nDiscard this thought"
+        yield ReasoningReset()
+        assert streaming._reasoning_content() == committed
+        yield ReasoningDelta("Fallback thought")
+        yield TextDelta("Answer")
+
+    await _consume_streaming_chunks_for_test(_sending_client_mock(), chunks(), streaming)
+
+    content = streaming._reasoning_content()
+    assert content is not None
+    assert content["text"] == "Inspect 🔎\n\nFallback thought"
+    assert [(segment["start"], segment["after_tool"]) for segment in content["segments"]] == [(0, 0), (12, 1)]

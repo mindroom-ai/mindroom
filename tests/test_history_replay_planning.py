@@ -16,7 +16,13 @@ import pytest
 
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, DefaultsConfig, ModelConfig
+from mindroom.config.models import (
+    CompactionConfig,
+    CompactionOverrideConfig,
+    DefaultsConfig,
+    ModelConfig,
+    ReasoningConfig,
+)
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.history.policy import (
     _context_budget_after_reserve,
@@ -37,7 +43,6 @@ from mindroom.history.runtime import (
 )
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import read_scope_state
-from mindroom.history.summarizer import load_summarizer
 from mindroom.history.types import (
     COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS,
     CompactionFallbackCandidate,
@@ -612,50 +617,12 @@ def test_resolved_compaction_config_inherits_disabled_defaults_for_pure_model_cl
     assert compaction_config.model is None
 
 
-def test_validate_compaction_fallback_model_rejects_unknown_model(tmp_path: Path) -> None:
-    runtime_paths = _runtime_paths(tmp_path)
-
-    with pytest.raises(
-        ValueError,
-        match=r"Compaction model references unknown models: agents\.test_agent\.compaction\.fallback_model -> missing-model",
-    ):
-        bind_runtime_paths(
-            Config(
-                agents={
-                    "test_agent": AgentConfig(
-                        display_name="Test Agent",
-                        compaction=CompactionOverrideConfig(fallback_model="missing-model"),
-                    ),
-                },
-                defaults=DefaultsConfig(tools=[]),
-                models={
-                    "default": ModelConfig(provider="openai", id="test-model", context_window=48_000),
-                },
-            ),
-            runtime_paths,
-        )
-
-
-def test_validate_compaction_fallback_model_rejects_missing_context_window(tmp_path: Path) -> None:
-    runtime_paths = _runtime_paths(tmp_path)
-
-    with pytest.raises(
-        ValueError,
-        match=r"context_window: defaults\.compaction\.fallback_model -> fallback-model",
-    ):
-        bind_runtime_paths(
-            Config(
-                defaults=DefaultsConfig(
-                    tools=[],
-                    compaction=CompactionConfig(fallback_model="fallback-model"),
-                ),
-                models={
-                    "default": ModelConfig(provider="openai", id="test-model", context_window=48_000),
-                    "fallback-model": ModelConfig(provider="openai", id="fallback-model-id", context_window=None),
-                },
-            ),
-            runtime_paths,
-        )
+@pytest.mark.parametrize("settings", [CompactionConfig, CompactionOverrideConfig])
+def test_compaction_rejects_the_removed_fallback_setting(
+    settings: type[CompactionConfig | CompactionOverrideConfig],
+) -> None:
+    with pytest.raises(ValueError, match=r"fallback_model\s+Extra inputs are not permitted"):
+        settings.model_validate({"fallback_model": "backup"})
 
 
 def _fallback_inheritance_config(tmp_path: Path, *, override: CompactionOverrideConfig) -> Config:
@@ -669,12 +636,16 @@ def _fallback_inheritance_config(tmp_path: Path, *, override: CompactionOverride
                 compaction=CompactionConfig(
                     enabled=False,
                     model="summary-model",
-                    fallback_model="fallback-model",
                 ),
             ),
             models={
                 "default": ModelConfig(provider="openai", id="test-model", context_window=48_000),
-                "summary-model": ModelConfig(provider="openai", id="summary-model-id", context_window=32_000),
+                "summary-model": ModelConfig(
+                    provider="openai",
+                    id="summary-model-id",
+                    context_window=32_000,
+                    fallbacks=["fallback-model"],
+                ),
                 "fallback-model": ModelConfig(provider="openai", id="fallback-model-id", context_window=32_000),
             },
         ),
@@ -682,31 +653,14 @@ def _fallback_inheritance_config(tmp_path: Path, *, override: CompactionOverride
     )
 
 
-def test_resolved_compaction_config_inherits_fallback_model_from_defaults(tmp_path: Path) -> None:
-    config = _fallback_inheritance_config(tmp_path, override=CompactionOverrideConfig(enabled=True))
-
-    compaction_config = _agent_settings(config).compaction_config
-
-    assert compaction_config.enabled is True
-    assert compaction_config.model == "summary-model"
-    assert compaction_config.fallback_model == "fallback-model"
+def test_resolved_compaction_config_inherits_disabled_defaults_for_model_clear(tmp_path: Path) -> None:
+    config = _fallback_inheritance_config(tmp_path, override=CompactionOverrideConfig(model=None))
+    compaction = _agent_settings(config).compaction_config
+    assert not compaction.enabled
+    assert compaction.model is None
 
 
-def test_resolved_compaction_config_inherits_disabled_defaults_for_pure_model_field_clears(tmp_path: Path) -> None:
-    """Clearing only inherited model fields must not statically enable compaction."""
-    for override in (
-        CompactionOverrideConfig(fallback_model=None),
-        CompactionOverrideConfig(model=None, fallback_model=None),
-    ):
-        config = _fallback_inheritance_config(tmp_path, override=override)
-
-        compaction_config = _agent_settings(config).compaction_config
-
-        assert compaction_config.enabled is False
-        assert compaction_config.fallback_model is None
-
-
-def test_resolve_history_execution_plan_orders_explicit_and_active_fallbacks(tmp_path: Path) -> None:
+def test_resolve_history_execution_plan_orders_configured_and_active_fallbacks(tmp_path: Path) -> None:
     config = _fallback_inheritance_config(tmp_path, override=CompactionOverrideConfig(enabled=True))
 
     execution_plan = _resolve_history_execution_plan(
@@ -718,8 +672,8 @@ def test_resolve_history_execution_plan_orders_explicit_and_active_fallbacks(tmp
 
     assert execution_plan.compaction_model_name == "summary-model"
     assert execution_plan.compaction_fallbacks == (
-        CompactionFallbackCandidate("fallback-model", 10_800, authored=True),
-        CompactionFallbackCandidate("default", 24_816),
+        CompactionFallbackCandidate("fallback-model", 10_800),
+        CompactionFallbackCandidate("default", 24_816, use_bound_active_route=True),
     )
 
 
@@ -734,13 +688,17 @@ def test_resolve_history_execution_plan_uses_each_compaction_model_window_for_su
                 tools=[],
                 compaction=CompactionConfig(
                     model="summary-model",
-                    fallback_model="fallback-model",
                     replay_window_tokens=200_000,
                 ),
             ),
             models={
                 "default": ModelConfig(provider="openai", id="default-model", context_window=1_000_000),
-                "summary-model": ModelConfig(provider="openai", id="summary-model-id", context_window=1_000_000),
+                "summary-model": ModelConfig(
+                    provider="openai",
+                    id="summary-model-id",
+                    context_window=1_000_000,
+                    fallbacks=["fallback-model"],
+                ),
                 "fallback-model": ModelConfig(provider="openai", id="fallback-model-id", context_window=200_000),
             },
         ),
@@ -760,44 +718,41 @@ def test_resolve_history_execution_plan_uses_each_compaction_model_window_for_su
 
 
 @pytest.mark.parametrize(
-    ("primary_provider", "alias_provider", "fallback"),
+    ("primary", "active", "replacement", "expected"),
     [
-        ("openai", "openai", "summary"),
-        ("openai", "openai", "alias"),
-        ("vertexai_claude", "Vertexai-Claude", "alias"),
-        ("codex", "openai_codex", "alias"),
+        ("summary-model", "default", False, CompactionFallbackCandidate("default", 2_800, True)),
+        ("summary-model@high", "default", False, CompactionFallbackCandidate("default@high", 2_800, True)),
+        ("summary-model@high", "default", True, CompactionFallbackCandidate("default@high", 24_816)),
+        ("default", "default@high", False, None),
     ],
+    ids=["same-reference", "explicit-default", "replacement-uses-live-window", "already-primary"],
 )
-def test_load_summarizer_skips_fallbacks_to_the_same_serving_model(
+def test_compaction_fallbacks_deduplicate_the_active_reference(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    primary_provider: str,
-    alias_provider: str,
-    fallback: str,
+    primary: str,
+    active: str,
+    *,
+    replacement: bool,
+    expected: CompactionFallbackCandidate | None,
 ) -> None:
-    config, paths = _make_config(tmp_path)
-    config.defaults.compaction = CompactionConfig(model="summary", fallback_model=fallback)
-    config.models["summary"] = ModelConfig(provider=primary_provider, id="test-id", context_window=48_000)
-    config.models["alias"] = ModelConfig(provider=alias_provider, id="test-id", context_window=48_000)
-    settings = _agent_settings(config)
-    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
-    install_model_providers(monkeypatch, {"summary": summary_model(), "alias": summary_model()})
-    with patch("mindroom.history.summarizer.logger.warning") as warn:
-        summarizer = load_summarizer(
-            inputs.execution_plan,
-            settings,
-            config=config,
-            runtime_paths=paths,
-            session_id="session",
-            scope=HistoryScope(kind="agent", scope_id="test_agent"),
-            on_usage=None,
-        )
-
-    assert not summarizer.fallbacks
-    warn.assert_called_once_with(
-        "Compaction fallback resolves to the primary serving model; skipping duplicate fallback",
-        compaction_model="summary",
-        fallback_model=fallback,
+    config = _fallback_inheritance_config(tmp_path, override=CompactionOverrideConfig(enabled=True))
+    config.models["summary-model"].fallbacks = ["fallback-model", "default"]
+    for name in ("summary-model", "default"):
+        config.models[name].reasoning = ReasoningConfig(levels=["high"], default="high")
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.model = primary
+    active_config = config.model_copy(deep=True)
+    if replacement:
+        config.models["default"].id = "reloaded-model"
+    plan = _resolve_history_execution_plan(
+        config=config,
+        history_settings=_agent_settings(config),
+        active_model_name=active,
+        active_context_window=12_000,
+        active_config=active_config,
+    )
+    assert plan.compaction_fallbacks == (
+        () if expected is None else (CompactionFallbackCandidate("fallback-model", 10_800), expected)
     )
 
 

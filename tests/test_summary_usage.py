@@ -22,15 +22,13 @@ from mindroom.budgets.spend import collect_monthly_spend
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
 from mindroom.history.storage import record_summary_usage
-from mindroom.history.summarizer import summarize_chunk
+from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import _CompactionSummaryTimeoutError, generate_compaction_summary
 from mindroom.llm.errors import QUOTA_EXHAUSTED, ModelSafeguardRefusal, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import UsageReported
 from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts
 from mindroom.providers.identity import model_identity
-from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
-from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import session_state_snapshot
@@ -270,26 +268,16 @@ async def test_tiered_summary_fallback_retains_its_request_boundaries(tmp_path: 
             identity=model_identity(copilot),
         ),
     )
-    model = WrappedProvider(
-        primary,
-        partial(
-            fallback_stream,
-            model_name="default",
-            chain=(ChainModel("fallback", None, lambda: fallback, str(tmp_path / "fallback")),),
-            cooldown_key=str(tmp_path / "primary"),
-        ),
-    )
     with tool_runtime_context(context):
-        assert (
-            await generate_compaction_summary(
-                model=model,
-                summary_input="Current prompt",
-                summary_prompt="Summarize.",
-                timeout_seconds=10,
-                on_usage=scope_usage_recorder(storage, session.session_id),
-            )
-            == "Done."
+        summarizer = _summarizer(
+            primary,
+            timeout_seconds=10,
+            on_usage=scope_usage_recorder(storage, session.session_id),
+            fallback=SummaryModel(fallback, "fallback", 16_000),
         )
+        chunk = await summarize_chunk(summarizer, None, [_completed_run("original")])
+    assert chunk is not None
+    assert (chunk.summary, chunk.model_name) == ("Done.", "fallback")
 
     prices = model_prices(config)
     assert collect_monthly_spend(config, paths, datetime.now(UTC), prices).spend_usd == {

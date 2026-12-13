@@ -86,8 +86,10 @@ __all__ = [
     "abuild_composer_model_provider",
     "abuild_model_provider",
     "build_model_provider",
+    "build_single_model_provider",
     "check_extra_kwargs",
     "configured_model",
+    "fallback_eligibility",
     "model_token_counter",
     "supports_tool_free_requests",
 ]
@@ -274,6 +276,25 @@ def build_model_provider(
     )
 
 
+def build_single_model_provider(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str = "default",
+    *,
+    execution_identity: ToolExecutionIdentity | None = None,
+    purpose: AIPurpose = "chat",
+) -> ModelProvider:
+    """Build one configured route with its standard pipeline, without attaching model fallbacks."""
+    return _build_model_provider(
+        config,
+        runtime_paths,
+        model_name,
+        execution_identity=execution_identity,
+        purpose=purpose,
+        fallback_models=(),
+    )
+
+
 def _build_composer_model_provider(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -379,28 +400,6 @@ def _build_model_provider(
         references=fallback_models,
     )
     if chain:
-        bound_requester = execution_identity.requester_id if execution_identity is not None else None
-
-        def allow_fallback(candidate_ref: str) -> bool:
-            live = live_runtime_config() or config
-            with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
-                if _model_denial(
-                    config,
-                    candidate_ref,
-                    purpose,
-                    site="model_fallback",
-                    consequence="excluded_fallback",
-                    live=live,
-                ):
-                    return False
-            return config.budgets is None or _budget_allows_fallback(
-                config,
-                runtime_paths,
-                bound_requester,
-                candidate_ref,
-                budget_monitor,
-            )
-
         stage = partial(
             fallback_stream,
             model_name=model_name,
@@ -411,7 +410,13 @@ def _build_model_provider(
                 runtime_paths=runtime_paths,
                 execution_identity=execution_identity,
             ),
-            allow_fallback=allow_fallback,
+            allow_fallback=fallback_eligibility(
+                config,
+                runtime_paths,
+                execution_identity=execution_identity,
+                purpose=purpose,
+                budget_monitor=budget_monitor,
+            ),
         )
         # Cooldown can put a fallback first; require primary authorization before every chain entry.
         policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
@@ -419,27 +424,44 @@ def _build_model_provider(
     return WrappedProvider(provider, partial(connectivity_retry_stream, runtime_paths=runtime_paths))
 
 
-def _budget_allows_fallback(
+def fallback_eligibility(
     config: Config,
     runtime_paths: RuntimePaths,
-    bound_requester: str | None,
-    candidate_ref: str,
-    monitor: BudgetMonitor | None,
-) -> bool:
-    from mindroom.budgets.monitor import budget_model  # noqa: PLC0415
+    *,
+    execution_identity: ToolExecutionIdentity | None = None,
+    purpose: AIPurpose = "chat",
+    budget_monitor: BudgetMonitor | None = None,
+) -> Callable[[str], bool]:
+    """Bind the requester and policy scope, checking current policy and budget spend at each candidate attempt."""
+    bound_scope = current_ai_policy_scope()
+    requester = execution_identity.requester_id if execution_identity is not None else None
 
-    requester_id = bound_requester if bound_requester is not None else current_requester_id()
-    return (
-        budget_model(
+    def allowed(candidate: str) -> bool:
+        live = live_runtime_config() or config
+        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
+            if _model_denial(
+                config,
+                candidate,
+                purpose,
+                site="model_fallback",
+                consequence="excluded_fallback",
+                live=live,
+            ):
+                return False
+        if live.budgets is None:
+            return True
+        from mindroom.budgets.monitor import budget_allows_model_fallback  # noqa: PLC0415
+
+        return budget_allows_model_fallback(
             config,
+            live,
             runtime_paths,
-            monitor or current_budget_monitor(),
-            requester_id,
-            candidate_ref,
-            log_fallback=False,
+            budget_monitor or current_budget_monitor(),
+            requester if requester is not None else current_requester_id(),
+            candidate,
         )
-        == candidate_ref
-    )
+
+    return allowed
 
 
 def _codex_owner(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity | None) -> str | None:
@@ -521,8 +543,9 @@ def _build_single_provider(
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
-    with rebind_ai_policy_scope(bound_scope):
-        if denial := _model_denial(config, model_name, purpose, site="model_provider"):
+    live = live_runtime_config() or config
+    with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
+        if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
             raise denial
     model_config = configured_model(config, runtime_paths, model_name)
     adapter = _build_adapter(model_config, config, runtime_paths, execution_identity=execution_identity)

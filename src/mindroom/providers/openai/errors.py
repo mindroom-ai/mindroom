@@ -88,16 +88,14 @@ def _is_openrouter(provider: str, endpoint: str | None) -> bool:
 
 def _upstream_error_fields(metadata: object) -> tuple[str | None, str | None, str | None]:
     """Read the redacted message and structured fields from OpenRouter's ``metadata.raw`` payload."""
-    if (
-        not isinstance(metadata, Mapping)
-        or not isinstance(raw := metadata.get("raw"), str)
-        or not (stripped := raw.strip())
-    ):
-        return None, None, None
-    try:
-        parsed = json.loads(stripped)
-    except ValueError:
-        return redact_sensitive_text(stripped, max_length=_MAX_UPSTREAM_DETAIL_CHARS), None, None
+    parsed = metadata.get("raw") if isinstance(metadata, Mapping) else None
+    if isinstance(parsed, str):
+        if not (stripped := parsed.strip()):
+            return None, None, None
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            return redact_sensitive_text(stripped, max_length=_MAX_UPSTREAM_DETAIL_CHARS), None, None
     if isinstance(parsed, list) and len(parsed) == 1:
         parsed = parsed[0]
     if not isinstance(parsed, Mapping):
@@ -131,15 +129,17 @@ def _error_fields(
     code = str(raw_code) if isinstance(raw_code, str | int) and not isinstance(raw_code, bool) else None
     error_type = raw_type if isinstance(raw_type, str) else None
     stream_code = None
-    if openrouter and text == _OPENROUTER_PROVIDER_ERROR:
-        detail, upstream_code, upstream_type = _upstream_error_fields(fields.get("metadata"))
-        if detail:
-            text = f"{text}: {detail}"
-        if code is None or not code.strip() or code.isdecimal():
-            # Save a numeric stream code separately: it is the only status, even with a nested error name.
-            if not has_http_status and code and code.isdecimal():
-                stream_code = code
-            code = upstream_code or code
+    if openrouter and isinstance(metadata := fields.get("metadata"), Mapping):
+        if not has_http_status and code and code.isdecimal():
+            stream_code = code
+        if isinstance(reasons := metadata.get("reasons"), list) and reasons and "flagged_input" in metadata:
+            code = "moderation_blocked"
+        else:
+            detail, upstream_code, upstream_type = _upstream_error_fields(metadata)
+            if detail and text == _OPENROUTER_PROVIDER_ERROR:
+                text = f"{text}: {detail}"
+            if code is None or not code.strip() or code.isdecimal():
+                code = upstream_code or code
             if error_type is None or not error_type.strip() or error_type.isdecimal():
                 error_type = upstream_type or error_type
     return text, code, error_type, stream_code

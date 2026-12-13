@@ -16,11 +16,13 @@ from mindroom.budgets.pricing import PricedModel
 from mindroom.config.models import ModelPricing, ModelPricingTier
 from mindroom.error_handling import describe_reply_error
 from mindroom.llm.errors import (
+    DLP_BLOCKED,
     QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -448,14 +450,15 @@ async def test_session_refusals_do_not_retry_without_the_image(
         with pytest.raises(ProviderError, match=hint) as raised:
             await complete(provider, request)
 
-    assert type(raised.value) is ProviderError
-    assert (raised.value.status_code, raised.value.code) == (403, SAFEGUARD_REFUSAL)
-    assert fails_over(raised.value) is False
+    dlp = "dlpBlock" in fields
+    assert type(raised.value) is (ProviderError if dlp else ModelSafeguardRefusal)
+    assert (raised.value.status_code, raised.value.code) == (403, DLP_BLOCKED if dlp else SAFEGUARD_REFUSAL)
+    assert fails_over(raised.value) is not dlp
     [sent] = cli.rpc("session.send")
     assert sent["attachments"][0]["data"] == _PNG
 
 
-async def test_cyber_policy_refusal_does_not_call_fallback_model(tmp_path: Path) -> None:
+async def test_cyber_policy_refusal_calls_configured_fallback(tmp_path: Path) -> None:
     error = {
         "errorType": "query",
         "providerErrorType": "invalid_request_error",
@@ -477,12 +480,11 @@ async def test_cyber_policy_refusal_does_not_call_fallback_model(tmp_path: Path)
     )
 
     async with asyncio.timeout(10):
-        with pytest.raises(ProviderError, match="under its policy") as raised:
-            await complete(provider, ModelRequest(messages=[_user("Hello")]))
+        turn = await complete(provider, ModelRequest(messages=[_user("Hello")]))
 
-    assert raised.value.code == SAFEGUARD_REFUSAL
-    assert fails_over(raised.value) is False
-    assert fallback.requests == []
+    assert turn.content == "Fallback answered."
+    assert turn.message.meta.fallback_model == "fallback"
+    assert len(fallback.requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -492,7 +494,7 @@ async def test_cyber_policy_refusal_does_not_call_fallback_model(tmp_path: Path)
         (-32603, "missing entitlement", AuthenticationFailed, 403, None),
         (-32603, "rate_limit_error", RateLimited, 429, None),
         (429, "account quota exceeded", ProviderError, 402, QUOTA_EXHAUSTED),
-        (403, "prompt_dlp_blocked", ProviderError, 403, SAFEGUARD_REFUSAL),
+        (403, "prompt_dlp_blocked", ProviderError, 403, DLP_BLOCKED),
         (-32603, "maximum context length exceeded", ContextWindowExceeded, None, None),
         (-32602, "parameters rejected", InvalidRequest, 400, None),
         (-32603, "unrecognized RPC failure", ProviderError, None, None),

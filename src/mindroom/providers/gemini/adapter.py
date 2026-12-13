@@ -436,6 +436,29 @@ class GeminiProvider:
         return self.settings.client_options
 
 
+def _api_error_names(error: APIError) -> tuple[str | None, str | None]:
+    """Read a Google RPC ErrorInfo reason as well as the enclosing status or code."""
+    body = error.details if isinstance(error.details, Mapping) else {}
+    fields = nested if isinstance(nested := body.get("error"), Mapping) else body
+    details = fields.get("details")
+    reason = fields.get("reason")
+    if not isinstance(reason, str) and isinstance(details, list):
+        reason = next(
+            (
+                name
+                for item in details
+                if isinstance(item, Mapping)
+                for name in (item.get("reason"), item.get("code"))
+                if isinstance(name, str)
+            ),
+            None,
+        )
+    code = fields.get("code")
+    status = error.status if isinstance(error.status, str) else None
+    symbolic_code = code if isinstance(code, str) and not code.isdecimal() else None
+    return (reason if isinstance(reason, str) else symbolic_code), status
+
+
 def _provider_error(error: Exception, *, provider: str) -> ProviderError:
     """Return the normalized error for one failed request; any other exception propagates as it is.
 
@@ -445,7 +468,14 @@ def _provider_error(error: Exception, *, provider: str) -> ProviderError:
     if (failure := provider_failure(error, provider=provider)) is not None:
         return failure
     if isinstance(error, APIError):
-        failure = classify_provider_error(str(error), provider=provider, status_code=error.code)
+        code, error_type = _api_error_names(error)
+        failure = classify_provider_error(
+            str(error),
+            provider=provider,
+            status_code=error.code,
+            code=code,
+            error_type=error_type,
+        )
         return quota_display_error(failure, message=error.message, body=error.details)
     if isinstance(error, ValidationError):
         # The SDK rejected an authored generation setting; the same request cannot succeed.

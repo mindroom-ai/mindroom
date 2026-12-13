@@ -29,6 +29,7 @@ from mindroom.llm.errors import (
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -46,6 +47,7 @@ __all__ = [
     "GEMINI_FILTERED_FINISH_REASONS",
     "IMAGE_DOWNLOAD_ERROR_CODES",
     "MALFORMED_FUNCTION_CALL_FINISH_REASON",
+    "SAFEGUARD_CODES",
     "CliLoginError",
     "classify_provider_error",
     "media_ids",
@@ -272,7 +274,28 @@ def _is_quota_exhausted(names: set[str], lowered: str) -> bool:
     )
 
 
-def classify_provider_error(  # noqa: PLR0911 - one return per rule
+SAFEGUARD_CODES = frozenset(
+    {
+        "cyber_policy",
+        "content_policy_violation",
+        "content_filter",
+        "policy_violation",
+        "safety",
+        "safeguard_refusal",
+        "moderation_blocked",
+        "prohibited_content",
+        "responsible_ai_policy_violation",
+    },
+)
+_SAFEGUARD_WORDING = (
+    "blocked by content filtering policy",
+    "flagged for possible cybersecurity risk",
+    "violates our usage policy",
+    "content management policy",
+)
+
+
+def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider failure
     message: str,
     *,
     provider: str,
@@ -304,9 +327,10 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
        names every status but 400 and 404 ``api_error``.
     6. A failed attachment download on a 400 or an event without a status is ``InvalidRequest``.
        Other credential wording outside URLs on a client error or an event without a status is ``AuthenticationFailed``.
-    7. An invalid-request status is ``InvalidRequest``.
-    8. A generic ``upstream_error`` is ``ProviderUnavailable`` unless the status is a client error.
-    9. Anything else, such as a 403 or an unknown status, is a final ``ProviderError``.
+    7. A structured safeguard code or explicit safety-filter wording on a client error or streamed error is a refusal.
+    8. An invalid-request status is ``InvalidRequest``.
+    9. A generic ``upstream_error`` is ``ProviderUnavailable`` unless the status is a client error.
+    10. Anything else, such as a 403 or an unknown status, is a final ``ProviderError``.
 
     A 402 status, or a name or wording that says the account has no credit left or reached its monthly spend or usage
     limit, outranks every rule: it is a final ``ProviderError`` marked ``QUOTA_EXHAUSTED``, since only a change to the
@@ -354,6 +378,19 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     )
     if client_side and not rejected_download and _CREDENTIAL_WORDING.search(_ERROR_HTTP_URL.sub(" ", lowered)):
         return typed(AuthenticationFailed)
+    if client_side and (names & SAFEGUARD_CODES or any(phrase in lowered for phrase in _SAFEGUARD_WORDING)):
+        # Keep the actual refusal code rather than a proxy's numeric wrapper status.
+        safeguard_code = next(
+            (value for value in (code, error_type) if value and value.casefold() in SAFEGUARD_CODES),
+            provider_code,
+        )
+        return ModelSafeguardRefusal(
+            message=message,
+            provider=provider,
+            status_code=status_code,
+            provider_code=safeguard_code,
+            explicit_rejection=True,
+        )
     if rejected_download or status in _INVALID_REQUEST_STATUSES:
         return typed(InvalidRequest)
     return typed(
