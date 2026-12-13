@@ -17448,9 +17448,11 @@ depends_on = [
     "mindroom.helper_usage",
     "mindroom.knowledge_graph.async_support",
     "mindroom.knowledge_graph.usage",
+    "mindroom.logging_config",
     "mindroom.providers.registry",
     "mindroom.agent_loop.helper",
     "mindroom.session_storage.agent_storage",
+    "mindroom.timing",
     "mindroom.tool_system.runtime_context",
 ]
 visibility = ["mindroom.knowledge_graph.store"]
@@ -17480,6 +17482,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.embeddings.factory",
     "mindroom.entity_resolution",
+    "mindroom.event_loop_stall",
     "mindroom.knowledge_graph.async_support",
     "mindroom.knowledge_graph.clients",
     "mindroom.knowledge_graph.extraction",

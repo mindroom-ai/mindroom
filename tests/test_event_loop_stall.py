@@ -23,8 +23,8 @@ from mindroom.event_loop_stall import (
     _EVENT_LOOP_STALL_STACK_ENV,
     _EVENT_LOOP_STALL_THRESHOLD_ENV,
     EventLoopStallDetector,
-    _event_loop_stall_stack_seconds,
     _event_loop_stall_threshold_seconds,
+    event_loop_stall_stack_threshold_seconds,
     shorten_gil_switch_interval,
     start_event_loop_stall_detector,
 )
@@ -654,9 +654,9 @@ async def test_detector_samples_the_stack_of_a_sub_second_stall() -> None:
 
 def test_stack_threshold_defaults_and_env_override() -> None:
     """Stack sampling defaults to 250 ms; zero or negative disables only the sampling."""
-    assert _event_loop_stall_stack_seconds(_fake_runtime_paths()) == 0.25
-    assert _event_loop_stall_stack_seconds(_fake_runtime_paths(**{_EVENT_LOOP_STALL_STACK_ENV: "0.1"})) == 0.1
-    assert _event_loop_stall_stack_seconds(_fake_runtime_paths(**{_EVENT_LOOP_STALL_STACK_ENV: "0"})) is None
+    assert event_loop_stall_stack_threshold_seconds(_fake_runtime_paths()) == 0.25
+    assert event_loop_stall_stack_threshold_seconds(_fake_runtime_paths(**{_EVENT_LOOP_STALL_STACK_ENV: "0.1"})) == 0.1
+    assert event_loop_stall_stack_threshold_seconds(_fake_runtime_paths(**{_EVENT_LOOP_STALL_STACK_ENV: "0"})) is None
 
 
 @pytest.mark.asyncio
