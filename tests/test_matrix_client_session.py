@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import socket
+import sqlite3
 import ssl
 import stat
 from collections.abc import Iterator, Mapping
@@ -591,26 +592,26 @@ async def test_process_shutdown_transport_fence_stops_send_after_header_preparat
     [
         (0, "release", None),
         (0, "close", nio.LocalProtocolError),
-        (0, "fsync-error", OSError),
+        (0, "commit-error", sqlite3.OperationalError),
         (0, "fence", _MatrixTransportShutdownError),
         (None, "fence", _MatrixTransportShutdownError),
         (None, "fence-and-close", _MatrixTransportShutdownError),
     ],
 )
-async def test_send_binds_transport_and_waits_for_wal(
+async def test_send_binds_transport_and_waits_for_durability(
     monkeypatch: pytest.MonkeyPatch,
     request_timeout: float | None,
     action: str,
     expected: type[Exception] | None,
 ) -> None:
-    """No transport path sends until fsync finishes, and close cannot be bypassed by a new session."""
+    """No transport path sends until commit finishes, and close cannot be bypassed by a new session."""
     release = asyncio.Event()
 
     async def make_durable() -> None:
         await release.wait()
-        if action == "fsync-error":
-            msg = "WAL fsync failed"
-            raise OSError(msg)
+        if action == "commit-error":
+            msg = "SQLite commit failed"
+            raise sqlite3.OperationalError(msg)
 
     request = AsyncMock(return_value=Mock(status=200))
     barrier = AsyncMock(side_effect=make_durable)
@@ -640,7 +641,7 @@ async def test_send_binds_transport_and_waits_for_wal(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("during_headers", [False, True], ids=["wal", "headers"])
+@pytest.mark.parametrize("during_headers", [False, True], ids=["commit", "headers"])
 @pytest.mark.parametrize("exit_scope", [False, True], ids=["denied", "scope-exited"])
 @pytest.mark.parametrize("to_device", [False, True], ids=["room", "device"])
 async def test_send_rechecks_live_scope_after_transport_wait(
