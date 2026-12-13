@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
     from .classify import SourceKind
-    from .models import ActionStatus
+    from .models import ActionStatus, TerminalActionStatus
 
 __all__ = [
     "ActivityContext",
@@ -281,7 +281,7 @@ def settle_activity(
     runtime_paths: RuntimePaths,
     source: Literal["approval", "automation", "delegation"],
     key: tuple[str, ...],
-    status: Literal["approved", "denied", "completed", "failed"],
+    status: TerminalActionStatus,
     summary: str,
     *,
     raw_status: str | None = None,

@@ -66,7 +66,7 @@ async def _slack_runtime_endpoints(provider: OAuthProvider, runtime_paths: Runti
 
     The lookup caches the bot's workspace, which the token parser compares every connecting account against.
     Running it here puts it before both the authorization URL and the code exchange.
-    Without a client nothing can connect, so status reports the missing client instead of checking the app.
+    Without a saved client, skip checking the app during Connect or token refresh.
     """
     endpoints = OAuthRuntimeEndpoints(
         authorization_url=provider.authorization_url,

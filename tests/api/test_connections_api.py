@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlparse
 
+import httpx
 import jwt
 import nio
 import pytest
@@ -23,6 +24,7 @@ from mindroom.api.app_state import app_state
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.matrix.state import MatrixState
 from mindroom.oauth import credential_lifecycle
+from mindroom.oauth import discovery as oauth_discovery
 from mindroom.oauth import registry as oauth_registry
 from mindroom.oauth import service as oauth_service
 from mindroom.oauth.google import google_oauth_provider
@@ -50,7 +52,6 @@ from tests.test_personal_agents_config import _entry as personal_agent_entry
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import httpx
     from aioresponses import aioresponses
 
     from mindroom.constants import RuntimePaths
@@ -1178,6 +1179,126 @@ def test_state_never_bootstraps_an_oauth_client_to_read_connected_state(
         assert _connected(portal, user, "personal") is False
 
     assert bootstrapped == []
+
+
+@pytest.mark.parametrize(
+    ("client_registration", "registration_status", "expected_detail"),
+    [
+        pytest.param(
+            "auto",
+            403,
+            "The authorization server refused automatic OAuth client registration. "
+            "An administrator can configure a custom OAuth client in the MindRoom dashboard.",
+            id="refused",
+        ),
+        pytest.param("auto", 408, "Could not start account connection", id="request-timeout"),
+        pytest.param("auto", 429, "Could not start account connection", id="rate-limited"),
+        pytest.param("auto", 502, "Could not start account connection", id="server-error"),
+        pytest.param("auto", "network", "Could not start account connection", id="network-error"),
+        pytest.param("auto", 201, None, id="registered"),
+        pytest.param(
+            "auto",
+            None,
+            "This service needs its OAuth client saved in the MindRoom dashboard before it can connect.",
+            id="no-registration",
+        ),
+        *[
+            pytest.param(
+                mode,
+                None,
+                "Automatic OAuth client setup is unavailable. "
+                "An administrator can configure a custom OAuth client in the MindRoom dashboard.",
+                id=f"unsupported-{mode}",
+            )
+            for mode in ("dcr", "cimd")
+        ],
+    ],
+)
+def test_mcp_oauth_status_defers_registration_to_connect(
+    portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    client_registration: Literal["auto", "dcr", "cimd"],
+    registration_status: int | Literal["network"] | None,
+    expected_detail: str | None,
+) -> None:
+    """Only Connect discovers setup options, then registers a client or explains why setup is needed."""
+    origin = "https://portal.example.dev"
+    issuer = f"https://auth-{client_registration}-{registration_status or 'manual'}.example.test"
+    metadata_url = f"{issuer}/.well-known/oauth-authorization-server"
+    registration_url = f"{issuer}/register"
+    redirect_uri = f"{origin}/api/oauth/mcp_wiki/callback"
+    paths = replace(portal["paths"], process_env={**portal["paths"].process_env, "MINDROOM_PUBLIC_URL": origin})
+    main.initialize_api_app(main.app, paths)
+    bind_test_embedded_runtime(main.app)
+    portal["payload"]["mcp_servers"] = {
+        "wiki": {
+            "transport": "streamable-http",
+            "url": "https://mcp.example.test/mcp",
+            "auth": {
+                "type": "oauth",
+                "discovery": "auto",
+                "authorization_server": issuer,
+                "dynamic_client_registration": True,
+                "client_registration": client_registration,
+            },
+        },
+    }
+    portal["payload"]["agents"]["personal"]["tools"].append("mcp_wiki")
+    publish_api_payload(main.app, portal["payload"])
+    requests: list[tuple[str, str]] = []
+
+    def provider_response(request: httpx.Request) -> httpx.Response:
+        operation = (request.method, str(request.url))
+        requests.append(operation)
+        if operation == ("GET", metadata_url):
+            metadata = {"authorization_endpoint": f"{issuer}/authorize", "token_endpoint": f"{issuer}/token"}
+            if registration_status is not None:
+                metadata["registration_endpoint"] = registration_url
+            return httpx.Response(200, json=metadata)
+        assert operation == ("POST", registration_url)
+        assert registration_status is not None
+        if registration_status == "network":
+            msg = "Private network error"
+            raise httpx.ConnectError(msg, request=request)
+        return httpx.Response(
+            registration_status,
+            json=(
+                {"client_id": "registered-client", "redirect_uris": [redirect_uri]}
+                if registration_status == 201
+                else {"error_description": "Private provider detail"}
+            ),
+        )
+
+    monkeypatch.setattr(
+        oauth_discovery,
+        "_http_client",
+        lambda *_args: httpx.AsyncClient(transport=httpx.MockTransport(provider_response)),
+    )
+    client = TestClient(main.app, base_url=origin)
+    headers = {**portal["headers"]["alice"], "Origin": origin}
+    path = "/api/connections/agents/personal/mcp_wiki"
+    status = client.get(f"{path}/status", headers=headers)
+    assert status.status_code == 200, status.text
+    assert status.json()["connected"] is False
+    assert status.json()["can_connect"] is True
+    dashboard = client.get("/api/oauth/mcp_wiki/status", headers=portal["headers"]["admin"])
+    assert dashboard.status_code == 200, dashboard.text
+    assert dashboard.json()["has_client_config"] is False
+    assert dashboard.json()["can_provision_client"] is True
+    assert dashboard.json()["client_config_secret_required"] is False
+    assert not requests
+
+    connect = client.post(f"{path}/connect", headers=headers, json={})
+    assert requests == [("GET", metadata_url)] + ([("POST", registration_url)] if registration_status else [])
+    if expected_detail is not None:
+        assert connect.status_code == 503
+        assert connect.json()["detail"] == expected_detail
+        assert "no-store" in connect.headers["cache-control"]
+    else:
+        assert connect.status_code == 200, connect.text
+        query = parse_qs(urlparse(connect.json()["auth_url"]).query)
+        assert query["client_id"] == ["registered-client"]
+        assert query["redirect_uri"] == [redirect_uri]
 
 
 def test_state_shows_a_shared_account_as_connected_to_managers_and_to_users(shared_portal: dict[str, Any]) -> None:

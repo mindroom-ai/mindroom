@@ -20,11 +20,13 @@ __all__ = [
     "AgentActionDetail",
     "AgentActionListResponse",
     "AgentScope",
+    "TerminalActionStatus",
     "now_ms",
 ]
 
 ActionCategory = Literal["tool_call", "approval", "delegation", "schedule", "external_write"]
-ActionStatus = Literal["completed", "approved", "denied", "failed", "running"]
+TerminalActionStatus = Literal["completed", "approved", "denied", "expired", "failed"]
+ActionStatus = Literal[TerminalActionStatus, "running"]
 AgentScope = Literal["shared", "private", "personal"]
 RETENTION_MS = 90 * 24 * 60 * 60 * 1000
 AUTOMATION_RUN_FALLBACK_MS = 60 * 60 * 1000
@@ -94,7 +96,7 @@ class ActivitySettlement:
     action_id: str
     source_kind: Literal["approval", "automation", "delegation"]
     updated_at_ms: int
-    status: Literal["approved", "denied", "completed", "failed"]
+    status: TerminalActionStatus
     summary: str
     metadata: dict[str, str]
     duration_ms: int | None = None

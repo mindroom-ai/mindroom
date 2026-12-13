@@ -876,6 +876,7 @@ def test_status_names_the_redirect_uri_that_connect_sends(tmp_path: Path) -> Non
             auth_url = client.post(f"/api/oauth/{provider.id}/connect?agent_name=general").json()["auth_url"]
 
     assert status["default_redirect_uri"] == "https://mindroom.example.org/api/oauth/test_drive/callback"
+    assert status["client_config_secret_required"] is True
     assert parse_qs(urlparse(auth_url).query)["redirect_uri"] == [status["default_redirect_uri"]]
 
 
@@ -986,8 +987,8 @@ def test_oauth_entrypoints_allow_dynamic_client_with_matching_https_redirect(
     assert response.status_code == expected_status
 
 
-def test_status_and_connect_name_a_callback_the_authorization_server_refused(tmp_path: Path) -> None:
-    """When the server refuses MindRoom's new callback, the dashboard shows that refusal instead of a generic error."""
+def test_only_connect_reports_a_callback_the_authorization_server_refused(tmp_path: Path) -> None:
+    """Connect still names a refused callback, but passive status never attempts to register it."""
     runtime_paths = _runtime_paths(tmp_path, {constants.OWNER_MATRIX_USER_ID_ENV: "@alice:example.org"})
     api_app = _make_test_app(runtime_paths, _config_payload())
     provider = _fake_provider()
@@ -997,14 +998,20 @@ def test_status_and_connect_name_a_callback_the_authorization_server_refused(tmp
 
     with (
         patch("mindroom.api.oauth.snapshot_oauth_providers", return_value={provider.id: provider}),
-        patch.object(OAuthProvider, "client_config_resolution_async", side_effect=OAuthCallbackRefusedError(refusal)),
+        patch.object(
+            OAuthProvider,
+            "client_config_resolution_async",
+            side_effect=OAuthCallbackRefusedError(refusal),
+        ) as resolve,
         TestClient(api_app, base_url="http://localhost:8765") as client,
     ):
         login_with_api_key(client)
         status_response = client.get(f"/api/oauth/{provider.id}/status?agent_name=general")
+        resolve.assert_not_awaited()
         connect_response = client.post(f"/api/oauth/{provider.id}/connect?agent_name=general")
 
-    assert (status_response.status_code, status_response.json()["detail"]) == (503, refusal)
+    assert status_response.status_code == 200
+    assert status_response.json()["connected"] is False
     assert (connect_response.status_code, connect_response.json()["detail"]) == (503, refusal)
 
 

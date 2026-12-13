@@ -97,10 +97,14 @@ async def test_runtime_follows_only_committed_approval_signals_and_drains_on_shu
         ("pending", ("running", {"raw_status": "pending_approval"})),
         ("approved", ("approved", {})),
         ("denied", ("denied", {"raw_status": "denied"})),
-        ("expired", ("denied", {"raw_status": "expired"})),
+        ("expired", ("expired", {"raw_status": "expired"})),
     ):
         row = actions[action_id("approval", "journal-owner", status)]
         assert (row.status, row.metadata) == expected
+        assert row.summary == {
+            "pending": "Tool approval requested",
+            "expired": "Tool approval expired",
+        }.get(status, "Tool approval decided")
         assert (row.tool_name, row.event_id, row.thread_id) == ("example_tool", f"${status}", "$thread")
         assert row.redacted_args_preview is None
         assert row.redacted_result_preview is None
@@ -193,7 +197,7 @@ async def test_approval_settles_after_requester_alias_changes_on_reload(tmp_path
     [row] = await store.read("1", (), 2)
     assert row.timestamp_ms == int(requested_at.timestamp() * 1000)
     assert (row.agent_scope, row.detail.requester_user_id, row.detail.event_id) == ("shared", ALIAS, "$card")
-    assert (row.detail.status, row.detail.metadata) == ("denied", {"raw_status": "expired"})
+    assert (row.detail.status, row.detail.metadata) == ("expired", {"raw_status": "expired"})
     assert row.detail.redacted_args_preview is None
     database = store.path.read_bytes()
     assert b"original-preview" not in database
@@ -286,7 +290,7 @@ async def test_approval_expired_before_card_ack_has_no_preview_after_redaction(t
     finally:
         await runtime.stop()
     [row] = await store.read("1", (), 2)
-    assert row.detail.status == "denied"
+    assert row.detail.status == "expired"
     assert row.detail.metadata == {"raw_status": "expired"}
     assert row.detail.event_id is None
     assert row.detail.redacted_args_preview is None
@@ -294,11 +298,11 @@ async def test_approval_expired_before_card_ack_has_no_preview_after_redaction(t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("removed", "status"), [("helper", "approved"), ("sender", "denied")])
+@pytest.mark.parametrize(("removed", "status"), [("helper", "approved"), ("sender", "denied"), ("sender", "expired")])
 async def test_approval_settles_after_an_actor_is_removed_without_inserting(
     tmp_path: Path,
     removed: str,
-    status: Literal["approved", "denied"],
+    status: Literal["approved", "denied", "expired"],
 ) -> None:
     """A committed decision can only update an existing card once its original attribution is unavailable."""
     config = Config.model_validate(
@@ -337,8 +341,8 @@ async def test_approval_settles_after_an_actor_is_removed_without_inserting(
     assert row.detail.action_id == action_id("approval", card.principal_id, card.delivery_id)
     assert (row.agent_scope, row.detail.requester_user_id, row.detail.event_id) == ("private", ALICE, "$shown")
     assert row.detail.status == status
-    assert row.detail.summary == "Tool approval decided"
-    assert row.detail.metadata == ({"raw_status": "denied"} if status == "denied" else {})
+    assert row.detail.summary == ("Tool approval expired" if status == "expired" else "Tool approval decided")
+    assert row.detail.metadata == ({"raw_status": status} if status != "approved" else {})
     assert row.detail.redacted_args_preview is None
     database = store.path.read_bytes()
     assert b"original-preview" not in database

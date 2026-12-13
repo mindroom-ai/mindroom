@@ -80,6 +80,7 @@ from mindroom.oauth.providers import (
     OAuthAccessVerificationResult,
     OAuthClaimValidationError,
     OAuthClientConfigResolution,
+    OAuthClientSetupUnavailableError,
     OAuthConnectionIssue,
     OAuthProvider,
     OAuthProviderError,
@@ -127,6 +128,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import WorkerScope
 
 __all__ = [
+    "OAuthClientSetupRequiredError",
     "OAuthConnectResponse",
     "OAuthStatusResponse",
     "PersonalConnectionView",
@@ -187,12 +189,13 @@ class OAuthStatusResponse(BaseModel):
     credential_service: str
     tool_config_service: str | None = None
     client_config_service: str | None = None
+    client_config_secret_required: bool = True
     client_config_redirect_uri_supported: bool = False
     default_redirect_uri: str
     connected: bool
     has_client_config: bool
-    # Internal hint for offline views that offer first-time client setup on Connect.
-    can_provision_client: bool = Field(default=False, exclude=True)
+    # Connect can attempt client setup even when no suitable client is stored.
+    can_provision_client: bool = False
     has_custom_client_config: bool = False
     has_service_account_config: bool = False
     # A grant can still be removed even when refresh or destination verification says it cannot be used.
@@ -210,6 +213,14 @@ class OAuthStatusResponse(BaseModel):
 
 class _UnknownOAuthProviderError(HTTPException):
     """The provider in the URL is not registered; its detail repeats the URL text, which browser pages never show."""
+
+
+class OAuthClientSetupRequiredError(HTTPException):
+    """Connection needs a saved OAuth client; portal guidance omits dashboard-only details."""
+
+    def __init__(self, public_detail: str, *, dashboard_detail: str | None = None) -> None:
+        super().__init__(status_code=503, detail=dashboard_detail or public_detail)
+        self.public_detail = public_detail
 
 
 def _load_provider(
@@ -305,6 +316,8 @@ async def _client_config_resolution_for_request(
     """Resolve an OAuth client that can return to the requesting browser host."""
     try:
         resolution = await provider.client_config_resolution_async(runtime_paths)
+    except OAuthClientSetupUnavailableError as exc:
+        raise OAuthClientSetupRequiredError(exc.public_detail, dashboard_detail=str(exc)) from exc
     except OAuthUserFacingError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except OAuthProviderError as exc:
@@ -435,10 +448,11 @@ async def _connect_context(
         target = _resolve_oauth_credentials_target(request, provider, agent_name=agent_name)
         context = _credential_context(provider, target)
     if resolution is None:
-        detail = (
+        public_detail = "This service needs its OAuth client saved in the MindRoom dashboard before it can connect."
+        dashboard_detail = (
             f"{provider.display_name} needs its OAuth client saved in the MindRoom dashboard before it can connect."
         )
-        raise HTTPException(status_code=503, detail=detail)
+        raise OAuthClientSetupRequiredError(public_detail, dashboard_detail=dashboard_detail)
     return context
 
 
@@ -447,6 +461,8 @@ def _authorization_start_errors(provider: OAuthProvider) -> Iterator[None]:
     """Refuse a connect whose provider cannot start the authorization, naming only what the user can act on."""
     try:
         yield
+    except OAuthClientSetupUnavailableError as exc:
+        raise OAuthClientSetupRequiredError(exc.public_detail, dashboard_detail=str(exc)) from exc
     except OAuthUserFacingError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except OAuthProviderError as exc:
@@ -1597,7 +1613,7 @@ async def status(
 ) -> OAuthStatusResponse:
     """Return scoped connection status for one provider."""
     context = dashboard_oauth_context(request, provider_id, agent_name=agent_name)
-    return await connection_status(request, context, agent_name=agent_name)
+    return await connection_status(request, context, offer_client_setup=True, agent_name=agent_name)
 
 
 def dashboard_oauth_context(
@@ -1776,16 +1792,15 @@ async def connection_status(
 ) -> OAuthStatusResponse:
     """Load connection state after the caller has authorized the credential target.
 
-    `refresh=False` skips refresh and access verification and does not create a credential store.
-    Consent-group Connect may still bootstrap an OAuth client with `bootstrap_client=True`.
-    `offer_client_setup` lets Agent Keys offer Connect when the provider can attempt to provision a client.
-    Only Connect provisions it in that flow; `has_client_config` stays false until a client is stored.
+    `refresh=False` skips token refresh and access verification and does not create a credential store.
+    Only an explicit Connect may bootstrap a client, including consent-group Connect with `bootstrap_client=True`.
+    `offer_client_setup` lets views offer Connect without provisioning a client during a status read.
     """
     provider, runtime_paths = context.provider, context.runtime_paths
     credential_status = await load_oauth_credentials_status(context, create_store=refresh)
     credentials = credential_status.credentials or {}
     has_service_account_config = oauth_provider_service_account_configured(provider, runtime_paths)
-    if (refresh or bootstrap_client) and not has_service_account_config:
+    if bootstrap_client and not has_service_account_config:
         client_config_resolution = await _client_config_resolution_for_request(
             request,
             provider,
@@ -1828,6 +1843,7 @@ async def connection_status(
         credential_service=provider.credential_service,
         tool_config_service=provider.tool_config_service,
         client_config_service=client_config_service,
+        client_config_secret_required=provider.client_config_secret_required,
         client_config_redirect_uri_supported=client_config_redirect_uri_supported,
         default_redirect_uri=provider.default_redirect_uri(runtime_paths),
         connected=connected,

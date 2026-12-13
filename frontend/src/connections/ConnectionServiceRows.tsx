@@ -149,6 +149,8 @@ export function ConnectionServiceRows({
             `${basePath}/connect`,
             signal,
             "POST",
+            {},
+            { unavailableDetail: true },
           ),
         signal,
         // The saved grant cannot confirm a replacement; wait for the popup to report its own result.

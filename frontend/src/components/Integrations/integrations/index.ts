@@ -80,19 +80,14 @@ export function oauthIntegrationProvider(
     return response;
   };
 
-  const openAuthWindow = (
-    authUrl: string,
+  const watchAuthWindow = (
+    authWindow: Window,
     expectedCompletionOrigin: string,
     flowId: string | null,
     scope?: IntegrationScope,
     signal?: AbortSignal,
     options?: IntegrationConnectOptions,
   ): Promise<void> => {
-    if (signal?.aborted) throw new Error(cancellationMessage);
-    const authWindow = window.open(authUrl, "_blank", "width=500,height=700");
-    if (!authWindow) {
-      throw new Error("OAuth popup was blocked");
-    }
     return new Promise((resolve, reject) => {
       watchOAuthCompletion(authWindow, {
         provider: () => providerId,
@@ -126,6 +121,7 @@ export function oauthIntegrationProvider(
         }
         const data = await response.json();
         const hasClientConfig = data.has_client_config === true;
+        const canProvisionClient = data.can_provision_client === true;
         const resetRequired = data.reset_required === true;
         const issue = !resetRequired
           ? CONNECTION_ISSUES.find((candidate) => candidate === data.issue)
@@ -136,10 +132,13 @@ export function oauthIntegrationProvider(
               ? "connected"
               : !resetRequired &&
                   issue !== "temporarily_unavailable" &&
-                  hasClientConfig
+                  (hasClientConfig || canProvisionClient)
                 ? "available"
                 : "not_connected",
           oauth_client_configured: hasClientConfig,
+          oauth_client_secret_required:
+            data.client_config_secret_required !== false,
+          oauth_can_provision_client: canProvisionClient,
           oauth_custom_client_configured:
             data.has_custom_client_config === true,
           oauth_client_config_service:
@@ -190,18 +189,44 @@ export function oauthIntegrationProvider(
       options?: IntegrationConnectOptions,
     ) {
       if (signal?.aborted) throw new Error(cancellationMessage);
-      const data = await (await post("connect", scope, signal)).json();
-      if (typeof data.auth_url !== "string" || data.auth_url.length === 0) {
-        throw new Error(`Failed to connect ${displayName}`);
-      }
-      await openAuthWindow(
-        data.auth_url,
-        oauthCompletionOrigin(data.completion_origin),
-        typeof data.flow_id === "string" ? data.flow_id : null,
-        scope,
-        signal,
-        options,
+      // Reserve the popup while the click still has user activation; setup may contact the provider.
+      const authWindow = window.open(
+        "about:blank",
+        "_blank",
+        "width=500,height=700",
       );
+      if (!authWindow) throw new Error("OAuth popup was blocked");
+      const closePendingPopup = () => {
+        if (!authWindow.closed) authWindow.close();
+      };
+      signal?.addEventListener("abort", closePendingPopup, { once: true });
+      try {
+        const data = await (await post("connect", scope, signal)).json();
+        if (signal?.aborted || authWindow.closed)
+          throw new Error(cancellationMessage);
+        if (typeof data.auth_url !== "string" || !data.auth_url) {
+          throw new Error(`Failed to connect ${displayName}`);
+        }
+        const authUrl = new URL(data.auth_url, window.location.href);
+        if (authUrl.protocol !== "https:" && authUrl.protocol !== "http:") {
+          throw new Error(`Failed to connect ${displayName}`);
+        }
+        authWindow.location.href = authUrl.href;
+        return watchAuthWindow(
+          authWindow,
+          oauthCompletionOrigin(data.completion_origin),
+          typeof data.flow_id === "string" ? data.flow_id : null,
+          scope,
+          signal,
+          options,
+        );
+      } catch (error) {
+        closePendingPopup();
+        if (signal?.aborted) throw new Error(cancellationMessage);
+        throw error;
+      } finally {
+        signal?.removeEventListener("abort", closePendingPopup);
+      }
     },
 
     async disconnect(scope?: IntegrationScope) {

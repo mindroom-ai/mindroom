@@ -118,6 +118,11 @@ it("shows shared connection availability without account controls for agent user
 
 const mailPath = "/api/connections/agents/personal/mail";
 const issueDetail = "MindRoom could not verify access to the destination.";
+const clientSetupGuidance =
+  "This service needs its OAuth client saved in the MindRoom dashboard before it can connect.";
+const registrationRefusedGuidance =
+  "The authorization server refused automatic OAuth client registration. " +
+  "An administrator can configure a custom OAuth client in the MindRoom dashboard.";
 
 it.each([
   [
@@ -1024,11 +1029,7 @@ describe("connections", () => {
     expect(
       await screen.findByRole("button", { name: "Connect Mail" }),
     ).toBeDisabled();
-    expect(
-      screen.getByText(
-        "This service needs its OAuth client saved in the MindRoom dashboard before it can connect.",
-      ),
-    ).toBeInTheDocument();
+    expect(screen.getByText(clientSetupGuidance)).toBeInTheDocument();
     cleanup();
 
     installApi({
@@ -1043,6 +1044,44 @@ describe("connections", () => {
       ),
     ).toBeInTheDocument();
   });
+
+  it.each([
+    { detail: clientSetupGuidance, expected: clientSetupGuidance },
+    {
+      detail: registrationRefusedGuidance,
+      expected: registrationRefusedGuidance,
+    },
+    {
+      detail: "Could not start account connection",
+      expected: "Could not start account connection",
+    },
+    {
+      detail: undefined,
+      expected: "Could not complete the request. Try again.",
+    },
+  ])(
+    "shows '$expected' when Connect returns 503",
+    async ({ detail, expected }) => {
+      const popup = {
+        closed: false,
+        close: vi.fn(),
+        document: document.implementation.createHTMLDocument(),
+      };
+      vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window);
+      installApi({
+        [`${mailPath}/connect`]: async () => json({ detail }, 503),
+      });
+
+      render(<Connections />);
+      await expandAgent();
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Connect Mail" }),
+      );
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(expected);
+      expect(popup.close).toHaveBeenCalledOnce();
+    },
+  );
 
   it("closes an in-flight popup when the portal unmounts", async () => {
     const popup = {
