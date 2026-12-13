@@ -50,7 +50,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_SUMMARY_RETRY_POLICY",
-    "CompactionCommittedWorkError",
     "CompactionForkToolCallError",
     "CompactionSummaryIncompleteError",
     "CompactionSummaryOutputLimitError",
@@ -82,14 +81,6 @@ class SummaryUsageRecorder(Protocol):
     ) -> Awaitable[None]:
         """Persist summary usage and its optional attempt detail."""
         ...
-
-
-class CompactionCommittedWorkError(Exception):
-    """A portable summary request failed after starting irreversible provider work."""
-
-    def __init__(self, failure: Exception) -> None:
-        super().__init__(str(failure))
-        self.failure = failure
 
 
 class _CompactionSummaryTimeoutError(TimeoutError):
@@ -360,22 +351,16 @@ async def request_compaction_summary(
     timeout_seconds: float,
     on_usage: SummaryUsageRecorder | None,
     reject_tool_calls: bool = False,
+    committed_work: asyncio.Event | None = None,
 ) -> str:
     """Return a completed text summary, never a provider-native checkpoint."""
-    # The deadline must also see a commit while the provider task is still running.
-    committed_work = asyncio.Event()
-    try:
-        turn = await _request_compaction_turn(
-            model=model,
-            request=request,
-            timeout_seconds=timeout_seconds,
-            on_usage=on_usage,
-            committed_work=committed_work,
-        )
-    except Exception as error:
-        if committed_work.is_set():
-            raise CompactionCommittedWorkError(error) from error
-        raise
+    turn = await _request_compaction_turn(
+        model=model,
+        request=request,
+        timeout_seconds=timeout_seconds,
+        on_usage=on_usage,
+        committed_work=committed_work,
+    )
     if native_checkpoint_id(turn.message) is not None:
         msg = "provider compacted during a text summary request; refusing to persist its output"
         raise CompactionSummaryIncompleteError(msg)
@@ -418,6 +403,7 @@ async def generate_compaction_summary(
     timeout_seconds: float,
     on_usage: SummaryUsageRecorder | None,
     keep_thinking_setting: bool = False,
+    committed_work: asyncio.Event | None = None,
 ) -> str:
     """Bound the provider request, then persist returned usage before validating the summary text it returns.
 
@@ -438,6 +424,7 @@ async def generate_compaction_summary(
         request=request,
         timeout_seconds=timeout_seconds,
         on_usage=on_usage,
+        committed_work=committed_work,
     )
 
 

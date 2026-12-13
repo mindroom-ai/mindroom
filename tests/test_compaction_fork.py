@@ -41,6 +41,8 @@ from mindroom.history.summarizer import (
 )
 from mindroom.history.summary_call import (
     CompactionForkToolCallError,
+    CompactionSummaryIncompleteError,
+    CompactionSummaryOutputLimitError,
     _CompactionSummaryTimeoutError,
     request_compaction_summary,
 )
@@ -136,7 +138,7 @@ if TYPE_CHECKING:
 
     import httpx
 
-    from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.provider import ModelProvider, StopReason
     from tests.providers.golden_support import SentRequest
 
 _ID = ModelIdentity(id="scripted-model", provider="Synthetic")
@@ -1830,6 +1832,31 @@ async def test_warm_fork_refusal_falls_back_only_before_committed_work(*, commit
         assert len(xml_fallback.requests) == 1
     assert len(fork_model.requests) == 1
     assert not xml_primary.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_reason", "error"),
+    [("output_limit", CompactionSummaryOutputLimitError), ("incomplete", CompactionSummaryIncompleteError)],
+)
+async def test_warm_fork_rejects_invalid_completion_without_fallback_after_committed_work(
+    stop_reason: StopReason,
+    error: type[Exception],
+) -> None:
+    xml_primary = summary_model("unused", model_id=_ID.id, provider=_ID.provider)
+    xml_fallback = summary_model("fallback summary")
+    fork_model, summarizer, fork, runs = _fork_case(
+        [StreamProgress(commits=True), summary_turn("unfinished", stop_reason=stop_reason)],
+        xml_primary,
+        xml_fallback=xml_fallback,
+    )
+
+    with pytest.raises(error):
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert len(fork_model.requests) == 1
+    assert not xml_primary.requests
+    assert not xml_fallback.requests
 
 
 @pytest.mark.asyncio

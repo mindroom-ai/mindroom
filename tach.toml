@@ -12298,7 +12298,6 @@ from = ["mindroom.memory._backend"]
 # Tested in tests/test_compaction_invariants.py and tests/test_history_summary_call.py.
 [[interfaces]]
 expose = [
-    "CompactionCommittedWorkError",
     "CompactionForkToolCallError",
     "CompactionSummaryIncompleteError",
     "CompactionSummaryOutputLimitError",

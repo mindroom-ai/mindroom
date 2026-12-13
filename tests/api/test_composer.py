@@ -34,7 +34,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
 from mindroom.llm.errors import AuthenticationFailed, ModelSafeguardRefusal, ProviderError, ProviderUnavailable
-from mindroom.llm.provider import TurnCompleted, UsageReported
+from mindroom.llm.provider import ReasoningDelta, TurnCompleted, UsageReported
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers import registry
 from mindroom.providers.openai.codex_auth import shared_codex_home, user_codex_home, write_codex_auth
@@ -759,10 +759,17 @@ async def test_failed_fallback_counts_billed_attempts_once(
     assert monitor.status().users == (spent,)
 
 
-async def test_refusal_without_usage_does_not_charge_for_a_request(api: _Api) -> None:
-    """A bare refusal still returns the sanitized 502, but we do not fabricate billed tokens."""
+@pytest.mark.parametrize("dispatched", [False, True], ids=["pre-dispatch", "unknown-cost"])
+async def test_refusal_without_tokens_keeps_only_observed_evidence(api: _Api, *, dispatched: bool) -> None:
+    """Keep a refusal's unmetered dispatch without inventing token usage or charging for it."""
     identity = api.provider.identity
-    api.provider.failure = ModelSafeguardRefusal(provider=identity.provider, usage=MessageMetrics())
+    refusal = ModelSafeguardRefusal(provider=identity.provider)
+    if dispatched:
+        api.build.return_value = pipeline_provider(
+            ScriptedModel([[ReasoningDelta("working"), raising(refusal)]], identity=identity),
+        )
+    else:
+        api.provider.failure = refusal
     config = api.publish(
         models={"default": _PRIMARY | {"id": identity.id, "pricing": {"input": 10, "output": 10}}, "free": _PRIMARY},
         budgets={"monthly_limit_usd": 1, "fallback_model": "free"},
@@ -773,7 +780,16 @@ async def test_refusal_without_usage_does_not_charge_for_a_request(api: _Api) ->
 
     response = await api.request("POST")
     assert (response.status_code, response.json()) == (502, {"detail": "Could not rewrite the draft."})
-    assert not api.usage_rows()
+    rows = api.usage_rows()
+    if dispatched:
+        assert len(rows) == 1
+        row = json.loads(rows[0])
+        assert row["user_id"] == _ALICE
+        [call] = row["provider_calls"]
+        assert (call["outcome"], call["model_id"], call["cost_unknown"]) == ("failed", identity.id, True)
+        assert "tokens" not in call
+    else:
+        assert not rows
     assert not monitor.status().users
     await monitor._scan(requested=True)
     assert not monitor.status().users

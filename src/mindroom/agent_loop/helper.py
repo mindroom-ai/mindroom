@@ -87,7 +87,7 @@ def _failed_usage(
         missing = tokens - observed.get((route, model_id), TokenCounts())
         if remainder := {key: value for key, value in missing.to_dict().items() if value > 0}:
             metrics.add(MessageMetrics(tokens=TokenCounts(**remainder)), model_id=model_id, provider=route)
-    if not metrics.reported:
+    if not metrics.reported and not calls:
         return None
     requests = ()
     if not calls and usage is not None and usage.reported and unsplit_boundary(provider) == "request":
@@ -117,8 +117,8 @@ async def complete_prompt[T: BaseModel](
     """Send ``prompt`` as one request under a system message of the caller's ``instructions``, each as written.
 
     The instructions join with one blank line between them. Returns the answer with the call's usage, under ``run_id``
-    when given, which the caller records (``helper_usage.py``). On failure, ``on_failed_usage`` receives any observed
-    billed usage before the error is re-raised. A safeguard refusal also carries that usage on the exception.
+    when given, which the caller records (``helper_usage.py``). On failure, ``on_failed_usage`` receives any usage or
+    dispatch evidence before the error is re-raised. A safeguard refusal also carries this evidence on the exception.
     ``schema`` asks for structured output the way ``provider`` supports it: a ``forced_tool`` route answers with a
     forced tool call, and a JSON-mode route also gets the JSON prompt at the end of the system message.
     """

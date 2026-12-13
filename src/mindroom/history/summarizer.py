@@ -18,7 +18,6 @@ from mindroom.failure_text import failure_text
 from mindroom.history.replay import HistorySummaryBudgetError, estimate_summary_text_tokens
 from mindroom.history.summary_call import (
     DEFAULT_SUMMARY_RETRY_POLICY,
-    CompactionCommittedWorkError,
     CompactionForkToolCallError,
     CompactionSummaryIncompleteError,
     CompactionSummaryOutputLimitError,
@@ -413,6 +412,7 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
     if candidate.eligible is not None and not candidate.eligible():
         return None
     summarizer._begin_attempt(candidate.name)
+    committed_work = asyncio.Event()
     try:
         summary = await request_compaction_summary(
             model=fork.sizer.model,
@@ -420,14 +420,15 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             timeout_seconds=summarizer.timeout_seconds,
             on_usage=on_usage,
             reject_tool_calls=True,
+            committed_work=committed_work,
         )
         await _validate_summary(summary, max_summary_tokens, model, validate_final_summary)
-    except CompactionCommittedWorkError as exc:
-        raise exc.failure from exc.failure.__cause__
-    except WarmCacheUnavailableError as exc:
-        log_outcome("Compaction fork skipped", info=True, compaction_strategy="skipped", fork_skip_reason=str(exc))
-        return None
     except Exception as exc:
+        if committed_work.is_set():
+            raise
+        if isinstance(exc, WarmCacheUnavailableError):
+            log_outcome("Compaction fork skipped", info=True, compaction_strategy="skipped", fork_skip_reason=str(exc))
+            return None
         if _terminal_summary_error(exc) or (
             isinstance(exc, AuthenticationFailed) and (state.fork_only or not state.fallbacks)
         ):
@@ -566,6 +567,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             summarizer._begin_attempt(candidate.name)
             started = asyncio.get_running_loop().time()
             logger.info("Compaction summary chunk request", **fields)
+            committed_work = asyncio.Event()
             try:
                 summary = await generate_compaction_summary(
                     model=provider,
@@ -574,6 +576,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     timeout_seconds=summarizer.timeout_seconds,
                     keep_thinking_setting=candidate.keeps_thinking_setting,
                     on_usage=summarizer.on_usage,
+                    committed_work=committed_work,
                 )
                 await _validate_summary(
                     summary,
@@ -581,9 +584,9 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     model,
                     validate_final_summary if folded_count == len(runs) else None,
                 )
-            except CompactionCommittedWorkError as exc:
-                raise exc.failure from exc.failure.__cause__
             except Exception as exc:
+                if committed_work.is_set():
+                    raise
                 fields["duration_ms"] = _elapsed_ms(started)
                 logger.warning("Compaction summary chunk failed", **fields, error=failure_text(exc))
                 if _terminal_summary_error(exc) and not (isinstance(exc, AIPolicyError) and candidate.eligible):

@@ -54,6 +54,7 @@ from mindroom.history.summary_call import (
     DEFAULT_SUMMARY_RETRY_POLICY,
     CompactionSummaryIncompleteError,
     CompactionSummaryOutputLimitError,
+    SummaryBudgetExceededError,
     SummaryRetryPolicy,
     _CompactionSummaryEmptyResultError,
     _SummaryRetryDecision,
@@ -1157,12 +1158,22 @@ async def test_summary_chunk_does_not_retry_or_fail_over_after_committed_work(*,
 
 
 @pytest.mark.asyncio
-async def test_summary_chunk_uses_fallback_when_the_result_exceeds_the_replay_budget() -> None:
-    primary = summary_model("too big " * 800, default=None)
+@pytest.mark.parametrize("committed", [False, True], ids=["no-hosted-work", "hosted-work"])
+async def test_summary_chunk_replay_budget_failure_only_falls_back_before_committed_work(*, committed: bool) -> None:
+    turn = summary_turn("too big " * 800)
+    primary = summary_model([StreamProgress(commits=True), turn] if committed else turn, default=None)
     fallback = summary_model("A short summary", model_id="backup")
     summarizer = _summarizer(primary, fallback=SummaryModel(fallback, "backup", 16_000))
+    runs = [_completed_run("one")]
 
-    chunk = await summarize_chunk(summarizer, None, [_completed_run("one")], max_summary_tokens=256, model=primary)
+    if committed:
+        with pytest.raises(SummaryBudgetExceededError, match="exceeds the history budget"):
+            await summarize_chunk(summarizer, None, runs, max_summary_tokens=256, model=primary)
+        assert len(primary.requests) == 1
+        assert not fallback.requests
+        return
+
+    chunk = await summarize_chunk(summarizer, None, runs, max_summary_tokens=256, model=primary)
 
     assert chunk is not None
     assert (chunk.summary, chunk.model_name) == ("A short summary", "backup")

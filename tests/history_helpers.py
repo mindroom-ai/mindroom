@@ -816,6 +816,7 @@ class SummaryCalls:
         timeout_seconds: float,  # noqa: ARG002
         on_usage: SummaryUsageRecorder | None = None,
         keep_thinking_setting: bool = False,  # noqa: ARG002
+        committed_work: asyncio.Event | None = None,  # noqa: ARG002
     ) -> str:
         self.inputs.append(summary_input)
         self.prompts.append(summary_prompt)
