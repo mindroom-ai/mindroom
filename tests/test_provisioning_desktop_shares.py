@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
 import scripts.local_mindroom_provisioning_service as provisioning
+from mindroom import requester_identity
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix import provisioning_desktop_shares as shares
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.matrix.state import MatrixState
 
 _OWNER = "@owner:mindroom.chat"
 _GUEST = "@guest:mindroom.chat"
@@ -225,7 +227,18 @@ async def test_publisher_drops_superseded_proof_before_sending(tmp_path: Path, m
             await task
 
 
-@pytest.mark.parametrize("case", ["ambiguous_plain_name", "restart", "lost_response"])
+def _fail_next_matrix_state_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    read_state = requester_identity.matrix_state_for_runtime
+
+    def fail_once(_runtime_paths: RuntimePaths) -> MatrixState:
+        monkeypatch.setattr(requester_identity, "matrix_state_for_runtime", read_state)
+        message = "Transient Matrix state read failure"
+        raise OSError(message)
+
+    monkeypatch.setattr(requester_identity, "matrix_state_for_runtime", fail_once)
+
+
+@pytest.mark.parametrize("case", ["ambiguous_plain_name", "restart", "lost_response", "transient_state_read"])
 @pytest.mark.asyncio
 async def test_publisher_projects_and_withdraws_plain_shares_at_the_service(
     tmp_path: Path,
@@ -316,6 +329,10 @@ async def test_publisher_projects_and_withdraws_plain_shares_at_the_service(
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(route), **kw))
         assert await publish_until_put(config) == 204
         assert minted == ["@mindroom_lark:mindroom.chat"]
+        if case == "transient_state_read":
+            _fail_next_matrix_state_read(monkeypatch)
+            monkeypatch.setattr(shares, "_REFRESH_SECONDS", 0.02)
+            assert await publish_until_put(config) == 204
         assert {log.get("agent") for log in logs if log["log_level"] == "warning"} >= ambiguous
         assert service.get(_CONNECTIONS_URL, headers=BOB_OPENID_HEADERS).json()["desktop_pairing_shares"] == [
             {"agent_name": "lark", "user_id": "@mindroom_lark:mindroom.chat", "namespace": ""},

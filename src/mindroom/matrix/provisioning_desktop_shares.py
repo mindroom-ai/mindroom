@@ -164,8 +164,8 @@ async def run_desktop_pairing_share_publication(
     marker = tracking_dir(paths) / "desktop-pairing-shares.pending"
     while True:
         changed.clear()
-        shares = snapshot(diagnose=True)
         try:
+            shares = snapshot(diagnose=True)
             if shares or marker.exists():
                 response = await _publish_snapshot(shares, snapshot, headers, marker)
                 if response is None:
