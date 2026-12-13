@@ -1239,11 +1239,6 @@ async def roster(reader: Annotated[RoomReader, Depends(require_room_reader)]) ->
     return {user_id: name or user_id for user_id, name in reader.members.items()}
 ```
 
-`await runtime_room_reader(runtime_paths, user, room_id, expected_config=config)` from `mindroom.plugin_http` opens a fresh `RoomReader` for trusted background work without an HTTP request or WebSocket connection.
-Pass the runtime and `ClientUser` from server-owned state, never from an unauthenticated request.
-It checks room membership and workspace admission just as a client request does, and answers 503 if the embedded room API or its config is unavailable or if the live config no longer matches `expected_config`.
-Plugins using this helper declare `"mindroom_plugin_api": "1.70"`.
-
 | Member | Value |
 |--------|-------|
 | `user` | The caller's `ClientUser` |
@@ -1352,6 +1347,12 @@ MindRoom resolves `root` itself, never from the request; a route that opens file
 It checks each room as `require_room_member` does and leaves out a room whose check fails, and it answers 401 without a live session and 503 with `Room membership is unavailable.` outside `mindroom run`.
 A plugin that uses `require_room_reader` or `client_rooms` states `"mindroom_plugin_api": "1.7"` in its manifest, one that uses `modes()` or `set_modes()` states `"1.9"`, one that calls `history()` states `"1.11"`, one that uses `agents()` or `agent()` states `"1.13"`, one that relies on `terminal` being `none` for a shell in the primary process, or `watch` for a `static_runner` that does not mount the agents' storage, states `"1.18"`, and one that relies on `files` being `read` for writing toolkits on such a `static_runner` states `"1.19"`.
 A plugin that calls `human_members()` states `"mindroom_plugin_api": "1.65"`.
+
+`await runtime_room_reader(runtime_paths, user, room_id, expected_config=config)` from `mindroom.plugin_http` opens a fresh `RoomReader` for trusted background work without an HTTP request or WebSocket connection.
+Pass the runtime and `ClientUser` from server-owned state, never from an unauthenticated request.
+It checks room membership and workspace admission just as a client request does, and answers 503 if the embedded room API or its config is unavailable or if the live config no longer matches `expected_config`.
+Open a fresh reader for each background check because it keeps its opening roster and config snapshot, and expect 503 during startup, shutdown, or config reload.
+Plugins using this helper declare `"mindroom_plugin_api": "1.70"`.
 
 ### Posting to a room
 

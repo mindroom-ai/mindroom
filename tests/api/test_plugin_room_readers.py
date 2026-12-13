@@ -276,6 +276,7 @@ async def test_runtime_reader_refuses_a_runtime_move_before_snapshot_binding(
         "Room membership is unavailable.",
     )
     client.joined_members.assert_not_awaited()
+    unbind_room_members(app)
 
 
 @pytest.mark.asyncio

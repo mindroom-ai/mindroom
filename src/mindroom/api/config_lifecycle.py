@@ -139,6 +139,7 @@ def embedded_room_api_app(runtime_paths: constants.RuntimePaths) -> FastAPI | No
             except TypeError:
                 continue
             api_state = state.api_state
+            # Only _commit and publish_runtime_paths write runtime_paths, and both hold _REGISTERED_API_APPS_LOCK.
             if (
                 state.embedded is not None
                 and state.room_members is not None
