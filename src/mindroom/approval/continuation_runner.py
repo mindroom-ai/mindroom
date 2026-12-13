@@ -2068,9 +2068,12 @@ class ApprovalContinuationRunner:
         current = await self._prepare_failure(current if current.state == "failing" else observed, failure)
         if current is None:
             return False
-        if await self.deps.replies.finish_approval(current.approval_id):
-            if current.protected_reply and not current.invalid_memory_reply and final is not None:
-                await self._complete_refused_protected_final(current, final)
+        after_commit = (
+            partial(self._complete_refused_protected_final, current, final)
+            if current.protected_reply and not current.invalid_memory_reply and final is not None
+            else None
+        )
+        if await self.deps.replies.finish_approval(current.approval_id, after_commit=after_commit):
             return True
         if current.response_event_id is None or current.protected_reply:
             return False

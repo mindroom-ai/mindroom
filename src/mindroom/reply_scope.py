@@ -436,10 +436,15 @@ class ReplyRuntime:
         """
         return sum(span.outcome in _RESTART_OUTCOMES for span in await self._interrupted(handle))
 
-    async def finish_approval(self, approval_id: str) -> bool:
-        """Finish a paused run once its FINAL is terminal, settling its turn; return whether it finished."""
+    async def finish_approval(
+        self,
+        approval_id: str,
+        *,
+        after_commit: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
+        """Finish a paused run and drain its committed effects, including the caller's handoff, before cancellation."""
         return await run_coroutine_until_complete(
-            self._ran(self.store.approvals.finish_approval_continuation(approval_id)),
+            self._ran(self.store.approvals.finish_approval_continuation(approval_id), after_commit=after_commit),
         )
 
     async def release_approval(self, approval_id: str, expected_generation: int) -> bool:
@@ -453,7 +458,12 @@ class ReplyRuntime:
             ),
         )
 
-    async def _ran(self, ending: Awaitable[tuple[PostCommitEffect, ...] | None]) -> bool:
+    async def _ran(
+        self,
+        ending: Awaitable[tuple[PostCommitEffect, ...] | None],
+        *,
+        after_commit: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
         """Run what an ended approval's commit left, returning whether it ended.
 
         Callers run it to completion even when they are cancelled, so a
@@ -462,7 +472,11 @@ class ReplyRuntime:
         effects = await ending
         if effects is None:
             return False
-        await self.run_effects(effects)
+        try:
+            if after_commit is not None:
+                await after_commit()
+        finally:
+            await self.run_effects(effects)
         return True
 
     async def _wake_fenced_approval(self, approval_id: str) -> None:

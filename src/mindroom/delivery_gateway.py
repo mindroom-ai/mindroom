@@ -1040,25 +1040,16 @@ class DeliveryGateway:
 
     async def _observe_delivered(self, claimed: MatrixDelivery, event_id: str) -> tuple[ProjectedEvent, ...]:
         """Observe the visible events and link a protected run before the row can be acknowledged."""
-        if not claimed.needs_delivery_projections:
-            await self._link_delivered_run(claimed, event_id)
-            return ()
         projections: list[ProjectedEvent] = []
-        if claimed.edits_event_id is not None:
-            target = await self._observe_matrix_event(
-                room_id=claimed.room_id,
-                event_id=claimed.edits_event_id,
-            )
-            if target is None:
-                return ()
-            projections.append(target)
-        delivered = await self._observe_matrix_event(
-            room_id=claimed.room_id,
-            event_id=event_id,
-        )
-        if delivered is None:
-            return ()
-        projections.append(delivered)
+        if claimed.needs_delivery_projections:
+            event_ids = (claimed.edits_event_id, event_id) if claimed.edits_event_id is not None else (event_id,)
+            for observed_id in event_ids:
+                projection = await self._observe_matrix_event(room_id=claimed.room_id, event_id=observed_id)
+                if projection is None:
+                    # A redaction prevents projection, not linkage: history needs the link to scrub the run.
+                    projections.clear()
+                    break
+                projections.append(projection)
         await self._link_delivered_run(claimed, claimed.edits_event_id or event_id)
         return tuple(projections)
 

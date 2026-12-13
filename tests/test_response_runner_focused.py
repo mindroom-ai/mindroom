@@ -73,6 +73,7 @@ from mindroom.error_handling import _ReplyErrorInfo
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalDecisionMetadata
 from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
+from mindroom.event_journal.approval_store import ApprovalStore
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.event_journal.replies import ReplyStore
@@ -281,6 +282,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.replies import PostCommitEffect
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.hooks.context import (
         AfterResponseContext,
@@ -9812,6 +9814,27 @@ async def _approve_cli_call_in_place(request: ResponseRequest) -> None:
     assert approved.confirmation is True
 
 
+async def _shutdown_during_approval_finish(runner: ResponseRunner, request: ResponseRequest) -> None:
+    """Cancel the recovery task after it starts the shielded approval finish, before that finish commits."""
+    committing, release = asyncio.Event(), asyncio.Event()
+    finish = ApprovalStore.finish_approval_continuation
+
+    async def slow_finish(store: ApprovalStore, approval_id: str) -> tuple[PostCommitEffect, ...] | None:
+        committing.set()
+        await release.wait()
+        return await finish(store, approval_id)
+
+    with patch.object(ApprovalStore, "finish_approval_continuation", slow_finish):
+        response = asyncio.create_task(runner.generate_response(request))
+        try:
+            await asyncio.wait_for(committing.wait(), timeout=5)
+        finally:
+            request_task_cancel(response, process_shutdown=True)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(response, timeout=5)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("cli_approval", "delivery"),
@@ -9820,7 +9843,11 @@ async def _approve_cli_call_in_place(request: ResponseRequest) -> None:
         for approved in (False, True)
         for delivery in ("accepted", "unavailable", "projection-retry")
     ]
-    + [pytest.param(True, "unavailable-then-denied", id="cli-approved-unavailable-then-denied")],
+    + [
+        pytest.param(False, "projection-redacted", id="standalone-projection-redacted"),
+        pytest.param(True, "unavailable-then-denied", id="cli-approved-unavailable-then-denied"),
+        pytest.param(True, "denied-during-shutdown", id="cli-approved-denied-during-shutdown"),
+    ],
 )
 async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  # noqa: C901, PLR0915
     tmp_path: Path,
@@ -9858,7 +9885,10 @@ async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  
     install_model_providers(monkeypatch, {"default": model})
     sent: list[dict[str, object]] = []
     reads = 0
-    denied = delivery == "unavailable-then-denied"
+    redacted = delivery == "projection-redacted"
+    projection_retry = redacted or delivery == "projection-retry"
+    shutdown = delivery == "denied-during-shutdown"
+    denied = shutdown or delivery == "unavailable-then-denied"
     unavailable = delivery == "unavailable" or denied
 
     async def plaintext(_http: web.Request) -> web.Response:
@@ -9871,7 +9901,7 @@ async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  
     async def observe(_http: web.Request) -> web.Response:
         nonlocal reads
         reads += 1
-        if reads == 1 and delivery == "projection-retry":
+        if reads == 1 and projection_retry:
             return web.json_response({"errcode": "M_UNKNOWN", "error": "try again"}, status=503)
         return web.json_response(
             {
@@ -9880,7 +9910,8 @@ async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  
                 "sender": bot.matrix_id.full_id,
                 "origin_server_ts": 1,
                 "type": "m.room.message",
-                "content": sent[0],
+                "content": {} if redacted else sent[0],
+                "unsigned": {"redacted_because": {"sender": bot.matrix_id.full_id, "content": {}}} if redacted else {},
             },
         )
 
@@ -9943,7 +9974,10 @@ async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  
                         "mindroom.approval.response.approval_manager.get_approval_store",
                         return_value=MagicMock(expire_continuation_cards=expire_cards),
                     ):
-                        assert await runner.generate_response(request) == Owned()
+                        if shutdown:
+                            await _shutdown_during_approval_finish(runner, request)
+                        else:
+                            assert await runner.generate_response(request) == Owned()
                     assert await store.approvals.approval_continuation_for_source("$source") is None
                     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=runner.deps.runtime)
                     if denied:
@@ -9962,7 +9996,7 @@ async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  
                 assert (await gateway.recover_deliveries()).recovered == 0
                 assert len(model.requests) == 1
                 assert len(sent) == (0 if denied else 1)
-                assert reads == (0 if denied or plain else 2 if delivery == "projection-retry" else 1)
+                assert reads == (0 if denied or plain else 2 if projection_retry else 1)
                 assert len(provider.authorizations) == (0 if denied else 1)
                 assert automations.finished == [(source_ids, True)]
                 [(_, saved, _)] = [call for call in provider.calls if call[0] == "store"]
