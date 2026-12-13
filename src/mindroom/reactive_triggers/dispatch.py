@@ -759,7 +759,8 @@ def _build_health_notice_content(
             detail = f"{detail} {capped_note}" if detail else capped_note
         if detail:
             health["detail"] = detail
-    extra[TRIGGER_HEALTH_KEY] = health
+    if not auto_wake:
+        extra[TRIGGER_HEALTH_KEY] = health
     return message_builder.build_message_content(
         body=body,
         formatted_body=message_builder.markdown_to_html(formatted or body),

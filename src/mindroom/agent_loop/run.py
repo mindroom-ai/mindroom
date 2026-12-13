@@ -431,7 +431,7 @@ async def drive_run[R: AnyRunRecord](
                 async for event in loop:
                     if isinstance(event, LoopEnded):
                         paused = event.paused
-                        if event.stop_reason is not None and not paused:
+                        if isinstance(record, RunRecord) and event.stop_reason is not None and not paused:
                             reason = record.loop_stop_reason or event.stop_reason
                             record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: reason}
                     else:

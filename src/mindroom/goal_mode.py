@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from types import MethodType
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.goals.state import MAX_OBJECTIVE, OUTCOMES, Outcome
+from mindroom.event_journal.goals import MAX_OBJECTIVE, OUTCOMES, Outcome
 from mindroom.run_metadata_keys import OWNER_RUN_METADATA_KEY
 from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolOutcome
@@ -16,7 +16,7 @@ from mindroom.tool_system.tool_schema import closed_parameters
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from mindroom.goals.state import Action
+    from mindroom.event_journal.goals import Action
     from mindroom.llm.runs import AnyRunRecord
 
 __all__ = [
@@ -60,10 +60,9 @@ def observed_goal_owner(record: AnyRunRecord) -> Mapping[str, Any] | None:
         return None
     if owner.get("fulfilled") is not True:
         for tool in reversed(record.tools or ()):
-            action = {"complete_goal": "complete", "pause_goal": "pause", "wait_goal": "wait"}.get(tool.tool_name)
-            if action and tool.owner_run_option == "goal" and tool.is_error is False:
+            if tool.owner_run_option == "goal" and tool.is_error is False:
                 status = recorded_goal_status((tool.tool_args or {}).get("status"))
-                return {**owner, "fulfilled": True, "goal_status": status, "goal_action": action}
+                return {**owner, "fulfilled": True, "goal_status": status}
     return owner
 
 

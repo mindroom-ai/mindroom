@@ -6,7 +6,7 @@ import hashlib
 import json
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.model_loop import ContinueText, PassText
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
@@ -18,6 +18,7 @@ from mindroom.budgets.run_budget import (
     format_wall_time,
 )
 from mindroom.delegation.cost import descendant_receipts
+from mindroom.event_journal.goals import OUTCOMES, Outcome
 from mindroom.goal_mode import (
     GOAL_CONTINUATION_NOTICE_TEXT,
     GOAL_INSTRUCTIONS,
@@ -27,11 +28,10 @@ from mindroom.goal_mode import (
     stamp_goal_owner,
     stateless_completion,
 )
-from mindroom.goals.state import OUTCOMES, Outcome
 from mindroom.history.interrupted_replay import stored_prompt_index
 from mindroom.hooks.enrichment import continuation_notice_message, render_enrichment_block, render_transient_context
 from mindroom.hooks.types import EnrichmentItem
-from mindroom.llm.messages import Message, is_standing_turn_context
+from mindroom.llm.messages import Message
 from mindroom.reply_scope import current_span
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
 from mindroom.tool_jobs.control import job_owns_execution
@@ -45,11 +45,11 @@ from mindroom.usage.turn import project_turn_usage
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopState, OwnerGuard, TextContinuation
+    from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopState, TextContinuation
     from mindroom.agent_loop.tools import NestedToolHost
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.goals.state import Action, Goal
+    from mindroom.event_journal.goals import Action, Goal
     from mindroom.llm.provider import TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.reply_scope import SpanHandle
@@ -65,7 +65,6 @@ __all__ = [
     "can_offer_goal_start",
     "owner_run_invocation",
     "owner_run_metadata",
-    "require_active_goal",
     "resolve_owner_run",
     "restore_owner_run",
     "resume_owner_run",
@@ -88,19 +87,11 @@ class OwnerRun:
     objective: str | None = None
     goal_status: Outcome | None = None
     goal_id: str | None = None
-    goal_revision: int | None = None
-    goal_action: Action | None = None
 
     @classmethod
     def project(cls, invocation: str, goal: Goal) -> OwnerRun:
         """Carry a snapshot, never the authority to address another slot."""
-        return cls(
-            OwnerRunOption.GOAL,
-            invocation,
-            objective=goal.objective,
-            goal_id=goal.goal_id,
-            goal_revision=goal.revision,
-        )
+        return cls(OwnerRunOption.GOAL, invocation, objective=goal.objective, goal_id=goal.goal_id)
 
     def observe(self, record: AnyRunRecord | None) -> OwnerRun:
         """Only a successful native call by this invocation's owner can fulfill its option."""
@@ -116,7 +107,6 @@ class OwnerRun:
                 self,
                 fulfilled=True,
                 goal_status=recorded_goal_status(owner.get("goal_status")),
-                goal_action=owner.get("goal_action"),
             )
         return self
 
@@ -163,8 +153,6 @@ def owner_run_metadata(metadata: Mapping[str, Any] | None, owner: OwnerRun | Non
             "fulfilled": owner.fulfilled,
             "goal_status": owner.goal_status,
             "goal_id": owner.goal_id,
-            "goal_revision": owner.goal_revision,
-            "goal_action": owner.goal_action,
             **({"objective": owner.objective} if owner.objective is not None else {}),
         }
     return stamp_goal_owner(metadata, marker)
@@ -181,8 +169,6 @@ def restore_owner_run(record: AnyRunRecord) -> OwnerRun | None:
         owner["invocation"],
         fulfilled=fulfilled,
         goal_id=owner.get("goal_id"),
-        goal_revision=owner.get("goal_revision"),
-        goal_action=owner.get("goal_action") if fulfilled else None,
         objective=objective if isinstance(objective, str) and objective.strip() else None,
         goal_status=recorded_goal_status(owner.get("goal_status")) if fulfilled else None,
     )
@@ -195,13 +181,12 @@ class OwnerRunEffects:
     owner_tool_offers: tuple[OwnerToolOffer, ...] = ()
     transient_enrichment: tuple[EnrichmentItem, ...] = ()
     continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
-    owner_guard: OwnerGuard | None = None
 
     def context_messages(self) -> tuple[Message, ...]:
         """Separate non-replayable authority from other standing context (which history does replay)."""
         if not self.transient_enrichment:
             return ()
-        content = _context_content(self.transient_enrichment)
+        content = render_transient_context((render_enrichment_block(list(self.transient_enrichment)),))
         return (Message(role="user", content=content, is_turn_context=True, ephemeral=True),)
 
 
@@ -217,23 +202,16 @@ async def _active_goal(owner: OwnerRun, span: SpanHandle | None) -> Goal | None:
     return None
 
 
-async def require_active_goal(owner: OwnerRun) -> Goal:
-    """Revalidate a persistent goal before releasing work that waited for approval."""
-    if (goal := await _active_goal(owner, current_span())) is not None:
-        return goal
-    msg = "The goal is no longer active for this approval. Check /goal."
-    raise PermissionError(msg)
-
-
 async def resume_owner_run(record: AnyRunRecord) -> OwnerRunEffects:
     """Rebuild paused approval context only for the still active goal bound to this reply."""
     owner = restore_owner_run(record)
     if not owner or owner.fulfilled:
         return NO_OWNER_EFFECTS
     if owner.goal_id is not None:
-        goal = await require_active_goal(owner)
+        if (goal := await _active_goal(owner, current_span())) is None:
+            msg = "The goal is no longer active for this approval. Check /goal."
+            raise PermissionError(msg)
         owner = OwnerRun.project(owner.invocation, goal)
-        record.metadata = owner_run_metadata(record.metadata, owner)
     effects = resolve_owner_run(owner)
     messages = record.messages or []
     index = stored_prompt_index(messages)
@@ -317,83 +295,35 @@ _PERSISTENT_INSTRUCTIONS = GOAL_INSTRUCTIONS + (
 )
 
 
-def _can_continue(owner: OwnerRun, state: LoopState, turn: TurnCompleted) -> bool:
-    return (
-        turn.stop_reason in (None, "end")
-        and bool(turn.message.get_content_string().strip())
-        and not owner.observe(state.record).fulfilled
-    )
-
-
-@dataclass
-class _GoalHooks:
-    """Bind persistent tools and continuation checks to the last revision shown to the model."""
-
-    owner: OwnerRun
-    span: SpanHandle
-
-    async def change(self, action: Action, text: str, status: Outcome | None) -> bool:
-        goal = await _active_goal(self.owner, self.span)
-        if goal is None or goal.revision != self.owner.goal_revision:
-            return False
-        return await self.span.runtime.store.goals.change(goal, action, text, outcome=status) is not None
-
-    async def guard(self, state: LoopState, phase: Literal["prepare", "request", "tools"]) -> bool:
-        if self.owner.observe(state.record).fulfilled:
-            # Our own transition permits a final checkpoint, not another tool batch.
-            return phase != "tools"
-        goal = await _active_goal(self.owner, self.span)
-        if goal is None:
-            return False
-        # Never accept an edit on behalf of a request that hasn't seen it yet.
-        if phase == "prepare" and self.owner.goal_revision != goal.revision:
-            refreshed = OwnerRun.project(self.owner.invocation, goal)
-            context = _goal_enrichment(refreshed, _PERSISTENT_INSTRUCTIONS)
-            for index, message in enumerate(state.messages):
-                if message.ephemeral and is_standing_turn_context(message):
-                    state.messages[index] = replace(message, content=_context_content(context))
-                    break
-            else:
-                return False
-            state.record.metadata = owner_run_metadata(state.record.metadata, refreshed)
-            state.messages.append(
-                replace(continuation_notice_message("Goal edited. Follow the updated objective."), ephemeral=True),
-            )
-            self.owner = refreshed
-        return True
-
-    async def continue_after_text(self, state: LoopState, turn: TurnCompleted) -> TextContinuation:
-        if (goal := await _active_goal(self.owner, self.span)) is None:
-            return PassText()
-        if not state.has_tool_budget or not state.can_request:
-            reason = "step_limit" if not state.has_tool_budget else "budget_limit"
-            await self.span.runtime.store.goals.change(goal, "pause", reason)
-            return PassText()
-        if not _can_continue(self.owner, state, turn):
-            return PassText()
-        if self.owner.goal_revision != goal.revision:
-            return ContinueText()
-        return ContinueText(replace(continuation_notice_message(GOAL_CONTINUATION_NOTICE_TEXT), ephemeral=True))
-
-
 def resolve_owner_run(owner: OwnerRun | None) -> OwnerRunEffects:
-    """Resolve one active option into its native offer, volatile instructions, and prose continuation policy."""
+    """Resolve native tools and transient context for one authorized invocation."""
     if owner is None or owner.fulfilled:
         return NO_OWNER_EFFECTS
 
+    async def continue_after_text(state: LoopState, turn: TurnCompleted) -> TextContinuation:
+        if (
+            not state.has_tool_budget
+            or turn.stop_reason not in (None, "end")
+            or not turn.message.get_content_string().strip()
+            or owner.observe(state.record).fulfilled
+        ):
+            return PassText()
+        # ContinueText lets the loop record model exhaustion without sending another request; PassText hides it.
+        notice = continuation_notice_message(GOAL_CONTINUATION_NOTICE_TEXT)
+        return ContinueText(replace(notice, ephemeral=True) if owner.goal_id else notice)
+
     offer = _GOAL_TOOL_OFFER
     if owner.goal_id is None:
-
-        async def stateless(state: LoopState, turn: TurnCompleted) -> TextContinuation:
-            if state.has_tool_budget and _can_continue(owner, state, turn):
-                return ContinueText(continuation_notice_message(GOAL_CONTINUATION_NOTICE_TEXT))
-            return PassText()
-
-        return OwnerRunEffects((offer,), _goal_enrichment(owner, GOAL_INSTRUCTIONS), (stateless,))
+        return OwnerRunEffects((offer,), _goal_enrichment(owner, GOAL_INSTRUCTIONS), (continue_after_text,))
     if (span := current_span()) is None:
         return NO_OWNER_EFFECTS
-    hooks = _GoalHooks(owner, span)
-    tools = GoalTools(hooks.change)
+
+    async def change(action: Action, text: str, status: Outcome | None) -> bool:
+        if (goal := await _active_goal(owner, span)) is None:
+            return False
+        return await span.runtime.store.goals.change(goal, action, text, outcome=status) is not None
+
+    tools = GoalTools(change)
     template = offer.toolkit.functions[0]
     functions = tuple(
         replace(
@@ -407,11 +337,7 @@ def resolve_owner_run(owner: OwnerRun | None) -> OwnerRunEffects:
     )
     offer = replace(offer, toolkit=replace(offer.toolkit, functions=functions))
     enrichment = _goal_enrichment(owner, _PERSISTENT_INSTRUCTIONS)
-    return OwnerRunEffects((offer,), enrichment, (hooks.continue_after_text,), hooks.guard)
-
-
-def _context_content(items: tuple[EnrichmentItem, ...]) -> str:
-    return render_transient_context((render_enrichment_block(list(items)),))
+    return OwnerRunEffects((offer,), enrichment, (continue_after_text,))
 
 
 def _goal_enrichment(owner: OwnerRun, instructions: str) -> tuple[EnrichmentItem, ...]:

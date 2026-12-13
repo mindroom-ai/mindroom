@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
 
     from mindroom.agent_loop.build import InlineToolApproval
+    from mindroom.agent_loop.model_loop import ContinueAfterTextHook
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.request_messages import TurnMessages
@@ -279,7 +280,7 @@ def _leader_run(
     turn_recorder: TurnRecorder | None,
     on_usage_updated: TeamUsageHook | None = None,
     on_login_fallback: Callable[[ModelSelected], None] | None = None,
-    owner_effects: OwnerRunEffects,
+    continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
     model_call_budget: ModelCallBudget | None = None,
 ) -> LeaderRun:
     """Return how the leader of one prepared turn runs; a fold lands in the scope only when this request replays it."""
@@ -302,7 +303,7 @@ def _leader_run(
                 history_inputs=history.resolved_inputs,
                 allow_tool_output_pruning=history.allow_tool_output_pruning,
                 pruned_tool_output_version=history.pruned_tool_output_version,
-                owner_effects=owner_effects,
+                continue_after_text=continue_after_text,
                 on_login_fallback=on_login_fallback,
                 model_call_budget=model_call_budget,
             ),
@@ -445,10 +446,7 @@ async def detached_team_events(
         )
         ctx = replace(
             ctx,
-            transient_enrichment_items=append_knowledge_availability_enrichment(
-                (),
-                unavailable_bases,
-            ),
+            transient_enrichment_items=append_knowledge_availability_enrichment((), unavailable_bases),
             preserve_raw_prompt=model_prompt is not None,
             owner_run=owner_run,
         )
@@ -509,7 +507,7 @@ async def detached_team_events(
             execution_identity=execution_identity,
             compaction_lifecycle=None,
             turn_recorder=None,
-            owner_effects=owner_effects,
+            continue_after_text=owner_effects.continue_after_text,
             model_call_budget=model_call_budget,
         )
         return leader.start(
@@ -792,7 +790,7 @@ class _TeamTurn:
             compaction_lifecycle=self.ctx.compaction_lifecycle,
             turn_recorder=run.record,
             on_usage_updated=on_usage_updated,
-            owner_effects=owner_effects,
+            continue_after_text=owner_effects.continue_after_text,
             on_login_fallback=attempt.login_fallback.note,
             model_call_budget=run.model_call_budget,
         )

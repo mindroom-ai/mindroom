@@ -635,7 +635,7 @@ def _agent_loop_hooks(
             on_usage_updated=on_usage_updated,
             on_login_fallback=on_login_fallback if ctx.delegation_depth == 0 else None,
             execution_identity=ctx.execution_identity,
-            owner_effects=run_context.owner_effects,
+            continue_after_text=run_context.owner_effects.continue_after_text,
             model_call_budget=run_context.model_call_budget,
             loop_control=run_context.loop_control,
         ),
@@ -1138,10 +1138,7 @@ async def _prepare_agent_and_prompt(
         system_messages, transient_turn_context, cli_context = (
             _turn_system_messages(build, ctx, prompt_parts.session_preamble),
             render_transient_context(
-                (
-                    prompt_parts.transient_turn_context,
-                    render_enrichment_block(list(ctx.transient_enrichment_items)),
-                ),
+                (prompt_parts.transient_turn_context, render_enrichment_block(list(ctx.transient_enrichment_items))),
             ),
             {},
         )

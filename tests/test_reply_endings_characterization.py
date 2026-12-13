@@ -52,6 +52,7 @@ from mindroom.dispatch_source import (
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.approval_calls import CallKey
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
+from mindroom.event_journal.goals import GoalStore
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Owed, Suppressed, Suppression
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
@@ -2643,21 +2644,65 @@ async def test_editing_a_goal_status_command_does_not_authorize_a_task(
         assert await other.bot.journal_principal().replies.for_sources((_SOURCE,)) is None
 
 
+async def _send_goal(turn: _Turn, number: int, body: str) -> None:
+    if number == 0:
+        assert turn.bot.client is not None
+        room = turn.bot.client.rooms[_ROOM]
+        room.add_member(_REQUESTER, "Human", None)
+        room.add_member("@mindroom_general:localhost", "General", None)
+    content: dict[str, object] = {"msgtype": "m.text", "body": body}
+    if number:
+        content["m.relates_to"] = {"rel_type": "m.thread", "event_id": _SOURCE, "m.in_reply_to": {"event_id": _SOURCE}}
+    await _dispatch_room_message(turn, f"$msg{number}" if number else _SOURCE, number + 2, content)
+    await drain_coalescing(turn.bot)
+
+
+@pytest.mark.parametrize("action", ["pause", "clear"])
+async def test_goal_control_fences_waiting_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    echo_tool: type[_EchoTools],
+    action: str,
+) -> None:
+    """A command targets the bound approval even when no model request is in flight."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [calls(tool_call("echo", "approve", text="sample"))]},
+    )
+    _require_echo_approval(turn)
+    try:
+        await _send_goal(turn, 0, "/goal echo")
+        assert (await turn.reply()).state is rl.ReplyState.PAUSED
+        await _send_goal(turn, 1, f"/goal {action}")
+        principal = turn.bot.journal_principal()
+        assert (await turn.reply()).stop_receipt_order is not None, turn.homeserver.bodies
+        stopped = await principal.approvals.approval_continuation_for_source(_SOURCE)
+        assert stopped
+        assert stopped.failure
+        assert stopped.failure.kind is rl.ApprovalFailureKind.USER_STOP
+        assert not echo_tool.calls
+    finally:
+        await shutdown_approval_runtime()
+
+
 @pytest.mark.parametrize(
     "case",
     ["normal", "resumed", "owed", "suppressed", "shutdown_after_response", "shutdown_final_send"],
 )
-async def test_partial_output_limit_pauses_goal(
+async def test_model_limit_pauses_goal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     echo_tool: type[_EchoTools],
     case: str,
 ) -> None:
-    """Partial prose cannot hide a provider budget stop, including after an approval."""
-    partial = [
-        TextDelta("Partial"),
-        TurnCompleted(message=Message(role="assistant", content="Partial"), stop_reason="output_limit"),
-    ]
+    """A terminal reply commits its budget stop alongside the final disposition."""
+    direct_write = AsyncMock(side_effect=AssertionError("Turn limits must settle in the reply transaction"))
+    monkeypatch.setattr(GoalStore, "change", direct_write)
+    partial = answer("Partial")
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -2669,6 +2714,7 @@ async def test_partial_output_limit_pauses_goal(
             else [partial],
         },
     )
+    turn.bot.config.agents["general"].max_model_calls_per_turn = 2 if case == "resumed" else 1
     request = replace(_plain_request(_target()), prompt="/goal investigate", disposition=SourceDisposition.GOAL)
     if case == "resumed":
         await _respond_auto_approved(turn, request)
@@ -2706,81 +2752,7 @@ async def test_partial_output_limit_pauses_goal(
     goal = await turn.bot.journal_principal().goals.get(_ROOM, None)
     assert goal
     assert (goal.status, goal.reason) == ("paused", "budget_limit")
-
-
-async def test_tool_only_response_after_goal_completion_is_discarded(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    echo_tool: type[_EchoTools],
-) -> None:
-    """The final checkpoint cannot execute another batch, replay unanswered calls or reopen the goal."""
-    turn = await _turn(
-        tmp_path,
-        monkeypatch,
-        streaming=False,
-        tools=[_ECHO_TOOL],
-        scripts={
-            "default": [
-                calls(tool_call("complete_goal", "done", status="achieved")),
-                calls(tool_call("echo", "late", text="late")),
-            ],
-        },
-    )
-    request = replace(_plain_request(_target()), prompt="/goal investigate", disposition=SourceDisposition.GOAL)
-    await turn.runner.generate_response(request)
-    assert not echo_tool.calls
-    assert len(turn.models["default"].requests) == 2
-    assert (await turn.reply()).state is rl.ReplyState.COMPLETED
-    [run] = turn.agent_runs()
-    assert not any(call["id"] == "late" for message in run.messages for call in message.tool_calls or ())
-    goal = await turn.bot.journal_principal().goals.get(_ROOM, None)
-    assert goal
-    assert (goal.status, goal.outcome) == ("completed", "achieved")
-
-
-@pytest.mark.parametrize("during_tool", [False, True])
-@pytest.mark.parametrize("action", ["pause", "clear"])
-async def test_goal_control_ends_work_at_the_next_loop_boundary(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    echo_tool: type[_EchoTools],
-    action: str,
-    *,
-    during_tool: bool,
-) -> None:
-    """An in-flight request cannot start work, and a batch already running cannot start another request."""
-
-    async def halt() -> None:
-        goals = turn.bot.journal_principal().goals
-        goal = await goals.get(_ROOM, None)
-        assert goal
-        if action == "pause":
-            assert await goals.change(goal, "pause", "user_command")
-        else:
-            assert await goals.clear(goal)
-
-    original = echo_tool.echo
-
-    async def echo(self: _EchoTools, text: str) -> str:
-        """Echo the text back."""
-        await halt()
-        return await original(self, text)
-
-    monkeypatch.setattr(echo_tool, "echo", echo)
-    batch = calls(tool_call("echo", "work", text="started"))
-    turn = await _turn(
-        tmp_path,
-        monkeypatch,
-        streaming=False,
-        tools=[_ECHO_TOOL],
-        scripts={"default": [batch if during_tool else [Await(halt), *batch]]},
-    )
-    request = replace(_plain_request(_target()), prompt="/goal echo", disposition=SourceDisposition.GOAL)
-    await turn.runner.generate_response(request)
-    assert len(turn.models["default"].requests) == 1
-    assert echo_tool.calls == (["started"] if during_tool else [])
-    if not during_tool:
-        assert not any(m.tool_calls for run in turn.agent_runs() for m in run.messages or ())
+    direct_write.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -2813,8 +2785,7 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
     checkpoint = "Done." if transition == "complete" else "Awaiting review."
     script = [
         calls(tool_call(f"{transition}_goal", "finish", **arguments)),
-        # A receipt permits final prose, not further dispatch, even with the ordinary tool still on the wire.
-        [Await(check_recovered_policy), *calls(tool_call("echo", "extra", text="unexpected"), content=checkpoint)],
+        [Await(check_recovered_policy), *answer(checkpoint)],
     ]
     if fulfilled:
         script.insert(1, [_blocks(reached)])
@@ -2892,7 +2863,6 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
     assert owner.goal_id == goal.goal_id
     assert owner.invocation == _SOURCE
     assert owner.objective == "Check the report"
-    assert owner.goal_action == transition
     assert owner.goal_status == arguments.get("status")
     if fulfilled:
         assert owner == restore_owner_run(attempts[0])

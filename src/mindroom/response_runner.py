@@ -50,7 +50,7 @@ from mindroom.final_delivery import (
     TurnProgress,
     model_call_limit_notice,
 )
-from mindroom.goals.admission import admit_goal, goal_start_refusal
+from mindroom.goal_admission import admit_goal, goal_start_refusal
 from mindroom.history.manual import resolve_manual_compaction_plan
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.runtime import compact_scope_now

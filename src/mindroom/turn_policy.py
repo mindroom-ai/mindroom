@@ -14,7 +14,7 @@ from mindroom.authorization import (
     is_sender_allowed_for_responder,
 )
 from mindroom.commands.desktop_commands import desktop_room_agent
-from mindroom.commands.parsing import CommandType, is_goal_cancellation
+from mindroom.commands.parsing import CommandType
 from mindroom.config.judgment_resolution import participation as agent_participation
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths
 from mindroom.contacts.turns import contact_room, unmentioned_message_answerer
@@ -764,8 +764,8 @@ class TurnPolicy:
 
         A bot answers by its own rules first; a turn they leave unanswered is routed by the room's steward alone.
         """
-        if (plan := await self._plan_goal_control(room, dispatch)) is not None:
-            return plan
+        if dispatch.source_disposition is SourceDisposition.GOAL_RESUME:
+            return await self._plan_goal_resume(room, dispatch)
         is_router = self.deps.agent_name == ROUTER_AGENT_NAME
         if await self._reply_mode_awaits_mention(
             dispatch,
@@ -794,21 +794,11 @@ class TurnPolicy:
                 return DispatchPlan(kind="respond", response_action=action)
         return await self._plan_routing(room, dispatch, has_explicit_team_request=explicit_members is not None)
 
-    async def _plan_goal_control(self, room: nio.MatrixRoom, dispatch: PreparedDispatch) -> DispatchPlan | None:
-        """Address a resume or an unmentioned cancellation to the saved owner, not the model router."""
-        resume = dispatch.source_disposition is SourceDisposition.GOAL_RESUME
-        if not resume and not (
-            dispatch.envelope.origin.may_answer_interactive_prompt
-            and not dispatch.context.mentioned_agents
-            and not dispatch.context.has_non_agent_mentions
-            and is_goal_cancellation(dispatch.envelope.body)
-        ):
-            return None
+    async def _plan_goal_resume(self, room: nio.MatrixRoom, dispatch: PreparedDispatch) -> DispatchPlan:
+        """Address resume to the saved owner, not the model router."""
         store = self.deps.runtime.orchestrator.event_journal_store()
         goal = await store.goals.get(room.room_id, dispatch.target.resolved_thread_id)
         requester = dispatch.requester_user_id
-        if not resume and (not goal or goal.requester_id != requester or goal.status not in {"active", "waiting"}):
-            return None
         is_router = self.deps.agent_name == ROUTER_AGENT_NAME
         addressed = goal.owner_entity == self.deps.agent_name if goal else self.is_room_steward(room.room_id)
         observed = room if is_router else None

@@ -2,25 +2,113 @@
 
 from __future__ import annotations
 
-from dataclasses import astuple, dataclass, fields
+from dataclasses import astuple, dataclass, fields, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, get_args
 from uuid import uuid4
-
-from mindroom.goals.state import MAX_OBJECTIVE, Goal
 
 from .identity import encode_thread_id
 
 if TYPE_CHECKING:
-    from mindroom.goals.state import Change, Outcome
     from mindroom.reply_lifecycle import Reply, SettleGoal
 
     from .backend import Transaction, TransactionBackend
 
-__all__ = ["GoalStore", "finish_bound", "pause_bound"]
+__all__ = [
+    "MAX_OBJECTIVE",
+    "OUTCOMES",
+    "Action",
+    "Goal",
+    "GoalStore",
+    "Outcome",
+    "finish_bound",
+    "pause_bound",
+]
+
+MAX_OBJECTIVE = 4000
+
+Outcome = Literal["achieved", "partial", "blocked"]
+OUTCOMES = get_args(Outcome)
+type Action = Literal["complete", "wait", "pause"]
+type _Change = Action | Literal["resume", "bind", "wake", "empty", "progress"]
+
+
+@dataclass(frozen=True, slots=True)
+class Goal:
+    """One revision. Neither this snapshot nor a saved model run conveys write authority."""
+
+    room_id: str
+    thread_id: str
+    goal_id: str
+    owner_entity: str
+    owner_entity_kind: Literal["agent", "team"]
+    requester_id: str
+    objective: str
+    origin_invocation: str
+    bound_reply_id: str
+    created_at: str
+    updated_at: str
+    status: Literal["active", "waiting", "paused", "completed"] = "active"
+    revision: int = 1
+    outcome: Outcome | None = None
+    reason: str | None = None
+    auto_wake_count: int = 0
+    consecutive_empty_replies: int = 0
+    last_wake_at: str | None = None
+    completed_at: str | None = None
+
+    def transition(  # noqa: PLR0911 - one arm per legal edge
+        self,
+        action: _Change,
+        text: str,
+        *,
+        outcome: Outcome | None,
+        reply_id: str | None,
+        max_wakes: int,
+    ) -> Goal | None:
+        """Compute the next revision, rejecting invalid edges rather than silently reviving a goal."""
+        if self.status == "completed":
+            return None
+        now = datetime.now(UTC).isoformat()
+        new = replace(self, revision=self.revision + 1, updated_at=now, bound_reply_id=reply_id or self.bound_reply_id)
+        text = text.strip()
+        match action:
+            case "resume" if self.status in {"paused", "waiting"}:
+                return replace(new, status="active", reason=None, auto_wake_count=0, consecutive_empty_replies=0)
+            case "pause" if self.status != "paused" and text:
+                return replace(new, status="paused", reason=text)
+            case "bind" | "wake" if self.status != "paused":
+                if action == "wake":
+                    if self.auto_wake_count >= max_wakes:
+                        return replace(new, status="paused", reason="wake_limit")
+                    new = replace(new, auto_wake_count=self.auto_wake_count + 1, last_wake_at=now)
+                return replace(new, status="active", reason=None)
+            case "wait" if self.status == "active" and text:
+                return replace(new, status="waiting", reason=text, consecutive_empty_replies=0)
+            case "complete" if self.status == "active" and outcome in OUTCOMES:
+                return replace(new, status="completed", outcome=outcome, completed_at=now, reason=text or None)
+            case "empty" | "progress" if self.status == "active":
+                count = self.consecutive_empty_replies + 1 if action == "empty" else 0
+                new = replace(new, consecutive_empty_replies=count)
+                return replace(new, status="paused", reason="empty_replies") if count >= 2 else new
+        return None
+
 
 _COLUMNS = tuple(f.name for f in fields(Goal))
 _KEY = "room_id=? AND thread_id=? AND goal_id=? AND revision=?"
+
+
+def _reply_stopped(tx: Transaction, reply_id: str) -> bool:
+    # Lock in the same order as Stop (reply, then goal), including on PostgreSQL.
+    row = tx.fetchone(
+        """UPDATE reply_messages SET revision=revision WHERE reply_id=?
+           RETURNING state, stop_receipt_order, stop_applied_receipt_order""",
+        (reply_id,),
+    )
+    if row is None:
+        return False
+    stop, applied = row["stop_receipt_order"], row["stop_applied_receipt_order"]
+    return row["state"] != "active" or (stop is not None and (applied is None or applied < stop))
 
 
 def _read(tx: Transaction, room_id: str, thread_id: str) -> Goal | None:
@@ -107,13 +195,7 @@ class GoalStore:
         )
 
         def write(tx: Transaction) -> Goal | None:
-            # A stop can commit between the reply claim/approval and activation.
-            if tx.fetchone(
-                """SELECT 1 FROM reply_messages WHERE reply_id=? AND (state<>'active' OR
-                (stop_receipt_order IS NOT NULL AND
-                (stop_applied_receipt_order IS NULL OR stop_applied_receipt_order < stop_receipt_order)))""",
-                (reply_id,),
-            ):
+            if _reply_stopped(tx, reply_id):
                 return None
             tx.execute(
                 f"""INSERT INTO conversation_goals ({", ".join(_COLUMNS)}) VALUES ({", ".join("?" for _ in _COLUMNS)})
@@ -132,7 +214,7 @@ class GoalStore:
     async def change(
         self,
         goal: Goal,
-        action: Change,
+        action: _Change,
         text: str = "",
         *,
         outcome: Outcome | None = None,
@@ -144,16 +226,15 @@ class GoalStore:
         if new is None:
             return None
 
-        return await self.backend.write(lambda tx: _save(tx, goal, new))
+        def write(tx: Transaction) -> Goal | None:
+            if reply_id is not None and _reply_stopped(tx, reply_id):
+                return None
+            return _save(tx, goal, new)
+
+        return await self.backend.write(write)
 
     async def clear(self, goal: Goal) -> bool:
         """Remove only the selected revision, including a completed one."""
-        return await self.backend.write(
-            lambda tx: (
-                tx.fetchone(
-                    f"DELETE FROM conversation_goals WHERE {_KEY} RETURNING goal_id",  # noqa: S608
-                    (goal.room_id, goal.thread_id, goal.goal_id, goal.revision),
-                )
-                is not None
-            ),
-        )
+        sql = f"DELETE FROM conversation_goals WHERE {_KEY} RETURNING goal_id"  # noqa: S608
+        key = (goal.room_id, goal.thread_id, goal.goal_id, goal.revision)
+        return await self.backend.write(lambda tx: tx.fetchone(sql, key) is not None)

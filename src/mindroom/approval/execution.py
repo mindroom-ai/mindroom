@@ -41,7 +41,6 @@ from mindroom.delegation.execution import (
 from mindroom.delegation.state import DelegationExecutor
 from mindroom.error_handling import StructuredReplyError
 from mindroom.goal_mode import START_GOAL_TOOL_OFFER, is_goal_start
-from mindroom.goals.state import goal_limit_for_stop_reason
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_checkpoint import recover_failed_run, wake_was_folded
@@ -100,6 +99,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_loop.model_loop import ContinueAfterTextHook
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_calls import ApprovalCall
@@ -111,7 +111,6 @@ if TYPE_CHECKING:
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord, RunRequirement, ToolExecution
-    from mindroom.owner_run_options import OwnerRunEffects
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.run_storage import RunStorage
     from mindroom.streaming import ProgressPublisher
@@ -364,7 +363,7 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
     tool_context: ToolRuntimeContext,
     progress: ProgressPublisher | None,
     subagent_cost: SubagentCost,
-    owner_effects: OwnerRunEffects,
+    continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
     proposal: tuple[OwnerRun, ApprovalCall] | None = None,
     live_ai_run: ReplyAiRunProgress | None = None,
     turn_recorder: TurnRecorder | None = None,
@@ -406,8 +405,8 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
         execution_identity=continuation.execution_identity,
         steering=True,
         replay_stored_history=not continuation.history_replay_disabled,
-        owner_effects=owner_effects,
-        checkpoints=bool(owner_effects.continue_after_text),
+        continue_after_text=continue_after_text,
+        checkpoints=bool(continue_after_text),
         prepare_wire=partial(
             minimal_attempt,
             build,
@@ -668,10 +667,8 @@ async def _stream_continuation_turn(
         raise RuntimeError(message)
     if presentation.show_tool_calls:
         tool_trace_collector.extend(tool_trace)
-    record = completed[-1].record
     return CompletedApprovalRun(
         response_text=response_text,
-        goal_limit=goal_limit_for_stop_reason(record.loop_stop_reason) if record else None,
         metadata_content=run_metadata,
         login_fallback=completed[-1].login_fallback or (resume.attempt.login_fallback if resume.attempt else None),
     )
@@ -935,7 +932,7 @@ class AgentApprovalExecution:
                             progress=progress,
                             subagent_cost=subagent_cost,
                             live_ai_run=live_ai_run,
-                            owner_effects=owner_effects,
+                            continue_after_text=owner_effects.continue_after_text,
                             proposal=proposal,
                             turn_recorder=turn_recorder,
                         )

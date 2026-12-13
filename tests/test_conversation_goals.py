@@ -20,7 +20,7 @@ from tests.test_reply_store import PRINCIPAL, ROOM, _claimed, _delete
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.goals.state import Goal
+    from mindroom.event_journal.goals import Goal
 
 pytestmark = pytest.mark.asyncio
 
@@ -67,23 +67,22 @@ async def test_one_slot_across_principals(journal_store: EventJournalStore) -> N
     assert await goals.change(goal, "resume") is None
     assert await goals.change(goal, "wait", " ") is None
     assert await goals.change(goal, "complete") is None
-    assert await goals.change(goal, "edit", "x" * 4001) is None
     assert await goals.get(ROOM, "$thread") == goal
 
 
 async def test_stale_writes_and_slot_reuse(journal_store: EventJournalStore) -> None:
-    """Neither an edit nor a replacement with a matching revision can be closed by a stale tool."""
+    """Neither a rebind nor a replacement with a matching revision can be closed by a stale tool."""
     goals = journal_store.goals
     assert await start(journal_store, objective=" ") is None
     assert await start(journal_store, objective="x" * 4001) is None
     goal = await start(journal_store, objective="x" * 4000)
     assert goal
-    edited = await goals.change(goal, "edit", "updated")
-    assert edited
-    assert edited.revision == 2
+    rebound = await goals.change(goal, "bind", reply_id="next")
+    assert rebound
+    assert rebound.revision == 2
     assert not await goals.clear(goal)
     assert not await goals.change(goal, "complete", outcome="blocked")
-    completed = await goals.change(edited, "complete", "all done", outcome="achieved")
+    completed = await goals.change(rebound, "complete", "all done", outcome="achieved")
     assert completed
     assert completed.completed_at
     assert completed.reason == "all done"
@@ -125,6 +124,22 @@ async def test_stop_fences_goal_and_old_tools(journal_store: EventJournalStore, 
     assert await principal.goals.get(ROOM, reply.thread_id) == resumed
     assert await principal.goals.clear(resumed)
     assert not await start(journal_store, reply_id=reply.reply_id)
+
+
+async def test_stop_before_binding_rejects_all_activations(journal_store: EventJournalStore) -> None:
+    """A Stop on the new reply wins even while the slot still names the previous reply."""
+    principal = journal_store.principal(PRINCIPAL)
+    reply, _ = await _claimed(principal)
+    store = principal.goals
+    goal = await start(journal_store, reply_id="previous")
+    assert goal
+    await principal.replies.stop(reply.reply_id, receipt_order=9, now_ns=100)
+    assert not await store.change(goal, "bind", reply_id=reply.reply_id)
+    waiting = await store.change(goal, "wait", "pending")
+    assert waiting
+    assert not await store.change(waiting, "wake", reply_id=reply.reply_id)
+    assert not await store.change(waiting, "resume", reply_id=reply.reply_id)
+    assert await store.get(ROOM, reply.thread_id) == waiting
 
 
 async def test_wait_survives_restart(tmp_path: Path) -> None:

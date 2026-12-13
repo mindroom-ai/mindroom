@@ -1058,7 +1058,7 @@ async def test_steer_carries_a_persistent_goal_into_the_next_invocation(
     assert after
     assert before.invocation != after.invocation
     assert not before.fulfilled
-    assert after.goal_action == "wait"
+    assert after.fulfilled
     names = {spec.name for spec in turn.models["default"].requests[1].tools}
     assert {"wait_goal", "complete_goal", "pause_goal"} <= names
     assert "start_goal" not in names

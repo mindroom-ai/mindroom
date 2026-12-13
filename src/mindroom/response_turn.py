@@ -37,7 +37,6 @@ from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.state import DelegationState
 from mindroom.error_handling import describe_reply_error, model_error_labels
-from mindroom.goals.state import goal_limit_for_stop_reason
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persist_interrupted_replay_snapshot
 from mindroom.history.run_checkpoint import recover_failed_run, recover_stopped_run
@@ -156,7 +155,6 @@ class CompletedApprovalRun:
     response_text: str
     metadata_content: dict[str, Any]
     login_fallback: FallbackLoginNotice | None = None
-    goal_limit: str | None = None
 
 
 def apply_exact_approval_decisions(
@@ -1175,12 +1173,6 @@ def _record_completed_turn(
 ) -> None:
     """Publish the reply's run metadata, which the turn-ending attempt builds, record the turn, and hand the attempt over."""
     _publish_run_metadata(sinks, resolution.build_run_metadata)
-    if (
-        resolution.record is not None
-        and resolution.owner_run is not None
-        and (limit := goal_limit_for_stop_reason(resolution.record.loop_stop_reason))
-    ):
-        run.record.goal_limit = limit
     run.record.record_completed(
         run_id=resolution.attempt_run_id or resolution.run_id,
         run_metadata=run.run_metadata,
@@ -1223,7 +1215,6 @@ class _CompletedAttemptFollowup:
     quiet_empty: bool = False
     continuation: AttemptContinuation | None = None
     limit_message: str | None = None
-    goal_limit: str | None = None
 
     @property
     def will_continue(self) -> bool:
@@ -1266,13 +1257,12 @@ def completed_attempt_followup(
         goal_started=goal_started,
     )
     if decision.continuation is not None and budget is not None and budget.stop_if_exhausted(entity=ctx.entity_label):
-        notice = "Goal mode was approved, but this turn reached its model-call limit."
-        return _CompletedAttemptFollowup(goal_limit="budget_limit", limit_message=notice if goal_started else None)
-    return _CompletedAttemptFollowup(
-        continuation=decision.continuation,
-        limit_message=decision.limit_message,
-        goal_limit="step_limit" if decision.limit_message is not None else None,
-    )
+        return _CompletedAttemptFollowup(
+            limit_message="Goal mode was approved, but this turn reached its model-call limit."
+            if goal_started
+            else None,
+        )
+    return _CompletedAttemptFollowup(continuation=decision.continuation, limit_message=decision.limit_message)
 
 
 def _settle_completed_attempt(
@@ -1301,8 +1291,6 @@ def _settle_completed_attempt(
         control_calls=resolution.control_calls,
         goal_started=resolution.goal_started,
     )
-    if followup.goal_limit is not None:
-        run.record.goal_limit = followup.goal_limit
     if run.model_call_budget is not None and run.model_call_budget.stops_response and followup.limit_message is None:
         return settled
     if resolution.is_empty:
@@ -1320,10 +1308,14 @@ def _settle_completed_attempt(
         )
     if (next_attempt := followup.continuation) is not None:
         _drop_spent_attempt(ctx, run, resolution)
-        return _CompletionSettle(keep_going=True, continuation=continuation.advance(next_attempt))
-    if followup.limit_message is not None and not resolution.has_visible_content:
-        settled = replace(settled, recorded_text=followup.limit_message, response_text=followup.limit_message)
-    elif followup.limit_message is None and ctx.allow_no_report_response and not resolution.replayable_text.strip():
+        return _CompletionSettle(
+            keep_going=True,
+            continuation=continuation.advance(next_attempt),
+        )
+    if followup.limit_message is not None:
+        if not resolution.has_visible_content:
+            settled = replace(settled, recorded_text=followup.limit_message, response_text=followup.limit_message)
+    elif ctx.allow_no_report_response and not resolution.replayable_text.strip():
         # An approval resume already streamed its final text. Tool presentation is not semantic prose.
         settled = replace(settled, response_text="", reports_nothing=True)
     return settled

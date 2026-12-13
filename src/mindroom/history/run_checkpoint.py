@@ -357,7 +357,6 @@ def recover_interrupted_turn(
                     fulfilled=owner_run.fulfilled or restored.fulfilled,
                     objective=owner_run.objective or restored.objective,
                     goal_status=owner_run.goal_status if owner_run.fulfilled else restored.goal_status,
-                    goal_action=owner_run.goal_action if owner_run.fulfilled else restored.goal_action,
                 )
             )
         # Reruns can have only the original sources in storage. Source overlap can recover history, not consent.

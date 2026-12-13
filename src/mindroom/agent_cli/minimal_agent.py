@@ -196,11 +196,7 @@ def minimal_turn(
     return MinimalTurn(
         system_messages=_minimal_system_messages(bootstrap, turn),
         transient_context=render_transient_context(
-            (
-                render_enrichment_block(
-                    [item for item in transient_enrichment if item.minimal_required],
-                ),
-            ),
+            (render_enrichment_block([item for item in transient_enrichment if item.minimal_required]),),
         ),
         context_documents=minimal_context_documents(
             build,

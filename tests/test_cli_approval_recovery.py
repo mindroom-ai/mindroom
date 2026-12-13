@@ -419,8 +419,6 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
             system_enrichment_items=(instruction,),
         )
     if continuation_count == 4:
-        assert isinstance(result, CompletedApprovalRun)
-        assert result.goal_limit == "step_limit"
         assert "Model switching did not produce a final answer" in result.response_text
         assert model.requests == []
         assert run_ids == []
@@ -1476,7 +1474,7 @@ async def _checkpointed_batch(
     saved_session = store.load_session(runtime.session_id)
     assert isinstance(persisted, RunRecord)
     assert saved_session is not None
-    expected = replace(owner, fulfilled=True, goal_action="complete") if owner and goal == "completed" else owner
+    expected = replace(owner, fulfilled=True) if owner and goal == "completed" else owner
     assert restore_owner_run(persisted) == expected
     if completed_receipt is not None:
         receipt = next(message for message in persisted.messages if message.tool_call_id == "goal-receipt")
@@ -1872,7 +1870,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     assert restore_owner_run(saved) == owner
     if owner is not None:
         [follow_up_run] = [run for run in store.list_runs(runtime.session_id) if run.run_id != saved.run_id]
-        assert restore_owner_run(follow_up_run) == replace(owner, fulfilled=True, goal_action="complete")
+        assert restore_owner_run(follow_up_run) == replace(owner, fulfilled=True)
     assert saved.metadata["mindroom_replay_state"] == "interrupted"
     assert all(not message.tool_calls for message in saved.messages)
     assert "turn stopped before completion" in saved.messages[-1].get_content_string()

@@ -14,7 +14,6 @@ from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.authorization import ReplyMembershipPendingError, addressable_responder_names, is_requester_joined_to_room
 from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
-from mindroom.commands.parsing import is_goal_cancellation
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     ORIGINAL_SENDER_KEY,
@@ -56,7 +55,6 @@ from mindroom.matrix_content_keys import (
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
-    TRIGGER_HEALTH_KEY,
 )
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
@@ -747,7 +745,6 @@ class TurnDispatcher:
             and prepared.handled_turn.sources_all_from_requester(requester_user_id)
             # A later prompt cannot stand in for an authored goal change before admission applies it.
             and prepared.dispatch.source_disposition not in {SourceDisposition.GOAL, SourceDisposition.GOAL_RESUME}
-            and not is_goal_cancellation(event.body, prepared.turn.facts.mention_names)
             # A later turn's history shows a voice message only as a file: its transcript is posted,
             # and read, only by the turn that answers it.
             and not (prepared.turn.payload.voice_transcript or prepared.turn.payload.raw_audio_fallback)
@@ -1427,7 +1424,6 @@ class TurnDispatcher:
                 prompt=prompt,
                 mention_names=mention_names,
                 disposition=None if too_large else handled_turn.disposition_for(),
-                trigger_health=TRIGGER_HEALTH_KEY in event.source.get("content", {}),
                 sources=ResponseSources(
                     pending_event_ids=tuple(
                         dict.fromkeys((event.event_id, *handled_turn.source_event_ids)),

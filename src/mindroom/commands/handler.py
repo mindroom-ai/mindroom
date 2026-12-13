@@ -272,6 +272,7 @@ class CommandHandlerContext:
     current_config: Callable[[], Config] | None = None
     agent_name: str = ""
     goals: GoalStore | None = None
+    stop_goal_reply: Callable[[str, str], Awaitable[None]] | None = None
 
 
 def _format_agent_description(agent_name: str, config: Config, tools: ToolRegistry) -> str:

@@ -1523,7 +1523,7 @@ async def test_cold_approval_rebuild_restores_the_goal_tool_and_loop(
             natively=False,
             owner_run_invocation=owner.invocation,
         )
-        assert replay.owner_run == replace(owner, fulfilled=True, goal_action="complete")
+        assert replay.owner_run == replace(owner, fulfilled=True)
 
     model = _CheckedModel(
         [
@@ -1557,7 +1557,7 @@ async def test_cold_approval_rebuild_restores_the_goal_tool_and_loop(
     assert is_context_gauge_message(fourth.messages[-1])
     run = store.get_run(paused.run_id)
     assert run is not None
-    assert restore_owner_run(run) == replace(owner, fulfilled=True, goal_action="complete")
+    assert restore_owner_run(run) == replace(owner, fulfilled=True)
     receipt = next(message for message in run.messages if message.tool_call_id == "goal-receipt")
     assert (receipt.role, receipt.tool_call_error) == ("tool", False)
 

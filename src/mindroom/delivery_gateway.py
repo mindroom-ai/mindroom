@@ -1739,13 +1739,13 @@ class DeliveryGateway:
         await self._after_reply_commit(recorded)
         return True
 
-    async def stop_reply_for_edit(self, reply_id: str, receipt_order: int) -> None:
-        """Supersede a running reply for an edit without pausing its goal."""
+    async def stop_reply_by_id(self, reply_id: str, receipt_order: int, *, superseded_by_edit: bool = False) -> None:
+        """Stop a running reply; superseding an edit preserves the goal."""
         recorded = await self.deps.outbox.replies.stop(
             reply_id,
             receipt_order=receipt_order,
             now_ns=time.time_ns(),
-            superseded_by_edit=True,
+            superseded_by_edit=superseded_by_edit,
         )
         if recorded is not None:
             await self._after_reply_commit(recorded)

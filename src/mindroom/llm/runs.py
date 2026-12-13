@@ -360,18 +360,6 @@ class _RunRecordCommon:
         return max(len(self.provider_calls), sum(is_own_model_message(message) for message in self.messages))
 
     @property
-    def loop_stop_reason(self) -> str | None:
-        """Return the runtime stop that prevented a normal model completion, if recorded."""
-        reason = (self.metadata or {}).get(RUN_LOOP_STOP_REASON)
-        return reason if isinstance(reason, str) else None
-
-    @property
-    def loop_stop_detail(self) -> str | None:
-        """Return the diagnostic the runtime appended to the transcript, if recorded."""
-        detail = (self.metadata or {}).get(RUN_LOOP_STOP_DETAIL)
-        return detail if isinstance(detail, str) else None
-
-    @property
     def counted_tool_calls(self) -> int:
         """Return the tool calls charged to the turn, including nested calls."""
         return len(self.tools or ()) - self.uncounted_tool_calls + self.nested_tool_calls
@@ -540,6 +528,18 @@ class RunRecord(_RunRecordCommon):
         """Whether this stop exhausted shared workflow headroom, not just the node cap."""
         stop = (self.metadata or {}).get(CHILD_BUDGET_STOP)
         return isinstance(stop, dict) and stop.get("workflow_scope") is True
+
+    @property
+    def loop_stop_reason(self) -> str | None:
+        """Return the runtime stop that prevented a normal model completion, if recorded."""
+        reason = (self.metadata or {}).get(RUN_LOOP_STOP_REASON)
+        return reason if isinstance(reason, str) else None
+
+    @property
+    def loop_stop_detail(self) -> str | None:
+        """Return the diagnostic the runtime appended to the transcript, if recorded."""
+        detail = (self.metadata or {}).get(RUN_LOOP_STOP_DETAIL)
+        return detail if isinstance(detail, str) else None
 
     def terminal_answer(self, *, folded_answer: str | None = None) -> str | None:
         """Project the final own assistant message, never skipping a tool call or cut-off to find older text."""

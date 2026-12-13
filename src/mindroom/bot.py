@@ -714,9 +714,10 @@ class AgentBot:
                 response_runner=self._response_runner,
                 turn_policy=self._turn_policy,
                 settle_sources=self._journal_dispatcher.settle_intentionally_ignored_turn_sources,
-                stop_reply=lambda reply, receipt_order: self._delivery_gateway.stop_reply_for_edit(
+                stop_reply=lambda reply, receipt_order: self._delivery_gateway.stop_reply_by_id(
                     reply.reply_id,
                     receipt_order,
+                    superseded_by_edit=True,
                 ),
                 receipt_order=self._journal_dispatcher.receipt_order,
                 timestamp_formatter=format_local_timestamp,
@@ -1168,6 +1169,10 @@ class AgentBot:
             ),
         )
         self._journal_dispatcher.wake()
+
+    async def stop_goal_reply(self, reply_id: str) -> None:
+        """Apply a goal command's Stop under the reply owner's principal."""
+        await self._delivery_gateway.stop_reply_by_id(reply_id, await self._journal_dispatcher.receipt_order())
 
     async def admit_compaction(self, target: MessageTarget, requester_id: str) -> bool:
         """Give a joined target a durable fold, except in contact rooms, where the flag suffices."""

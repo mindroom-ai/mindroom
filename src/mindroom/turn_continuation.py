@@ -118,12 +118,8 @@ def continuation_decision_from_tools(
             return _TurnContinuationDecision(
                 limit_message="Goal mode was approved, but this turn reached its continuation limit.",
             )
-        prefix = f"{original_prompt}\n\n" if original_prompt else ""
-        return _TurnContinuationDecision(
-            continuation=AttemptContinuation(
-                prompt=f"{prefix}[SYSTEM NOTICE - GOAL MODE ACTIVATED]\nFollow the current goal instructions.",
-            ),
-        )
+        # The activated goal is supplied as ephemeral context, not written into the user's prompt.
+        return _TurnContinuationDecision(continuation=AttemptContinuation(prompt=original_prompt))
     if not switched:
         return _TurnContinuationDecision()
     model_name, requested_model_name = switched[-1]

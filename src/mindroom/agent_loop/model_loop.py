@@ -38,7 +38,6 @@ from mindroom.agent_loop.tools import (
     tool_result_message,
 )
 from mindroom.background_tasks import wait_for_future_until_complete
-from mindroom.goal_mode import observed_goal_owner
 from mindroom.llm.errors import (
     ContextWindowExceeded,
     ModelOutputLimitError,
@@ -178,17 +177,10 @@ class LoopState:
         limit = self.max_tool_calls_per_turn
         return limit is None or self.record.counted_tool_calls < limit
 
-    @property
-    def _finalizing_goal(self) -> bool:
-        """A persistent goal receipt permits only final prose, including on a replay without owner hooks."""
-        owner = observed_goal_owner(self.record)
-        return bool(owner and owner.get("goal_id") and owner.get("fulfilled"))
-
     def request(self, messages: Sequence[Message] | None = None) -> ModelRequest:
         """Return the request the loop sends with ``messages``, the live messages unless given."""
         sent = self.messages if messages is None else messages
         request = replace(self.request_template, messages=tuple(sent), tools=self.tools)
-        # Goal receipts block further dispatch, not provider capabilities or schemas needed by the tool history.
         return request.without_tools() if self.no_tools else request
 
 
@@ -224,7 +216,6 @@ class StopText:
 
 type TextContinuation = PassText | ContinueText | StopText
 type RequestDecision = SendRequest | EndRun
-type OwnerGuard = Callable[[LoopState, Literal["prepare", "request", "tools"]], Awaitable[bool]]
 type BeforeRequestHook = Callable[[LoopState], Awaitable[RequestDecision]]
 type OptionalInputHook = Callable[[LoopState], Awaitable[Message | None]]
 type AfterTurnHook = Callable[[LoopState, ModelRequest, Message], Awaitable[None]]
@@ -302,7 +293,6 @@ class LoopHooks:
 
     - ``on_run_start``: called with the record and run after restoring the call budget and before connecting tools,
       with ``resuming`` distinguishing a resume from a new run.
-    - ``owner_guard``: revalidate a persistent owner before preparing and sending requests and before admitting tools.
     - ``before_request``: awaited in order before every model request, after the request cap; a hook may rewrite
       ``state.messages`` in place (mid-turn compaction), append to them (the approval receipt), or end the loop
       (participation, the skill review's budget).
@@ -347,7 +337,6 @@ class LoopHooks:
     """
 
     on_run_start: RunStartHook | None = None
-    owner_guard: OwnerGuard | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
     optional_input: OptionalInputHook | None = None
     stream_steer: Callable[[], StreamSteerHook | None] | None = None
@@ -532,16 +521,17 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 break
             calls_at_last_answer = record.model_calls
             if not message.tool_calls:
-                if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
-                    record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
-                elif (
-                    turn.stop_reason in (None, "end")
-                    and record.metadata is not None
-                    and message.meta.cut_off_text is None
-                    and message.authored_text().strip()
-                ):
-                    record.metadata.pop(RUN_LOOP_STOP_REASON, None)
-                    record.metadata.pop(RUN_LOOP_STOP_DETAIL, None)
+                if isinstance(record, RunRecord):
+                    if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
+                        record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: turn.stop_reason}
+                    elif (
+                        turn.stop_reason in (None, "end")
+                        and record.metadata is not None
+                        and message.meta.cut_off_text is None
+                        and message.authored_text().strip()
+                    ):
+                        record.metadata.pop(RUN_LOOP_STOP_REASON, None)
+                        record.metadata.pop(RUN_LOOP_STOP_DETAIL, None)
                 if (continuation := await _continue_after_text(hooks, state, turn)) is None:
                     break
                 continue
@@ -572,10 +562,6 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     yield LoopEnded(paused=progress.paused, stop_reason=stop_reason)
 
 
-async def _owner_allows_tools(state: LoopState, hooks: LoopHooks) -> bool:
-    return not state._finalizing_goal and (hooks.owner_guard is None or await hooks.owner_guard(state, "tools"))
-
-
 async def _accept_response(
     state: LoopState,
     progress: _Progress,
@@ -590,7 +576,7 @@ async def _accept_response(
     if hooks.on_login_fallback is not None and tracker.login_fallback is not None:
         hooks.on_login_fallback(tracker.login_fallback)
     _notify_usage_updated(hooks, state)
-    if message.tool_calls and (_interrupted(hooks) or not await _owner_allows_tools(state, hooks)):
+    if message.tool_calls and _interrupted(hooks):
         if (prose := _discard_unstarted_batch(state, message, steer)) is not None:
             await _after_turn(hooks, state, request, prose)
         return False
@@ -630,8 +616,8 @@ def _end_for_failing_tool(tool_name: str, state: LoopState, progress: _Progress)
     tool = state.record.failing_tools[tool_name]
     logger.warning("failing_tool_ended_run", entity=_entity(state.record), tool_name=tool_name)
     text = failing_tool_stop_text(tool_name, tool)
-    record = state.record
-    record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: "failing_tool", RUN_LOOP_STOP_DETAIL: text}
+    if isinstance(record := state.record, RunRecord):
+        record.metadata = {**(record.metadata or {}), RUN_LOOP_STOP_REASON: "failing_tool", RUN_LOOP_STOP_DETAIL: text}
     _add_text(text, state, progress)
     return TextDelta(text)
 
@@ -677,8 +663,6 @@ async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision
             assert budget is not None
             budget.stop_if_exhausted(entity=_entity(state.record))
         return EndRun(limit)
-    if hooks.owner_guard is not None and not await hooks.owner_guard(state, "prepare"):
-        return EndRun()
     for hook in hooks.before_request:
         decision = await hook(state)
         if isinstance(decision, EndRun):
@@ -992,11 +976,11 @@ async def _answer_resumed(
     answered: list[ToolExecution] = []
     for requirement in decided:
         execution = requirement.tool_execution
-        if execution.confirmed is True and (state.no_tools or not await _owner_allows_tools(state, hooks)):
+        if execution.confirmed is True and state.no_tools:
             execution.is_error = True
             execution.counts_as_tool_failure = False
             execution.requires_confirmation = False
-            execution.result = NO_TOOLS_DENIAL_MESSAGE if state.no_tools else "Goal no longer active."
+            execution.result = NO_TOOLS_DENIAL_MESSAGE
             results.append(tool_result_message(execution))
         elif execution.confirmed is True:
             # The decision has been taken and covers the call whatever gate its function has now, so the dispatcher
@@ -1248,10 +1232,6 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     reported usage is kept under its billing identity and the run record updates its answering model whenever the active
     attempt emitted output or usage.
     """
-    # Preparation (including compaction and optional input) can outlive the goal. Check again on retries too.
-    if hooks.owner_guard is not None and not await hooks.owner_guard(state, "request"):
-        yield _StoppedBeforeOutput()
-        return
     record, budget, control = state.record, state.model_call_budget, hooks.turn_control
 
     def start_stream() -> AsyncIterator[StreamEvent]:
@@ -1493,7 +1473,6 @@ __all__ = [
     "LoopStopReason",
     "ModelCallBudget",
     "OptionalInputHook",
-    "OwnerGuard",
     "PassText",
     "PlanToolBatchHook",
     "RequestDecision",

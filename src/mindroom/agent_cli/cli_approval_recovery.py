@@ -362,17 +362,13 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     decision = continuation_decision_from_tools(controls, original_prompt=prompt, continuation_count=count)
     # A config reload that refused a call of the command, in this recovery or before the restart as the saved run
     # records, ends the turn, as it ends a live minimal turn.
-    stopped = reload_stop_text(controls) or (persisted.metadata or {}).get(CONFIG_RELOAD_CALL)
-    ending = stopped or decision.limit_message
+    stopped = reload_stop_text(controls)
+    ending = stopped or (persisted.metadata or {}).get(CONFIG_RELOAD_CALL) or decision.limit_message
     if ending is not None:
         presentation.append_text(ending)
         if continuation.show_tool_calls:
             tool_trace_collector.extend(presentation.tool_trace)
-        return CompletedApprovalRun(
-            response_text=presentation.final_text(),
-            metadata_content={},
-            goal_limit=None if stopped else "step_limit",
-        )
+        return CompletedApprovalRun(response_text=presentation.final_text(), metadata_content={})
     switch = decision.continuation
     if wake_folded:
         prompt = (

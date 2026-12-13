@@ -108,7 +108,6 @@ class ResponseRequest:
     disposition: SourceDisposition | None = None
     mention_names: tuple[str, ...] = ()
     goal_open: bool = False
-    trigger_health: bool = False
     recovered_owner_run: OwnerRun | None = None
     # Runs once ``participation`` approves this reply, before it shows anything.
     on_participation_approved: Callable[[], Awaitable[None]] | None = None

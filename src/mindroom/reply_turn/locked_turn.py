@@ -41,7 +41,7 @@ from mindroom.final_delivery import (
     Suppression,
     TurnProgress,
 )
-from mindroom.goals.admission import finish_goal_turn
+from mindroom.goal_admission import finish_goal_turn
 from mindroom.judgment.conversation import conversation_context_before_sources
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError

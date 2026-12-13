@@ -29,6 +29,5 @@ def assert_completed(run: AnyRunRecord, invocation: str, objective: str) -> str:
     assert owner.goal_id
     assert owner.objective == objective
     assert owner.fulfilled
-    assert owner.goal_action == "complete"
     assert owner.goal_status == "achieved"
     return owner.goal_id

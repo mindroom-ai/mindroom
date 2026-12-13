@@ -5,9 +5,10 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.commands.parsing import command_input, is_goal_cancellation, parse_goal_text
+from mindroom.commands.parsing import command_input, parse_goal_text
+from mindroom.event_journal.goals import MAX_OBJECTIVE
 from mindroom.final_delivery import Completed, Failed, FailureCause, Owed, Suppressed, Suppression
-from mindroom.goals.state import MAX_OBJECTIVE
+from mindroom.llm.runs import RUN_LOOP_STOP_REASON
 from mindroom.owner_run_options import OwnerRun
 from mindroom.reply_lifecycle import SettleGoal
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
@@ -54,12 +55,9 @@ def _goal_eligible(origin: TurnOrigin, thread_id: str | None, history_limit: int
         return True
     if not thread_id or origin.automation_origin in {"script_check_health", "thread_summary", "trigger_health"}:
         return False
-    return origin.intent is TurnIntent.JOB_FOLLOW_UP or (
-        origin.trust is TurnTrust.TRUSTED_INTERNAL
-        and (
-            origin.intent is TurnIntent.EXTERNAL_TRIGGER
-            or (origin.intent is TurnIntent.SCHEDULED_FIRE and history_limit != 0)
-        )
+    return origin.trust is TurnTrust.TRUSTED_INTERNAL and (
+        origin.intent in {TurnIntent.JOB_FOLLOW_UP, TurnIntent.EXTERNAL_TRIGGER}
+        or (origin.intent is TurnIntent.SCHEDULED_FIRE and history_limit != 0)
     )
 
 
@@ -82,7 +80,7 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
     resume = request.disposition is SourceDisposition.GOAL_RESUME
     request = replace(request, recovered_owner_run=None, goal_open=goal is not None and goal.status != "completed")
     budget = request.scheduled_history_budget
-    if request.trigger_health or not _goal_eligible(origin, thread, budget.limit if budget else None):
+    if not _goal_eligible(origin, thread, budget.limit if budget else None):
         return request, FixedReply("Goal mode is unavailable on this turn.") if start or resume else None
     if recovered and recovered.goal_id:
         # A native receipt leaves only the final answer to replay, with no goal tools, enrichment or wake.
@@ -111,11 +109,8 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
         )
         if not goal:
             return request, _CONFLICT
-    if not goal or (goal.owner_entity, goal.owner_entity_kind, goal.requester_id) != (
-        entity,
-        kind,
-        origin.requester_id,
-    ):
+    owner = (entity, kind, origin.requester_id)
+    if not goal or (goal.owner_entity, goal.owner_entity_kind, goal.requester_id) != owner:
         return request, FixedReply("Only the requester can resume their goal here.") if resume else None
     if resume and not (goal.status == "active" and goal.bound_reply_id == reply_id):
         goal = await store.change(goal, "resume", reply_id=reply_id)
@@ -123,11 +118,6 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
             return request, FixedReply("No paused or waiting goal to resume.")
     if goal.status not in {"active", "waiting"}:
         return request, None
-    if origin.may_answer_interactive_prompt and is_goal_cancellation(request.prompt, request.mention_names):
-        paused = await store.change(goal, "pause", "user_cancelled")
-        return request, FixedReply(
-            "Goal paused. Use /goal resume to continue." if paused else "Goal changed. Check /goal.",
-        )
     if goal.bound_reply_id != reply_id:
         action = "bind" if origin.may_answer_interactive_prompt else "wake"
         goal = await store.change(goal, action, reply_id=reply_id, max_wakes=max_wakes)
@@ -150,14 +140,16 @@ def finish_goal_turn(
     """Snapshot the model outcome for the reply transaction. A clean steer or shutdown is not failure."""
     if steered or not isinstance(ending, Completed | Failed | Owed | Suppressed):
         return None
-    if recorder.model_call_limit_reached or recorder.goal_limit:
-        return SettleGoal("pause", recorder.goal_limit or "budget_limit")
+    reason = (recorder.run_metadata or {}).get(RUN_LOOP_STOP_REASON)
+    if recorder.model_call_limit_reached or reason in {"max_model_calls", "output_limit"}:
+        return SettleGoal("pause", "budget_limit")
+    if reason in {"max_tool_calls", "failing_tool"}:
+        return SettleGoal("pause", "step_limit")
     if ending in (Failed(FailureCause.NOTHING_TO_SHOW), Suppressed(Suppression.SILENT_NO_REPORT)) or (
         isinstance(ending, Completed | Owed) and not recorder.assistant_text.strip() and not recorder.completed_tools
     ):
-        if not request.response_envelope.origin.may_answer_interactive_prompt:
-            return SettleGoal("pause", "empty_replies")
-        return SettleGoal("empty")
+        human = request.response_envelope.origin.may_answer_interactive_prompt
+        return SettleGoal("empty") if human else SettleGoal("pause", "empty_replies")
     if isinstance(ending, Failed):
         return SettleGoal("pause", "turn_error")
     return SettleGoal("progress")

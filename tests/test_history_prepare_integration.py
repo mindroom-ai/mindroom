@@ -1370,7 +1370,7 @@ async def test_memory_md_reload_after_compaction_preserves_active_goal_enrichmen
     tmp_path: Path,
     provider: _Provider,
 ) -> None:
-    """Compaction refreshes file memory without changing the active goal's system enrichment."""
+    """Compaction refreshes file memory without changing the active goal's transient context."""
     conversation = _MemoryConversation.start(tmp_path, provider)
     # Keep each goal active without scripting the extra requests that pursue or complete it.
     conversation.config.defaults.max_model_calls_per_turn = 1

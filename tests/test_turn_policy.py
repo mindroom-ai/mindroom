@@ -1541,7 +1541,7 @@ async def test_desktop_command_mentions_take_precedence_over_its_private_room(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("waiting", [False, True])
-async def test_unmentioned_stop_addresses_goal_owner_not_thread_responder(
+async def test_unmentioned_resume_addresses_goal_owner_not_thread_responder(
     config: Config,
     journal_store: EventJournalStore,
     *,
@@ -1574,5 +1574,5 @@ async def test_unmentioned_stop_addresses_goal_owner_not_thread_responder(
         policy = _policy_for(config, name, journal_store=journal_store)
         ordinary = await _plan(policy, room, _dispatch(context, agent_name=name))
         assert ordinary.kind == ("respond" if name == "general" else "ignore")
-        stop = await _plan(policy, room, _dispatch(context, agent_name=name, prompt="stop"))
-        assert stop.kind == ("respond" if name == "research" else "ignore")
+        dispatch = replace(_dispatch(context, agent_name=name), source_disposition=SourceDisposition.GOAL_RESUME)
+        assert (await _plan(policy, room, dispatch)).kind == ("respond" if name == "research" else "ignore")

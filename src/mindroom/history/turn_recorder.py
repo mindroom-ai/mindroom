@@ -41,7 +41,6 @@ class TurnRecorder:
     interrupted_tools: list[ToolTraceEntry] = field(default_factory=list)
     outcome: _TurnOutcome = "pending"
     model_call_limit_reached: bool = False
-    goal_limit: str | None = None
     original_status: RunStatus | None = None
     # Tool calls a mid-turn compaction folded into its summary; an interrupted record leaves these calls out. The stored
     # folds name the attempt that made them, so only this set knows the folds of the turn's earlier attempts.

@@ -16,7 +16,6 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.desktop.credentials import has_ready_self_service_desktop
 from mindroom.matrix.state import resolve_room_aliases, resolve_room_id
 from mindroom.mcp.toolkit import require_mcp_server_manager
-from mindroom.owner_run_options import require_active_goal, restore_owner_run
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.agent_tools import resolve_agent_tools, turn_keeps_room_tools
 from mindroom.tool_system.plugins import config_plugins
@@ -510,6 +509,3 @@ async def authorize_prepared_tool_call(
     ):
         msg = "Current authorization no longer permits this prepared CLI call"
         raise PermissionError(msg)
-    # Live CLI approvals resume inside Bash, without going back through the model loop.
-    if catalog.record is not None and (owner := restore_owner_run(catalog.record)) and owner.goal_id:
-        await require_active_goal(owner)

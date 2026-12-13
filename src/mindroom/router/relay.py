@@ -50,7 +50,7 @@ from mindroom.thread_utils import (
 )
 from mindroom.turn_origin import original_sender_for_router_relay
 from mindroom.turn_policy import ResponseAction
-from mindroom.turn_record import SourceDisposition, TurnRecord, canonicalize_turn_record
+from mindroom.turn_record import TurnRecord, canonicalize_turn_record
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -122,18 +122,13 @@ async def _select_responder(
     message: str | None,
     requester_user_id: str,
     *,
-    disposition: SourceDisposition | None,
+    fixed_reply: bool,
     command_event_ids: frozenset[str],
 ) -> ResponderSelection:
     """Return the solo responder or thread team selected to answer one turn."""
     if not responder_candidates:
         deps.logger.debug("No responders to route to in this room for sender", sender=requester_user_id)
         return ResponderSelection()
-    fixed_reply = disposition is not None and disposition.fixed_reply is not None
-    if disposition is SourceDisposition.GOAL:
-        # Route a conflict like a usage notice: an eligible responder answers without a routing judgment.
-        goal = await deps.runtime.orchestrator.event_journal_store().goals.get(room.room_id, thread_id)
-        fixed_reply = goal is not None and goal.status != "completed"
     with bound_log_context(room_id=room.room_id, thread_id=thread_id):
         config, paths = deps.runtime.config, deps.runtime_paths
         if thread_id is not None and not has_multiple_non_agent_users_in_thread(
@@ -422,7 +417,7 @@ async def execute_router_relay(  # noqa: PLR0911
         thread_id,
         message,
         requester_user_id,
-        disposition=disposition,
+        fixed_reply=disposition is not None and disposition.fixed_reply is not None,
         command_event_ids=command_event_ids,
     )
     selected_team = _selected_team(deps, selection.team_members, responder_pool) if selection.team_members else None

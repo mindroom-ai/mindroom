@@ -1284,7 +1284,7 @@ async def test_older_voice_turn_reaches_policy_despite_newer_text(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("history_degraded", [False, True])
-@pytest.mark.parametrize("control", ["/goal resume", "cancel goal"])
+@pytest.mark.parametrize("control", ["/goal resume", "/goal inspect"])
 async def test_goal_control_precedes_pending_requester_followup(
     config: Config,
     tmp_path: Path,
@@ -9650,7 +9650,7 @@ async def test_a_route_exactly_at_the_read_limit_is_sent_whole(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bodies", [("/goal inspect the report",), ("!goal pause the staging deployment",)])
+@pytest.mark.parametrize("bodies", [("/goal inspect the report",), ("!goal pause-button styling",)])
 async def test_goal_follows_an_authenticated_steward_handoff(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -9685,31 +9685,6 @@ async def test_goal_follows_an_authenticated_steward_handoff(
     assert request.prompt == route["body"]
     assert request.disposition is SourceDisposition.GOAL
     assert request.reply_to_event_id == events[-1].event_id
-
-
-@pytest.mark.asyncio
-async def test_goal_conflict_routes_without_judgment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An eligible responder can send a fixed refusal without spending tokens to select it."""
-    config = _two_agent_config(tmp_path)
-    room = _room_with_members(config, ROUTER_AGENT_NAME, "general", "research")
-    steward = _build_harness(config, tmp_path, agent_name=ROUTER_AGENT_NAME)
-    assert await steward.runtime.orchestrator.event_journal_store().goals.start(
-        room.room_id,
-        _THREAD_ROOT,
-        owner_entity="research",
-        owner_entity_kind="agent",
-        requester_id=_SENDER,
-        objective="busy",
-        invocation="other",
-        reply_id="other",
-    )
-    select = AsyncMock()
-    monkeypatch.setattr("mindroom.router.relay.suggest_responder_for_message", select)
-    monkeypatch.setattr("mindroom.router.relay.judge_thread_responder", select)
-    await steward.deliver(room, _text_event("/goal new objective", thread_id=_THREAD_ROOT))
-    select.assert_not_called()
-    [route] = steward.gateway.routes
-    assert route[content_keys.ROUTE_DISPOSITION_KEY] == "goal"
 
 
 @pytest.mark.asyncio

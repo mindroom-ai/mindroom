@@ -196,7 +196,7 @@ def test_only_a_successful_native_owner_call_discharges_the_obligation() -> None
     latest = replace(receipt, tool_call_id="latest", tool_args={"status": "blocked"})
     record = replace(record, tools=[receipt, latest, plain, failed, pending])
     restored = restore_owner_run(TeamRunRecord.from_dict(record.to_dict()))
-    assert restored == replace(_OWNER, fulfilled=True, goal_status="blocked", goal_action="complete")
+    assert restored == replace(_OWNER, fulfilled=True, goal_status="blocked")
     assert not resolve_owner_run(restored).owner_tool_offers
     assert owner_run_metadata(metadata, None) == {"other": 1}
     assert restore_owner_run(replace(record, metadata={OWNER_RUN_METADATA_KEY: {"option": "plugin"}})) is None
@@ -239,7 +239,7 @@ def test_restart_recovers_fulfillment_only_for_the_same_invocation(store: Conver
         owner_run_invocation=_OWNER.invocation,
     )
     assert replay.attempts == ["$rerun-1", "$rerun-2"]
-    assert replay.owner_run == replace(accepted, fulfilled=True, goal_action="complete")
+    assert replay.owner_run == replace(accepted, fulfilled=True)
     edit = recover_interrupted_turn(
         store,
         "session",
@@ -279,7 +279,7 @@ async def test_model_switch_carries_fulfillment_to_a_fresh_attempt(
     records = original.storage.list_runs(SESSION_ID)
     assert len(records) == 2
     assert [restore_owner_run(record) for record in records] == [
-        replace(_OWNER, fulfilled=True, goal_action="complete"),
+        replace(_OWNER, fulfilled=True),
     ] * 2
 
 

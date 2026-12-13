@@ -91,13 +91,14 @@ A waiting goal wakes on your reply or, in a thread, an eligible scheduled check,
 `defaults.max_automatic_wakes` limits automated wakes per start or resume (default 10); exceeding it pauses the goal.
 
 - `/goal` shows the objective, owner, requester, status and wake count.
-- `/goal edit <text>` replaces the objective without starting a new turn.
-- `/goal pause` or a standalone message such as `stop` pauses the goal.
-  The Stop button also stops its running reply.
+- `/goal pause` stops the current reply and pauses the goal, as does 🛑 Stop on that reply.
 - `/goal resume` continues a paused or waiting goal immediately and resets the wake count.
-- `/goal clear` removes the current goal.
+- `/goal clear` stops any open goal's reply and removes the goal.
+  To change the objective, clear it and start a new goal.
 
-Only the requester can edit or resume; room and platform administrators can also pause or clear.
+Only the requester can resume; room and platform administrators can also pause or clear.
+Use the controls above to stop work reliably; ordinary messages are conversation, not commands.
+The words `pause`, `resume`, `clear`, `edit` and `done` are reserved at the start of a task.
 Only starting or resuming calls a model.
 
 ## `/hi`

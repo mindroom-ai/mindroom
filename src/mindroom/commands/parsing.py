@@ -25,7 +25,6 @@ __all__ = [
     "format_command_entry",
     "get_command_help",
     "get_compact_command_entries",
-    "is_goal_cancellation",
     "parse_goal_text",
 ]
 
@@ -209,7 +208,7 @@ class Command:
 
 
 def _without_leading_mentions(text: str, names: tuple[str, ...]) -> str:
-    """Strip only leading names backed by agent or team mention pills."""
+    """Return a command without the mentions before it, which aim it: `@Research Expert !model`."""
     rest = text
     for _ in range(_MAX_LEADING_MENTIONS):
         body = rest.removeprefix("@")
@@ -217,18 +216,7 @@ def _without_leading_mentions(text: str, names: tuple[str, ...]) -> str:
         if not spans:
             break
         rest = body[max(spans) :].lstrip()
-    return rest
-
-
-def is_goal_cancellation(text: str, mention_names: tuple[str, ...] = ()) -> bool:
-    """Only whole, unambiguous cancellation messages, never substrings or task edits."""
-    return command_input(text, mention_names).casefold().rstrip(".!") in {
-        "stop",
-        "cancel goal",
-        "cancel the goal",
-        "stop the goal",
-        "never mind",
-    }
+    return rest if rest.startswith(("!", "/")) else text
 
 
 def command_input(message: str, mention_names: tuple[str, ...]) -> str:
@@ -236,18 +224,19 @@ def command_input(message: str, mention_names: tuple[str, ...]) -> str:
     return _without_leading_mentions(message.strip().removeprefix(VOICE_PREFIX).lstrip(), mention_names)
 
 
-def parse_goal_text(text: str) -> tuple[Literal["status", "pause", "clear", "edit", "resume", "start"], str] | None:
+def parse_goal_text(text: str) -> tuple[Literal["status", "pause", "clear", "usage", "resume", "start"], str] | None:
     """Classify normalized goal text, preserving the authored objective."""
     parts = text.split(maxsplit=1)
     if not parts or parts[0].lower() not in {f"/{CommandType.GOAL.value}", f"!{CommandType.GOAL.value}"}:
         return None
     if len(parts) == 1:
         return "status", ""
-    body = parts[1]
+    body = parts[1].strip()
     if (action := body.lower()) in ("pause", "clear", "resume"):
         return action, ""
-    parts = body.split(maxsplit=1)
-    return ("edit", parts[1]) if len(parts) == 2 and parts[0].lower() == "edit" else ("start", body)
+    if body.split(maxsplit=1)[0].lower() in {"pause", "clear", "resume", "edit", "done"}:
+        return "usage", ""
+    return "start", body
 
 
 def _builtin_pattern(
@@ -318,11 +307,10 @@ class _CommandParser:
         """
         raw_text = command_input(message, mention_names)
         if goal := parse_goal_text(raw_text):
-            action, objective = goal
+            action = goal[0]
             if action in {"resume", "start"}:
                 return None  # Authored, model-bearing dispositions.
-            args = {"action": action, **({"objective": objective} if objective else {})}
-            return Command(CommandType.GOAL, args, raw_text)
+            return Command(CommandType.GOAL, {"action": action}, raw_text)
         # `/cmd` parses like `!cmd`, but only a known command: other `/` text (paths, `/s`) is conversation.
         is_slash = raw_text.startswith("/")
         message = f"!{raw_text[1:]}" if is_slash else raw_text
@@ -589,8 +577,8 @@ How it works:
 
 Use `/goal <task>` to start a persistent goal, or `/goal` for status. `!goal` works too.
 The owner works until `complete_goal`, or parks for an event with `wait_goal`.
-Use `/goal pause`, `/goal resume`, `/goal edit <text>` or `/goal clear`.
-Only the requester can resume or edit. Admins can also pause or clear.""",
+Use `/goal pause` to stop work, `/goal resume` to continue, or `/goal clear` before starting a different task.
+Only the requester can resume. Admins can also pause or clear.""",
 }
 _BUILTIN_HELP_BY_TOPIC = {topic: text for topics, text in _BUILTIN_HELP_SECTIONS.items() for topic in topics}
 BUILTIN_HELP_TOPICS = frozenset(_BUILTIN_HELP_BY_TOPIC)

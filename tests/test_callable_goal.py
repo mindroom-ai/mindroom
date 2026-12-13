@@ -384,16 +384,15 @@ async def test_interruption_before_goal_tool_runs_never_activates_it(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("policy", ["active", "no_tools", "pause", "clear", "rebind"])
+@pytest.mark.parametrize("no_tools", [False, True], ids=["new-cli-approval", "tool-free-recovery"])
 async def test_minimal_native_goal_resume_respects_tool_policy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
-    policy: str,
+    *,
+    no_tools: bool,
 ) -> None:
     """A native card advances to a CLI approval only if the resumed turn still allows tools."""
-    no_tools = policy == "no_tools"
-    receipts: list[str] = []
     registry = TurnToolRegistry()
     runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["shell", "calculator"])
     runtime.config.tool_approval = ToolApprovalConfig(
@@ -412,9 +411,8 @@ async def test_minimal_native_goal_resume_respects_tool_policy(
                 arguments={"action": "add", "a": 2, "b": 3},
             ),
         )
-        receipt = await settled_receipt(owner, queued["call_id"])
-        receipts.append(str(receipt["status"]))
-        return str(receipt["outcome"])
+        assert (await settled_receipt(owner, queued["call_id"]))["status"] == "completed"
+        return "Calculation confirmed."
 
     install_scripted_shell(monkeypatch, shell)
     follow_up = (
@@ -485,23 +483,9 @@ async def test_minimal_native_goal_resume_respects_tool_policy(
             assert waiting is not None
             assert waiting.cli_call is not None
             assert waiting.continuation_count == 1
-            goals = bot.journal_principal().goals
-            goal = await goals.get(waiting.room_id, waiting.thread_id)
-            assert goal
-            if policy == "pause":
-                assert await goals.change(goal, "pause", "user_command")
-            elif policy == "clear":
-                assert await goals.clear(goal)
-            elif policy == "rebind":
-                assert await goals.change(goal, "bind", reply_id="other")
             await _accept_published_call(bot, waiting)
             assert not runner.approvals.cli_waiters.wake(claimed.source_event_ids)
             result, resumed = await asyncio.wait_for(task, timeout=4)
-    if policy != "active":
-        assert receipts == ["failed"]
-        assert len(model.requests) == 2
-        return
-    assert receipts == ["completed"]
     assert resumed.generation == ready.generation + 1
     assert isinstance(result.ending, Completed)
     assert result.final_visible_body == "Done."

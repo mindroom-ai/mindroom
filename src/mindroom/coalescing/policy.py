@@ -6,7 +6,7 @@ import enum
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from mindroom.commands.parsing import command_input, is_goal_cancellation, parse_goal_text
+from mindroom.commands.parsing import command_input, parse_goal_text
 from mindroom.constants import SUBMISSION_CONTENT_KEY
 from mindroom.dispatch_handoff import DispatchEvent, is_media_dispatch_event
 from mindroom.dispatch_source import (
@@ -120,6 +120,6 @@ def queue_kind(pending_event: PendingEvent) -> QueueKind:
     if source_kind_bypasses_coalescing(pending_event.facts.source_kind) or pending_event.facts.routed_event_ids:
         return QueueKind.BYPASS
     body, names = pending_event.event.body, pending_event.facts.mention_names
-    if parse_goal_text(command_input(body, names)) is not None or is_goal_cancellation(body, names):
+    if parse_goal_text(command_input(body, names)) is not None:
         return QueueKind.BYPASS
     return QueueKind.NORMAL

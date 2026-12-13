@@ -202,6 +202,7 @@ class CommandTurnExecutor:
             return bot is not None and await bot.admit_compaction(target, requester_id)
 
         context = CommandHandlerContext(
+            stop_goal_reply=self._stop_goal_reply,
             goals=orchestrator.event_journal_store().goals if command.type is CommandType.GOAL else None,
             client=self._client(),
             config=config,
@@ -238,6 +239,11 @@ class CommandTurnExecutor:
         )
         if not delivered:
             await self.deps.turn_store.record_turn(canonicalize_turn_record(active_command_turn, completed=True))
+
+    async def _stop_goal_reply(self, owner: str, reply_id: str) -> None:
+        # The command steward need not be the principal holding the reply or its approval.
+        if bot := self.deps.runtime.orchestrator.agent_bots.get(owner):
+            await bot.stop_goal_reply(reply_id)
 
     async def _recover_visible_response(
         self,

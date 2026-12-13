@@ -10,10 +10,11 @@ import pytest
 
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, Owed
+from mindroom.goal_admission import admit_goal, finish_goal_turn
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
-from mindroom.goals.admission import admit_goal, finish_goal_turn
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.owner_run_options import restore_owner_run
+from mindroom.llm.runs import RunRecord
+from mindroom.owner_run_options import owner_run_metadata, restore_owner_run, resume_owner_run
 from mindroom.reply_scope import suppress_decision
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_record import SourceDisposition
@@ -118,6 +119,7 @@ async def test_rejected_wakes_never_touch_the_slot(journal_store: EventJournalSt
         replace(envelope.origin, requester_kind=SenderKind.MANAGED_ENTITY),
         replace(envelope.origin, requester_id="@another:test"),
         replace(envelope.origin, trust=TurnTrust.EXTERNAL),
+        replace(envelope.origin, trust=TurnTrust.EXTERNAL, intent=TurnIntent.JOB_FOLLOW_UP),
         replace(envelope.origin, automation_origin="script_check_health"),
         *(
             replace(envelope.origin, intent=intent)
@@ -139,7 +141,6 @@ async def test_rejected_wakes_never_touch_the_slot(journal_store: EventJournalSt
         scheduled_history_budget=ScheduledHistoryBudget(limit=0, source_event_id="$fire"),
     )
     assert (await _admit(journal_store, cron, "cron"))[0].owner_run is None
-    assert (await _admit(journal_store, replace(request, trigger_health=True), "health"))[0].owner_run is None
     assert (await _admit(journal_store, request, "other", "another"))[0].owner_run is None
     assert goal == await journal_store.goals.get(request.room_id, request.thread_id)
     room = _request(TurnIntent.JOB_FOLLOW_UP, None)
@@ -177,6 +178,33 @@ async def _settle(
         assert active.owner_run
         handle.goal_effect = lambda result: finish_goal_turn(active, recorder, result, steered=False)
         await handle.runtime.decide(handle, handle.with_goal(suppress_decision(handle), ending))
+
+
+@pytest.mark.parametrize("action", ["pause", "clear", "rebind"])
+async def test_stale_goal_approval_cannot_resume(journal_store: EventJournalStore, action: str) -> None:
+    """An approval cannot authorize stale work even before the reply owner's Stop arrives."""
+    request = _request(TurnIntent.USER_MESSAGE)
+    await _wait(journal_store, request)
+    principal = journal_store.principal("agent@alice")
+    async with reply_span(
+        principal,
+        source_event_id="$pending",
+        room_id=request.room_id,
+        thread_id=request.thread_id,
+    ) as handle:
+        active, _ = await _admit(journal_store, request, handle.reply_id)
+        assert active.owner_run
+        record = RunRecord(run_id="pending", metadata=owner_run_metadata({}, active.owner_run))
+        goal = await principal.goals.get(request.room_id, request.thread_id)
+        assert goal
+        if action == "clear":
+            assert await principal.goals.clear(goal)
+        elif action == "pause":
+            assert await principal.goals.change(goal, "pause", "user_paused")
+        else:
+            assert await principal.goals.change(goal, "bind", reply_id="other")
+        with pytest.raises(PermissionError, match="no longer active"):
+            await resume_owner_run(record)
 
 
 async def test_clean_steer_then_empty_replies(journal_store: EventJournalStore) -> None:
@@ -239,7 +267,6 @@ async def test_native_wait_must_be_solo_and_is_not_replayed(tmp_path: Path, monk
     owner = restore_owner_run(run)
     assert owner
     assert owner.fulfilled
-    assert owner.goal_action == "wait"
     goal = await turn.bot.journal_principal().goals.get(request.room_id, None)
     assert goal
     assert goal.goal_id == owner.goal_id
@@ -331,7 +358,7 @@ async def test_owed_turn_settles_limits_and_empty_replies(journal_store: EventJo
     goal = await store.get(request.room_id, request.thread_id)
     assert goal
     assert goal.consecutive_empty_replies == 1
-    await _settle(journal_store, request, "second", TurnRecorder(goal_limit="step_limit"), Owed())
+    await _settle(journal_store, request, "second", TurnRecorder(model_call_limit_reached=True), Owed())
     goal = await store.get(request.room_id, request.thread_id)
     assert goal
-    assert (goal.status, goal.reason) == ("paused", "step_limit")
+    assert (goal.status, goal.reason) == ("paused", "budget_limit")

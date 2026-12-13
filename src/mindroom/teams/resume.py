@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, cast
 
+from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_runtime import reply_ended_for_follow_up
@@ -24,7 +25,6 @@ from mindroom.config.resolution import entity_timezone
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import drive_delegation_stream, resume_from_approval
 from mindroom.delegation.state import member_call_id, member_delegation_card, pending_call_slot
-from mindroom.goals.state import goal_limit_for_stop_reason
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.native import restore_native_history, with_native_history
 from mindroom.history.replay import configured_replay_plan
@@ -517,6 +517,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         )
         # The resumed turn goes on from what its subagents had cost before the pause, and its reply reports it.
         subagent_cost = SubagentCost.from_metadata(persisted.metadata)
+        budget = ModelCallBudget(built.spec.leader.max_model_calls_per_turn)
         leader = LeaderRun(
             built=built,
             storage=storage,
@@ -531,7 +532,8 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                     prompt_id=None,
                     execution_identity=execution_identity,
                     checkpoints=False,
-                    owner_effects=owner_effects,
+                    continue_after_text=owner_effects.continue_after_text,
+                    model_call_budget=budget,
                     on_login_fallback=attempt.login_fallback.note,
                 ),
             ),
@@ -609,12 +611,11 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                 if quiet_answer is not None
                 else presentation.text_without_tool_markers(finished=True),
                 completed_tools=presentation.tool_tracker.completed_tools,
-                model_call_limit_reached=continued.loop_stop_reason == "max_model_calls",
+                model_call_limit_reached=budget.stop_reason == "max_model_calls",
             )
         with receiving_subagent_cost(subagent_cost):
             return CompletedApprovalRun(
                 response_text=response_text,
-                goal_limit=goal_limit_for_stop_reason(continued.loop_stop_reason),
                 login_fallback=attempt.login_fallback.notice,
                 metadata_content=attempt.metadata_content(
                     config,

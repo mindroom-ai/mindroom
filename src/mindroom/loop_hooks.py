@@ -93,7 +93,6 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.owner_run_options import OwnerRunEffects
     from mindroom.participation import ParticipationGate
     from mindroom.run_storage import RunStorage
     from mindroom.teams.members import BuiltTeam
@@ -133,7 +132,7 @@ class HookTurn:
     allow_tool_output_pruning: bool = True
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION
     execution_identity: ToolExecutionIdentity | None = None
-    owner_effects: OwnerRunEffects | None = None
+    continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
     model_call_budget: ModelCallBudget | None = None
     loop_control: TurnLoopControl | None = None
 
@@ -383,8 +382,7 @@ def _loop_hooks(
         before_request.append(checkpoint.before_request)
     storage = turn.storage
     notice_text = turn.config.get_prompt("QUEUED_MESSAGE_NOTICE_TEXT")
-    owner = turn.owner_effects
-    text_hooks = (*continue_after_text, *owner.continue_after_text) if owner else continue_after_text
+    text_hooks = (*continue_after_text, *turn.continue_after_text)
     if queued_notices:
         text_hooks = tuple(
             ai_runtime.queued_notice_on_text_continuation(hook, notice_text, steering=steering) for hook in text_hooks
@@ -399,7 +397,6 @@ def _loop_hooks(
 
     return LoopHooks(
         on_run_start=carry_live_compaction_request,
-        owner_guard=owner.owner_guard if owner else None,
         before_request=tuple(before_request),
         stream_steer=_stream_steer if queued_notices and steering else None,
         continue_after_text=text_hooks,

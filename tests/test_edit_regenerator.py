@@ -14,7 +14,6 @@ from structlog.testing import capture_logs
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.coalescing.batch import tagged_coalesced_prompt
-from mindroom.commands.parsing import is_goal_cancellation
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
@@ -1516,9 +1515,9 @@ async def test_an_empty_edit_finalizes_its_reply_before_any_team_decision(tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body", ["@Agent stop", "@Agent /goal inspect"])
-async def test_direct_edit_preserves_verified_goal_address(tmp_path: Path, body: str) -> None:
+async def test_direct_edit_preserves_verified_goal_address(tmp_path: Path) -> None:
     """The same verified pill must be stripped at ingress and when admitting the regenerated request."""
+    body = "@Agent /goal inspect"
     harness = _harness(tmp_path, turn_record=_turn_record())
     event, info = _edit_event(new_body=body)
     facts = replace(
@@ -1530,5 +1529,4 @@ async def test_direct_edit_preserves_verified_goal_address(tmp_path: Path, body:
     await asyncio.gather(*harness.regenerations)
     request = harness.generate_response.await_args.args[0]
     assert request.mention_names == ("Agent",)
-    assert request.disposition is (None if body == "@Agent stop" else SourceDisposition.GOAL)
-    assert is_goal_cancellation(request.prompt, request.mention_names) is (body == "@Agent stop")
+    assert request.disposition is SourceDisposition.GOAL
