@@ -23,6 +23,8 @@ from mindroom.matrix_identifiers import has_agent_username
 from mindroom.requester_identity import is_human_requester_id
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mindroom.config.main import Config
     from mindroom.config.personal_agents import CreatedAgentEntry, PersonalAgentRosterEntry
     from mindroom.constants import RuntimePaths
@@ -287,6 +289,22 @@ def uses_public_desktop_pairing(runtime_paths: RuntimePaths) -> bool:
     return is_hosted_matrix_homeserver(runtime_matrix_homeserver(runtime_paths))
 
 
+def public_desktop_share_config(
+    live_config: Config,
+    agent_name: str,
+    paths: RuntimePaths,
+    get_applied_config: Callable[[], Config] | None,
+) -> Config | None:
+    """Read the applied snapshot only for the public share policy of a live, ordinary agent."""
+    if (
+        agent_name not in live_config.agents
+        or not uses_public_desktop_pairing(paths)
+        or live_config.generated_agent_owners(agent_name) is not None
+    ):
+        return None
+    return get_applied_config() if get_applied_config is not None else live_config
+
+
 def public_desktop_pairing_requesters(config: Config, agent_name: str, paths: RuntimePaths) -> tuple[str, ...] | None:
     """Return the linked owner first and exact eligible guests, or None for agents outside this policy."""
     if not uses_public_desktop_pairing(paths) or config.generated_agent_owners(agent_name) is not None:
@@ -328,6 +346,7 @@ __all__ = [
     "desktop_pairing_owners",
     "desktop_timeout_seconds",
     "public_desktop_pairing_requesters",
+    "public_desktop_share_config",
     "read_desktop_pairing_roster",
     "resolve_desktop_computer",
     "uses_public_desktop_pairing",

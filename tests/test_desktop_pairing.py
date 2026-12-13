@@ -3035,16 +3035,52 @@ async def test_manual_public_disconnect_probe_does_not_create_a_roster(tmp_path:
     assert await admits_desktop_revocation(config, paths, room, client=client, args_text="disconnect", **scope)
 
 
+async def _confirm_in_private_room(bot: AgentBot, requester_id: str, confirmation: str) -> str:
+    computer_id = bot.agent_user.user_id
+    room = nio.MatrixRoom(room_id="!pairing:example.org", own_user_id=computer_id)
+    for member in (requester_id, computer_id):
+        room.add_member(member, None, None)
+    room.members_synced = True
+    send_response = AsyncMock(return_value="$reply")
+    context = make_test_command_handler_context(
+        client=make_matrix_client_mock(user_id=computer_id),
+        config=bot.config,
+        runtime_paths=bot.runtime_paths,
+        logger=Mock(),
+        stable_target=MessageTarget.resolve(room.room_id, None, "$confirm"),
+        record_handled_turn=AsyncMock(),
+        record_command_result=AsyncMock(),
+        send_response=send_response,
+        controller_identity=lambda name: DesktopControllerIdentity(name, computer_id, "CLOUD", "cloud-key"),
+        current_config=lambda: bot.config,
+        applied_desktop_share_config=bot.orchestrator.applied_config,
+    )
+    await handle_command(
+        context=context,
+        room=room,
+        event=SimpleNamespace(sender=requester_id, event_id="$confirm", source={}),
+        command=Command(
+            type=CommandType.DESKTOP,
+            args={"args_text": confirmation},
+            raw_text=f"/desktop {confirmation}",
+        ),
+        requester_user_id=requester_id,
+    )
+    return send_response.await_args.args[0]
+
+
 @pytest.mark.parametrize("public", [False, True], ids=["custom", "public"])
+@pytest.mark.parametrize("disabled", [False, True], ids=["enabled", "disabled"])
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_olm_setup_uses_live_responder_access_after_partial_reload(
+async def test_desktop_pairing_respects_live_policy_after_partial_reload(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     public: bool,
+    disabled: bool,
 ) -> None:
-    """A room-reconciliation failure does not keep old responder access or apply proposed public shares."""
+    """A partial reload preserves live access and disablement without applying proposed public shares."""
     paths = _public_paths(tmp_path) if public else test_runtime_paths(tmp_path)
     removed, retained = "@alice:mindroom.chat", "@bob:mindroom.chat"
     config = _desktop_config(paths)
@@ -3055,10 +3091,24 @@ async def test_olm_setup_uses_live_responder_access_after_partial_reload(
     proposed = config.model_copy(deep=True)
     proposed.agents["computer"].access = ResponderAccessConfig(users=[retained])
     proposed.agents["computer"].desktop_pairing_users = []
+    if disabled:
+        proposed.defaults.desktop_pairing = "disabled"
+    persist_entity_accounts(config, paths, usernames={"computer": "mindroom_computer"})
+    computer_id = f"@mindroom_computer:{config.get_domain(paths)}"
+    scope = {"requester_id": retained, "agent_name": "computer"}
+    pending = create_desktop_pairing(paths, **scope)
+    claim_desktop_pairing(
+        paths,
+        token=pending.token,
+        agent_name="computer",
+        device_user_id=retained,
+        device_id="MAC",
+        device_ed25519="mac-key",
+    )
     orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
     orchestrator.running = True
     bot = AgentBot(
-        AgentMatrixUser("computer", "@mindroom_computer:mindroom.chat", "Computer", None),
+        AgentMatrixUser("computer", computer_id, "Computer", None),
         rooms=[],
         orchestrator=orchestrator,
     )
@@ -3106,4 +3156,10 @@ async def test_olm_setup_uses_live_responder_access_after_partial_reload(
     await setup(removed)
     assert not sent
     await setup(retained)
-    assert DesktopSetupOffer.from_content(sent.pop()[2]).eligible
+    assert DesktopSetupOffer.from_content(sent.pop()[2]).eligible is not disabled
+
+    confirmation = f"confirm {pending.token} {desktop_pairing_verification(pending.token, 'mac-key')}"
+    reply = await _confirm_in_private_room(bot, retained, confirmation)
+    assert ("Desktop paired" in reply) is not disabled
+    saved = load_desktop_credentials(get_runtime_credentials_manager(paths), **scope)
+    assert (saved is None) is disabled

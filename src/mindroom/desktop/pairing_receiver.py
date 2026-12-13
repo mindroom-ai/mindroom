@@ -22,6 +22,7 @@ from mindroom.desktop.configuration import (
     desktop_pairing_error,
     desktop_pairing_owners,
     public_desktop_pairing_requesters,
+    public_desktop_share_config,
     uses_public_desktop_pairing,
 )
 from mindroom.desktop.credentials import (
@@ -117,13 +118,7 @@ class _DesktopPairingReceiver:
         return self.config_getter() if self.config_getter is not None else self.config
 
     def _public_share_config(self, live_config: Config) -> Config | None:
-        if (
-            self.agent_name not in live_config.agents
-            or not uses_public_desktop_pairing(self.runtime_paths)
-            or live_config.generated_agent_owners(self.agent_name) is not None
-        ):
-            return None
-        return self.applied_config_getter() if self.applied_config_getter is not None else live_config
+        return public_desktop_share_config(live_config, self.agent_name, self.runtime_paths, self.applied_config_getter)
 
     async def _is_sender_authorized(self, sender_id: str, *, event_type: str) -> bool:
         if event_type == DESKTOP_PAIRING_CLAIM_EVENT_TYPE:
@@ -182,13 +177,15 @@ class _DesktopPairingReceiver:
         config = self._current_config()
         if config is None:
             return None
-        share_config = self._public_share_config(config)
-        if (error := desktop_pairing_error(share_config or config, self.agent_name)) is not None:
+        if (error := desktop_pairing_error(config, self.agent_name)) is not None:
             return error
-        if requester is not None and share_config is not None:
-            allowed = public_desktop_pairing_requesters(share_config, self.agent_name, self.runtime_paths)
-            if requester not in (allowed or ()):
-                return "This agent has not been shared with you for Desktop pairing."
+        if (share_config := self._public_share_config(config)) is not None:
+            if (error := desktop_pairing_error(share_config, self.agent_name)) is not None:
+                return error
+            if requester is not None:
+                allowed = public_desktop_pairing_requesters(share_config, self.agent_name, self.runtime_paths)
+                if requester not in (allowed or ()):
+                    return "This agent has not been shared with you for Desktop pairing."
         return None
 
     async def _send_reply(

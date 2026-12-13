@@ -268,7 +268,7 @@ class CommandHandlerContext:
     workflow_engine: WorkflowEngine | None = None
     admit_compaction: AdmitCompaction | None = None
     current_config: Callable[[], Config] | None = None
-    desktop_pairing_config: Callable[[], Config] | None = None
+    applied_desktop_share_config: Callable[[], Config] | None = None
     agent_name: str = ""
 
 
@@ -567,12 +567,12 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
 
     elif command.type == CommandType.DESKTOP:
         args_text = command.args.get("args_text", "")
-        pairing_config = context.desktop_pairing_config() if context.desktop_pairing_config else context.config
+        live_config = context.current_config() if context.current_config is not None else context.config
         if not room_membership_is_complete(room):
             response_text = "❌ Couldn't confirm this room's membership; try again in a moment."
         elif (
             desktop_agent_name := desktop_room_agent(
-                pairing_config,
+                live_config,
                 context.runtime_paths,
                 room,
                 requester_user_id,
@@ -588,18 +588,19 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
             # An alias may act as the requester for other features, but cannot use a generated agent's Desktop pairing.
             desktop_requester = (
                 event.sender
-                if pairing_config.generated_agent_owners(desktop_agent_name) is not None
+                if live_config.generated_agent_owners(desktop_agent_name) is not None
                 else requester_user_id
             )
             response_text = handle_desktop_command(
                 args_text,
                 scope=DesktopCommandScope(
-                    config=pairing_config,
+                    config=live_config,
                     runtime_paths=context.runtime_paths,
                     agent_name=desktop_agent_name,
                     requester_id=desktop_requester,
                     controller_identity=context.controller_identity,
                     sender_id=event.sender,
+                    applied_share_config=context.applied_desktop_share_config,
                 ),
             )
 

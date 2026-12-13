@@ -22,6 +22,7 @@ from mindroom.desktop.configuration import (
     desktop_pairing_error,
     desktop_pairing_owners,
     public_desktop_pairing_requesters,
+    public_desktop_share_config,
     resolve_desktop_computer,
     uses_public_desktop_pairing,
 )
@@ -67,6 +68,7 @@ class DesktopCommandScope:
     requester_id: str
     controller_identity: Callable[[str], DesktopControllerIdentity]
     sender_id: str | None = None
+    applied_share_config: Callable[[], Config] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,16 +210,27 @@ async def admits_desktop_revocation(
 
 
 def _validate_desktop_scope(scope: DesktopCommandScope) -> bool:
-    eligibility_error = desktop_pairing_error(scope.config, scope.agent_name)
-    if eligibility_error is not None:
-        raise DesktopPairingError(eligibility_error)
-    requesters = public_desktop_pairing_requesters(scope.config, scope.agent_name, scope.runtime_paths)
-    if requesters is None:
+    if (error := desktop_pairing_error(scope.config, scope.agent_name)) is not None:
+        raise DesktopPairingError(error)
+    share_config = public_desktop_share_config(
+        scope.config,
+        scope.agent_name,
+        scope.runtime_paths,
+        scope.applied_share_config,
+    )
+    if share_config is None:
         return False
-    if not requesters:
+    if (error := desktop_pairing_error(share_config, scope.agent_name)) is not None:
+        raise DesktopPairingError(error)
+    requesters = public_desktop_pairing_requesters(share_config, scope.agent_name, scope.runtime_paths)
+    if requesters == ():
         msg = "This install has no linked owner. Ask its operator to run `mindroom connect` again."
         raise DesktopPairingError(msg)
-    if scope.requester_id not in requesters or (scope.sender_id or scope.requester_id) != scope.requester_id:
+    if (
+        not requesters
+        or scope.requester_id not in requesters
+        or (scope.sender_id or scope.requester_id) != scope.requester_id
+    ):
         msg = "This agent has not been shared with you for Desktop pairing."
         raise DesktopPairingError(msg)
     return scope.requester_id != requesters[0]
