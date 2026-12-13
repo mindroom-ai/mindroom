@@ -876,6 +876,7 @@ def test_status_names_the_redirect_uri_that_connect_sends(tmp_path: Path) -> Non
             auth_url = client.post(f"/api/oauth/{provider.id}/connect?agent_name=general").json()["auth_url"]
 
     assert status["default_redirect_uri"] == "https://mindroom.example.org/api/oauth/test_drive/callback"
+    assert status["client_config_secret_required"] is True
     assert parse_qs(urlparse(auth_url).query)["redirect_uri"] == [status["default_redirect_uri"]]
 
 

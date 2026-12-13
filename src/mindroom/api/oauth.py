@@ -80,7 +80,7 @@ from mindroom.oauth.providers import (
     OAuthAccessVerificationResult,
     OAuthClaimValidationError,
     OAuthClientConfigResolution,
-    OAuthClientRegistrationRefusedError,
+    OAuthClientSetupUnavailableError,
     OAuthConnectionIssue,
     OAuthProvider,
     OAuthProviderError,
@@ -189,6 +189,7 @@ class OAuthStatusResponse(BaseModel):
     credential_service: str
     tool_config_service: str | None = None
     client_config_service: str | None = None
+    client_config_secret_required: bool = True
     client_config_redirect_uri_supported: bool = False
     default_redirect_uri: str
     connected: bool
@@ -315,7 +316,7 @@ async def _client_config_resolution_for_request(
     """Resolve an OAuth client that can return to the requesting browser host."""
     try:
         resolution = await provider.client_config_resolution_async(runtime_paths)
-    except OAuthClientRegistrationRefusedError as exc:
+    except OAuthClientSetupUnavailableError as exc:
         raise OAuthClientSetupRequiredError(exc.public_detail, dashboard_detail=str(exc)) from exc
     except OAuthUserFacingError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -460,7 +461,7 @@ def _authorization_start_errors(provider: OAuthProvider) -> Iterator[None]:
     """Refuse a connect whose provider cannot start the authorization, naming only what the user can act on."""
     try:
         yield
-    except OAuthClientRegistrationRefusedError as exc:
+    except OAuthClientSetupUnavailableError as exc:
         raise OAuthClientSetupRequiredError(exc.public_detail, dashboard_detail=str(exc)) from exc
     except OAuthUserFacingError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -1842,6 +1843,7 @@ async def connection_status(
         credential_service=provider.credential_service,
         tool_config_service=provider.tool_config_service,
         client_config_service=client_config_service,
+        client_config_secret_required=provider.client_config_secret_required,
         client_config_redirect_uri_supported=client_config_redirect_uri_supported,
         default_redirect_uri=provider.default_redirect_uri(runtime_paths),
         connected=connected,

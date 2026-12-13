@@ -1182,33 +1182,48 @@ def test_state_never_bootstraps_an_oauth_client_to_read_connected_state(
 
 
 @pytest.mark.parametrize(
-    ("registration_status", "expected_detail"),
+    ("client_registration", "registration_status", "expected_detail"),
     [
         pytest.param(
+            "auto",
             403,
             "The authorization server refused automatic OAuth client registration. "
             "An administrator can configure a custom OAuth client in the MindRoom dashboard.",
             id="refused",
         ),
-        pytest.param(502, "Could not start account connection", id="server-error"),
-        pytest.param("network", "Could not start account connection", id="network-error"),
-        pytest.param(201, None, id="registered"),
+        pytest.param("auto", 408, "Could not start account connection", id="request-timeout"),
+        pytest.param("auto", 429, "Could not start account connection", id="rate-limited"),
+        pytest.param("auto", 502, "Could not start account connection", id="server-error"),
+        pytest.param("auto", "network", "Could not start account connection", id="network-error"),
+        pytest.param("auto", 201, None, id="registered"),
         pytest.param(
+            "auto",
             None,
             "This service needs its OAuth client saved in the MindRoom dashboard before it can connect.",
             id="no-registration",
         ),
+        *[
+            pytest.param(
+                mode,
+                None,
+                "Automatic OAuth client setup is unavailable. "
+                "An administrator can configure a custom OAuth client in the MindRoom dashboard.",
+                id=f"unsupported-{mode}",
+            )
+            for mode in ("dcr", "cimd")
+        ],
     ],
 )
 def test_mcp_oauth_status_defers_registration_to_connect(
     portal: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
+    client_registration: Literal["auto", "dcr", "cimd"],
     registration_status: int | Literal["network"] | None,
     expected_detail: str | None,
 ) -> None:
     """Only Connect discovers setup options, then registers a client or explains why setup is needed."""
     origin = "https://portal.example.dev"
-    issuer = f"https://auth-{registration_status or 'manual'}.example.test"
+    issuer = f"https://auth-{client_registration}-{registration_status or 'manual'}.example.test"
     metadata_url = f"{issuer}/.well-known/oauth-authorization-server"
     registration_url = f"{issuer}/register"
     redirect_uri = f"{origin}/api/oauth/mcp_wiki/callback"
@@ -1224,6 +1239,7 @@ def test_mcp_oauth_status_defers_registration_to_connect(
                 "discovery": "auto",
                 "authorization_server": issuer,
                 "dynamic_client_registration": True,
+                "client_registration": client_registration,
             },
         },
     }
@@ -1269,6 +1285,7 @@ def test_mcp_oauth_status_defers_registration_to_connect(
     assert dashboard.status_code == 200, dashboard.text
     assert dashboard.json()["has_client_config"] is False
     assert dashboard.json()["can_provision_client"] is True
+    assert dashboard.json()["client_config_secret_required"] is False
     assert not requests
 
     connect = client.post(f"{path}/connect", headers=headers, json={})

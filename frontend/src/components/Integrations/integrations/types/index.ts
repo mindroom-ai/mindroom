@@ -20,6 +20,7 @@ export interface Integration {
   auth_provider?: string;
   oauth_provider_id?: string;
   oauth_client_configured?: boolean;
+  oauth_client_secret_required?: boolean;
   oauth_can_provision_client?: boolean;
   oauth_custom_client_configured?: boolean;
   oauth_client_config_service?: string;

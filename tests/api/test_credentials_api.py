@@ -741,12 +741,7 @@ class TestCredentialsAPI:
         ):
             response = client.post(
                 "/api/credentials/mcp_demo_oauth_client",
-                json={
-                    "credentials": {
-                        "client_id": "stored-client-id",
-                        "client_secret": "",
-                    },
-                },
+                json={"credentials": {"client_id": "stored-client-id"}},
             )
 
         assert response.status_code == 200

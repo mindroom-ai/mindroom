@@ -47,7 +47,6 @@ __all__ = [
 _OAUTH_TOKEN_CREDENTIALS_ERROR = "OAuth token credentials must be managed through the OAuth connect flow."  # noqa: S105
 _OAUTH_CLIENT_CONFIG_FIELDS = frozenset({"client_id", "client_secret", "redirect_uri"})
 OAUTH_CLIENT_CONFIG_RESPONSE_FIELDS = _OAUTH_CLIENT_CONFIG_FIELDS - {"client_secret"}
-_PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD = "none"  # noqa: S105
 
 
 @dataclass(frozen=True)
@@ -215,7 +214,7 @@ def preserve_oauth_client_config_from_existing(
     """Require or preserve OAuth client config identity fields from stored credentials."""
     _reject_implicit_provisioned_client_resave(credentials, existing_credentials)
     _require_or_preserve_oauth_client_config_field(credentials, existing_credentials, "client_id")
-    if _oauth_client_config_secret_required(oauth_service_match):
+    if oauth_service_match is None or oauth_service_match.provider.client_config_secret_required:
         _require_or_preserve_oauth_client_config_secret(credentials, existing_credentials)
     else:
         _preserve_optional_oauth_client_config_secret(credentials, existing_credentials)
@@ -321,10 +320,3 @@ def _preserve_optional_oauth_client_config_secret(
         existing_secret = existing_credentials.get("client_secret")
         if isinstance(existing_secret, str) and existing_secret.strip():
             credentials["client_secret"] = existing_secret
-
-
-def _oauth_client_config_secret_required(oauth_service_match: OAuthCredentialServiceMatch | None) -> bool:
-    return (
-        oauth_service_match is None
-        or oauth_service_match.provider.token_endpoint_auth_method != _PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD
-    )

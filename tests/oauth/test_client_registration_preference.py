@@ -14,7 +14,7 @@ from mindroom.mcp.config import MCPOAuthConfig, MCPServerConfig
 from mindroom.mcp.oauth import mcp_oauth_provider
 from mindroom.oauth.credential_lifecycle import refresh_oauth_credentials, resolve_oauth_credential_context
 from mindroom.oauth.discovery import client_id_metadata_document
-from mindroom.oauth.providers import OAuthProviderError, OAuthRuntimeBootstrapper
+from mindroom.oauth.providers import OAuthClientSetupUnavailableError, OAuthProviderError, OAuthRuntimeBootstrapper
 from tests.api.test_oauth_api import _make_test_app, _mcp_oauth_config_payload, login_with_api_key
 from tests.api.test_oauth_api import _runtime_paths as _api_runtime_paths
 from tests.oauth_test_utils import publish_oauth_credentials
@@ -187,8 +187,9 @@ async def test_required_mode_never_falls_back(
     bootstrap = provider.runtime_bootstrapper
     assert isinstance(bootstrap, OAuthRuntimeBootstrapper)
     assert bootstrap.can_attempt_client_setup(paths, True) is public_url.startswith("https://")
-    with pytest.raises(OAuthProviderError, match=error):
+    with pytest.raises(OAuthClientSetupUnavailableError, match=error) as failed:
         await _authorized_client_id(provider, paths)
+    assert "configure a custom OAuth client" in str(failed.value)
     assert _MovableAuthorizationServerDiscoveryClient.posts == []
     assert provider.client_config_resolution(paths) is None
 
@@ -204,7 +205,7 @@ async def test_required_dcr_without_endpoint_does_not_bind_legacy_client(
     get_runtime_credentials_manager(paths).save_credentials("mcp_demo_oauth_client", _LEGACY_REGISTRATION)
 
     with pytest.raises(
-        OAuthProviderError,
+        OAuthClientSetupUnavailableError,
         match=r"requires dynamic client registration \(DCR\), but no registration endpoint is available",
     ):
         await _authorized_client_id(_provider("dcr"), paths)
@@ -260,7 +261,7 @@ def test_connect_explains_why_required_cimd_is_unavailable(
     *,
     advertises_cimd: bool,
 ) -> None:
-    """Connect surfaces an actionable 503 instead of turning it into a generic provider error."""
+    """Dashboard Connect explains why setup failed and how to configure a custom client."""
     public_url = "" if advertises_cimd else "https://acme.mindroom.chat"
     paths = _api_runtime_paths(tmp_path, {"MINDROOM_PUBLIC_URL": public_url})
     payload = _mcp_oauth_config_payload()
@@ -273,7 +274,29 @@ def test_connect_explains_why_required_cimd_is_unavailable(
     assert response.status_code == 503
     detail = response.json()["detail"]
     assert "requires CIMD" in detail
+    assert "configure a custom OAuth client" in detail
     assert (
         "set MINDROOM_PUBLIC_URL" if advertises_cimd else "does not advertise client_id_metadata_document_supported"
     ) in detail
+    assert _MovableAuthorizationServerDiscoveryClient.posts == []
+
+
+def test_connect_explains_when_required_dcr_endpoint_is_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dashboard Connect retains the reason explicit DCR could not set up a client."""
+    public_url = "https://demo.mindroom.chat"
+    paths = _api_runtime_paths(tmp_path, {"MINDROOM_PUBLIC_URL": public_url})
+    payload = _mcp_oauth_config_payload()
+    payload["mcp_servers"]["demo"]["auth"] = {"type": "oauth", "client_registration": "dcr"}
+    app = _make_test_app(paths, payload)
+    _serve_movable_discovery(monkeypatch, supports_registration=False)
+    with TestClient(app, base_url=public_url) as client:
+        login_with_api_key(client)
+        response = client.post("/api/oauth/mcp_demo/connect?agent_name=general")
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert "no registration endpoint is available" in detail
+    assert "configure a custom OAuth client" in detail
     assert _MovableAuthorizationServerDiscoveryClient.posts == []

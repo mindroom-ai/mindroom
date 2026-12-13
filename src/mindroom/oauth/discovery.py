@@ -26,11 +26,11 @@ from mindroom.oauth.providers import (
     OAuthCallbackRefusedError,
     OAuthClientConfigResolution,
     OAuthClientRegistrationRefusedError,
+    OAuthClientSetupUnavailableError,
     OAuthProvider,
     OAuthProviderError,
     OAuthRuntimeBootstrapper,
     OAuthRuntimeEndpoints,
-    OAuthUserFacingError,
     is_valid_hosted_oauth_callback_for_request,
     token_endpoint_origin,
 )
@@ -522,7 +522,7 @@ async def _post_registration(
             response.raise_for_status()
             registration = response.json()
     except Exception as exc:
-        if registration_status is None or not 400 <= registration_status < 500:
+        if registration_status is None or not 400 <= registration_status < 500 or registration_status in {408, 429}:
             msg = f"{config.error_label} dynamic client registration failed"
             raise OAuthProviderError(msg) from exc
         # RFC 7591 answers 400 to client metadata the server refuses, such as a callback it does not accept.
@@ -592,7 +592,7 @@ async def _register_client(
                 else "set MINDROOM_PUBLIC_URL to a public HTTPS URL and use a public OAuth client"
             )
             msg = f"{config.error_label} requires CIMD (a client ID metadata document): {reason}."
-            raise OAuthUserFacingError(msg)
+            raise OAuthClientSetupUnavailableError.for_unsupported_method(msg)
         if not provider.client_config_services:
             msg = f"{config.error_label} dynamic client registration requires a provider-specific client config service"
             raise OAuthProviderError(msg)
@@ -620,7 +620,7 @@ async def _register_client(
             registration = _client_id_metadata_document(provider, runtime_paths, document_url)
         elif config.client_registration == "dcr" and metadata.registration_url is None:
             msg = f"{config.error_label} requires dynamic client registration (DCR), but no registration endpoint is available"
-            raise OAuthProviderError(msg)
+            raise OAuthClientSetupUnavailableError.for_unsupported_method(msg)
         elif not config.dynamic_client_registration or metadata.registration_url is None:
             msg = f"{config.error_label} dynamic client registration belongs to a different token endpoint or callback"
             raise OAuthProviderError(msg)

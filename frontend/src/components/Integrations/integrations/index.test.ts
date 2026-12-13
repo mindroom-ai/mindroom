@@ -20,15 +20,12 @@ const openMock = vi.fn();
 window.open = openMock as typeof window.open;
 
 const drive = oauthIntegrationProvider("google_drive", "Google Drive");
+const authorizationUrl = "https://accounts.example.test/auth";
 
-function openPopup(
-  connectBody: Record<string, unknown> = {
-    auth_url: "https://accounts.example.test/auth",
-  },
-) {
-  fetchMock.mockResolvedValueOnce({ ok: true, json: async () => connectBody });
+function mockPopup() {
   const popup = {
     closed: false,
+    location: { href: "about:blank" },
     close: vi.fn(() => {
       popup.closed = true;
     }),
@@ -36,6 +33,18 @@ function openPopup(
   openMock.mockReturnValue(popup);
   return popup;
 }
+
+function openPopup(
+  connectBody: Record<string, unknown> = {
+    auth_url: authorizationUrl,
+  },
+) {
+  fetchMock.mockResolvedValueOnce({ ok: true, json: async () => connectBody });
+  return mockPopup();
+}
+
+const waitForNavigation = (popup: ReturnType<typeof mockPopup>) =>
+  vi.waitFor(() => expect(popup.location.href).toBe(authorizationUrl));
 
 function postOutcome(
   popup: object,
@@ -56,6 +65,7 @@ describe("Generic OAuth integration provider", () => {
     vi.useRealTimers();
     vi.clearAllMocks();
     fetchMock.mockReset();
+    mockPopup();
   });
   afterEach(() => {
     vi.restoreAllMocks();
@@ -161,9 +171,7 @@ describe("Generic OAuth integration provider", () => {
 
     const connectPromise = drive.connect();
 
-    await vi.waitFor(() => {
-      expect(openMock).toHaveBeenCalled();
-    });
+    await waitForNavigation(popup);
     postOutcome(popup, "connected");
 
     await connectPromise;
@@ -184,7 +192,7 @@ describe("Generic OAuth integration provider", () => {
     const rejection = expect(cancel).rejects.toThrow(
       "Google Drive authorization was cancelled",
     );
-    await vi.waitFor(() => expect(openMock).toHaveBeenCalled());
+    await waitForNavigation(cancelled);
     postOutcome(cancelled, "cancelled");
     await rejection;
     // The popup's page closes itself, so it is left alone.
@@ -199,16 +207,17 @@ describe("Generic OAuth integration provider", () => {
     expect(openMock).not.toHaveBeenCalled();
   });
 
-  it("does not open a popup if aborted before the connect response", async () => {
+  it("closes the blank popup if aborted before the connect response", async () => {
     const controller = new AbortController();
-    openPopup();
+    const popup = openPopup();
     const connecting = drive.connect(undefined, controller.signal);
     controller.abort();
 
+    expect(popup.close).toHaveBeenCalledOnce();
     await expect(connecting).rejects.toThrow(
       "Google Drive authorization was cancelled",
     );
-    expect(openMock).not.toHaveBeenCalled();
+    expect(popup.location.href).toBe("about:blank");
   });
 
   it("aborts a pending connect and cleans up its popup, observers, and deadline", async () => {
@@ -224,7 +233,7 @@ describe("Generic OAuth integration provider", () => {
     const cancelled = expect(drive.connect(scope, signal)).rejects.toThrow(
       "Google Drive authorization was cancelled",
     );
-    await vi.waitFor(() => expect(openMock).toHaveBeenCalledOnce());
+    await waitForNavigation(popup);
 
     controller.abort();
 
@@ -253,9 +262,7 @@ describe("Generic OAuth integration provider", () => {
 
     const connectPromise = drive.connect();
 
-    await vi.waitFor(() => {
-      expect(openMock).toHaveBeenCalled();
-    });
+    await waitForNavigation(popup);
     postOutcome(popup, "connected", "https://backend.example.test");
 
     await connectPromise;
@@ -278,7 +285,7 @@ describe("Generic OAuth integration provider", () => {
       agentName: "mind",
       executionScope: "user",
     });
-    await vi.waitFor(() => expect(openMock).toHaveBeenCalled());
+    await waitForNavigation(popup);
 
     popup.closed = true;
     await vi.advanceTimersByTimeAsync(1000);
@@ -301,7 +308,7 @@ describe("Generic OAuth integration provider", () => {
     const connected = drive.connect();
     const settled = vi.fn();
     void connected.then(settled, settled);
-    await vi.waitFor(() => expect(openMock).toHaveBeenCalled());
+    await waitForNavigation(popup);
 
     broadcast.send("google_drive", "cancelled", "other-flow");
     await Promise.resolve();
@@ -323,7 +330,7 @@ describe("Generic OAuth integration provider", () => {
     const timedOut = expect(drive.connect()).rejects.toThrow(
       /authorization timed out/i,
     );
-    await vi.waitFor(() => expect(openMock).toHaveBeenCalled());
+    await waitForNavigation(popup);
     popup.closed = true;
 
     await vi.advanceTimersByTimeAsync(OAUTH_FLOW_TIMEOUT_MS);
@@ -350,9 +357,7 @@ describe("Generic OAuth integration provider", () => {
 
     const connectPromise = drive.connect();
 
-    await vi.waitFor(() => {
-      expect(openMock).toHaveBeenCalled();
-    });
+    await waitForNavigation(popup);
     postOutcome(popup, "connected", "https://evil.example.test");
 
     const rejection = expect(connectPromise).rejects.toThrow(
@@ -541,6 +546,33 @@ describe("Generic OAuth integration provider", () => {
     );
   });
 
+  it("opens the popup before Connect resolves and closes it if the request fails", async () => {
+    const popup = mockPopup();
+    let finishRequest!: (response: Response) => void;
+    fetchMock.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        finishRequest = resolve;
+      }),
+    );
+
+    const connecting = drive.connect();
+
+    expect(openMock).toHaveBeenCalledExactlyOnceWith(
+      "about:blank",
+      "_blank",
+      "width=500,height=700",
+    );
+    expect(openMock).toHaveBeenCalledBefore(fetchMock);
+    expect(popup.close).not.toHaveBeenCalled();
+    finishRequest(
+      Response.json({ detail: "Client setup required" }, { status: 503 }),
+    );
+
+    await expect(connecting).rejects.toThrow("Client setup required");
+    expect(popup.close).toHaveBeenCalledOnce();
+    expect(popup.location.href).toBe("about:blank");
+  });
+
   it("falls back to a generic connect error for a non-JSON error body", async () => {
     fetchMock.mockResolvedValueOnce({
       ok: false,
@@ -555,6 +587,7 @@ describe("Generic OAuth integration provider", () => {
   });
 
   it("fails connect when the backend returns no authorization URL", async () => {
+    const popup = mockPopup();
     fetchMock.mockResolvedValueOnce({
       ok: true,
       json: async () => ({ auth_url: "" }),
@@ -563,24 +596,25 @@ describe("Generic OAuth integration provider", () => {
     await expect(drive.connect()).rejects.toThrow(
       "Failed to connect Google Drive",
     );
-    expect(openMock).not.toHaveBeenCalled();
+    expect(popup.close).toHaveBeenCalledOnce();
   });
 
   it("sends the selected agent scope with status, connect, and disconnect", async () => {
     const scope = { agentName: "mind", executionScope: "user" as const };
+    const popup = mockPopup();
     fetchMock
       .mockResolvedValueOnce({ ok: true, json: async () => ({}) })
       .mockResolvedValueOnce({
         ok: true,
-        json: async () => ({ auth_url: "https://accounts.example.test/auth" }),
+        json: async () => ({ auth_url: authorizationUrl }),
       })
       .mockResolvedValueOnce({ ok: true });
-    openMock.mockReturnValue(null);
 
     await drive.loadStatus(scope);
-    await expect(drive.connect(scope)).rejects.toThrow(
-      "OAuth popup was blocked",
-    );
+    const connecting = drive.connect(scope);
+    await waitForNavigation(popup);
+    postOutcome(popup, "connected");
+    await connecting;
     await drive.disconnect(scope);
 
     expect(fetchMock.mock.calls).toEqual([
@@ -594,5 +628,11 @@ describe("Generic OAuth integration provider", () => {
         { method: "POST" },
       ],
     ]);
+  });
+
+  it("does not provision a client when the OAuth popup is blocked", async () => {
+    openMock.mockReturnValue(null);
+    await expect(drive.connect()).rejects.toThrow("OAuth popup was blocked");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

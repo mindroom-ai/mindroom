@@ -1080,7 +1080,7 @@ async def test_mcp_oauth_reports_a_refused_first_registration_without_naming_a_m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status_code", [429, 503], ids=["rate-limited", "unavailable"])
+@pytest.mark.parametrize("status_code", [408, 429, 503], ids=["timeout", "rate-limited", "unavailable"])
 async def test_mcp_oauth_reports_a_failed_moved_callback_registration_as_no_refusal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1094,10 +1094,10 @@ async def test_mcp_oauth_reports_a_failed_moved_callback_registration_as_no_refu
     monkeypatch.setattr(_MovableAuthorizationServerDiscoveryClient, "refusal_status", status_code)
     moved_paths = _runtime_paths(tmp_path, MINDROOM_PUBLIC_URL="https://acme.mindroom.chat")
 
-    with pytest.raises(OAuthProviderError) as failed:
+    with pytest.raises(OAuthProviderError, match="dynamic client registration failed") as failed:
         await provider.client_config_resolution_async(moved_paths)
 
-    assert not isinstance(failed.value, OAuthCallbackRefusedError)
+    assert type(failed.value) is OAuthProviderError
     assert _stored_mcp_client(moved_paths) == registered
 
 

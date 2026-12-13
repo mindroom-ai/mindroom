@@ -36,6 +36,8 @@ from mindroom.origins import configured_public_url, local_api_origin
 from mindroom.server_fetch_url import ServerFetchUrlError
 
 if TYPE_CHECKING:
+    from typing import Self
+
     import httpx2
 
     from mindroom.constants import RuntimePaths
@@ -49,6 +51,7 @@ __all__ = [
     "OAuthClientConfig",
     "OAuthClientConfigResolution",
     "OAuthClientRegistrationRefusedError",
+    "OAuthClientSetupUnavailableError",
     "OAuthConnectionIssue",
     "OAuthConnectionRequired",
     "OAuthConsentGroup",
@@ -95,6 +98,7 @@ _REFRESH_GRANT_DEADLINE_SECONDS = 25.0
 _REFRESH_REPEAT_MIN_SECONDS = 2.0
 _DEFAULT_TOKEN_ENDPOINT_AUTH_METHOD: _TokenEndpointAuthMethod = "client_secret_post"  # noqa: S105
 _PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD: _TokenEndpointAuthMethod = "none"  # noqa: S105
+_CUSTOM_OAUTH_CLIENT_GUIDANCE = "An administrator can configure a custom OAuth client in the MindRoom dashboard."
 _SUPPORTED_TOKEN_ENDPOINT_AUTH_METHODS = frozenset(
     {_PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD, "client_secret_post", "client_secret_basic"},
 )
@@ -248,16 +252,26 @@ class OAuthUserFacingError(OAuthProviderError):
     """Raised when a provider cannot connect for a reason the person can act on; the message is safe to show."""
 
 
-class OAuthClientRegistrationRefusedError(OAuthUserFacingError):
-    """Raised on an explicit client registration refusal, not a transport or server failure."""
+class OAuthClientSetupUnavailableError(OAuthUserFacingError):
+    """Automatic setup cannot proceed without administrator action, not a failure to reach the server."""
 
-    public_detail = (
-        "The authorization server refused automatic OAuth client registration. "
-        "An administrator can configure a custom OAuth client in the MindRoom dashboard."
-    )
+    public_detail = f"Automatic OAuth client setup is unavailable. {_CUSTOM_OAUTH_CLIENT_GUIDANCE}"
 
     def __init__(self, message: str | None = None) -> None:
         super().__init__(message or self.public_detail)
+
+    @classmethod
+    def for_unsupported_method(cls, reason: str) -> Self:
+        """Include the reason in the dashboard without exposing it in the Connections portal."""
+        return cls(f"{reason.rstrip('.')}. {_CUSTOM_OAUTH_CLIENT_GUIDANCE}")
+
+
+class OAuthClientRegistrationRefusedError(OAuthClientSetupUnavailableError):
+    """Raised on an explicit client registration refusal, not a transport or server failure."""
+
+    public_detail = (
+        f"The authorization server refused automatic OAuth client registration. {_CUSTOM_OAUTH_CLIENT_GUIDANCE}"
+    )
 
 
 class OAuthCallbackRefusedError(OAuthClientRegistrationRefusedError):
@@ -853,6 +867,11 @@ class OAuthProvider:
         return (*self.client_config_services, *self.shared_client_config_services)
 
     @property
+    def client_config_secret_required(self) -> bool:
+        """Return whether an operator-supplied client must have a secret."""
+        return self.token_endpoint_auth_method != _PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD
+
+    @property
     def redirect_path(self) -> str:
         """Return the relative MindRoom callback path for this provider."""
         return self.default_redirect_path or f"/api/oauth/{self.id}/callback"
@@ -945,9 +964,7 @@ class OAuthProvider:
         client_secret = credentials.get("client_secret")
         if not isinstance(client_id, str) or not client_id.strip():
             return None
-        if self.token_endpoint_auth_method != _PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD and (
-            not isinstance(client_secret, str) or not client_secret.strip()
-        ):
+        if self.client_config_secret_required and (not isinstance(client_secret, str) or not client_secret.strip()):
             return None
         redirect_uri = credentials.get("redirect_uri") if use_stored_redirect_uri else None
         return OAuthClientConfig(
@@ -985,11 +1002,7 @@ class OAuthProvider:
     def _missing_client_config_error(self) -> _OAuthProviderNotConfiguredError:
         """Build one safe client-configuration error."""
         services = ", ".join(self.all_client_config_services) or "a *_oauth_client credential service"
-        required_fields = (
-            "client_id"
-            if self.token_endpoint_auth_method == _PUBLIC_TOKEN_ENDPOINT_AUTH_METHOD
-            else "client_id and client_secret"
-        )
+        required_fields = "client_id and client_secret" if self.client_config_secret_required else "client_id"
         msg = f"OAuth provider '{self.id}' is not configured. Store {required_fields} in {services}."
         return _OAuthProviderNotConfiguredError(msg)
 

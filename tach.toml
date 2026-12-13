@@ -2604,6 +2604,7 @@ expose = [
     "OAuthClientConfig",
     "OAuthClientConfigResolution",
     "OAuthClientRegistrationRefusedError",
+    "OAuthClientSetupUnavailableError",
     "OAuthConnectionIssue",
     "OAuthConnectionRequired",
     "OAuthConsentGroup",
