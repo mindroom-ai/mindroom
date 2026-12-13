@@ -8,6 +8,7 @@ import json
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from contextvars import Context
 from dataclasses import asdict, dataclass
+from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any, NoReturn, Protocol, cast, runtime_checkable
 from uuid import uuid4
@@ -41,7 +42,7 @@ from mindroom.mcp.errors import (
 from mindroom.mcp.oauth import mcp_oauth_provider, mcp_oauth_provider_id
 from mindroom.mcp.registry import mcp_tool_name
 from mindroom.mcp.results import tool_value_from_call_result
-from mindroom.mcp.transports import build_transport_handle
+from mindroom.mcp.transports import build_transport_handle, call_with_streamable_http_cleanup
 from mindroom.mcp.types import (
     MCPDiscoveredTool,
     MCPOAuthCredentialScope,
@@ -1359,15 +1360,17 @@ class MCPServerManager:
             msg = f"MCP server '{state.server_id}' is not connected"
             raise MCPConnectionError(state.server_id, msg)
         try:
+            call = partial(
+                session.call_tool,
+                remote_tool_name,
+                arguments=arguments,
+                read_timeout_seconds=timeout_seconds,
+                progress_callback=progress_callback,
+            )
             # The SDK keeps the context each request is sent from until the session's next message, and a
             # turn's contextvars hold its Agent and tools.
             call_task = asyncio.create_task(
-                session.call_tool(
-                    remote_tool_name,
-                    arguments=arguments,
-                    read_timeout_seconds=timeout_seconds,
-                    progress_callback=progress_callback,
-                ),
+                call_with_streamable_http_cleanup(call) if state.config.transport == "streamable-http" else call(),
                 context=Context(),
             )
             if owner_task is not None:
