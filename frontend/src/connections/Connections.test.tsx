@@ -1068,7 +1068,9 @@ describe("connections", () => {
         document: document.implementation.createHTMLDocument(),
       };
       vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window);
-      installApi({ [`${mailPath}/connect`]: async () => json({ detail }, 503) });
+      installApi({
+        [`${mailPath}/connect`]: async () => json({ detail }, 503),
+      });
 
       render(<Connections />);
       await expandAgent();
