@@ -16,7 +16,9 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, cast
+from weakref import WeakSet
 
 import structlog
 
@@ -291,6 +293,26 @@ def _build_logger_levels(
 _MAX_QUEUED_LOG_RECORDS = 10_000
 
 
+# A dictConfig can close a handler while its logger still owns it and a drop warning is pending.
+_EXIT_DROP_HANDLERS: WeakSet[_QueuedLogHandler] = WeakSet()
+_EXIT_DROP_HANDLERS_LOCK = Lock()
+_logging_at_exit = False
+
+
+@atexit.register
+def _report_drops_at_exit() -> None:
+    """Report external drop notices before closing the queued outputs that could receive them."""
+    global _logging_at_exit
+    if _logging_at_exit:
+        return
+    _logging_at_exit = True
+    with _EXIT_DROP_HANDLERS_LOCK:
+        handlers = list(_EXIT_DROP_HANDLERS)
+    for handler in handlers:
+        with suppress(Exception):
+            handler.flush()
+
+
 class _LogFile(logging.FileHandler):
     """A log file whose failed reopen is reported like a failed write, so it cannot end the writer thread."""
 
@@ -345,6 +367,9 @@ class _QueuedLogHandler(logging.handlers.QueueHandler):
         self._on_dropped_records = on_dropped_records
         self._pending_drop_notice = 0
         self._atexit_registered = False
+        if on_dropped_records is not None:
+            with _EXIT_DROP_HANDLERS_LOCK:
+                _EXIT_DROP_HANDLERS.add(self)
 
     @classmethod
     def to_file(cls, filename: str, mode: str, encoding: str) -> _QueuedLogHandler:
@@ -369,6 +394,11 @@ class _QueuedLogHandler(logging.handlers.QueueHandler):
 
     def enqueue(self, record: logging.LogRecord) -> None:
         """Queue the formatted record, or count it as dropped from the cap until the writer has caught up."""
+        if _logging_at_exit:
+            # At exit we cannot start threads. Drain earlier records, then write the warning directly.
+            self._drain()
+            self._target.handle(record)
+            return
         queued_records = cast("queue.SimpleQueue[logging.LogRecord]", self.queue).qsize()
         if queued_records >= _MAX_QUEUED_LOG_RECORDS or (self._dropped_records and queued_records):
             self._dropped_records += 1
@@ -381,7 +411,7 @@ class _QueuedLogHandler(logging.handlers.QueueHandler):
             self.listener = listener
             # A later dictConfig drops this handler from the list logging.shutdown closes at exit.
             if not self._atexit_registered:
-                atexit.register(self.close)
+                atexit.register(self._close_at_exit)
                 self._atexit_registered = True
         self._note_dropped_records()
         self.queue.put_nowait(record)
@@ -428,14 +458,20 @@ class _QueuedLogHandler(logging.handlers.QueueHandler):
             dropped, self._pending_drop_notice = self._pending_drop_notice, 0
         self._report_dropped_records(dropped)
 
+    def _close_at_exit(self) -> None:
+        # Run the reporting drain before whichever sink's exit hook runs first.
+        _report_drops_at_exit()
+        with suppress(Exception):
+            self.close()
+
     def close(self) -> None:
         """Write every queued record, then close the output."""
         assert self.lock is not None
         with self.lock:
-            # Leave any external warning for an explicit flush or a record after dictConfig.
+            # Leave external warnings for flush(), a later record, or the process-exit drain.
             self._drain()
             if self._atexit_registered:
-                atexit.unregister(self.close)
+                atexit.unregister(self._close_at_exit)
                 self._atexit_registered = False
         with suppress(Exception):
             self._target.close()

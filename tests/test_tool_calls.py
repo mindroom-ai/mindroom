@@ -573,6 +573,75 @@ for index in range(1, 1000):
     assert [json.loads(line)["result"] for line in log_path.read_text().splitlines()] == list(range(1000))
 
 
+@pytest.mark.parametrize("reconfigure", [False, True], ids=["main_writer_started_late", "closed_by_dictconfig"])
+def test_tool_call_log_reports_drops_at_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reconfigure: bool,
+) -> None:
+    """Overflow warns once on clean exit even if no later tool call or explicit flush reports it."""
+    monkeypatch.setenv("MINDROOM_LOG_FORMAT", "json")
+    child = """
+import logging.config
+import sys
+import threading
+from pathlib import Path
+
+from mindroom import logging_config
+from mindroom.constants import tracking_dir
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.test_tool_calls import _record_test_call
+
+root = Path(sys.argv[1])
+app_log = root / "app.log"
+logging_config.setup_subprocess_logging(app_log)
+runtime_paths = test_runtime_paths(root)
+tool_log = tracking_dir(runtime_paths) / "tool_calls.jsonl"
+stalled, release = threading.Event(), threading.Event()
+flush_file = logging.FileHandler.flush
+
+def stall_tool_log(handler):
+    if handler.baseFilename == str(tool_log) and not stalled.is_set():
+        stalled.set()
+        release.wait(timeout=10)
+    flush_file(handler)
+
+logging.FileHandler.flush = stall_tool_log
+logging_config._MAX_QUEUED_LOG_RECORDS = 1
+try:
+    _record_test_call(runtime_paths, 0)
+    assert stalled.wait(timeout=5)
+    for index in range(1, 5):
+        _record_test_call(runtime_paths, index)
+finally:
+    release.set()
+
+if sys.argv[2] == "True":
+    logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
+    assert app_log.read_text() == "", "dictConfig must not report a drop while holding logging's lock"
+else:
+    logging_config.get_logger("child").warning("Started the main writers after the tool writer")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", child, str(tmp_path), str(reconfigure)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+    tool_log = tmp_path / "mindroom_data" / "tracking" / "tool_calls.jsonl"
+    assert [json.loads(line)["result"] for line in tool_log.read_text().splitlines()] == [0, 1]
+    for output in (result.stderr, (tmp_path / "app.log").read_text()):
+        drops = [record for line in output.splitlines() if "dropped_records" in (record := json.loads(line))]
+        [warning] = drops
+        assert warning["event"] == "Tool call log dropped records while its writes were stalled"
+        assert warning["path"] == str(tool_log)
+        assert warning["dropped_records"] == 3
+
+
 def test_record_tool_failure_writes_jsonl_and_rotates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Failure records should append to JSONL and honor rotation limits."""
     runtime_paths = test_runtime_paths(tmp_path)
