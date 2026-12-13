@@ -677,7 +677,7 @@ def test_bundled_large_support_file_is_auto_saved(tmp_path: Path) -> None:
     )
     assert skills is not None
     [tool] = adapt_toolkit(skills).functions
-    path = "references/llms-full.txt"
+    path = "references/page__cli__index.md"
     receipt = tool.entrypoint("mindroom-docs", path)["mindroom_tool_output"]
     assert receipt["status"] == "saved_to_file"
     assert receipt["auto_saved"]

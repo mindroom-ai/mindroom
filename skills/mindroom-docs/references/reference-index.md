@@ -5,7 +5,6 @@ Generated from `docs/` via `.github/scripts/generate_skill_references.py`.
 ## Primary references
 
 - `llms.txt`: compact documentation index.
-- `llms-full.txt`: full merged documentation corpus.
 
 ## Page references
 

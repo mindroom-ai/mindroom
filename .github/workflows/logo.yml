@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths:
       - assets/logo/**
-      - frontend/public/logo*
+      - frontend/public/logo.svg
       - frontend/public/favicon.png
       - docs/assets/logo*
       - docs/assets/favicon.png
@@ -18,7 +18,7 @@ on:
   pull_request:
     paths:
       - assets/logo/**
-      - frontend/public/logo*
+      - frontend/public/logo.svg
       - frontend/public/favicon.png
       - docs/assets/logo*
       - docs/assets/favicon.png
