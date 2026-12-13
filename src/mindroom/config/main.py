@@ -1347,6 +1347,12 @@ class Config(BaseModel):
                 payload.pop("knowledge_bases", None)
         return _strip_empty_root_sections(payload)
 
+    def effective_reload_state(self) -> tuple[dict[str, object], object, tuple[object, ...]]:
+        """Compare runtime config, preserving typed approval rules and plugin settings."""
+        payload = self.runtime_model_dump()
+        payload.pop("plugins", None)
+        return payload, self.tool_approval, tuple(entry.reload_state() for entry in self.plugins)
+
     def redacted_authored_model_dump(self) -> dict[str, Any]:
         """Serialize authored config for display, masking schema-marked secrets and credential-named keys."""
         return redact_authored_config(self.authored_model_dump())

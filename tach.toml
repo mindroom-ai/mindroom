@@ -15130,6 +15130,7 @@ expose = [
     "require_room_member",
     "require_room_messenger",
     "require_room_reader",
+    "runtime_room_reader",
     "stream_room_reader",
     "tool_room_plaintext_power",
     "worker_relay",

@@ -4,12 +4,13 @@ Each read happens only once the caller is found joined to the room, through a ru
 first, and answers 503 rather than a guess when Matrix cannot answer.
 """
 
+from __future__ import annotations
+
 import asyncio
 import math
-from collections.abc import Awaitable
 from types import SimpleNamespace
-from typing import Annotated
-from unittest.mock import AsyncMock
+from typing import TYPE_CHECKING, Annotated
+from unittest.mock import AsyncMock, call
 from urllib.parse import quote
 
 import nio
@@ -17,14 +18,33 @@ import pytest
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
-from mindroom.api import room_reads
+from mindroom import plugin_http
+from mindroom.api import config_lifecycle, room_reads
 from mindroom.api.app_state import ensure_app_state
 from mindroom.api.client_sessions import client_session_store
+from mindroom.api.main import initialize_api_app
+from mindroom.config.main import Config
 from mindroom.matrix import rooms
 from mindroom.matrix.client_session import _RoomStateResponse
 from mindroom.matrix.rooms import is_dm_room
 from mindroom.orchestration.plugin_http_runtime import bind_room_members, unbind_room_members
-from mindroom.plugin_http import ClientUser, RoomPower, RoomReader, client_rooms, require_room_reader
+from mindroom.plugin_http import (
+    ClientUser,
+    RoomPower,
+    RoomReader,
+    client_rooms,
+    require_room_reader,
+    runtime_room_reader,
+)
+from tests.api.conftest import publish_api_config
+from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.runtime_fixture_helpers import test_runtime_paths
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable
+    from pathlib import Path
+
+    from mindroom.constants import RuntimePaths
 
 ROOM = "!room:example.org"
 OTHER_ROOM = "!other:example.org"
@@ -121,7 +141,17 @@ def _client(
 def _bound(client: SimpleNamespace) -> FastAPI:
     """An app whose room readers ask only a running router bot with ``client``."""
     app = FastAPI()
-    bind_room_members(app, {"router": SimpleNamespace(client=client, running=True)})  # type: ignore[dict-item]
+    bind_room_members(app, {"router": SimpleNamespace(client=client, running=True, config=Config())})  # type: ignore[dict-item]
+    return app
+
+
+def _embedded_app(client: SimpleNamespace, paths: RuntimePaths, config: Config | None = None) -> FastAPI:
+    """Register an embedded app, with the fake Matrix client serving its real room reads."""
+    app = _bound(client)
+    initialize_api_app(app, paths)
+    bind_test_embedded_runtime(app)
+    if config is not None:
+        publish_api_config(app, config)
     return app
 
 
@@ -147,6 +177,125 @@ async def _answer(read: Awaitable[object]) -> tuple[int, object]:
 
 async def _never_answers(*_args: object) -> None:
     await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_config", [True, False], ids=["same-instance", "equivalent-config"])
+async def test_runtime_reader_reads_fresh_members_without_a_session(tmp_path: Path, same_config: bool) -> None:
+    """Both forms of matching config open a working reader without request auth and with live membership."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config()
+    expected = config if same_config else Config()
+    client = _client({ALICE: "Alice", BOB: "Bob"})
+    app = _embedded_app(client, paths, config)
+    user = ClientUser(ALICE)
+
+    reader = await runtime_room_reader(paths, user, ROOM, expected_config=expected)
+    assert reader.user is user
+    assert dict(reader.members) == {ALICE: "Alice", BOB: "Bob"}
+    assert (await reader.power()).is_admin(ALICE)
+    assert await reader.agents() == []
+    assert (await _answer(reader.agent(ROUTER)))[0] == 403
+
+    client.joined_members.return_value = _joined(ROOM, {ALICE: "Alice in Wonderland"})
+    fresh = await runtime_room_reader(paths, user, ROOM, expected_config=expected)
+    assert dict(fresh.members) == {ALICE: "Alice in Wonderland"}
+    assert client.joined_members.await_args_list == [call(ROOM), call(ROOM)]
+    unbind_room_members(app)
+
+
+@pytest.mark.asyncio
+async def test_runtime_reader_refuses_missing_or_ambiguous_apps(tmp_path: Path) -> None:
+    """Do not ask Matrix when the runtime has no registered room API or more than one."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config()
+    user = ClientUser(ALICE)
+    unavailable = (503, "Room membership is unavailable.")
+    assert await _answer(runtime_room_reader(paths, user, ROOM, expected_config=config)) == unavailable
+
+    client = _client()
+    apps = [_embedded_app(client, paths, config) for _ in range(2)]
+    assert await _answer(runtime_room_reader(paths, user, ROOM, expected_config=config)) == unavailable
+    client.joined_members.assert_not_awaited()
+    for app in apps:
+        unbind_room_members(app)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drift", ["unloaded", "timezone", "plugin", "approval"])
+async def test_runtime_reader_refuses_unavailable_or_changed_config(tmp_path: Path, drift: str) -> None:
+    """A publication mismatch fails before membership, even if Python considers the serialized values equal."""
+    paths = test_runtime_paths(tmp_path)
+    expected = Config.model_validate(
+        {
+            "plugins": [{"path": "plugins/demo", "settings": {"flag": True}}],
+            "tool_approval": {"rules": [{"match": "demo", "action": "require_approval", "arguments": {"flag": True}}]},
+        },
+    )
+    live = expected.model_copy(deep=True)
+    if drift == "timezone":
+        live.timezone = "Europe/Paris"
+    elif drift == "plugin":
+        live.plugins[0].settings["flag"] = 1
+    elif drift == "approval":
+        assert live.tool_approval.rules[0].arguments is not None
+        live.tool_approval.rules[0].arguments["flag"] = 1
+
+    client = _client()
+    app = _embedded_app(client, paths, None if drift == "unloaded" else live)
+    assert await _answer(runtime_room_reader(paths, ClientUser(ALICE), ROOM, expected_config=expected)) == (
+        503,
+        "Room membership is unavailable.",
+    )
+    client.joined_members.assert_not_awaited()
+    unbind_room_members(app)
+
+
+@pytest.mark.asyncio
+async def test_runtime_reader_refuses_a_runtime_move_before_snapshot_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even the same config cannot authorize a room read after the app moves to another runtime."""
+    paths = test_runtime_paths(tmp_path)
+    other_paths = test_runtime_paths(tmp_path / "other")
+    config = Config()
+    client = _client()
+    app = _embedded_app(client, paths, config)
+
+    def discover_then_move(runtime_paths: RuntimePaths) -> FastAPI:
+        matched = config_lifecycle.embedded_room_api_app(runtime_paths)
+        assert matched is app
+        assert config_lifecycle.publish_runtime_paths(config_lifecycle.require_api_state(app), other_paths)
+        publish_api_config(app, config)
+        return matched
+
+    monkeypatch.setattr(plugin_http, "embedded_room_api_app", discover_then_move)
+    assert await _answer(runtime_room_reader(paths, ClientUser(ALICE), ROOM, expected_config=config)) == (
+        503,
+        "Room membership is unavailable.",
+    )
+    client.joined_members.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_runtime_reader_keeps_the_live_membership_errors(tmp_path: Path) -> None:
+    """A known non-member gets 403, not the 503 that an unavailable membership lookup gets."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config()
+    client = _client()
+    app = _embedded_app(client, paths, config)
+    user = ClientUser(BOB)
+    assert await _answer(runtime_room_reader(paths, user, ROOM, expected_config=config)) == (
+        403,
+        "Not a member of this room.",
+    )
+    client.joined_members.return_value = nio.JoinedMembersError("M_UNKNOWN", "Unavailable")
+    assert await _answer(runtime_room_reader(paths, user, ROOM, expected_config=config)) == (
+        503,
+        "Room membership lookup failed; try again.",
+    )
+    unbind_room_members(app)
 
 
 @pytest.mark.asyncio

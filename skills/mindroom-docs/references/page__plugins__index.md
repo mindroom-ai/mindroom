@@ -220,6 +220,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.70 adds [`runtime_room_reader`](#reading-a-room) for trusted background room reads.
 Plugin API 1.69 adds verified plaintext power reads for [routes](#reading-a-room) and [tools](#tool-runtime-context), and the [requester identity helpers](#people-agents-and-administrators).
 Plugin API 1.68 adds [`OAuthDiscoveryConfig.client_registration`](#oauth-providers), an opt-in registration preference of `"auto"`, `"dcr"`, or `"cimd"`.
 Plugin API 1.67 adds [memory backends](#memory-backends), [reply memory exposures](https://docs.mindroom.chat/hooks/#reply-memory-exposures), and [multi-type room state snapshots](https://docs.mindroom.chat/hooks/#room-state-and-recent-messages).
@@ -1237,6 +1238,11 @@ async def roster(reader: Annotated[RoomReader, Depends(require_room_reader)]) ->
         raise HTTPException(403, "Only room admins see the roster.")
     return {user_id: name or user_id for user_id, name in reader.members.items()}
 ```
+
+`await runtime_room_reader(runtime_paths, user, room_id, expected_config=config)` from `mindroom.plugin_http` opens a fresh `RoomReader` for trusted background work without an HTTP request or WebSocket connection.
+Pass the runtime and `ClientUser` from server-owned state, never from an unauthenticated request.
+It checks room membership and workspace admission just as a client request does, and answers 503 if the embedded room API or its config is unavailable or if the live config no longer matches `expected_config`.
+Plugins using this helper declare `"mindroom_plugin_api": "1.70"`.
 
 | Member | Value |
 |--------|-------|

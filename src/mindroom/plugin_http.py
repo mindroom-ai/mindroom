@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Annotated, Protocol, cast, overload, runtime_c
 
 import nio
 from fastapi import HTTPException, Path, Request, WebSocket, WebSocketDisconnect, status
-from fastapi.requests import HTTPConnection  # noqa: TC002 - FastAPI resolves dependency annotations.
+from fastapi.requests import HTTPConnection
 
 from mindroom.api import plugin_origins
 from mindroom.api.app_state import ensure_app_state
@@ -29,6 +29,7 @@ from mindroom.api.client_sessions import (
 )
 from mindroom.api.config_lifecycle import (
     bind_current_request_snapshot,
+    embedded_room_api_app,
     rebind_current_request_snapshot,
     require_api_state,
 )
@@ -106,6 +107,7 @@ if TYPE_CHECKING:
     from mindroom.api.client_sessions import ClientSession
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.event_sources import EventSourceEmitter
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -138,6 +140,7 @@ __all__ = [
     "require_room_member",
     "require_room_messenger",
     "require_room_reader",
+    "runtime_room_reader",
     "stream_room_reader",
     "tool_room_plaintext_power",
     "worker_relay",
@@ -642,6 +645,36 @@ async def stream_room_reader(websocket: HTTPConnection, user: ClientUser, room_i
     """
     rebind_current_request_snapshot(websocket)
     return await _room_reader(websocket, user, room_id)
+
+
+async def runtime_room_reader(
+    runtime_paths: RuntimePaths,
+    user: ClientUser,
+    room_id: str,
+    *,
+    expected_config: Config,
+) -> RoomReader:
+    """Open a fresh room reader for trusted background work on behalf of an identified user.
+
+    The caller supplies the runtime and user from server-owned state, never from an unauthenticated request.
+    Membership and workspace admission are identical to those for a client request.
+    """
+    app = embedded_room_api_app(runtime_paths)
+    if app is None:
+        raise HTTPException(503, "Room membership is unavailable.")
+    connection = HTTPConnection({"type": "http", "app": app})
+    snapshot = bind_current_request_snapshot(connection)
+    config = snapshot.runtime_config
+    if (
+        snapshot.runtime_paths != runtime_paths
+        or config is None
+        or (
+            config is not expected_config
+            and config.effective_reload_state() != expected_config.effective_reload_state()
+        )
+    ):
+        raise HTTPException(503, "Room membership is unavailable.")
+    return await _room_reader(connection, user, room_id)
 
 
 async def _room_reader(connection: HTTPConnection, user: ClientUser, room_id: str) -> RoomReader:
