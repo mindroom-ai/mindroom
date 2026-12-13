@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.goal_mode import is_goal_action, is_goal_start, objective_error
+from mindroom.goal_mode import goal_start_error, is_goal_action, is_goal_start
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.runs import FailingTool, ToolExecution
@@ -423,7 +423,7 @@ def _goal_start_refusal(function: ToolFunction, arguments: dict[str, Any], batch
         validate_tool_arguments(function, arguments)
     except InvalidToolArgumentsError as exc:
         return str(exc)
-    if error := objective_error(arguments["goal"].strip()):
+    if error := goal_start_error(arguments["goal"]):
         return f"Invalid tool arguments: {error}"
     return "Call start_goal alone." if batch_size != 1 else None
 

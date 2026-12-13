@@ -24,9 +24,9 @@ __all__ = [
     "GOAL_INSTRUCTIONS",
     "START_GOAL_TOOL_OFFER",
     "GoalTools",
+    "goal_start_error",
     "is_goal_action",
     "is_goal_start",
-    "objective_error",
     "observed_goal_owner",
     "persist_goal_outcome",
     "recorded_goal_status",
@@ -84,13 +84,17 @@ def persist_goal_outcome(record: AnyRunRecord) -> None:
         record.metadata = stamp_goal_owner(record.metadata, owner)
 
 
+def goal_start_error(goal: object) -> str | None:
+    """Validate the start_goal argument both before approval and at execution."""
+    return objective_error(goal.strip() if isinstance(goal, str) else "")
+
+
 def _start_goal(goal: str) -> ToolOutcome:
     """Propose goal mode for multi-step tasks that benefit from autonomous work until you call complete_goal.
 
     Do not use for simple questions or quick replies. Call start_goal alone, not in a batch. The user must approve it.
     """
-    normalized = goal.strip() if isinstance(goal, str) else ""
-    if error := objective_error(normalized):
+    if error := goal_start_error(goal):
         return ToolOutcome(content=error, is_error=True)
     return ToolOutcome(content="Goal mode approved and activated.", stop_after_call=True)
 
