@@ -14,6 +14,7 @@ from mindroom.constants import runtime_matrix_homeserver
 from mindroom.credentials.manager import CredentialsUnreadableError, get_runtime_credentials_manager
 from mindroom.desktop import DESKTOP_PAIRING_GUIDANCE
 from mindroom.desktop.configuration import (
+    DESKTOP_PAIRING_LINK_REQUIRED,
     DesktopComputerError,
     DesktopConfigurationState,
     DesktopConfigurationStatus,
@@ -224,8 +225,7 @@ def _validate_desktop_scope(scope: DesktopCommandScope) -> bool:
         raise DesktopPairingError(error)
     requesters = public_desktop_pairing_requesters(share_config, scope.agent_name, scope.runtime_paths)
     if requesters == ():
-        msg = "This install has no linked owner. Ask its operator to run `mindroom connect` again."
-        raise DesktopPairingError(msg)
+        raise DesktopPairingError(DESKTOP_PAIRING_LINK_REQUIRED)
     if (
         not requesters
         or scope.requester_id not in requesters

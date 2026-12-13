@@ -154,6 +154,11 @@ async def test_publisher_reconciles_applied_config_and_ready_agent_identity(
     "overrides",
     [
         {"MATRIX_HOMESERVER": "https://example.org"},
+        {
+            "MATRIX_HOMESERVER": "https://matrix.internal.test",
+            "MATRIX_SERVER_NAME": "mindroom.chat",
+            "MINDROOM_PROVISIONING_URL": "https://mindroom.chat",
+        },
         {"MINDROOM_LOCAL_CLIENT_ID": "", "MINDROOM_LOCAL_CLIENT_SECRET": ""},
     ],
 )

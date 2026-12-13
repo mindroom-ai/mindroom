@@ -11,12 +11,13 @@ from urllib.parse import quote
 
 import httpx
 
-from mindroom.constants import DEFAULT_MATRIX_HOMESERVER, runtime_mindroom_namespace, tracking_dir
-from mindroom.desktop.configuration import (
-    desktop_pairing_error,
-    public_desktop_pairing_requesters,
-    uses_public_desktop_pairing,
+from mindroom.constants import (
+    DEFAULT_MATRIX_HOMESERVER,
+    runtime_matrix_homeserver,
+    runtime_mindroom_namespace,
+    tracking_dir,
 )
+from mindroom.desktop.configuration import desktop_pairing_error, public_desktop_pairing_requesters
 from mindroom.logging_config import get_logger
 from mindroom.matrix.provisioning import local_client_credentials_rejected
 from mindroom.matrix.provisioning_env import (
@@ -104,7 +105,10 @@ async def _mint_agent_proof(client: httpx.AsyncClient, share: _AgentShare) -> st
 
 
 def _publication_headers(paths: RuntimePaths) -> dict[str, str] | None:
-    if not uses_public_desktop_pairing(paths) or provisioning_url_from_env(paths) != DEFAULT_MATRIX_HOMESERVER:
+    if (
+        runtime_matrix_homeserver(paths) != DEFAULT_MATRIX_HOMESERVER
+        or provisioning_url_from_env(paths) != DEFAULT_MATRIX_HOMESERVER
+    ):
         return None
     try:
         credentials = local_provisioning_client_credentials_from_env(paths)

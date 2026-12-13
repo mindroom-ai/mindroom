@@ -12,7 +12,6 @@ from mindroom.config.personal_agents import PersonalAgentRoster, read_personal_a
 from mindroom.constants import (
     DEFAULT_MATRIX_HOMESERVER,
     OWNER_MATRIX_USER_ID_ENV,
-    is_hosted_matrix_homeserver,
     runtime_matrix_homeserver,
 )
 from mindroom.desktop.protocol import MAX_COMMAND_TTL_MS, DesktopComputerSummary
@@ -20,7 +19,7 @@ from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.identity import parse_current_matrix_user_id
 from mindroom.matrix.provisioning_env import local_provisioning_client_credentials_from_env
 from mindroom.matrix_identifiers import has_agent_username
-from mindroom.requester_identity import is_human_requester_id
+from mindroom.requester_identity import is_human_requester_id, runtime_matrix_domain
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -29,7 +28,9 @@ if TYPE_CHECKING:
     from mindroom.config.personal_agents import CreatedAgentEntry, PersonalAgentRosterEntry
     from mindroom.constants import RuntimePaths
 
+_PUBLIC_MATRIX_DOMAIN = DEFAULT_MATRIX_HOMESERVER.removeprefix("https://")
 _IDENTITY_FIELDS = frozenset({"device_user_id", "device_id", "device_ed25519"})
+DESKTOP_PAIRING_LINK_REQUIRED = "This install is not linked. Ask its operator to run `mindroom connect`."
 COMPUTER_SELECTOR_DESCRIPTION = (
     "Computer from desktop_read(action='list_computers'): pair:<ref>, exact device ID, label, or hostname. "
     "Required when multiple computers are paired. Use the canonical selector from receipts for follow-ups."
@@ -285,8 +286,11 @@ def desktop_pairing_owners(
 
 
 def uses_public_desktop_pairing(runtime_paths: RuntimePaths) -> bool:
-    """Use public pairing policy only on the hosted Matrix homeserver."""
-    return is_hosted_matrix_homeserver(runtime_matrix_homeserver(runtime_paths))
+    """Use public pairing policy for the hosted service, including internal Matrix transport."""
+    return (
+        runtime_matrix_homeserver(runtime_paths) == DEFAULT_MATRIX_HOMESERVER
+        or runtime_matrix_domain(runtime_paths) == _PUBLIC_MATRIX_DOMAIN
+    )
 
 
 def public_desktop_share_config(
@@ -309,33 +313,32 @@ def public_desktop_pairing_requesters(config: Config, agent_name: str, paths: Ru
     """Return the linked owner first and exact eligible guests, or None for agents outside this policy."""
     if not uses_public_desktop_pairing(paths) or config.generated_agent_owners(agent_name) is not None:
         return None
-    domain = DEFAULT_MATRIX_HOMESERVER.removeprefix("https://")
 
     def is_local_human(user_id: str) -> bool:
         return (
-            user_id.partition(":")[2] == domain
+            user_id.partition(":")[2] == _PUBLIC_MATRIX_DOMAIN
             and not has_agent_username(user_id)
             and is_human_requester_id(user_id, config, paths)
         )
 
     owner = paths.env_value(OWNER_MATRIX_USER_ID_ENV)
     try:
-        if owner is None or parse_current_matrix_user_id(owner) != owner or not is_local_human(owner):
+        if (
+            local_provisioning_client_credentials_from_env(paths) is None
+            or owner is None
+            or parse_current_matrix_user_id(owner) != owner
+            or not is_local_human(owner)
+        ):
             return ()
+        guests = config.agents[agent_name].desktop_pairing_users
+        return (owner, *(user for user in guests if user != owner and is_local_human(user)))
     except ValueError:
         return ()
-    guests = config.agents[agent_name].desktop_pairing_users
-    if guests:
-        try:
-            if local_provisioning_client_credentials_from_env(paths) is not None:
-                return (owner, *(user for user in guests if user != owner and is_local_human(user)))
-        except ValueError:
-            pass  # Incomplete pairing credentials cannot enable guest pairing.
-    return (owner,)
 
 
 __all__ = [
     "COMPUTER_SELECTOR_DESCRIPTION",
+    "DESKTOP_PAIRING_LINK_REQUIRED",
     "DesktopComputer",
     "DesktopComputerError",
     "DesktopConfigurationState",

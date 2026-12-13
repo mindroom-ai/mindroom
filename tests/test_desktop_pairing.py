@@ -2803,6 +2803,51 @@ def _public_paths(tmp_path: Path) -> RuntimePaths:
     )
 
 
+@pytest.mark.parametrize(
+    ("overrides", "requester", "error"),
+    [
+        ({"MATRIX_HOMESERVER": "https://matrix.internal.test"}, _PUBLIC_GUEST, "has not been shared"),
+        ({"MINDROOM_LOCAL_CLIENT_ID": "", "MINDROOM_LOCAL_CLIENT_SECRET": ""}, _PUBLIC_OWNER, "mindroom connect"),
+        ({"MINDROOM_LOCAL_CLIENT_SECRET": ""}, _PUBLIC_OWNER, "mindroom connect"),
+    ],
+    ids=["internal-transport", "missing-link", "partial-link"],
+)
+@pytest.mark.asyncio
+async def test_public_pairing_rejects_unshared_or_unlinked_requesters(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, str],
+    requester: str,
+    error: str,
+) -> None:
+    """Manual and Olm setup enforce hosted policy independent of the transport URL."""
+    paths = _public_paths(tmp_path)
+    paths = replace(paths, process_env={**paths.process_env, "MATRIX_SERVER_NAME": "mindroom.chat", **overrides})
+    config = _desktop_config(paths)
+    scope = DesktopCommandScope(
+        config,
+        paths,
+        "computer",
+        requester,
+        lambda _: DesktopControllerIdentity("computer", "@mindroom_computer:mindroom.chat", "CLOUD", "cloud-key"),
+    )
+    devices = {requester: {"CHAT": _olm_device("chat-key")}}
+    receiver, sent = _olm_receiver(paths, monkeypatch, devices=devices, config=config)
+    await receiver.on_event(
+        _olm_event(
+            sender=requester,
+            device_id="CHAT",
+            ed25519="chat-key",
+            event_type=DESKTOP_SETUP_REQUEST_EVENT_TYPE,
+            content=DesktopSetupRequest("public-test-nonce", "computer").to_content(),
+        ),
+    )
+    offer = DesktopSetupOffer.from_content(sent.pop()[2])
+    assert error in handle_desktop_command("setup", scope=scope)
+    assert not offer.eligible
+    assert error in (offer.error or "")
+
+
 def test_public_manual_setup_requires_linked_owner_or_agent_share(tmp_path: Path) -> None:
     """Pairing is agent-specific, exact-sender, and requires a public install owner."""
     paths = _public_paths(tmp_path)
@@ -2833,7 +2878,7 @@ def test_public_manual_setup_requires_linked_owner_or_agent_share(tmp_path: Path
         paths,
         process_env={"MATRIX_HOMESERVER": "https://mindroom.chat", "MINDROOM_OWNER_USER_ID": _PUBLIC_OWNER},
     )
-    assert "has not been shared" in handle_desktop_command("setup", scope=replace(guest, runtime_paths=unlinked))
+    assert "mindroom connect" in handle_desktop_command("setup", scope=replace(guest, runtime_paths=unlinked))
     custom = replace(paths, process_env={**paths.process_env, "MATRIX_HOMESERVER": "https://example.org"})
     assert "Desktop pairing started" in handle_desktop_command("setup", scope=replace(guest, runtime_paths=custom))
 

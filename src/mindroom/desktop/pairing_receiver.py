@@ -16,6 +16,7 @@ from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.constants import runtime_matrix_homeserver
 from mindroom.credentials.manager import CredentialsUnreadableError, get_runtime_credentials_manager
 from mindroom.desktop.configuration import (
+    DESKTOP_PAIRING_LINK_REQUIRED,
     DesktopComputerError,
     desktop_configuration_state,
     desktop_disconnect_error,
@@ -185,7 +186,11 @@ class _DesktopPairingReceiver:
             if requester is not None:
                 allowed = public_desktop_pairing_requesters(share_config, self.agent_name, self.runtime_paths)
                 if requester not in (allowed or ()):
-                    return "This agent has not been shared with you for Desktop pairing."
+                    return (
+                        DESKTOP_PAIRING_LINK_REQUIRED
+                        if allowed == ()
+                        else "This agent has not been shared with you for Desktop pairing."
+                    )
         return None
 
     async def _send_reply(
