@@ -3,7 +3,6 @@
 # Names vulture would otherwise report as unused (tests/test_vulture_whitelist.py keeps every entry needed); each comment names where vulture reported it.
 _.__dir__  # PEP 562 module hook (src/mindroom/__init__.py)
 _.__getattr__  # PEP 562 module hook (src/mindroom/__init__.py)
-flushOnClose  # Read by stdlib logging.shutdown (src/mindroom/logging_config.py).
 _._nonblank_target  # Pydantic field validator (src/mindroom/api/composer.py)
 _._prompt_requires_instruction  # Pydantic model validator (src/mindroom/api/composer.py)
 max_text_chars  # Composer status JSON response field (src/mindroom/api/composer.py)

@@ -155,7 +155,7 @@ def test_runtime_names_and_paths_copied_by_the_reader_match_the_runtime(tmp_path
     sources = _resolve_sources(runtime_paths)
     assert sources.llm_request_log_dir == runtime_paths.storage_root / "logs" / "llm_requests"
 
-    tool_call_log = tool_calls._tool_call_log_path(runtime_paths)
+    tool_call_log = tool_calls._tool_call_log_path(runtime_paths.storage_root)
     request_log = request_log_stage._daily_log_path(None, runtime_paths.storage_root, datetime.now().astimezone())
     for log in (tool_call_log, request_log):
         log.parent.mkdir(parents=True)
@@ -914,7 +914,7 @@ def test_debug_report_keeps_journal_and_logs_when_session_volume_is_unsafe(
     paths.config_path.write_text("{}", encoding="utf-8")
     _seed_runs(root / "agent_state/agents/general", f"{ROOM}:$root", [("fallback", 1)])
     _seed_journal(_event_journal_sqlite_path(root))
-    log = tool_calls._tool_call_log_path(paths)
+    log = tool_calls._tool_call_log_path(paths.storage_root)
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_text(json.dumps({"correlation_id": "$user"}) + "\n", encoding="utf-8")
 

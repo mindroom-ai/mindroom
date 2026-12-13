@@ -12,13 +12,10 @@ import queue
 import re
 import sys
 import traceback
-from contextlib import suppress
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
-from threading import Event, Lock
 from typing import TYPE_CHECKING, cast
-from weakref import WeakSet
 
 import structlog
 
@@ -27,7 +24,6 @@ from mindroom.redaction import REDACTED, REPORT_VIEW_LINK_SEGMENT, redact_log_ev
 if TYPE_CHECKING:
     from collections.abc import Callable
     from contextlib import AbstractContextManager
-    from io import TextIOWrapper
     from types import TracebackType
     from typing import TextIO
 
@@ -41,7 +37,6 @@ __all__ = [
     "current_log_file",
     "exception_frames",
     "get_logger",
-    "queued_rotating_file_handler",
     "setup_logging",
     "setup_subprocess_logging",
     "subprocess_logging_env",
@@ -291,27 +286,6 @@ def _build_logger_levels(
 
 # Several minutes of busy logging at tens of records a second, in a few tens of megabytes at most.
 _MAX_QUEUED_LOG_RECORDS = 10_000
-type _LogQueue = queue.SimpleQueue[logging.LogRecord | Event]
-
-
-# A dictConfig can close a handler while its logger still owns it and a drop warning is pending.
-_EXIT_DROP_HANDLERS: WeakSet[_QueuedLogHandler] = WeakSet()
-_EXIT_DROP_HANDLERS_LOCK = Lock()
-_logging_at_exit = False
-
-
-@atexit.register
-def _report_drops_at_exit() -> None:
-    """Report external drop notices before closing the queued outputs that could receive them."""
-    global _logging_at_exit
-    if _logging_at_exit:
-        return
-    _logging_at_exit = True
-    with _EXIT_DROP_HANDLERS_LOCK:
-        handlers = list(_EXIT_DROP_HANDLERS)
-    for handler in handlers:
-        with suppress(Exception):
-            handler.flush()
 
 
 class _LogFile(logging.FileHandler):
@@ -325,32 +299,6 @@ class _LogFile(logging.FileHandler):
             self.handleError(record)
 
 
-class _RotatingLogFile(logging.handlers.RotatingFileHandler):
-    """A rotating file whose directory and stream are opened lazily by the writer."""
-
-    def _open(self) -> TextIOWrapper:
-        Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
-        return super()._open()
-
-    def emit(self, record: logging.LogRecord) -> None:
-        """Report filesystem failures without stopping the writer."""
-        try:
-            super().emit(record)
-        except Exception:
-            self.handleError(record)
-
-
-class _LogQueueListener(logging.handlers.QueueListener):
-    """Acknowledge flush markers without forwarding them to the output."""
-
-    def handle(self, record: logging.LogRecord | Event) -> None:
-        """Write a record or signal that all earlier records have been handled."""
-        if isinstance(record, Event):
-            record.set()
-        else:
-            super().handle(record)
-
-
 class _QueuedLogHandler(logging.handlers.QueueHandler):
     """Format records on the logging thread and write them to stderr or the log file from a writer thread.
 
@@ -358,30 +306,17 @@ class _QueuedLogHandler(logging.handlers.QueueHandler):
     system can stall writes for seconds to minutes, and a write on the event loop would stall every agent with it.
     Formatting stays on the logging thread, so records keep their bound context and timestamps.
     The queue is capped so a long stall cannot grow memory without limit: from the cap until the writer has caught up,
-    records skip the stalled output only, and a warning reports how many it skipped.
+    records skip the stalled output only, the other output still gets them, and a note there says how many it skipped.
     """
 
-    # logging.shutdown holds our lock and calls close(), which drains without issuing external warnings.
-    flushOnClose = False  # noqa: N815
-
-    def __init__(
-        self,
-        target: logging.Handler,
-        output: str,
-        *,
-        on_dropped_records: Callable[[int], None] | None = None,
-    ) -> None:
+    def __init__(self, target: logging.Handler, output: str) -> None:
         # Unlike `queue.Queue`, `SimpleQueue` is reentrant, so a finalizer that logs during a put cannot deadlock it.
         super().__init__(queue.SimpleQueue())
         self._target = target
         self.output = output
         self._dropped_records = 0
-        self._on_dropped_records = on_dropped_records
-        self._pending_drop_notice = 0
-        self._atexit_registered = False
-        if on_dropped_records is not None:
-            with _EXIT_DROP_HANDLERS_LOCK:
-                _EXIT_DROP_HANDLERS.add(self)
+        # A later `dictConfig`, such as uvicorn's, drops this handler from the list `logging.shutdown` closes at exit.
+        atexit.register(self.close)
 
     @classmethod
     def to_file(cls, filename: str, mode: str, encoding: str) -> _QueuedLogHandler:
@@ -393,48 +328,24 @@ class _QueuedLogHandler(logging.handlers.QueueHandler):
         """Queue records for stderr."""
         return cls(logging.StreamHandler(stream), "stderr")
 
-    def handle(self, record: logging.LogRecord) -> bool:
-        """Queue a record and report any resumed output without holding the handler lock."""
-        if self._on_dropped_records is None:
-            return super().handle(record)
-        assert self.lock is not None
-        with self.lock:
-            result = super().handle(record)
-            dropped, self._pending_drop_notice = self._pending_drop_notice, 0
-        self._report_dropped_records(dropped)
-        return bool(result)
-
     def enqueue(self, record: logging.LogRecord) -> None:
         """Queue the formatted record, or count it as dropped from the cap until the writer has caught up."""
-        if _logging_at_exit:
-            # At exit we cannot start threads. Drain earlier records, then write the warning directly.
-            self._drain()
-            self._target.handle(record)
-            return
-        queued_records = cast("_LogQueue", self.queue).qsize()
+        queued_records = cast("queue.SimpleQueue[logging.LogRecord]", self.queue).qsize()
         if queued_records >= _MAX_QUEUED_LOG_RECORDS or (self._dropped_records and queued_records):
             self._dropped_records += 1
             return
         if self.listener is None:
             # Any `dictConfig` closes every handler, even one it leaves on the root logger, and a closed `FileHandler`
             # reopens on its next record; this writer starts again the same way.
-            listener = _LogQueueListener(self.queue, self._target)
+            listener = logging.handlers.QueueListener(self.queue, self._target)
             listener.start()
             self.listener = listener
-            # A later dictConfig drops this handler from the list logging.shutdown closes at exit.
-            if not self._atexit_registered:
-                atexit.register(self._close_at_exit)
-                self._atexit_registered = True
-        self._note_dropped_records()
+        self._queue_dropped_records_note()
         self.queue.put_nowait(record)
 
-    def _note_dropped_records(self) -> None:
-        """Queue the drop note unless this output reports drops separately."""
+    def _queue_dropped_records_note(self) -> None:
+        """Queue a note where the output skipped records, if it skipped any since the last note."""
         if not self._dropped_records:
-            return
-        if self._on_dropped_records is not None:
-            self._pending_drop_notice += self._dropped_records
-            self._dropped_records = 0
             return
         note = logging.makeLogRecord(
             {
@@ -450,67 +361,22 @@ class _QueuedLogHandler(logging.handlers.QueueHandler):
         # An empty context keeps the bound fields of whichever task logged next off the note.
         self.queue.put_nowait(contextvars.Context().run(self.prepare, note))
 
-    def _report_dropped_records(self, dropped: int) -> None:
-        if dropped and self._on_dropped_records is not None:
-            # The callback may log, which can acquire the module lock that dictConfig takes before our lock.
-            with suppress(Exception):
-                self._on_dropped_records(dropped)
-
-    def _drain(self) -> None:
-        if self.listener is not None:
-            self._note_dropped_records()
-            self.listener.stop()
-            self.listener = None
-
     def flush(self) -> None:
-        """Write records already accepted, without blocking producers of the shared rotating file."""
-        assert self.lock is not None
-        with self.lock:
-            if self._on_dropped_records is None:
-                self._drain()
-                return
-            flushed = None if self.listener is None else Event()
-            if flushed is not None:
-                self.queue.put_nowait(flushed)
-        # Queue the marker before any later records, but never hold the producer lock while waiting for it.
-        if flushed is not None:
-            flushed.wait()
-        with self.lock:
-            if cast("_LogQueue", self.queue).empty():
-                self._note_dropped_records()
-            dropped, self._pending_drop_notice = self._pending_drop_notice, 0
-        self._report_dropped_records(dropped)
-
-    def _close_at_exit(self) -> None:
-        # Run the reporting drain before whichever sink's exit hook runs first.
-        _report_drops_at_exit()
-        with suppress(Exception):
-            self.close()
+        """Write every queued record; the next record starts the writer again."""
+        self.acquire()
+        try:
+            if self.listener is not None:
+                self._queue_dropped_records_note()
+                self.listener.stop()
+                self.listener = None
+        finally:
+            self.release()
 
     def close(self) -> None:
         """Write every queued record, then close the output."""
-        assert self.lock is not None
-        with self.lock:
-            # Leave external warnings for flush(), a later record, or the process-exit drain.
-            self._drain()
-            if self._atexit_registered:
-                atexit.unregister(self._close_at_exit)
-                self._atexit_registered = False
-        with suppress(Exception):
-            self._target.close()
+        self.flush()
+        self._target.close()
         super().close()
-
-
-def queued_rotating_file_handler(
-    path: Path,
-    *,
-    max_bytes: int,
-    backup_count: int,
-    on_dropped_records: Callable[[int], None],
-) -> logging.Handler:
-    """Write to a lazily opened UTF-8 rotating file and report dropped records separately."""
-    target = _RotatingLogFile(path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8", delay=True)
-    return _QueuedLogHandler(target, str(path), on_dropped_records=on_dropped_records)
 
 
 def _flush_logs_before_excepthook(

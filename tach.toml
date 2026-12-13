@@ -10683,7 +10683,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.tool_system.tool_calls"
-depends_on = ["mindroom.background_tasks", "mindroom.constants", "mindroom.logging_config", "mindroom.redaction"]
+depends_on = ["mindroom.background_tasks", "mindroom.logging_config", "mindroom.redaction"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.tool_calls"]

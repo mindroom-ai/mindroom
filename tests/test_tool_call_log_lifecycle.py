@@ -14,10 +14,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom import _headless_config, headless, logging_config, orchestrator
+from mindroom import _headless_config, headless, orchestrator
 from mindroom.cli import headless as headless_cli
 from mindroom.constants import tracking_dir
 from mindroom.file_locks import file_lock_is_held
+from mindroom.tool_system import tool_calls
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.headless_cli_helpers import cli_fixture, configured_agent, run_state  # noqa: F401 - pytest fixture.
 from tests.runtime_fixture_helpers import test_runtime_paths
@@ -31,27 +32,44 @@ if TYPE_CHECKING:
     from tests.headless_cli_helpers import Cli
 
 
-async def _run_with_explicit_storage(
+async def _run_headless_owner(
     owner: str,
     config: dict[str, Any],
     cli: Cli,
-    storage: str,
+    temporary_roots: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if owner == "explicit":
-        turn = await headless.run_turn(config, agent="coder", prompt="Read it", workdir=cli.home, storage=storage)
+    if owner == "sdk":
+        turn = await headless.run_turn(config, agent="coder", prompt="Read it", workdir=cli.home)
         assert turn.text == "Done"
+    elif owner == "cli":
+        cli.config(config)
+        result = await asyncio.to_thread(cli.invoke, "run", "Read it", "-a", "coder", "--ephemeral")
+        assert run_state(result)["text"] == "Done"
     else:
-        monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "local")
-        config["agents"]["coder"].update(tools=["file", "workflow"], default_subagent_model="default")
-        workflow = await headless.run_workflow(
-            config,
-            agent="coder",
-            storage=storage,
-            workdir=cli.home,
-            source='from mindroom.workflow import agent\ndef main(args): return agent("Read it")',
-        )
-        assert workflow.result == "Done"
+        with TemporaryDirectory(dir=temporary_roots) as storage:
+            if owner == "explicit":
+                turn = await headless.run_turn(
+                    config,
+                    agent="coder",
+                    prompt="Read it",
+                    workdir=cli.home,
+                    storage=storage,
+                )
+                assert turn.text == "Done"
+            else:
+                monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "local")
+                config["agents"]["coder"].update(tools=["file", "workflow"], default_subagent_model="default")
+                workflow = await headless.run_workflow(
+                    config,
+                    agent="coder",
+                    storage=storage,
+                    workdir=cli.home,
+                    source='from mindroom.workflow import agent\ndef main(args): return agent("Read it")',
+                )
+                assert workflow.result == "Done"
+            log_path = Path(storage) / "tracking" / "tool_calls.jsonl"
+            assert json.loads(log_path.read_text())["tool_name"] == "read_file"
 
 
 @pytest.mark.asyncio
@@ -67,29 +85,29 @@ async def test_temporary_headless_storage_waits_for_the_tool_log_writer(
     if owner in {"sdk", "cli"}:
         module = _headless_config if owner == "sdk" else headless_cli
         monkeypatch.setattr(module, "TemporaryDirectory", partial(TemporaryDirectory, dir=temporary_roots))
-    stalled, release = threading.Event(), threading.Event()
-    opens: list[tuple[threading.Thread, bool]] = []
-    open_file = logging_config._RotatingLogFile._open
-    flush = logging_config._QueuedLogHandler.flush
+    stalled, release, draining = threading.Event(), threading.Event(), threading.Event()
+    opened: list[Path] = []
+    writer = tool_calls._TOOL_CALL_WRITER
+    open_file, sync = tool_calls._RotatingLogFile._open, writer.sync
 
-    def stall_first_open(handler: logging_config._RotatingLogFile) -> TextIO:
+    def stall_first_open(handler: tool_calls._RotatingLogFile) -> TextIO:
         path = Path(handler.baseFilename)
-        if path.name == "tool_calls.jsonl" and path.is_relative_to(temporary_roots):
-            stalled.set()
-            assert release.wait(10)
-            opens.append((threading.current_thread(), path.parent.parent.is_dir()))
+        opened.append(path)
+        stalled.set()
+        assert release.wait(10)
+        assert path.parent.parent.is_dir(), "writer would recreate deleted storage"
         return open_file(handler)
 
-    def release_on_flush(handler: logging_config._QueuedLogHandler) -> None:
-        if Path(handler.output).is_relative_to(temporary_roots):
-            release.set()
-        flush(handler)
+    def observe_drain(item: tool_calls._DrainItem | tool_calls._StopItem) -> dict[Path, int]:
+        if isinstance(item, tool_calls._DrainItem) and item.close_path:
+            draining.set()
+        return sync(item)
 
     async def wait_for_writer() -> None:
         assert await asyncio.to_thread(stalled.wait, 5), "tool call did not start the writer"
 
-    monkeypatch.setattr(logging_config._RotatingLogFile, "_open", stall_first_open)
-    monkeypatch.setattr(logging_config._QueuedLogHandler, "flush", release_on_flush)
+    monkeypatch.setattr(tool_calls._RotatingLogFile, "_open", stall_first_open)
+    monkeypatch.setattr(writer, "sync", observe_drain)
     (cli.home / "note.txt").write_text("Hello")
     config = configured_agent(tools=["file"]) | {"debug": {"log_llm_requests": True}}
     model = ScriptedModel(
@@ -97,27 +115,56 @@ async def test_temporary_headless_storage_waits_for_the_tool_log_writer(
     )
     install_model_providers(monkeypatch, {"default": model})
 
+    running = asyncio.create_task(_run_headless_owner(owner, config, cli, temporary_roots, monkeypatch))
     try:
-        if owner == "sdk":
-            turn = await headless.run_turn(config, agent="coder", prompt="Read it", workdir=cli.home)
-            assert turn.text == "Done"
-        elif owner == "cli":
-            cli.config(config)
-            result = await asyncio.to_thread(cli.invoke, "run", "Read it", "-a", "coder", "--ephemeral")
-            assert run_state(result)["text"] == "Done"
-        else:
-            with TemporaryDirectory(dir=temporary_roots) as storage:
-                await _run_with_explicit_storage(owner, config, cli, storage, monkeypatch)
-                log_path = Path(storage) / "tracking" / "tool_calls.jsonl"
-                [record] = log_path.read_text().splitlines()
-                assert json.loads(record)["tool_name"] == "read_file"
-
-        [(writer, opened_in_time)] = opens
-        assert writer.is_alive() == (owner in {"explicit", "workflow"})
-        assert opened_in_time
-        assert not list(temporary_roots.iterdir())
+        assert await asyncio.to_thread(draining.wait, 5)
+        [log_path] = opened
+        root = log_path.parent.parent
+        assert root.is_dir()
+        assert not running.done()
     finally:
         release.set()
+        await running
+
+    assert writer._thread is not None
+    assert writer._thread.is_alive()
+    assert log_path not in writer._handlers
+    assert not root.exists()
+    assert not list(temporary_roots.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_closing_caller_storage_does_not_accumulate_writers_or_handlers(tmp_path: Path) -> None:
+    """Short-lived roots release their files without spawning a new thread for each root."""
+    writer = tool_calls._TOOL_CALL_WRITER
+    for index in range(4):
+        paths = test_runtime_paths(tmp_path / str(index))
+        _record_test_call(paths, index)
+        await tool_calls.aclose_tool_call_logs(paths.storage_root)
+        log_path = tracking_dir(paths) / "tool_calls.jsonl"
+        assert json.loads(log_path.read_text())["result"] == index
+        assert not writer._handlers
+        assert [thread for thread in threading.enumerate() if thread.name == "mindroom-tool-call-log-writer"] == [
+            writer._thread,
+        ]
+
+
+@pytest.mark.asyncio
+async def test_live_session_can_keep_logging_after_another_closes_its_shared_root(tmp_path: Path) -> None:
+    """Closing one session's file does not prevent another session from reopening and appending to it."""
+    paths = test_runtime_paths(tmp_path)
+    storage, config = paths.storage_root, configured_agent(tools=["file"])
+    log_path = tracking_dir(paths) / "tool_calls.jsonl"
+    writer = tool_calls._TOOL_CALL_WRITER
+    async with headless.HeadlessSession(config, agent="coder", workdir=tmp_path, storage=storage):
+        async with headless.HeadlessSession(config, agent="coder", workdir=tmp_path, storage=storage):
+            _record_test_call(paths, 0)
+        assert log_path not in writer._handlers
+        assert json.loads(log_path.read_text())["result"] == 0
+        _record_test_call(paths, 1)
+
+    assert log_path not in writer._handlers
+    assert [json.loads(line)["result"] for line in log_path.read_text().splitlines()] == [0, 1]
 
 
 @pytest.mark.asyncio

@@ -22,6 +22,7 @@ PUBLIC_ALL_FILES = frozenset(
         "src/mindroom/plugin_testing.py",
         "src/mindroom/prompts.py",
         "src/mindroom/script_sdk.py",
+        "src/mindroom/tool_system/tool_calls.py",
         "src/mindroom/workflow.py",
     },
 )
