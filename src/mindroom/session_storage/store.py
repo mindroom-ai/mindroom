@@ -218,7 +218,7 @@ class ConversationStore:
     _resolved_path: Path | None = field(default=None, init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
-        """Resolve the SQLite identity once when the handle is created."""
+        """Resolve the SQLite identity once at handle creation, assuming the path is not retargeted live."""
         if self.postgres is None:
             object.__setattr__(self, "_resolved_path", self.path.resolve())
 

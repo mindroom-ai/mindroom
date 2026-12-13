@@ -374,19 +374,24 @@ def test_live_ticks_only_lookup_members_when_mentions_are_possible(
     streaming.accumulated_text = "Hello @helper! "
     assert "matrix.to" not in markdown()
     assert names == members == [1]
+    mention = "https://matrix.to/#/@mindroom_helper:localhost"
     room.add_member("@mindroom_helper:localhost", None, None)
-    assert "https://matrix.to/#/@mindroom_helper:localhost" in markdown()
+    assert mention in markdown()
     room.remove_member("@mindroom_helper:localhost")
     assert "matrix.to" not in markdown()
-    streaming.accumulated_text = '```plot\n{"caption":"\\u0040helper"}\n```'
-    markdown()
+    room.add_member("@mindroom_helper:localhost", None, None)
+    streaming.accumulated_text = (
+        '```interactive\n{"question":"Ask \\u0040helper for help?",'
+        '"options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```'
+    )
+    assert mention in markdown()
     assert names == members == [4]
     streaming.accumulated_text = "More"
     streaming.base_presentation = replace(
         streaming.base_presentation,
         segments=(Segment("answer", "Prior @helper!", span_id="prior"),),
     )
-    markdown()
+    assert mention in markdown()
     assert names == members == [5]
 
 

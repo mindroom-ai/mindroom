@@ -148,7 +148,16 @@ def test_a_frame_fits_by_the_size_it_goes_out_at() -> None:
 
 @pytest.mark.parametrize(
     "value",
-    [None, False, 10**24, -1.25e-31, ["plain", "日本", "😀", '\x00\x1f\n\\"'], {"😀": ([], {}, [1, True])}],
+    [
+        None,
+        False,
+        -(10**18 - 1),
+        -(10**18),
+        10**24,
+        -1.25e-31,
+        ["plain", "日本", "😀", '\x00\x1f\n\\"'],
+        {"😀": ([], {}, [1, True])},
+    ],
 )
 def test_json_bound_covers_nio_json(value: object) -> None:
     """The upper bound never understates the wire size, and exhaustion defers to exact serialization."""

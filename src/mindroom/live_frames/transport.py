@@ -16,7 +16,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.server_features import homeserver_unstable_features
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Mapping
 
 __all__ = [
     "RETRY_BACKOFF_SECONDS",
@@ -84,20 +84,7 @@ def _serialized_size(content: Mapping[str, object]) -> int:
     return len(Api.to_json(content if type(content) is dict else dict(content)))
 
 
-def _json_object_upper_bound(items: Iterable[tuple[object, object]], count: int, limit: int, depth: int) -> int | None:
-    size = 2 + max(0, count - 1)
-    for key, item in items:
-        if type(key) is not str:
-            return None
-        size += 3 + len(key) * (6 if key.isascii() else 12)  # quotes and colon
-        child = _json_size_upper_bound(item, limit=limit - size, _depth=depth + 1)
-        if child is None:
-            return None
-        size += child
-    return size if size <= limit else None
-
-
-def _json_size_upper_bound(value: object, *, limit: int, _depth: int = 0) -> int | None:
+def _json_size_upper_bound(value: object, *, limit: int, _depth: int = 0) -> int | None:  # noqa: C901, PLR0912
     """Bound compact ASCII JSON size, or defer to exact serialization for uncertain or oversized values."""
     # Defer deep or cyclic containers to the serializer rather than hitting Python's recursion limit here.
     if limit < 0 or _depth > 32:
@@ -107,13 +94,21 @@ def _json_size_upper_bound(value: object, *, limit: int, _depth: int = 0) -> int
     elif value is None or type(value) is bool:
         size = 4 if value is None else 5
     elif type(value) is int:
-        size = len(str(value))
+        size = 20 if abs(value) < 10**18 else len(str(value))
     elif type(value) is float and math.isfinite(value):
         size = len(repr(value))
     elif type(value) is dict:
-        return _json_object_upper_bound(value.items(), len(value), limit, _depth)
+        size = 1 + (len(value) or 1)  # braces and commas
+        for key, item in value.items():
+            if type(key) is not str:
+                return None
+            size += 3 + len(key) * (6 if key.isascii() else 12)  # quotes and colon
+            child = _json_size_upper_bound(item, limit=limit - size, _depth=_depth + 1)
+            if child is None:
+                return None
+            size += child
     elif type(value) is list or type(value) is tuple:
-        size = 2 + max(0, len(value) - 1)
+        size = 1 + (len(value) or 1)
         for item in value:
             child = _json_size_upper_bound(item, limit=limit - size, _depth=_depth + 1)
             if child is None:

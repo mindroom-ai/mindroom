@@ -2352,6 +2352,31 @@ def test_key_chars_match_assignment_regex_across_unicode() -> None:
     assert frozenset(ch for ch in map(chr, range(0x110000)) if pattern.fullmatch(ch)) == redaction._KEY_CHARS
 
 
+def test_core_initials_exclude_all_separators() -> None:
+    """A start character must not also allow repeated scanning of the same separator run."""
+    initials = re.match(r"\[([^\]]+)\]", redaction._SECRET_KEY_CORE_RE.pattern)
+    assert initials is not None
+    assert set(initials[1]).isdisjoint("_.-\u0131\u017f")
+
+
+@pytest.mark.parametrize(("separator", "assignment"), [("\u017f", "secret=1"), ("\u0131", "id_token=1")])
+@pytest.mark.parametrize("document", [False, True])
+def test_assignment_prescan_stays_linear_over_unicode_separator_runs(
+    separator: str,
+    assignment: str,
+    document: bool,
+) -> None:
+    """Long separator runs stay cheap, including when the run is part of a real key."""
+    value = separator * 20_000 + "="
+    with cpu_budget(0.25):
+        assert redaction._redact_secret_assignments(value, document=document) == (value, False)
+    value = separator * 50 + assignment
+    assert redaction._redact_secret_assignments(value, document=document) == _legacy_secret_assignments(
+        value,
+        document=document,
+    )
+
+
 @pytest.mark.parametrize("document", [False, True])
 def test_secret_assignment_prescan_matches_legacy_oracle(document: bool) -> None:
     """Skip only prefixes the old scanner cannot redact, preserving its quote, value, and EOF behavior."""

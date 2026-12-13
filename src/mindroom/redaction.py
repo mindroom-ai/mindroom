@@ -264,11 +264,12 @@ _MINIMAL_SECRET_KEY_COMPACTS = sorted(
 
 
 def _secret_key_core_pattern() -> re.Pattern[str]:
-    # An exact initial character class lets re skip non-starters without trying the full alternation.
+    # A separator cannot start a core: starting inside a run would rescan its suffix at every character.
+    separators = "_.-\u0131\u017f"
     initials = re.compile(f"[{''.join(sorted({word[0] for word in _MINIMAL_SECRET_KEY_COMPACTS}))}]", re.IGNORECASE)
-    first = "".join(sorted(ch for ch in _KEY_CHARS if initials.fullmatch(ch)))
+    first = "".join(sorted(ch for ch in _KEY_CHARS.difference(separators) if initials.fullmatch(ch)))
     # Dotless i and long s normalize to separators. Match separators case-sensitively so they cannot consume letters.
-    separator = r"(?-i:[_.\-\u0131\u017f]*+)"
+    separator = rf"(?-i:[{re.escape(separators)}]*+)"
     tails = "|".join(f"(?<={word[0]})" + separator.join(("", *word[1:])) for word in _MINIMAL_SECRET_KEY_COMPACTS)
     return re.compile(f"[{first}](?i:{tails})")
 

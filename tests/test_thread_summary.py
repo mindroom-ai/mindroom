@@ -32,6 +32,7 @@ from mindroom.constants import (
     FORK_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
+    RuntimePaths,
     resolve_runtime_paths,
 )
 from mindroom.conversation_resolver import MessageContext
@@ -127,7 +128,6 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel
 
-    from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.matrix.conversation_reads import ConversationReader
@@ -485,10 +485,9 @@ def _mock_config(
     )
 
 
-def _mock_runtime_paths() -> MagicMock:
-    rp = MagicMock()
-    rp.storage_root = Path("/var/empty/test_storage")
-    return rp
+def _mock_runtime_paths() -> RuntimePaths:
+    root = Path("/var/empty/test_storage")
+    return RuntimePaths(config_path=root / "config.yaml", config_dir=root, env_path=root / ".env", storage_root=root)
 
 
 def _runtime_paths(tmp_path: Path) -> RuntimePaths:
