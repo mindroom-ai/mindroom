@@ -888,8 +888,8 @@ async def _open_session(
                 execution_identity=identity,
             ).resolve()
         stack.enter_context(_reserve_conversation(database, session_id))
-        stack.push_async_callback(aclose_tool_call_logs, paths.storage_root)
         plugins = load_and_check_plugins(config, paths, identity, local, minimal=minimal)
+        stack.push_async_callback(aclose_tool_call_logs, paths.storage_root)
         persist_offline_entity_accounts(config, paths)
         authority = await stack.enter_async_context(_requester_context(config, paths, identity, plugins=plugins))
         reachable = reachable_agents(config, name)
