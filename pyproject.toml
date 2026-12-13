@@ -404,7 +404,6 @@ replicate = [
 resend = [
   "resend",
 ]
-room_files = []
 scheduler = []
 script = []
 scrapegraph = [

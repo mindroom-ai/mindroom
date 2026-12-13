@@ -2390,6 +2390,22 @@ def test_config_load_rejects_a_retired_add_instructions_setting(tmp_path: Path) 
     assert expected in str(exc_info.value)
 
 
+def test_config_load_requires_removing_the_retired_room_files_toolkit(tmp_path: Path) -> None:
+    """Removing the toolkit entry restores config validity without replacing it or dropping attachments."""
+    runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
+    tools = ["attachments", "room_files"]
+    config = {
+        "models": {"default": {"provider": "openai", "id": "test-model"}},
+        "agents": {"helper": {"display_name": "Helper", "tools": tools}},
+    }
+
+    with pytest.raises(ConfigRuntimeValidationError, match="Unknown tool 'room_files'"):
+        validate_config_with_runtime(config, runtime_paths)
+
+    tools.remove("room_files")
+    validate_config_with_runtime(config, runtime_paths)
+
+
 @pytest.mark.parametrize(
     ("tool_name", "field_name"),
     [

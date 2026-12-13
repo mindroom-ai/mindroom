@@ -91,7 +91,6 @@ _CORE_BARE_FUNCTION_TOOLKITS = frozenset(
         "oauth_connections",
         "reasoning",
         "report_publishing",
-        "room_files",
         "scheduler",
         "self_config",
         "shell",

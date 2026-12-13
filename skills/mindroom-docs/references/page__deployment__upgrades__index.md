@@ -4,6 +4,15 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
+## Native Room Files removal
+
+Remove `room_files` from your configured toolkit lists before upgrading; otherwise config validation rejects the unknown toolkit.
+If your installation requests the `room-files` package extra, remove it too.
+To export files, download them (and any versions you need) using a Room Files-capable client and backend before upgrading.
+The upgrade neither deletes nor migrates the Room Files store, but the new backend no longer serves it.
+For offline recovery, work from a copy of `tracking/room_files/` under the storage root: `index.sqlite3` maps room and entry names to versions, whose SHA-256 digests identify the files in `blobs/<first two hex digits>/<full digest>`.
+Per-agent workspace files and Matrix attachments are unaffected.
+
 ## Automatic startup migrations and upgrade hops
 
 MindRoom migrates storage automatically when it starts. There is no migration command to run and nothing to click.

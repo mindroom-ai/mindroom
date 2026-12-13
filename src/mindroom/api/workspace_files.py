@@ -40,20 +40,16 @@ if TYPE_CHECKING:
 __all__ = [
     "DIRECT_HTTP_ONLY_ENDPOINTS",
     "OpenWorkspace",
-    "RawResponse",
     "RawTicket",
     "create_raw_ticket",
     "delete",
-    "file_io",
     "follow_changes",
     "list_folder",
     "list_workspaces",
     "make_folder",
     "move",
-    "raw_file_response",
     "read_file",
     "read_raw_file",
-    "require_raw_ticket",
     "router",
     "save_file",
 ]
@@ -173,7 +169,7 @@ async def read_file(room: _Room, agent_user_id: str, path: str) -> operations.Fi
     return await asyncio.to_thread(operations.read_file, workspace.root, path)
 
 
-async def file_io[T](call: Callable[..., T], *args: object, discard: Callable[[T], None] | None = None) -> T:
+async def _file_io[T](call: Callable[..., T], *args: object, discard: Callable[[T], None] | None = None) -> T:
     """Run a raw file operation without leaving its descriptor in use on cancellation."""
     # A cancelled await cannot stop the thread. Wait for it before closing an fd it uses, or discard the fd it opened.
     task = asyncio.create_task(asyncio.to_thread(call, *args))
@@ -194,7 +190,7 @@ async def _open_raw(
     root: Path,
     path: str,
 ) -> operations.OpenedRawFile:
-    return await file_io(open_file, root, path, discard=lambda opened: os.close(opened.fd))
+    return await _file_io(open_file, root, path, discard=lambda opened: os.close(opened.fd))
 
 
 def _raw_root_id(root: Path) -> str:
@@ -230,13 +226,13 @@ async def create_raw_ticket(
 
 
 async def _raw_chunks(fd: int, offset: int, length: int) -> AsyncIterator[bytes]:
-    while length and (chunk := await file_io(os.pread, fd, min(length, 65536), offset)):
+    while length and (chunk := await _file_io(os.pread, fd, min(length, 65536), offset)):
         yield chunk
         offset += len(chunk)
         length -= len(chunk)
 
 
-class RawResponse(StreamingResponse):
+class _RawResponse(StreamingResponse):
     """Own the descriptor even if sending stops before the body iterator starts."""
 
     def __init__(self, fd: int, start: int, length: int, status_code: int, headers: dict[str, str]) -> None:
@@ -251,22 +247,21 @@ class RawResponse(StreamingResponse):
             os.close(self._fd)
 
 
-def require_raw_ticket(key: bytes, ticket: str | None) -> raw.RawTicketClaims:
+def _require_raw_ticket(ticket: str | None) -> raw.RawTicketClaims:
     """Verify a raw file ticket or answer 401."""
     if not ticket:
         raise HTTPException(401, "A raw file ticket is required.")
     try:
-        return raw.verify_raw_ticket(key, ticket)
+        return raw.verify_raw_ticket(_RAW_TICKET_KEY, ticket)
     except raw.InvalidRawTicketError:
         raise HTTPException(401, "The raw file ticket is invalid or expired.") from None
 
 
-async def raw_file_response(
+async def _raw_file_response(
     request: Request,
     fd: int,
     size: int,
     name: str,
-    make_response: Callable[[int, int, int, int, dict[str, str]], Response] = RawResponse,
 ) -> Response:
     """Prepare a raw file reply, closing the descriptor unless the streaming response takes ownership."""
     streaming = False
@@ -289,14 +284,14 @@ async def raw_file_response(
                 start, end, status = byte_range.start, byte_range.end, 206
                 headers["Content-Range"] = f"bytes {start}-{end}/{size}"
         length = end - start + 1
-        head = await file_io(os.pread, fd, 4096, 0)
+        head = await _file_io(os.pread, fd, 4096, 0)
         media_type, disposition = raw.sniff_safe_media(name, head)
         headers["Content-Type"] = media_type
         headers["Content-Disposition"] = raw.content_disposition(disposition, name)
         headers["Content-Length"] = str(length)
         if request.method == "HEAD" or length == 0:
             return Response(status_code=status, headers=headers)
-        response = make_response(fd, start, length, status, headers)
+        response = _RawResponse(fd, start, length, status, headers)
         streaming = True
         return response
     finally:
@@ -308,7 +303,7 @@ async def raw_file_response(
 @router.api_route("/agents/{agent_user_id}/workspace/raw", methods=["GET", "HEAD"], include_in_schema=False)
 async def read_raw_file(request: Request, room_id: str, agent_user_id: str, ticket: str | None = None) -> Response:
     """Stream a confined file (or a byte range) if the ticket's user can still read it."""
-    claims = require_raw_ticket(_RAW_TICKET_KEY, ticket)
+    claims = _require_raw_ticket(ticket)
     if (claims.room_id, claims.agent_user_id) != (room_id, agent_user_id):
         raise HTTPException(403, "The raw file ticket is for another workspace.")
     room = await stream_room_reader(request, ClientUser(claims.user_id), room_id)
@@ -316,7 +311,7 @@ async def read_raw_file(request: Request, room_id: str, agent_user_id: str, tick
     if claims.root_id != _raw_root_id(workspace.root):
         raise HTTPException(403, "The agent's workspace moved for you.")
     opened = await _open_raw(operations.reopen_raw_file, workspace.root, claims.path)
-    return await raw_file_response(request, opened.fd, opened.size, opened.name)
+    return await _raw_file_response(request, opened.fd, opened.size, opened.name)
 
 
 DIRECT_HTTP_ONLY_ENDPOINTS: frozenset[object] = frozenset({create_raw_ticket, read_raw_file})
