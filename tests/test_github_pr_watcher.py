@@ -1093,6 +1093,49 @@ async def test_ci_settle_from_seed(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        pytest.param({"mergeable_state": "dirty"}, "conflicting", id="dirty-state"),
+        pytest.param({"mergeable": False}, "conflicting", id="not-mergeable"),
+        pytest.param({"mergeable": False, "mergeable_state": "unknown"}, "conflicting", id="false-over-unknown"),
+        pytest.param({"mergeable": None, "mergeable_state": "dirty"}, "conflicting", id="dirty-over-null"),
+        pytest.param({"mergeable": None}, "unknown", id="null-mergeable"),
+        pytest.param({"mergeable_state": "unknown"}, "unknown", id="unknown-state"),
+        pytest.param({"mergeable": True}, "clear", id="mergeable"),
+        pytest.param({"mergeable_state": "blocked"}, "clear", id="blocked-state"),
+        pytest.param({}, "unavailable", id="missing-fields"),
+    ],
+)
+async def test_seed_pr_mergeability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fields: dict[str, str | bool | None],
+    expected: str,
+) -> None:
+    """Classify each GitHub mergeability field and give conflicts precedence over unknowns."""
+    repo, number = "ext/repo", 5
+    cfg, paths = _config(tmp_path)
+    fake = _FakeGitHub()
+    fake.set_json(f"/repos/{repo}/pulls/{number}", _pr(repo, number) | fields)
+    monkeypatch.setattr(ghc, "resolve_owner_github_token", AsyncMock(return_value=(None, "anonymous")))
+    async with fake.client() as http:
+        seeded = await github_pr.seed_github_pr_watch(
+            repo,
+            number,
+            ["merge"],
+            owner_user_id=_OWNER,
+            config=cfg,
+            runtime_paths=paths,
+            poll_interval_seconds=60,
+            webhook_source_id=None,
+            now=1.0,
+            client=http,
+        )
+    assert seeded.checkpoint.state["pr_mergeability"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("resolution", "conclusion", "seed_gated"),
     [
         ("push", "skipped", False),

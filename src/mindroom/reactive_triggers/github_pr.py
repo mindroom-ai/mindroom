@@ -623,7 +623,7 @@ async def _sync_pr(
     pr_etag = None if is_seed else _clean_str(state.get("pr_etag"))
     # LEGACY_COMPAT: Prior PR checkpoints may lack pr_mergeability.
     # Legacy format: Cached PR metadata without an observed mergeability value.
-    # Last legacy release at this base: v2026.12.426; the replacement records mergeability on PR 200s.
+    # Last legacy release at this base: v2026.12.428; the replacement records mergeability on PR 200s.
     # Handling: Bypass the PR ETag until mergeability has been refreshed, even if the fields are unavailable.
     # Coverage: tests/test_github_pr_watcher.py::test_poller_learns_check_suites_before_rerun_from_legacy_checkpoint.
     if "ci" in source_spec.events and (
