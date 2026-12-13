@@ -218,7 +218,7 @@ async def test_a_route_edited_to_fixed_branches_under_lock_before_any_model_setu
         assert reply == SourceDisposition.GOAL_USAGE.fixed_reply
 
     with (
-        patch.object(runner.locked, "refresh_model_history", side_effect=lambda request: request),
+        patch.object(runner.locked, "refresh_model_history", side_effect=lambda request, **_: request),
         patch.object(runner, "_settle_fixed_reply", side_effect=settle) as deliver,
         patch.object(bot._request_payload_preparer, "prepare") as prepare_model,
     ):

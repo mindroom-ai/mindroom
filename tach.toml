@@ -6545,6 +6545,7 @@ depends_on = [
     "mindroom.memory.contracts",
     "mindroom.ai_run_metadata",
     "mindroom.matrix.provenance",
+    "mindroom.matrix.thread_forks",
     "mindroom.providers.login_notices",
     "mindroom.requester_identity",
     "mindroom.conversation_resolver",

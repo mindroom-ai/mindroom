@@ -1367,10 +1367,12 @@ async def test_concurrent_requests_serialize_and_refresh_history_under_lock(tmp_
         thread_id: str,
         *,
         requester_id: str | None = None,
+        include_cross_room_forks: bool = True,
     ) -> ThreadHistoryResult:
         del requester_id
         nonlocal refresh_calls
         assert (room_id, thread_id) == ("!room:localhost", "$thread")
+        assert include_cross_room_forks
         refresh_calls += 1
         events.append(f"refresh:{refresh_calls}")
         return refreshed[refresh_calls - 1]

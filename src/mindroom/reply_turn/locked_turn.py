@@ -44,6 +44,7 @@ from mindroom.final_delivery import (
 from mindroom.goal_admission import finish_goal_turn
 from mindroom.judgment.conversation import conversation_context_before_sources
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix.thread_forks import has_deferred_cross_room_fork
 from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
 from mindroom.memory.functions import MemorySource, memory_capabilities, store_conversation_memory
 from mindroom.providers.login_notices import (
@@ -458,8 +459,9 @@ class LockedTurns:
         request: ResponseRequest,
         *,
         exclude_event_id: str | None = None,
+        include_cross_room_forks: bool = True,
     ) -> ResponseRequest:
-        """Refresh model-facing thread history once this turn owns the lifecycle lock."""
+        """Refresh history under the lock, deferring cross-room forks only for the route revision check."""
         has_cross_room_prefix = any(
             message.room_id not in (None, request.room_id) for message in request.thread_history
         )
@@ -469,6 +471,7 @@ class LockedTurns:
                 request.response_envelope.target,
                 history_thread_id=request.selection_thread_id,
                 requester_id=request.response_envelope.requester_id,
+                include_cross_room_forks=include_cross_room_forks,
             )
         except Exception as exc:
             if request.requires_model_history_refresh or has_cross_room_prefix:
@@ -492,7 +495,7 @@ class LockedTurns:
         return replace(
             request,
             thread_history=refreshed_history,
-            requires_model_history_refresh=False,
+            requires_model_history_refresh=has_deferred_cross_room_fork(refreshed_history),
         )
 
     async def refresh_mid_turn_context_for_approval(self, request: ResponseRequest) -> None:

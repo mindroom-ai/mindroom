@@ -2486,7 +2486,7 @@ class TestAgentBot(AgentBotTestBase):
             source_event_id="$selection",
             response_target=choices._interactive_selection_target(room.room_id, selection),
         )
-        fetch.assert_awaited_once_with(room.room_id, "$fork", requester_id=sender)
+        fetch.assert_awaited_once_with(room.room_id, "$fork", requester_id=sender, include_cross_room_forks=True)
         if result == "preparation_failed":
             generate.assert_not_awaited()
             edits = [
@@ -3384,6 +3384,7 @@ async def test_cross_room_fork_routing_uses_target_room_participation(tmp_path: 
         "!target:localhost",
         "$fork",
         requester_id="@alice:localhost",
+        include_cross_room_forks=True,
     )
 
     runner.deps.resolver.fetch_thread_history = AsyncMock(side_effect=RuntimeError("homeserver down"))

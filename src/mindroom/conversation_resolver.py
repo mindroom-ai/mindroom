@@ -762,19 +762,17 @@ async def read_fresh_thread_history(
     history_thread_id: str | None = None,
     strict: bool = False,
     requester_id: str | None = None,
+    include_cross_room_forks: bool = True,
 ) -> ThreadHistoryResult | None:
     """Read the source or locked target thread with its fork parents; ``strict`` refuses degraded history."""
     thread_id = history_thread_id or target.resolved_thread_id
     if thread_id is None:
         return None
-    history = (
-        await resolver.fetch_thread_history(target.room_id, thread_id)
-        if requester_id is None
-        else await resolver.fetch_thread_history(
-            target.room_id,
-            thread_id,
-            requester_id=requester_id,
-        )
+    history = await resolver.fetch_thread_history(
+        target.room_id,
+        thread_id,
+        requester_id=requester_id,
+        include_cross_room_forks=include_cross_room_forks,
     )
     if strict and is_thread_history_degraded(history):
         raise DegradedThreadHistoryError(thread_id)

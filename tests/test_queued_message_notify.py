@@ -1547,6 +1547,7 @@ async def test_refresh_model_history_after_lock_refreshes_empty_thread_history(t
         "!room:localhost",
         "$thread",
         requester_id="@user:localhost",
+        include_cross_room_forks=True,
     )
     assert request.thread_history == fresh_history
 
