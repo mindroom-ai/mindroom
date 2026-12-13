@@ -134,6 +134,22 @@ async def test_runtime_policy_code_is_not_masked_by_upstream_code(code: str) -> 
 
 
 @pytest.mark.asyncio
+async def test_policy_refusal_preserves_uppercase_upstream_error_type() -> None:
+    event = _event(
+        "session.error",
+        errorType="query",
+        providerErrorType="CONTENT_FILTER",
+        statusCode=400,
+        message="Rejected upstream.",
+    )
+
+    with pytest.raises(ModelSafeguardRefusal, match="under its policy") as raised:
+        await _handoff(event)
+
+    assert raised.value.provider_code == "CONTENT_FILTER"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("error_type", "message"), [("policy", "Rejected"), ("query", "Violates our usage policy")])
 async def test_policy_refusal_drops_unrecognized_runtime_codes(error_type: str, message: str) -> None:
     event = _event(

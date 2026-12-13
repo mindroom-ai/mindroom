@@ -59,7 +59,7 @@ def classify_copilot_error(
         return _policy_refusal(provider, status_code, policy_code)
 
     code = codes[0] if codes else None
-    error_type = error_types[0] if error_types else None
+    error_type = provider_error_type or error_type
     diagnostic = " ".join(filter(None, (code, error_type, message)))
     detail = diagnostic.casefold().replace("_", " ")
     if status_code == 402 or re.search(r"\b(?:402|quota)\b", detail):
@@ -87,8 +87,8 @@ def classify_copilot_error(
         error_type=error_type,
     )
     if isinstance(failure, ModelSafeguardRefusal):
-        recognized_code = failure.provider_code if failure.provider_code in SAFEGUARD_CODES else None
-        return _policy_refusal(provider, status_code, recognized_code)
+        code = failure.provider_code
+        return _policy_refusal(provider, status_code, code if code and code.casefold() in SAFEGUARD_CODES else None)
     hint = _QUOTA_HINT if failure.code == QUOTA_EXHAUSTED else _PUBLIC_HINTS.get(type(failure), _GENERIC_HINT)
     # Build the public error without the runtime-supplied provider_code.
     return type(failure)(

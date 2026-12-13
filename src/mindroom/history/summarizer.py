@@ -430,7 +430,8 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             log_outcome("Compaction fork skipped", info=True, compaction_strategy="skipped", fork_skip_reason=str(exc))
             return None
         if _terminal_summary_error(exc) or (
-            isinstance(exc, AuthenticationFailed) and (state.fork_only or not state.fallbacks)
+            isinstance(exc, AuthenticationFailed)
+            and (state.fork_only or not any(fb.eligible is None or fb.eligible() for fb in state.fallbacks))
         ):
             raise
         if state.fork_only:

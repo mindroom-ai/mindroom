@@ -1932,6 +1932,24 @@ async def test_warm_fork_pins_the_primary_and_uses_fallback_only_for_cold_xml(er
     assert not request.overrides.allow_fallbacks
 
 
+@pytest.mark.asyncio
+async def test_warm_fork_auth_failure_does_not_retry_cold_without_an_eligible_fallback() -> None:
+    error = AuthenticationFailed("bad key", provider="openai")
+    primary = summary_model("Unexpected cold retry", model_id=_ID.id, provider=_ID.provider)
+    backup = summary_model("Blocked fallback")
+    warm, summarizer, fork, runs = _fork_case([_raise_step(error)], primary, xml_fallback=backup)
+    [route] = summarizer.fallbacks
+    summarizer = replace(summarizer, fallbacks=(replace(route, eligible=lambda: False),))
+
+    with pytest.raises(AuthenticationFailed) as raised:
+        await summarize_runs(summarizer, None, runs, fork=fork)
+
+    assert raised.value is error
+    assert len(warm.requests) == 1
+    assert not primary.requests
+    assert not backup.requests
+
+
 @pytest.mark.parametrize("backup_fails", [False, True], ids=["backup-serves", "primary-xml-last"])
 @pytest.mark.asyncio
 async def test_fork_timeout_downgrades_to_cold_xml(*, backup_fails: bool) -> None:

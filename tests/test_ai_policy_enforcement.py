@@ -31,7 +31,7 @@ from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.policy import resolve_history_preparation_inputs
-from mindroom.history.summarizer import _load_compaction_model, load_summarizer
+from mindroom.history.summarizer import _load_compaction_model, load_summarizer, summarize_runs
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import HookBindings
 from mindroom.judgment.evaluator import create_choice_evaluator, create_judgment_evaluator
@@ -44,7 +44,7 @@ from mindroom.judgment.state import (
 )
 from mindroom.knowledge.retrieval import Candidate, Selection, retrieve
 from mindroom.knowledge.utils import configured_reranker
-from mindroom.llm.errors import AuthenticationFailed, ProviderError, ProviderUnavailable
+from mindroom.llm.errors import AuthenticationFailed, ModelSafeguardRefusal, ProviderError, ProviderUnavailable
 from mindroom.llm.media import File
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, ModelSelected, TurnCompleted
@@ -83,6 +83,8 @@ from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
 from tests.ai_policy_helpers import forbid_outbound_network as forbid_outbound_network  # noqa: PLC0414 - pytest fixture
 from tests.authorization_helpers import isolated_membership_index, make_test_tool_runtime_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from tests.fakes.summary_model import summary_model
+from tests.history_helpers import _completed_run
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.bare_adapter import drain
 from tests.runtime_fixture_helpers import test_runtime_paths
@@ -294,12 +296,12 @@ async def test_coordinator_dispatch_rechecks_policy_after_pipeline_wait(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("after_selection", [False, True], ids=["primary-outage", "selected-fallback"])
+@pytest.mark.parametrize("during_build", [False, True], ids=["primary-outage", "before-fallback-dispatch"])
 async def test_outage_skips_fallback_revoked_during_request(
     runtime_paths: RuntimePaths,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    after_selection: bool,
+    during_build: bool,
 ) -> None:
     """Failover still reaches the next authorized route when the first fallback loses its grant."""
     config = Config.model_validate(
@@ -322,7 +324,7 @@ async def test_outage_skips_fallback_revoked_during_request(
 
     async def outage() -> None:
         nonlocal live
-        if not after_selection:
+        if not during_build:
             live = revoked
         msg = "Primary outage"
         raise AuthenticationFailed(msg, provider="openai")
@@ -335,19 +337,21 @@ async def test_outage_skips_fallback_revoked_during_request(
     built: list[str] = []
 
     def build(model: ModelConfig, *_args: object, **_kwargs: object) -> ScriptedModel:
+        nonlocal live
         built.append(model.id)
+        if during_build and model.id == "first":
+            live = revoked
         return adapters[model.id]
 
     monkeypatch.setattr(registry, "_build_adapter", build)
     provider = registry.build_model_provider(config, runtime_paths, "primary")
     with live_config_context(lambda: live):
         request = ModelRequest(messages=(Message(role="user", content="test"),))
-        async for event in provider.stream(request):
-            if after_selection and isinstance(event, ModelSelected) and event.model_name == "first":
-                live = revoked
-            if isinstance(event, TurnCompleted):
-                assert event.message.meta.fallback_model == "second"
-    assert built == (["primary", "first", "second"] if after_selection else ["primary", "second"])
+        events = await drain(provider, request)
+    [completed] = [event for event in events if isinstance(event, TurnCompleted)]
+    assert completed.message.meta.fallback_model == "second"
+    assert [event.model_name for event in events if isinstance(event, ModelSelected)] == ["primary", "second"]
+    assert built == (["primary", "first", "second"] if during_build else ["primary", "second"])
     assert len(adapters["second"].requests) == 1
     assert adapters["first"].requests == []
 
@@ -382,8 +386,13 @@ def test_secondary_llm_targets_cannot_bypass_policy(
     assert forbid_outbound_network == []
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blocked", ["primary", "backup"])
-def test_load_summarizer_uses_reloaded_principal_caps(runtime_paths: RuntimePaths, blocked: str) -> None:
+async def test_load_summarizer_uses_reloaded_principal_caps(
+    runtime_paths: RuntimePaths,
+    blocked: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The shared factory refuses a cloud primary or skips a cloud fallback under the new cap."""
     config = Config.model_validate(
         {
@@ -407,6 +416,10 @@ def test_load_summarizer_uses_reloaded_principal_caps(runtime_paths: RuntimePath
         history_settings=live.resolve_scope("agent").history_settings,
         active_model_name="primary",
     )
+    refusal = ModelSafeguardRefusal(provider="OpenAI")
+    primary = summary_model(refusal, model_id="test-primary", provider="OpenAI")
+    build = Mock(return_value=primary)
+    monkeypatch.setattr(registry, "_build_adapter", build)
     with (
         agent_ai_policy_scope(config, "agent"),
         pytest.raises(AIPolicyError, match="primary") if blocked == "primary" else nullcontext(),
@@ -422,10 +435,21 @@ def test_load_summarizer_uses_reloaded_principal_caps(runtime_paths: RuntimePath
         )
         if blocked == "backup":
             assert summarizer.model.name == "primary"
-            assert not summarizer.fallbacks
+            [backup] = summarizer.fallbacks
+            assert backup.name == "backup"
+            assert backup.eligible is not None
+            assert backup.eligible() is False
+            with pytest.raises(ModelSafeguardRefusal) as raised:
+                await summarize_runs(summarizer, None, [_completed_run("old", agent_id="agent")])
+            assert raised.value is refusal
+    assert build.call_count == len(primary.requests) == int(blocked == "backup")
 
 
-def test_summary_skips_bound_active_fallback_when_policy_scope_narrows(runtime_paths: RuntimePaths) -> None:
+@pytest.mark.asyncio
+async def test_summary_skips_bound_active_fallback_when_policy_scope_narrows(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A provider built under a wider cap is not a grant to reuse it for compaction."""
     config = Config.model_validate(
         {
@@ -437,6 +461,11 @@ def test_summary_skips_bound_active_fallback_when_policy_scope_narrows(runtime_p
             },
         },
     )
+    refusal = ModelSafeguardRefusal(provider="OpenAI")
+    primary = summary_model(refusal, model_id="test-summary", provider="OpenAI")
+    backup = summary_model("Blocked fallback", model_id="test-active", provider="OpenAI")
+    adapters = {provider.identity.id: provider for provider in (primary, backup)}
+    monkeypatch.setattr(registry, "_build_adapter", lambda model, *_args, **_kwargs: adapters[model.id])
     active = registry.build_model_provider(config, runtime_paths, "active")
     inputs = resolve_history_preparation_inputs(
         config=config,
@@ -455,7 +484,16 @@ def test_summary_skips_bound_active_fallback_when_policy_scope_narrows(runtime_p
             active_model=active,
         )
     assert summarizer.model.name == "summary"
-    assert not summarizer.fallbacks
+    [fallback] = summarizer.fallbacks
+    assert fallback.name == "active"
+    assert fallback.model is active
+    assert fallback.eligible is not None
+    assert fallback.eligible() is False
+    with pytest.raises(ModelSafeguardRefusal) as raised:
+        await summarize_runs(summarizer, None, [_completed_run("old", agent_id="agent")])
+    assert raised.value is refusal
+    assert len(primary.requests) == 1
+    assert not backup.requests
 
 
 @pytest.mark.asyncio
