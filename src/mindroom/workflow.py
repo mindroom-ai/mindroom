@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Never, Self, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Literal, Never, Self, TypedDict, Unpack, cast, overload
 
 from mindroom.script_runs.launch_contract import (
     ENTRY_ENV,
@@ -487,6 +487,38 @@ def _check_include_stop_reason(include_stop_reason: bool) -> None:
         raise WorkflowError(msg)
 
 
+class _AgentCallOptions(TypedDict, total=False):
+    """Optional agent keywords shared by the overloads."""
+
+    agent_name: str | None
+    title: str | None
+    name: str | None
+    model: str | None
+    system_prompt: str | None
+    schema: object
+    tools: list[str] | None
+    skills: list[str] | None
+    knowledge: list[str] | None
+    profile: str | None
+    minimal: bool
+    timeout: float | None
+    max_cost_usd: float | None
+    output_path: str | None
+    dedicated_worker: bool | None
+    resource_profile: str | None
+    sandbox: bool | None
+    mount_dir: str | None
+    mount_read_only: bool | None
+
+
+@overload
+def agent(task: str, *, include_stop_reason: Literal[True], **options: Unpack[_AgentCallOptions]) -> AgentResult: ...
+
+
+@overload
+def agent(task: str, *, include_stop_reason: bool = False, **options: Unpack[_AgentCallOptions]) -> object: ...
+
+
 def agent(
     task: str,
     *,
@@ -594,6 +626,26 @@ class Session:
 
     def __init__(self, key: str, name: str) -> None:
         self._key, self._name, self._turn, self._lock = key, name, 0, threading.Lock()
+
+    @overload
+    def ask(
+        self,
+        message: str,
+        *,
+        schema: object = None,
+        timeout: float | None = None,
+        include_stop_reason: Literal[True],
+    ) -> AgentResult: ...
+
+    @overload
+    def ask(
+        self,
+        message: str,
+        *,
+        schema: object = None,
+        timeout: float | None = None,
+        include_stop_reason: bool = False,
+    ) -> object: ...
 
     def ask(
         self,

@@ -6,11 +6,12 @@ Level: pure (the SDK against `FakeWorkflowGateway`).
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import threading
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, get_type_hints
 from urllib.error import HTTPError, URLError
 
 import pytest
@@ -393,6 +394,16 @@ def test_canonical_agent_and_spawn_options_preserve_the_wire_contract(
     sdk.spawn("priced", max_cost_usd=0.25)
     assert gateway.nodes[-2]["args"] == {"prompt": "Say hi", "max_cost_usd": 0.10}
     assert gateway.nodes[-1]["args"] == {"name": "priced", "max_cost_usd": 0.25}
+
+
+def test_agent_overload_options_match_runtime_signature() -> None:
+    """The overloads accept the same optional keywords and types as the implementation."""
+    hints = get_type_hints(workflow_sdk.agent)
+    assert get_type_hints(workflow_sdk._AgentCallOptions) == {
+        name: hints[name]
+        for name, param in inspect.signature(workflow_sdk.agent).parameters.items()
+        if param.kind is inspect.Parameter.KEYWORD_ONLY and name != "include_stop_reason"
+    }
 
 
 @pytest.mark.usefixtures("in_main")
