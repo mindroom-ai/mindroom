@@ -8,12 +8,11 @@ import math
 import traceback
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from logging.handlers import RotatingFileHandler
 from threading import Lock
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 from mindroom.constants import tracking_dir
-from mindroom.logging_config import get_logger
+from mindroom.logging_config import get_logger, queued_rotating_file_handler
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 
 if TYPE_CHECKING:
@@ -25,6 +24,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ToolCallTiming",
+    "flush_tool_call_logs",
     "record_tool_failure",
     "record_tool_success",
     "sanitize_failure_text",
@@ -330,21 +330,54 @@ def _tool_call_logger(path: Path) -> logging.Logger:
         cached = _TOOL_CALL_LOGGERS.get(path)
         if cached is not None:
             return cached
-        path.parent.mkdir(parents=True, exist_ok=True)
+
+        def warn_about_drops(dropped: int) -> None:
+            logger.warning(
+                "Tool call log dropped records while its writes were stalled",
+                path=str(path),
+                dropped_records=dropped,
+            )
+
         tool_call_logger = logging.getLogger(f"mindroom.tool_calls.{path}")
-        tool_call_logger.handlers.clear()
         tool_call_logger.setLevel(logging.INFO)
         tool_call_logger.propagate = False
-        handler = RotatingFileHandler(
+        handler = queued_rotating_file_handler(
             path,
-            maxBytes=_TOOL_CALL_LOG_MAX_BYTES,
-            backupCount=_TOOL_CALL_LOG_BACKUPS,
-            encoding="utf-8",
+            max_bytes=_TOOL_CALL_LOG_MAX_BYTES,
+            backup_count=_TOOL_CALL_LOG_BACKUPS,
+            on_dropped_records=warn_about_drops,
         )
         handler.setFormatter(logging.Formatter("%(message)s"))
         tool_call_logger.addHandler(handler)
         _TOOL_CALL_LOGGERS[path] = tool_call_logger
         return tool_call_logger
+
+
+def flush_tool_call_logs(runtime_paths: RuntimePaths | None = None) -> None:
+    """Drain queued records for one runtime or, by default, every cached tool-call log."""
+    path = None if runtime_paths is None else _tool_call_log_path(runtime_paths)
+    with _TOOL_CALL_LOGGER_LOCK:
+        handlers = [
+            handler
+            for log_path, cached in _TOOL_CALL_LOGGERS.items()
+            if path is None or log_path == path
+            for handler in cached.handlers
+        ]
+    for handler in handlers:
+        handler.flush()
+
+
+def _close_tool_call_logs() -> None:
+    """Detach and close the cached handlers for test isolation."""
+    with _TOOL_CALL_LOGGER_LOCK:
+        handlers = []
+        for cached in _TOOL_CALL_LOGGERS.values():
+            for handler in cached.handlers[:]:
+                cached.removeHandler(handler)
+                handlers.append(handler)
+        _TOOL_CALL_LOGGERS.clear()
+    for handler in handlers:
+        handler.close()
 
 
 def _append_tool_call_record(record: _ToolCallRecord, runtime_paths: RuntimePaths) -> None:

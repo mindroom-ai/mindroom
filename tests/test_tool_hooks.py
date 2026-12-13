@@ -82,6 +82,7 @@ from mindroom.tool_system.runtime_context import (
     emit_custom_event,
     tool_runtime_context,
 )
+from mindroom.tool_system.tool_calls import flush_tool_call_logs
 from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
 from mindroom.tool_system.tool_function import ToolFunction, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
@@ -485,6 +486,7 @@ async def test_tool_hook_bridge_records_failures_without_registered_hooks(tmp_pa
 
     assert exc_info.value is error
 
+    flush_tool_call_logs(runtime_context.runtime_paths)
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
 
@@ -593,6 +595,7 @@ async def test_a_call_without_an_identity_records_no_agent_name(tmp_path: Path) 
     with detached_tool_scope(None), pytest.raises(ValueError, match="boom"):
         await bridge("explode", explode, {})
 
+    flush_tool_call_logs(runtime_paths)
     log_path = runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert "agent_name" not in record
@@ -656,6 +659,7 @@ async def test_a_call_outside_a_live_turn_reports_its_identity_s_room_resolved_t
         await bridge("explode", explode, {})
 
     assert seen == [("!room:localhost", "$resolved-thread", "@user:localhost", _SESSION_ID)]
+    flush_tool_call_logs(runtime_paths)
     log_path = runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert (record["channel"], record["room_id"], record["thread_id"]) == (
@@ -1089,6 +1093,7 @@ async def test_tool_hook_bridge_does_not_record_success_rows_by_default(tmp_path
         result = await bridge("read_file", next_func, {"path": "notes.txt"})
 
     assert result == {"echo": "notes.txt"}
+    flush_tool_call_logs(runtime_context.runtime_paths)
     assert not (runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl").exists()
 
 
@@ -1113,6 +1118,7 @@ async def test_tool_after_call_hook_error_does_not_lose_debug_success_row(tmp_pa
 
     assert result == {"echo": "notes.txt"}
 
+    flush_tool_call_logs(runtime_context.runtime_paths)
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert len(records) == 1
@@ -1152,6 +1158,7 @@ async def test_a_call_s_record_and_after_hooks_read_one_duration(
     with tool_runtime_context(runtime_context):
         assert await bridge("read_file", next_func, {"path": "notes.txt"}) == "notes.txt"
 
+    flush_tool_call_logs(runtime_context.runtime_paths)
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     timing = record["timing"]
@@ -1236,6 +1243,7 @@ async def test_a_tool_that_answers_with_a_failed_outcome_reaches_its_observers_a
     assert seen == [(refusal.content, None, False)]
     assert finished == [refusal]
     warning.assert_not_called()
+    flush_tool_call_logs(runtime_context.runtime_paths)
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert record["tool_name"] == "run_scheduled_call"
@@ -1263,6 +1271,7 @@ async def test_oauth_required_tool_result_is_recorded_when_debug_enabled(tmp_pat
 
     assert isinstance(result, dict)
     assert result["oauth_connection_required"] is True
+    flush_tool_call_logs(runtime_context.runtime_paths)
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert len(records) == 1
@@ -1286,6 +1295,7 @@ async def test_tool_success_logging_follows_live_debug_flag(tmp_path: Path) -> N
     with tool_runtime_context(runtime_context):
         assert await bridge("echo", next_func, {}) == "ok"
 
+    flush_tool_call_logs(runtime_context.runtime_paths)
     log_path = runtime_context.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     assert not log_path.exists()
 
@@ -1870,6 +1880,7 @@ async def test_chained_tool_errors_are_masked_in_the_durable_traceback(
 
     assert outcome.is_error
     assert outcome.content == "worker launch failed"
+    flush_tool_call_logs(runtime.runtime_paths)
     path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     record = json.loads(path.read_text())
     assert record["error_type"] == "RuntimeError"

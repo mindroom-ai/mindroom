@@ -47,6 +47,7 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_calls import flush_tool_call_logs
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
@@ -469,6 +470,7 @@ async def test_nested_shell_exception_is_masked_before_the_cli_receipt_and_call_
     expected = f"launch failed: T{REDACTED}/W{REDACTED}"
     assert (receipt["status"], receipt["outcome"]) == ("failed", expected)
     assert _tool_output(provider) == expected
+    flush_tool_call_logs(runtime.runtime_paths)
     path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in path.read_text().splitlines()]
     assert (record["error_type"], record["error_message"]) == ("RuntimeError", expected)

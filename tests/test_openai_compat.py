@@ -111,7 +111,7 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_call, current_tool_call, get_detached_requester_context
 from mindroom.tool_system.events import FailedReply
 from mindroom.tool_system.runtime_context import current_execution_identity
-from mindroom.tool_system.tool_calls import ToolCallTiming, record_tool_success
+from mindroom.tool_system.tool_calls import ToolCallTiming, flush_tool_call_logs, record_tool_success
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
@@ -4351,6 +4351,7 @@ class TestTeamCompletion:
         assert "requester_id" not in request_log_contexts[0]
         assert request_log_contexts[0]["correlation_id"] == correlation_id
         assert request_log_contexts[0]["full_prompt"] == "Build it"
+        flush_tool_call_logs(runtime_paths)
         records = _read_jsonl(_tool_calls_path(runtime_paths))
         assert records[0]["correlation_id"] == correlation_id
         assert records[0]["reply_to_event_id"] is None

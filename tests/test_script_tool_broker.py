@@ -64,6 +64,7 @@ from mindroom.script_runs.store import (
 from mindroom.tool_system import sandbox_proxy, toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.progress import report_tool_metadata
+from mindroom.tool_system.tool_calls import flush_tool_call_logs
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate, ToolValue
 from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
 from mindroom.tool_system.worker_routing import (
@@ -1194,9 +1195,10 @@ async def test_script_broker_records_background_origin_and_durable_request_prove
     receipt = await _call_through_gateway(broker, _request(call_id="audited-call"), token)
 
     assert receipt.state is ScriptCallState.COMPLETED
+    runtime_paths = _runtime_paths(tmp_path)
+    flush_tool_call_logs(runtime_paths)
     [record] = [
-        json.loads(line)
-        for line in (tracking_dir(_runtime_paths(tmp_path)) / "tool_calls.jsonl").read_text().splitlines()
+        json.loads(line) for line in (tracking_dir(runtime_paths) / "tool_calls.jsonl").read_text().splitlines()
     ]
     assert record["origin"] == "background_script"
     assert record["run_id"] == "run-1"

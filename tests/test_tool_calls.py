@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging.config
+import subprocess
+import sys
+import threading
 import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -10,35 +15,23 @@ from unittest.mock import patch
 
 import pytest
 
+from mindroom import logging_config
 from mindroom.constants import tracking_dir
 from mindroom.tool_system import tool_calls
 from mindroom.tool_system.tool_calls import (
     ToolCallTiming,
     _build_tool_failure_record,
     _build_tool_success_record,
+    flush_tool_call_logs,
     record_tool_failure,
     record_tool_success,
 )
 from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from typing import TextIO
 
-
-@pytest.fixture(autouse=True)
-def reset_tool_call_loggers() -> Iterator[None]:
-    """Reset cached rotating loggers so tests do not leak global handler state."""
-
-    def cleanup() -> None:
-        for tool_call_logger in tool_calls._TOOL_CALL_LOGGERS.values():
-            for handler in list(tool_call_logger.handlers):
-                handler.close()
-                tool_call_logger.removeHandler(handler)
-        tool_calls._TOOL_CALL_LOGGERS.clear()
-
-    cleanup()
-    yield
-    cleanup()
+    from mindroom.constants import RuntimePaths
 
 
 class _BadStr:
@@ -403,6 +396,183 @@ def test_build_tool_failure_record_truncates_tracebacks(monkeypatch: pytest.Monk
     assert "secret-value" not in record.traceback
 
 
+def _record_test_call(runtime_paths: RuntimePaths, index: int) -> None:
+    record_tool_success(
+        tool_name="echo",
+        arguments={},
+        result=index,
+        timing=ToolCallTiming(result_ready_ms=1),
+        agent_name=None,
+        channel=None,
+        room_id=None,
+        thread_id=None,
+        reply_to_event_id=None,
+        requester_id=None,
+        session_id=None,
+        correlation_id=f"call-{index}",
+        runtime_paths=runtime_paths,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_on_resume", [False, True])
+async def test_stalled_tool_call_log_drops_records_without_blocking_the_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    report_on_resume: bool,
+) -> None:
+    """The queue is bounded and warns separately whether the stalled output resumes or is flushed."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    log_path = tracking_dir(runtime_paths) / "tool_calls.jsonl"
+    caller = threading.get_ident()
+    stalled, release, caught_up = threading.Event(), threading.Event(), threading.Event()
+    flushing_threads: list[int] = []
+    flush_file = logging.FileHandler.flush
+
+    def stall_first_flush(handler: logging.FileHandler) -> None:
+        if handler.baseFilename == str(log_path):
+            flushing_threads.append(threading.get_ident())
+            if len(flushing_threads) == 1:
+                stalled.set()
+                if flushing_threads[0] != caller:
+                    release.wait(timeout=10)
+        flush_file(handler)
+        if handler.baseFilename == str(log_path) and len(flushing_threads) == 3:
+            caught_up.set()
+
+    monkeypatch.setattr(logging.FileHandler, "flush", stall_first_flush)
+    monkeypatch.setattr(logging_config, "_MAX_QUEUED_LOG_RECORDS", 2)
+    with patch.object(tool_calls.logger, "warning") as warning:
+        try:
+            _record_test_call(runtime_paths, 0)
+            assert await asyncio.to_thread(stalled.wait, 5)
+            assert flushing_threads[0] != caller
+            for index in range(1, 6):
+                _record_test_call(runtime_paths, index)
+                await asyncio.sleep(0)
+            # Even if the cap has room now, don't resume until the writer catches up.
+            monkeypatch.setattr(logging_config, "_MAX_QUEUED_LOG_RECORDS", 10)
+            _record_test_call(runtime_paths, 6)
+            assert len(flushing_threads) == 1
+            warning.assert_not_called()
+        finally:
+            release.set()
+
+        if report_on_resume:
+            assert await asyncio.to_thread(caught_up.wait, 5)
+            _record_test_call(runtime_paths, 7)
+            warning.assert_called_once()
+        flush_tool_call_logs(runtime_paths)
+        warning.assert_called_once_with(
+            "Tool call log dropped records while its writes were stalled",
+            path=str(log_path),
+            dropped_records=4,
+        )
+
+    records = [json.loads(line) for line in log_path.read_text().splitlines()]
+    assert all(record["tool_name"] == "echo" and record["success"] is True for record in records)
+    assert [record["result"] for record in records] == ([0, 1, 2, 7] if report_on_resume else [0, 1, 2])
+
+
+def test_tool_call_log_opens_on_the_first_record_on_the_writer_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preparing a logger does no filesystem work; the writer makes its directory and opens it."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    runtime_paths.storage_root.mkdir(exist_ok=True)
+    log_path = tracking_dir(runtime_paths) / "tool_calls.jsonl"
+    operations: list[tuple[str, int]] = []
+    mkdir, open_file = Path.mkdir, logging.FileHandler._open
+
+    def track_mkdir(path: Path, *args: int, **kwargs: bool) -> None:
+        if path == log_path.parent:
+            operations.append(("mkdir", threading.get_ident()))
+        mkdir(path, *args, **kwargs)
+
+    def track_open(handler: logging.FileHandler) -> TextIO:
+        if handler.baseFilename == str(log_path):
+            operations.append(("open", threading.get_ident()))
+        return open_file(handler)
+
+    monkeypatch.setattr(Path, "mkdir", track_mkdir)
+    monkeypatch.setattr(logging.FileHandler, "_open", track_open)
+    tool_calls._tool_call_logger(log_path)
+    assert not operations
+    assert not log_path.parent.exists()
+
+    _record_test_call(runtime_paths, 0)
+    flush_tool_call_logs(runtime_paths)
+
+    [(mkdir_op, mkdir_thread), (open_op, open_thread)] = operations
+    assert (mkdir_op, open_op) == ("mkdir", "open")
+    assert mkdir_thread == open_thread != threading.get_ident()
+    assert json.loads(log_path.read_text())["result"] == 0
+
+
+@pytest.mark.parametrize("operation", ["mkdir", "_open", "flush"])
+def test_tool_call_log_recovers_from_filesystem_errors(tmp_path: Path, operation: str) -> None:
+    """A failed mkdir, reopen after dictConfig, or stream flush must not kill the writer."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    log_path = tracking_dir(runtime_paths) / "tool_calls.jsonl"
+    if operation == "_open":
+        _record_test_call(runtime_paths, 0)
+        logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
+        assert json.loads(log_path.read_text())["result"] == 0
+
+    owner = Path if operation == "mkdir" else logging.FileHandler
+    perform = getattr(owner, operation)
+    failed = False
+
+    def fail_once(*args: object, **kwargs: object) -> object:
+        nonlocal failed
+        if not failed:
+            failed = True
+            msg = "Filesystem temporarily unavailable"
+            raise OSError(msg)
+        return perform(*args, **kwargs)
+
+    with patch.object(owner, operation, fail_once), patch.object(logging.FileHandler, "handleError") as handle_error:
+        _record_test_call(runtime_paths, 1)
+        _record_test_call(runtime_paths, 2)
+        flush_tool_call_logs(runtime_paths)
+        handle_error.assert_called_once()
+
+    records = [json.loads(line)["result"] for line in log_path.read_text().splitlines()]
+    assert records[-1] == 2  # A failed flush can leave record 1 buffered until the next write.
+    if operation != "flush":
+        assert records == ([0, 2] if operation == "_open" else [2])
+
+
+def test_tool_call_log_drains_at_exit_after_logging_is_reconfigured(tmp_path: Path) -> None:
+    """A later dictConfig unregisters the handler from logging.shutdown but must not lose its exit drain."""
+    child = """
+import logging.config
+import sys
+from pathlib import Path
+
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.test_tool_calls import _record_test_call
+
+runtime_paths = test_runtime_paths(Path(sys.argv[1]))
+_record_test_call(runtime_paths, 0)
+logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
+for index in range(1, 1000):
+    _record_test_call(runtime_paths, index)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", child, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    log_path = tmp_path / "mindroom_data" / "tracking" / "tool_calls.jsonl"
+    assert [json.loads(line)["result"] for line in log_path.read_text().splitlines()] == list(range(1000))
+
+
 def test_record_tool_failure_writes_jsonl_and_rotates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Failure records should append to JSONL and honor rotation limits."""
     runtime_paths = test_runtime_paths(tmp_path)
@@ -429,6 +599,7 @@ def test_record_tool_failure_writes_jsonl_and_rotates(tmp_path: Path, monkeypatc
             runtime_paths=runtime_paths,
         )
 
+    flush_tool_call_logs()
     assert log_path.exists()
     assert backup_path.exists()
 
@@ -493,6 +664,7 @@ def test_tool_call_records_include_success_and_failure_rows(tmp_path: Path) -> N
     assert failure_record.success is False
     assert failure_record.reply_to_event_id == "$reply"
 
+    flush_tool_call_logs(runtime_paths)
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert len(records) == 2
     assert records[0]["success"] is True
@@ -550,6 +722,7 @@ def test_tool_call_records_omit_unmeasured_phases(tmp_path: Path) -> None:
 
     assert success_record.as_dict()["timing"] == {"result_ready_ms": 1.0}
     assert failure_record.as_dict()["timing"] == {"result_ready_ms": 2.0}
+    flush_tool_call_logs(runtime_paths)
     records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert [(record["duration_ms"], record["timing"]) for record in records] == [
         (1.0, {"result_ready_ms": 1.0}),

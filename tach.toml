@@ -10683,6 +10683,17 @@ depends_on = []
 path = "mindroom.tool_system.tool_calls"
 depends_on = ["mindroom.constants", "mindroom.logging_config", "mindroom.redaction"]
 
+[[interfaces]]
+from = ["mindroom.tool_system.tool_calls"]
+expose = [
+    "ToolCallTiming",
+    "flush_tool_call_logs",
+    "record_tool_failure",
+    "record_tool_success",
+    "sanitize_failure_text",
+    "sanitize_failure_value",
+]
+
 [[modules]]
 path = "mindroom.tool_system.tool_environment"
 depends_on = ["mindroom.agent_cli.shell_contract", "mindroom.constants", "mindroom.runtime_env_policy"]
