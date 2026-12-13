@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, call
@@ -222,6 +223,37 @@ async def test_nonblocking_always_defers_without_matrix_calls(tmp_path: Path) ->
     client.room_get_state.assert_not_awaited()
     client.room_get_state_event.assert_not_awaited()
     client.joined_members.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_room", [None, _SOURCE, _TARGET])
+async def test_strict_fork_reads_parent_and_destination_concurrently(tmp_path: Path, failed_room: str | None) -> None:
+    """Both authoritative reads start before either completes, and either failure denies the hop."""
+    config, paths = _setup(tmp_path)
+    client = _client({room_id: _room(room_id) for room_id in (_SOURCE, _TARGET)})
+    both_started = asyncio.Barrier(2)
+
+    async def room_state(room_id: str) -> nio.RoomGetStateResponse:
+        await both_started.wait()
+        if room_id == failed_room:
+            msg = "state unavailable"
+            raise OSError(msg)
+        return room_state_from_room(client.rooms[room_id])
+
+    client.room_get_state = AsyncMock(side_effect=room_state)
+    async with asyncio.timeout(3):
+        auth = await authorize_cross_room_fork_access(
+            client=client,
+            config=config,
+            runtime_paths=paths,
+            hop=_hop(),
+            requester_id=_ALICE,
+            nonblocking=False,
+        )
+
+    expected = CrossRoomForkDecision.ALLOWED if failed_room is None else CrossRoomForkDecision.DENIED
+    assert auth.decision is expected
+    assert client.room_get_state.await_args_list == [call(_SOURCE), call(_TARGET)]
 
 
 @pytest.mark.asyncio

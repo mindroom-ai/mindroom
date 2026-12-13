@@ -178,22 +178,21 @@ class TurnPolicy:
             observed_room=observed_room,
         )
 
-    def _is_ambient_multi_human_thread(
+    @staticmethod
+    def _is_unmentioned(context: MessageContext) -> bool:
+        return not (context.am_i_mentioned or context.mentioned_agents or context.has_non_agent_mentions)
+
+    def _is_multi_human_thread(
         self,
         context: MessageContext,
         requester_user_id: str,
         *,
         room_id: str,
-        explicit_team: bool,
     ) -> bool:
-        """Recognize proven untagged multi-human context, independently of this agent's settings."""
+        """Recognize proven multi-human context, independently of this agent's settings."""
         return (
-            not explicit_team
-            and context.is_thread
+            context.is_thread
             and not context.planning_thread_history_unavailable
-            and not context.mentioned_agents
-            and not context.am_i_mentioned
-            and not context.has_non_agent_mentions
             and has_multiple_non_agent_users_in_thread(
                 context.planning_thread_history,
                 self.deps.runtime.config,
@@ -223,6 +222,25 @@ class TurnPolicy:
             self.deps.agent_reply_memberships,
         )
 
+    def may_use_adaptive_participation_before_history(
+        self,
+        *,
+        context: MessageContext,
+        room: nio.MatrixRoom,
+        requester_user_id: str,
+    ) -> ParticipationConfig | None:
+        """Check mention intent and responder eligibility without reading conversation history."""
+        participation = agent_participation(self.deps.runtime.config, self.deps.agent_name)
+        if (
+            participation is None
+            or not self._is_unmentioned(context)
+            or self._context_team_mentions(context, requester_user_id, room_id=room.room_id) is not None
+        ):
+            return None
+        candidates = self._classify_candidates(room, requester_user_id)
+        available = self._filter_materializable_responders(candidates.allowed, self._responder_availability())
+        return participation if self.deps.matrix_id in available else None
+
     def adaptive_participation(
         self,
         *,
@@ -231,21 +249,18 @@ class TurnPolicy:
         requester_user_id: str,
     ) -> ParticipationConfig | None:
         """Select an authorized existing agent for a proven multi-human thread."""
-        participation = agent_participation(self.deps.runtime.config, self.deps.agent_name)
+        participation = self.may_use_adaptive_participation_before_history(
+            context=context,
+            room=room,
+            requester_user_id=requester_user_id,
+        )
         if (
             participation is None
-            or not self._is_ambient_multi_human_thread(
-                context,
-                requester_user_id,
-                room_id=room.room_id,
-                explicit_team=self._context_team_mentions(context, requester_user_id, room_id=room.room_id) is not None,
-            )
+            or not self._is_multi_human_thread(context, requester_user_id, room_id=room.room_id)
             or not self._is_participating_thread_agent(context, room_id=room.room_id)
         ):
             return None
-        candidates = self._classify_candidates(room, requester_user_id)
-        available = self._filter_materializable_responders(candidates.allowed, self._responder_availability())
-        return participation if self.deps.matrix_id in available else None
+        return participation
 
     def _responder_availability(self) -> _ResponderAvailability:
         """Snapshot in-memory responder liveness for one decision flow.
@@ -955,8 +970,7 @@ class TurnPolicy:
 
         That agent answers whatever access lets the writer use; mentions and every other room keep the candidates.
         """
-        context = dispatch.context
-        if context.am_i_mentioned or context.mentioned_agents or context.has_non_agent_mentions:
+        if not self._is_unmentioned(dispatch.context):
             return candidates
         answerer_id = unmentioned_message_answerer(
             self.deps.runtime.config,
@@ -986,11 +1000,15 @@ class TurnPolicy:
         config = self.deps.runtime.config
         participation = agent_participation(config, self.deps.agent_name)
         fixed_reply = dispatch.source_disposition is not None and dispatch.source_disposition.fixed_reply is not None
-        if (participation is None and not fixed_reply) or not self._is_ambient_multi_human_thread(
-            dispatch.context,
-            dispatch.requester_user_id,
-            room_id=dispatch.target.room_id,
-            explicit_team=explicit_team,
+        if (
+            (participation is None and not fixed_reply)
+            or explicit_team
+            or not self._is_unmentioned(dispatch.context)
+            or not self._is_multi_human_thread(
+                dispatch.context,
+                dispatch.requester_user_id,
+                room_id=dispatch.target.room_id,
+            )
         ):
             return None
         if fixed_reply:
@@ -1060,13 +1078,7 @@ class TurnPolicy:
             candidates.allowed,
             availability,
         )
-        if (
-            context.planning_thread_history_unavailable
-            and not context.am_i_mentioned
-            and not context.mentioned_agents
-            and not context.has_non_agent_mentions
-            and explicit_members is None
-        ):
+        if context.planning_thread_history_unavailable and self._is_unmentioned(context) and explicit_members is None:
             should_continue_active_thread = (
                 agent_is_responder_candidate
                 and self._should_queue_follow_up_in_active_response_thread(

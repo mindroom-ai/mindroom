@@ -2492,6 +2492,7 @@ class TestAgentBot(AgentBotTestBase):
             "!test:localhost",
             "$thread",
             requester_id="@alice:localhost",
+            include_cross_room_forks=True,
         )
         turn = answer.call_args.args[0]
         assert list(turn.thread_history) == fresh_history

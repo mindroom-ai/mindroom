@@ -515,6 +515,19 @@ class _SpyTurnPolicy:
     def adaptive_participation(self, **kwargs: Any) -> Any:  # noqa: ANN401
         return self.inner.adaptive_participation(**kwargs)
 
+    def may_use_adaptive_participation_before_history(
+        self,
+        *,
+        context: MessageContext,
+        room: nio.MatrixRoom,
+        requester_user_id: str,
+    ) -> ParticipationConfig | None:
+        return self.inner.may_use_adaptive_participation_before_history(
+            context=context,
+            room=room,
+            requester_user_id=requester_user_id,
+        )
+
     def routes_for_sender_in_room(
         self,
         sender_id: str,
@@ -8330,6 +8343,134 @@ async def test_late_membership_change_preserves_exact_source(  # noqa: PLR0915
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("case", ["self", "other-agent", "team", "human", "sidecar", "denied", "not-joined"])
+async def test_adaptive_debounce_rejects_ineligible_text_before_history(
+    config: Config,
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """Targeted text and ineligible responders never need a history read just to choose a delay."""
+    config.agents["general"].participation = ParticipationConfig(debounce_seconds=1)
+    with_responder_access(config, "general", users=["@other:localhost" if case == "denied" else _SENDER])
+    if case == "team":
+        config.agents["writer"] = AgentConfig(display_name="Writer")
+        for name in ("research", "writer"):
+            with_responder_access(config, name, users=[_SENDER])
+        persist_entity_accounts(config, runtime_paths_for(config))
+    harness = _build_harness(config, tmp_path)
+    # Two reachable off-room mentions count as a team request even though neither is a live room mention.
+    members = ("research",) if case == "not-joined" else ("general",) if case == "team" else ("general", "research")
+    room = _room_with_members(config, *members)
+    room.members_synced = True
+    room.add_member("@other:localhost", "Other", None)
+    event = _text_event("follow-up", thread_id=_THREAD_ROOT)
+    match case:
+        case "self" | "sidecar":
+            mentions = [_entity_user_id(config, "general")]
+        case "other-agent":
+            mentions = [_entity_user_id(config, "research")]
+        case "team":
+            mentions = [_entity_user_id(config, name) for name in ("research", "writer")]
+        case "human":
+            mentions = ["@other:localhost"]
+        case _:
+            mentions = []
+    content = event.source["content"] | {"m.mentions": {"user_ids": mentions}}
+    client = harness.ingress._client()
+    if case == "sidecar":
+        content["body"] = "Details. " * 9_000
+        content, payload = await _route_with_file(content)
+        content.pop("m.mentions")  # Only the canonical downloaded content contains the mention.
+        client.download = AsyncMock(return_value=MagicMock(spec=nio.DownloadResponse, body=payload))
+    prepared = PreparedIngress(event.sender, event.event_id, event.body, event.source | {"content": content})
+    resolver = harness.ingress.deps.resolver
+    claims = AsyncMock()
+    resolver.deps = replace(resolver.deps, claimed_command_events=claims)
+
+    seconds = await harness.ingress._adaptive_text_debounce_seconds(
+        prepared,
+        room,
+        facts=make_ingress_facts(_SENDER),
+        key=requester_coalescing_key(room.room_id, _THREAD_ROOT, _SENDER),
+    )
+
+    assert seconds == 0
+    resolver.deps.conversation_reader.read.assert_not_awaited()
+    resolver.deps.conversation_reader.read_strict.assert_not_awaited()
+    claims.assert_not_awaited()
+    client.room_get_state.assert_not_awaited()
+    if case == "sidecar":
+        client.download.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("local_unread", "claimed"), [(False, False), (True, False), (False, True)])
+async def test_adaptive_debounce_uses_only_local_fork_participation(
+    config: Config,
+    tmp_path: Path,
+    *,
+    local_unread: bool,
+    claimed: bool,
+) -> None:
+    """Same-room ancestors count even for departed humans, unless their event was a claimed command."""
+    config.agents["general"].participation = ParticipationConfig(debounce_seconds=1)
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general", "research")
+    fork = make_visible_message(
+        event_id=_THREAD_ROOT,
+        sender=_SENDER,
+        content={constants.FORK_CONTENT_KEY: {"thread_id": "$parent", "event_id": "$answer"}},
+    )
+    parent = make_visible_message(
+        event_id="$parent",
+        sender="@departed:localhost",
+        body="earlier thought",
+        content={
+            constants.FORK_CONTENT_KEY: {
+                "room_id": "!foreign:localhost",
+                "thread_id": "$foreign",
+                "event_id": "$foreign",
+            },
+        },
+    )
+    answer = make_visible_message(event_id="$answer", sender=_entity_user_id(config, "general"), body="earlier answer")
+    pages = {
+        _THREAD_ROOT: _conversation_page([fork]),
+        "$parent": _conversation_page([parent, answer]),
+    }
+    parent_page = pages["$parent"]
+    pages["$parent"] = replace(
+        parent_page,
+        messages=tuple(replace(message, thread_id="$parent") for message in parent_page.messages),
+    )
+    resolver = harness.ingress.deps.resolver
+    reader = resolver.deps.conversation_reader
+    reader.may_have_unread_history.return_value = local_unread
+    reader.read.side_effect = reader.read_strict.side_effect = lambda *, thread_id, **_: pages[thread_id]
+    claims = AsyncMock(return_value=frozenset({"$parent"}) if claimed else frozenset())
+    resolver.deps = replace(resolver.deps, claimed_command_events=claims)
+    event = _text_event("follow-up", thread_id=_THREAD_ROOT)
+    prepared = PreparedIngress(event.sender, event.event_id, event.body, event.source)
+
+    with patch("mindroom.conversation_resolver.authorize_cross_room_fork_access", new_callable=AsyncMock) as authorize:
+        seconds = await harness.ingress._adaptive_text_debounce_seconds(
+            prepared,
+            room,
+            facts=make_ingress_facts(_SENDER),
+            key=requester_coalescing_key(room.room_id, _THREAD_ROOT, _SENDER),
+        )
+
+    assert seconds == (0 if claimed else 1)
+    assert [call.kwargs["thread_id"] for call in reader.read_strict.await_args_list] == (
+        [_THREAD_ROOT, "$parent"] if local_unread else []
+    )
+    claims.assert_awaited_once_with(room.room_id, ("$parent", "$answer", _THREAD_ROOT))
+    authorize.assert_not_awaited()
+    harness.ingress._client().room_get_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mention", [False, True])
 async def test_adaptive_text_admission_delays_then_passes_participation(
     config: Config,
@@ -8340,7 +8481,7 @@ async def test_adaptive_text_admission_delays_then_passes_participation(
     config.agents["general"].rooms = []
     config.rooms = {}
     config.defaults.participation = ParticipationConfig(
-        debounce_seconds=30.0 if mention else 0.1,
+        debounce_seconds=30.0,
         decline_reaction="👍",
     )
     history = thread_history_result(
@@ -8354,12 +8495,18 @@ async def test_adaptive_text_admission_delays_then_passes_participation(
     room = _room_with_members(config, "general", "research")
     room.add_member("@other:localhost", "Other", None)
     await harness.ingress.handle_text_event(room, _text_event("my thought", thread_id=_THREAD_ROOT))
-    await asyncio.sleep(0.02)
+    key = requester_coalescing_key(room.room_id, _THREAD_ROOT, _SENDER)
+    async with asyncio.timeout(5):
+        while not (pending := harness.gate._queued_pending_events(key)):  # noqa: ASYNC110
+            await asyncio.sleep(0)
+    assert [event.text_debounce_seconds for event in pending] == [30.0]
     assert harness.runner.requests == []
     if mention:
         explicit = _text_event("please answer", event_id="$mention:localhost", thread_id=_THREAD_ROOT)
         explicit.source["content"]["m.mentions"] = {"user_ids": [_entity_user_id(config, "general")]}
         await harness.ingress.handle_text_event(room, explicit)
+    else:
+        await harness.gate.drain_all()
     await asyncio.wait_for(harness.runner.response_started.wait(), timeout=5)
     await harness.runner.settle_inbox_responses()
     assert len(harness.runner.requests) == 1

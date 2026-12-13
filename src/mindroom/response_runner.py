@@ -1240,13 +1240,13 @@ class ResponseRunner:
         request: ResponseRequest,
         *,
         exclude_history_event_id: str | None = None,
-        route_refreshed: bool = False,
+        history_refreshed: bool = False,
     ) -> ResponseRequest:
         """Refresh thread history and rebuild any history-derived payload once locked."""
         try:
             if request.pipeline_timing is not None:
                 request.pipeline_timing.mark("thread_refresh_start")
-            if not route_refreshed:
+            if not history_refreshed:
                 request = await self.locked.refresh_model_history(request, exclude_event_id=exclude_history_event_id)
         except Exception as exc:
             # Leave the selection pending for a fresh read on replay, without losing its acknowledgement.
@@ -1681,7 +1681,7 @@ class ResponseRunner:
         placeholder_event_id: str | None,
         history_scope: HistoryScope | None = None,
         execution_identity: ToolExecutionIdentity | None = None,
-        route_refreshed: bool = False,
+        history_refreshed: bool = False,
     ) -> ResponseRequest | SourceFate | _TerminalClaimedSource:
         """Refresh a claimed turn's history and payload, gate its sources again, and tell it what an earlier attempt did.
 
@@ -1693,7 +1693,7 @@ class ResponseRunner:
         request = await self._prepare_request_after_lock(
             request,
             exclude_history_event_id=placeholder_event_id,
-            route_refreshed=route_refreshed,
+            history_refreshed=history_refreshed,
         )
         if request.response_envelope.target != target:
             request = replace(request, response_envelope=replace(request.response_envelope, target=target))
@@ -2114,7 +2114,7 @@ class ResponseRunner:
                     placeholder_event_id=new_placeholder_event_id,
                     history_scope=history_scope,
                     execution_identity=execution_identity,
-                    route_refreshed=route_refreshed,
+                    history_refreshed=route_refreshed and not request.requires_model_history_refresh,
                 )
                 if not isinstance(prepared, ResponseRequest):
                     return prepared
@@ -2174,7 +2174,9 @@ class ResponseRunner:
         self,
         request: ResponseRequest,
     ) -> ResponseRequest | SourceFate | _TerminalClaimedSource:
-        request = await self.locked.refresh_model_history(request)
+        # Routed sources are local. Check their revision and disposition before committing to a placeholder,
+        # then authorize any deferred fork parent independently if the reply needs model preparation.
+        request = await self.locked.refresh_model_history(request, include_cross_room_forks=False)
         request = await self.deps.request_preparer.refresh_route(request)
         return await self._prepare_locked_source(request)
 
