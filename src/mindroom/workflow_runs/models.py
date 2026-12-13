@@ -265,6 +265,7 @@ class NodeReceipt:
     result: object | None
     error: dict[str, object] | None
     result_ref: str | None = None
+    stop_reason: str | None = None
 
 
 _WORKFLOW_RUN_ID_RE = re.compile(r"wf-[0-9a-f]{32}")

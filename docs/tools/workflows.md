@@ -152,7 +152,7 @@ def main(args):
 ```
 
 - `agent(task)` runs one agent turn and returns its answer as text, or as parsed JSON with `schema`; see [Agents](#agents).
-- `spawn(name, **options)` creates an agent that keeps its conversation across `s.ask(message, *, schema=None, timeout=None)` turns; see [Sessions](#sessions).
+- `spawn(name, **options)` creates an agent that keeps its conversation across `s.ask(message)` turns; see [Sessions](#sessions).
 - `ask_user(question, options=None)` asks the run's requester in the thread and returns the answer; see [Questions](#questions).
 - `send(to, text)`, `inbox(wait_seconds=0)`, `state.get(key, default=None)` and `state.set(key, value)` exchange messages and shared state with the run's agents; see [Peer Messages And Shared State](#peer-messages-and-shared-state).
 - `shell(command)` runs a command with the agent's `shell` tool and returns `.ok`, `.exit_code`, and `.output`.
@@ -191,12 +191,19 @@ Only a call that provably never reached its tool fails as safe to run again: a h
 ```python
 agent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None,
       tools=None, skills=None, knowledge=None, profile=None, minimal=False, timeout=None, output_path=None,
-      dedicated_worker=None, resource_profile=None, sandbox=None, mount_dir=None, mount_read_only=None)
+      dedicated_worker=None, resource_profile=None, sandbox=None, mount_dir=None, mount_read_only=None,
+      include_stop_reason=False)
 ```
 
 `agent(task)` runs a fresh copy of the run's agent with its tools and no memory of the conversation, so the task must hold everything the turn needs.
 Pass the task as the first argument or as `task=`.
 The turn runs as a [subagent](agent-orchestration.md) of the run's agent, with the same rules as `run_subagent`: its tools, hooks, approval rules, budgets, and the limit on nested subagents.
+
+Pass `include_stop_reason=True` to get `AgentResult(answer, stop_reason)` instead of just the answer.
+Its `.answer` is the same text or parsed JSON you would otherwise get.
+For example, `.stop_reason` can be `'cost_limit'` when the agent wraps up at its budget.
+`None` means no persisted stop reason is available, not a guarantee of exhaustive completion.
+Return the fields you need in a JSON report, not the `AgentResult` itself.
 
 | Option | Meaning |
 |--------|---------|
@@ -304,12 +311,13 @@ Like any cached `tool()` node, a resume reuses the saved receipt rather than rew
 
 ```python
 s = spawn(name, **options)
-answer = s.ask(message, *, schema=None, timeout=None)
+answer = s.ask(message, *, schema=None, timeout=None, include_stop_reason=False)
 ```
 
 Pass `name` positionally or by keyword; it is the session's label and peer address.
 The agent, persona, output, and worker options match [`agent()`](#agents).
-Supply the task as `message` to `s.ask()`, with optional `schema` and `timeout`; each call runs one turn and returns the answer as text or, with `schema`, parsed JSON:
+Supply the task as `message` to `s.ask()`, with optional `schema` and `timeout`; each call runs one turn and returns the answer as text or, with `schema`, parsed JSON.
+As with `agent()`, pass `include_stop_reason=True` to get an `AgentResult`.
 
 ```python
 from mindroom.workflow import shell, spawn
@@ -458,7 +466,8 @@ That call waits for the new run and returns its report to the agent.
 
 A script can start agents and runs through `tool()` as well.
 
-- `tool("delegate", "run_subagent", task=..., agent_name=..., system_prompt=...)` is the same as `agent()`: the run shows an agent call, with a job of its own, and the call returns the agent's answer.
+- `tool("delegate", "run_subagent", task=..., agent_name=..., system_prompt=...)` shows an agent call with its own job and returns only the agent's answer.
+  To also get the stop reason, use `agent(..., include_stop_reason=True)` instead.
 - `tool("workflow", "workflow_write", action="start", source=...)` starts a run inside the script's run and returns its report.
   Its agents are as deep as the script's own.
 - Both first pass what every `tool()` call passes: the tool must still be the agent's, the hooks run, and the operator's approval rule for `run_subagent` or `workflow_write` applies.

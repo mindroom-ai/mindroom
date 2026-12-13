@@ -6,11 +6,12 @@ Level: pure (the SDK against `FakeWorkflowGateway`).
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import threading
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, get_type_hints
 from urllib.error import HTTPError, URLError
 
 import pytest
@@ -340,12 +341,21 @@ def test_agent_sends_an_empty_list_as_none_of_them(gateway: FakeWorkflowGateway,
 
 
 @pytest.mark.usefixtures("in_main")
-def test_sdk_agent_raises_agent_error_with_kind(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
+@pytest.mark.parametrize("include_stop_reason", [False, True])
+@pytest.mark.parametrize("session", [False, True], ids=["agent", "session"])
+def test_sdk_agent_raises_agent_error_with_kind(
+    gateway: FakeWorkflowGateway,
+    sdk: ModuleType,
+    *,
+    include_stop_reason: bool,
+    session: bool,
+) -> None:
     """A turn that did not end with an answer raises with the stable kind the script can branch on."""
+    call = sdk.spawn("reviewer").ask if session else sdk.agent
     gateway.respond = lambda _request: failed("refused", "Cannot delegate: Unknown model 'opus5'.")
 
     with pytest.raises(sdk.AgentError, match="Unknown model 'opus5'") as raised:
-        sdk.agent("Say hi", model="opus5")
+        call("Say hi", include_stop_reason=include_stop_reason)
 
     assert (raised.value.kind, isinstance(raised.value, sdk.WorkflowError)) == ("refused", True)
 
@@ -386,6 +396,16 @@ def test_canonical_agent_and_spawn_options_preserve_the_wire_contract(
     assert gateway.nodes[-1]["args"] == {"name": "priced", "max_cost_usd": 0.25}
 
 
+def test_agent_overload_options_match_runtime_signature() -> None:
+    """The overloads accept the same optional keywords and types as the implementation."""
+    hints = get_type_hints(workflow_sdk.agent)
+    assert get_type_hints(workflow_sdk._AgentCallOptions) == {
+        name: hints[name]
+        for name, param in inspect.signature(workflow_sdk.agent).parameters.items()
+        if param.kind is inspect.Parameter.KEYWORD_ONLY and name != "include_stop_reason"
+    }
+
+
 @pytest.mark.usefixtures("in_main")
 @pytest.mark.parametrize(
     ("function", "option", "hint"),
@@ -399,6 +419,7 @@ def test_canonical_agent_and_spawn_options_preserve_the_wire_contract(
         ("spawn", "mindroom_output_path", "output_path"),
         ("spawn", "prompt", None),
         ("spawn", "title", None),
+        ("spawn", "include_stop_reason", None),
     ],
 )
 def test_agent_and_spawn_reject_legacy_options_before_any_node(
@@ -438,15 +459,70 @@ def test_agent_with_a_schema_sends_it_and_returns_the_parsed_value(
     sdk: ModuleType,
 ) -> None:
     """With `schema` the call names the schema and returns the value as it is, also null; without it, text."""
-    answers = iter([completed({"ok": True}), completed(None), completed(None)])
+    answers = iter([completed({"ok": True}), completed(None), completed(False), completed(None)])
     gateway.respond = lambda _request: next(answers)
-    schema = {"type": ["object", "null"]}
+    schema = {"type": ["object", "null", "boolean"]}
 
     assert sdk.agent("Does it hold?", schema=schema) == {"ok": True}
     assert sdk.agent("Does it still?", schema=schema) is None
+    assert sdk.agent("Does it fail?", schema=schema) is False
     assert sdk.agent("Say hi") == "None"
     assert gateway.nodes[0]["args"] == {"prompt": "Does it hold?", "schema": schema}
-    assert "schema" not in gateway.nodes[2]["args"]
+    assert "schema" not in gateway.nodes[3]["args"]
+
+
+@pytest.mark.usefixtures("in_main")
+@pytest.mark.parametrize("session", [False, True], ids=["agent", "session"])
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        ({}, None),
+        ({"stop_reason": ""}, None),
+        ({"stop_reason": False}, None),
+        ({"result_ref": "spill", "stop_reason": "cost_limit"}, "cost_limit"),
+    ],
+    ids=["older-gateway", "empty", "non-string", "spilled"],
+)
+def test_stop_reason_opt_in_does_not_change_the_wire_request(
+    gateway: FakeWorkflowGateway,
+    sdk: ModuleType,
+    fields: dict[str, object],
+    reason: str | None,
+    *,
+    session: bool,
+) -> None:
+    """Both helpers wrap the parsed answer from the settled receipt without changing what is sent."""
+    gateway.respond = lambda request: completed(None) if request["kind"] == "session" else completed(None, **fields)
+    answer = False if "result_ref" in fields else None
+    requests = []
+    for include in (False, True):
+        sdk._local.lane = sdk._Lane("")  # Replay from the same root call keys and first session turn.
+        call = sdk.spawn("reviewer").ask if session else sdk.agent
+        if "result_ref" in fields:
+            gateway.results[f"n{len(gateway.nodes)}"] = answer
+        gateway.polls_before_settled = 1
+        result = call("Review", schema={"type": ["boolean", "null"]}, include_stop_reason=include)
+        assert gateway.polls_before_settled == 0
+        if include:
+            assert result == sdk.AgentResult(answer=answer, stop_reason=reason)
+            with pytest.raises(TypeError, match="not JSON serializable"):
+                json.dumps(result)
+        else:
+            assert result is answer
+        requests.append(gateway.nodes[-1])
+    assert requests[0] == requests[1]
+
+
+@pytest.mark.usefixtures("in_main")
+def test_agent_and_ask_reject_non_bool_stop_reason_option(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
+    """A non-bool flag neither starts an agent nor consumes a session turn number."""
+    session = sdk.spawn("reviewer")
+    for call in (sdk.agent, session.ask):
+        with pytest.raises(sdk.WorkflowError, match="include_stop_reason must be a bool"):
+            call("Review", include_stop_reason=1)
+    assert [node["kind"] for node in gateway.nodes] == ["session"]
+    session.ask("Review")
+    assert gateway.nodes[-1]["args"]["turn"] == 1
 
 
 @pytest.mark.usefixtures("in_main")

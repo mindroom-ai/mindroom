@@ -89,6 +89,7 @@ async def test_script_reads_its_run_submits_a_node_logs_and_finishes(
         "result": "appended",
         "error": None,
         "result_ref": None,
+        "stop_reason": None,
     }
     assert result.json() == "appended"
     assert (logged.status_code, finished.status_code) == (200, 200)
@@ -381,11 +382,11 @@ async def test_spilled_result_streams_via_gateway_and_survives_generation_change
                 WorkflowNode(
                     run_id=run.run_id,
                     key="@0",
-                    kind="tool",
+                    kind="agent",
                     lane="",
                     idx=0,
                     digest="first",
-                    request={},
+                    request={"prompt": "Report the findings."},
                     attempt=run.attempt,
                 ),
                 run.epoch,
@@ -397,6 +398,7 @@ async def test_spilled_result_streams_via_gateway_and_survives_generation_change
                 run.epoch,
                 state=WorkflowNodeState.COMPLETED,
                 result=payload,
+                links={"stop_reason": "cost_limit"},
             )
             saved = stack.store.get_node(node.run_id, node.key)
             assert saved is not None
@@ -427,6 +429,7 @@ async def test_spilled_result_streams_via_gateway_and_survives_generation_change
                     headers=client.headers,
                 ) as streaming,
             ):
+                assert (await client.get("nodes/n1")).json()["stop_reason"] == "cost_limit"
                 response = await streaming.get("results/n1")
             assert response.status_code == 200
             assert response.json() == payload
