@@ -648,9 +648,15 @@ class _StreamingResponse:
         if not self.live_active:
             return None
         assert self.event_id is not None
+        # Fenced interactive JSON can decode an escaped @, and resumed spans can already contain mentions.
+        allowed_entity_names = (
+            self._joined_mention_names()
+            if self.base_presentation.segments or "@" in self.accumulated_text or "```" in self.accumulated_text
+            else frozenset()
+        )
         key = _LiveStateKey(
             event_id=self.event_id,
-            allowed_entity_names=self._joined_mention_names(),
+            allowed_entity_names=allowed_entity_names,
             accumulated_text=self.accumulated_text,
             reasoning_text=self.reasoning_text,
             segment_count=len(self._reasoning_segments),

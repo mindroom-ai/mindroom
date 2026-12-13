@@ -215,6 +215,12 @@ class ConversationStore:
 
     postgres: PostgresBackend | None = field(default=None, kw_only=True, repr=False)
     store_key: StoreKey | None = field(default=None, kw_only=True, repr=False)
+    _resolved_path: Path | None = field(default=None, init=False, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        """Resolve the SQLite identity once at handle creation, assuming the path is not retargeted live."""
+        if self.postgres is None:
+            object.__setattr__(self, "_resolved_path", self.path.resolve())
 
     @classmethod
     def open_postgres(cls, path: Path, settings: ResolvedStoreDatabase, key: StoreKey) -> ConversationStore:
@@ -242,7 +248,8 @@ class ConversationStore:
     def identity_key(self) -> Path | str:
         """Canonical process identity, independent of the local root on PostgreSQL."""
         if self.postgres is None:
-            return self.path.resolve()
+            assert self._resolved_path is not None
+            return self._resolved_path
         assert self.store_key is not None
         return f"postgres:{self.postgres.schema}:{self.postgres.generation}:{self.store_key.store_key}"
 

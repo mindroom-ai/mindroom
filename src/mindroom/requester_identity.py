@@ -168,7 +168,7 @@ def memoized_entity_identities[T](
     persisted state, which ``matrix_state_for_runtime`` returns as one shared object until its file changes.
     """
     domain = runtime_matrix_domain(runtime_paths)
-    state = matrix_state_for_runtime(runtime_paths)
+    state = matrix_state_for_runtime(runtime_paths, current_domain=domain)
     key = (
         domain,
         runtime_mindroom_namespace(runtime_paths),
@@ -215,9 +215,9 @@ def is_human_requester_id(
     """Return whether one Matrix user ID represents a human requester."""
     if user_id in config.bot_accounts or is_managed_entity_id(user_id, config, runtime_paths):
         return False
-    domain = runtime_matrix_domain(runtime_paths)
     if config.mindroom_user is None:
         return True
+    domain = runtime_matrix_domain(runtime_paths)
     configured_internal_user_id = MatrixID.from_username(config.mindroom_user.username, domain).full_id
     return user_id not in {mindroom_user_id(config, runtime_paths), configured_internal_user_id}
 

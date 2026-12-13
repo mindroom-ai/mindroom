@@ -4,12 +4,36 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 from mindroom import constants, yaml_io
 from mindroom.matrix import state as matrix_state
 from mindroom.matrix.state import MatrixState, _load_matrix_state_file_cached, matrix_state_for_runtime
 from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fixture_helpers import test_runtime_paths
+
+if TYPE_CHECKING:
+    import pytest
+
+
+def test_cached_path_and_explicit_domain_still_use_the_shared_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cache still keys by domain and receives every call, even after warming the env lookup."""
+    paths = test_runtime_paths(tmp_path)
+    assert constants.runtime_matrix_homeserver(paths) == "http://localhost:8008"
+    assert constants.matrix_state_file(paths) is constants.matrix_state_file(paths)
+    homeserver = Mock(return_value="https://elsewhere.example")
+    monkeypatch.setattr(constants, "runtime_matrix_homeserver", homeserver)
+    _load_matrix_state_file_cached.cache_clear()
+    first = matrix_state_for_runtime(paths)
+    assert matrix_state_for_runtime(paths, current_domain="elsewhere.example") is first
+    assert matrix_state_for_runtime(paths, current_domain="localhost") is not first
+    homeserver.assert_called_once_with(paths)
+    info = _load_matrix_state_file_cached.cache_info()
+    assert (info.hits, info.misses) == (1, 2)
 
 
 def _seed_state(runtime_paths: constants.RuntimePaths, room_key: str, room_id: str) -> Path:

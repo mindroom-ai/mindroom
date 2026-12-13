@@ -10,6 +10,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
+import nio
 import pytest
 from nio.api import Api
 
@@ -18,6 +19,7 @@ import mindroom.live_frames.publisher as publisher_module
 import mindroom.live_frames.transport as transport_module
 import mindroom.streaming as streaming_module
 import mindroom.tool_system.events as events_module
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.history.types import CompactionLifecycleStart
@@ -25,15 +27,18 @@ from mindroom.live_frames.frames import LIVE_EVENT_TYPE, LiveDocs, live_delta, l
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import LiveSendOutcome
 from mindroom.llm.events import ReportedCall, ToolProgress
+from mindroom.matrix import room_membership
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.mentions import visible_markdown
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
-from mindroom.reply_presentation import PROGRESS_PLACEHOLDER
+from mindroom.reply_presentation import PROGRESS_PLACEHOLDER, Segment
 from mindroom.streaming import _StreamingResponse
 from mindroom.tool_system.events import StreamingToolTracker, ToolTraceEntry, tool_trace_identity
 from mindroom.tool_system.runtime_context import WorkerProgressEvent
 from mindroom.workers.models import WorkerReadyProgress
+from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_matrix_client_mock,
@@ -45,8 +50,6 @@ from tests.streaming_helpers import FakeReplyRecords
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
-
-    import nio
 
 _ROOM = "!room:localhost"
 _ENTRY_KINDS = ("completed", "started", "minimal_job", "long_job", "no_preview")
@@ -338,6 +341,60 @@ async def test_idle_ticks_do_zero_work(tmp_path: Path, monkeypatch: pytest.Monke
     assert (serialize_calls[0], fit_calls[0], match_calls[0]) == (0, 0, 0)
 
 
+def test_live_ticks_only_lookup_members_when_mentions_are_possible(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plain text, reasoning, and tool progress skip the roster; potential mentions use the latest roster."""
+    streaming = _streaming(tmp_path)
+    assert streaming.live is not None
+    streaming.config.agents["helper"] = AgentConfig(display_name="Helper")
+    state = MatrixState()
+    state.add_account("agent_helper", "mindroom_helper", "pw", domain="localhost")
+    save_matrix_state(state, streaming.runtime_paths)
+    room = nio.MatrixRoom(_ROOM, streaming.live.client.user_id)
+    streaming.live.client.rooms[_ROOM] = room
+    names = _count(monkeypatch, _StreamingResponse, "_joined_mention_names")
+    members = _count(monkeypatch, room_membership, "cached_joined_member_ids")
+
+    def markdown() -> str:
+        state = streaming.live_state()
+        assert state is not None
+        return state[1].md
+
+    streaming.accumulated_text = "Working"
+    assert markdown() == "Working"
+    streaming.add_reasoning("Considering @helper")
+    assert markdown() == "Working"
+    _start(streaming, StreamingToolTracker(), "call-0")
+    streaming.apply_chunk(ToolProgress("call-0", "@helper 50%"))
+    assert markdown() == "Working"
+    assert names == members == [0]
+
+    streaming.accumulated_text = "Hello @helper! "
+    assert "matrix.to" not in markdown()
+    assert names == members == [1]
+    mention = "https://matrix.to/#/@mindroom_helper:localhost"
+    room.add_member("@mindroom_helper:localhost", None, None)
+    assert mention in markdown()
+    room.remove_member("@mindroom_helper:localhost")
+    assert "matrix.to" not in markdown()
+    room.add_member("@mindroom_helper:localhost", None, None)
+    streaming.accumulated_text = (
+        '```interactive\n{"question":"Ask \\u0040helper for help?",'
+        '"options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```'
+    )
+    assert mention in markdown()
+    assert names == members == [4]
+    streaming.accumulated_text = "More"
+    streaming.base_presentation = replace(
+        streaming.base_presentation,
+        segments=(Segment("answer", "Prior @helper!", span_id="prior"),),
+    )
+    assert mention in markdown()
+    assert names == members == [5]
+
+
 @pytest.mark.asyncio
 async def test_single_entry_changes_touch_one_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Progress reuses serialization and refits one entry; append and completion also serialize that entry."""
@@ -425,6 +482,27 @@ async def test_class_level_fits_monkeypatch_uses_bisect_fallback(monkeypatch: py
     assert fits_calls > 1
     assert publisher.bare == 7
     assert len(harness.sent) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bare", [0, 1], ids=["tool-free", "already-bare"])
+async def test_mandatory_snapshot_sizes_only_if_there_are_previews_to_strip(
+    bare: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected delta still requires the exact snapshot fit, even if it cannot be made smaller."""
+    harness = _Harness(monkeypatch)
+    publisher = LivePublisher(client=_client(), room_id=_ROOM, bare=bare)
+    docs = LiveDocs("Working", "", events_module.serialize_tool_trace([_entry(0)] if bare else []), "streaming", "")
+    fits = _count(monkeypatch, publisher_module, "frame_plaintext_size")
+    assert await publisher._send_next("$reply", docs) is LiveSendOutcome.SENT
+    assert "snapshot" in harness.sent[-1]
+    assert fits == [0]
+
+    monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", 1)
+    assert await publisher._send_next("$reply", replace(docs, md="Updated")) is LiveSendOutcome.SENT
+    assert "delta" in harness.sent[-1]
+    assert fits == [1]
 
 
 def _rand_tool(

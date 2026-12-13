@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import nio
 import pytest
 
-from mindroom import entity_resolution, requester_identity
+from mindroom import constants, entity_resolution, requester_identity
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.authorization import classify_responder_candidates_from_cached_room
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
@@ -31,6 +31,22 @@ from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for,
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+
+def test_human_without_internal_user_only_derives_domain_for_managed_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The managed-account check and Matrix state read share the same single domain derivation."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(agents={"helper": AgentConfig(display_name="Helper")}), paths)
+    assert config.mindroom_user is None
+    homeserver = Mock(return_value="https://custom.example")
+    monkeypatch.setattr(requester_identity, "runtime_matrix_homeserver", homeserver)
+    monkeypatch.setattr(constants, "runtime_matrix_homeserver", homeserver)
+    assert is_human_requester_id("@alice:custom.example", config, paths)
+    homeserver.assert_called_once_with(paths)
+    assert not is_human_requester_id("@mindroom_helper:custom.example", config, paths)
 
 
 def test_private_scan_exception_is_returned_by_discovery_but_raised_by_the_list_projection(

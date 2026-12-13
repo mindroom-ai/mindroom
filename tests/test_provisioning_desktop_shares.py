@@ -238,7 +238,8 @@ async def test_publisher_drops_superseded_proof_before_sending(tmp_path: Path, m
 
 
 def _fail_next_matrix_state_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail_once(_runtime_paths: RuntimePaths) -> MatrixState:
+    def fail_once(_runtime_paths: RuntimePaths, *, current_domain: str | None = None) -> MatrixState:
+        del current_domain
         monkeypatch.setattr(requester_identity, "matrix_state_for_runtime", matrix_state_for_runtime)
         message = "Transient Matrix state read failure"
         raise OSError(message)
