@@ -21,7 +21,7 @@ An explicit Stop pauses the bound active or waiting goal in the reply transactio
 - `/goal` inspects the conversation's slot without a model call.
 - `/goal <task>` uses normal targeting to start work in a free or completed slot.
   An explicitly approved `start_goal` must win the same slot and cannot overwrite a concurrent start.
-- `/goal pause` and `/goal clear` commit the pause or deletion before stopping the bound reply, so a pending approval is cancelled and the old reply cannot undo the command.
+- `/goal pause` and `/goal clear` commit the change, Stop the open goal's bound reply and fence pending approval in one journal transaction, even during an owner reload.
   The requester and room or platform administrators can issue these controls.
 - `/goal resume` addresses the saved owner and lets only the requester resume paused or waiting work with a fresh wake allowance.
 
@@ -36,7 +36,7 @@ The owner calls `complete_goal` with `achieved`, `partial` or `blocked`, `pause_
 Require `wait_goal` alone so a failed scheduling call cannot be batched with an unconditional wait.
 Native receipts, not model prose, identify a fulfilled invocation after a restart.
 Restore approval context only for an active goal still bound to that reply.
-Headless goals remain invocation-local.
+Headless goals and recovered pre-upgrade goals remain invocation-local.
 
 A requester follow-up can continue active or waiting work.
 In threads only, trusted scheduler fires with history, trigger wakes and job follow-ups for the same requester and owner can also continue it.
@@ -44,10 +44,11 @@ Exclude restricted tool-free turns, unrelated automation, health and summary ori
 Count each automatic wake once across replay; exceeding `defaults.max_automatic_wakes` (default 10) pauses until explicit resume.
 A paused goal never wakes automatically.
 
-Settle model-call exhaustion, terminal failure and empty replies with the reply, not from a text continuation hook.
+Settle model-call and tool-step exhaustion, terminal failure and empty replies with the reply, not from a text continuation hook.
 Two consecutive empty interactive replies or one empty automated reply pause the goal.
 A clean steer or shutdown is not a failure.
 
 Keep the system prefix stable: send instructions and the objective as ephemeral context after history, with the objective framed as untrusted task data.
-Do not persist those messages in runs or checkpoints; reconstruct them for authorized turns and approval resumes.
+Exclude these messages from runs, checkpoints and summary forks; use portable rather than native compaction on requests containing them.
+Reconstruct them for authorized turns and approval resumes.
 A read-only Matrix projection, chat progress controls and cumulative multi-turn budgets remain outside V1.

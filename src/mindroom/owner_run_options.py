@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from mindroom.agent_loop.model_loop import ContinueText, PassText
+from mindroom.agent_loop.model_loop import ContinueText, PassText, StopText
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
 from mindroom.budgets.run_budget import (
     current_run_cost_budget,
@@ -302,12 +302,13 @@ def resolve_owner_run(owner: OwnerRun | None) -> OwnerRunEffects:
 
     async def continue_after_text(state: LoopState, turn: TurnCompleted) -> TextContinuation:
         if (
-            not state.has_tool_budget
-            or turn.stop_reason not in (None, "end")
+            turn.stop_reason not in (None, "end")
             or not turn.message.get_content_string().strip()
             or owner.observe(state.record).fulfilled
         ):
             return PassText()
+        if not state.has_tool_budget:
+            return StopText("max_tool_calls") if owner.goal_id else PassText()
         # ContinueText lets the loop record model exhaustion without sending another request; PassText hides it.
         notice = continuation_notice_message(GOAL_CONTINUATION_NOTICE_TEXT)
         return ContinueText(replace(notice, ephemeral=True) if owner.goal_id else notice)

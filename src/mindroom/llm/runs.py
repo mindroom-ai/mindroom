@@ -348,6 +348,12 @@ class _RunRecordCommon:
     prior_provider_calls: Decoded[ProviderCalls] = field(default=EMPTY_PROVIDER_CALLS, compare=False, repr=False)
 
     @property
+    def loop_stop_reason(self) -> str | None:
+        """Return the runtime stop that prevented a normal model completion, if recorded."""
+        reason = (self.metadata or {}).get(RUN_LOOP_STOP_REASON)
+        return reason if isinstance(reason, str) else None
+
+    @property
     def model_calls_before_resume(self) -> int:
         """Recover the exact count, or conservatively account for calls from a legacy paused record."""
         if self.model_calls is not None:
@@ -528,12 +534,6 @@ class RunRecord(_RunRecordCommon):
         """Whether this stop exhausted shared workflow headroom, not just the node cap."""
         stop = (self.metadata or {}).get(CHILD_BUDGET_STOP)
         return isinstance(stop, dict) and stop.get("workflow_scope") is True
-
-    @property
-    def loop_stop_reason(self) -> str | None:
-        """Return the runtime stop that prevented a normal model completion, if recorded."""
-        reason = (self.metadata or {}).get(RUN_LOOP_STOP_REASON)
-        return reason if isinstance(reason, str) else None
 
     @property
     def loop_stop_detail(self) -> str | None:

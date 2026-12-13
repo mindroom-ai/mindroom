@@ -22,6 +22,7 @@ __all__ = [
     "GoalStore",
     "Outcome",
     "finish_bound",
+    "halt",
     "pause_bound",
 ]
 
@@ -122,6 +123,17 @@ def _save(tx: Transaction, goal: Goal, new: Goal) -> Goal | None:
         (*astuple(new), goal.room_id, goal.thread_id, goal.goal_id, goal.revision),
     )
     return Goal(**row) if row else None
+
+
+def halt(tx: Transaction, goal: Goal, *, clear: bool) -> bool:
+    """Clear or pause just the selected revision, in the transaction fencing its reply."""
+    if clear:
+        sql = f"DELETE FROM conversation_goals WHERE {_KEY} RETURNING goal_id"  # noqa: S608
+        return tx.fetchone(sql, (goal.room_id, goal.thread_id, goal.goal_id, goal.revision)) is not None
+    if goal.status == "paused":
+        return _save(tx, goal, goal) is not None
+    new = goal.transition("pause", "user_paused", outcome=None, reply_id=None, max_wakes=0)
+    return new is not None and _save(tx, goal, new) is not None
 
 
 def finish_bound(tx: Transaction, reply: Reply, effect: SettleGoal) -> None:
@@ -235,6 +247,4 @@ class GoalStore:
 
     async def clear(self, goal: Goal) -> bool:
         """Remove only the selected revision, including a completed one."""
-        sql = f"DELETE FROM conversation_goals WHERE {_KEY} RETURNING goal_id"  # noqa: S608
-        key = (goal.room_id, goal.thread_id, goal.goal_id, goal.revision)
-        return await self.backend.write(lambda tx: tx.fetchone(sql, key) is not None)
+        return await self.backend.write(lambda tx: halt(tx, goal, clear=True))

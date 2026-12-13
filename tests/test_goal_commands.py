@@ -235,7 +235,7 @@ async def test_goal_command_permissions(tmp_path: Path, monkeypatch: pytest.Monk
         logger=turn.bot.logger,
         stable_target=_target(thread_id=_SOURCE),
         goals=store,
-        stop_goal_reply=AsyncMock(),
+        receipt_order=1,
         record_handled_turn=AsyncMock(),
         record_command_result=AsyncMock(),
         send_response=AsyncMock(),

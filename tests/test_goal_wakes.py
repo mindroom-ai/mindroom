@@ -13,9 +13,10 @@ from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, 
 from mindroom.goal_admission import admit_goal, finish_goal_turn
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.llm.runs import RunRecord
+from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.owner_run_options import owner_run_metadata, restore_owner_run, resume_owner_run
 from mindroom.reply_scope import suppress_decision
+from mindroom.run_metadata_keys import OWNER_RUN_METADATA_KEY
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import DENY_ALL
@@ -104,6 +105,35 @@ async def test_automatic_wake_budget_and_crash_replay(journal_store: EventJourna
     fresh = await journal_store.goals.get(request.room_id, request.thread_id)
     assert fresh
     assert fresh.auto_wake_count == 0
+
+
+@pytest.mark.parametrize("fulfilled", [False, True])
+async def test_recovered_reply_local_goal_never_claims_a_slot(
+    journal_store: EventJournalStore,
+    *,
+    fulfilled: bool,
+) -> None:
+    """An upgrade cannot promote an unfinished run or reopen a successful complete_goal receipt."""
+    request = replace(_request(TurnIntent.USER_MESSAGE), prompt="/goal investigate", disposition=SourceDisposition.GOAL)
+    receipt = ToolExecution(
+        tool_name="complete_goal",
+        tool_call_id="done",
+        tool_args={"status": "achieved"},
+        owner_run_option="goal",
+        is_error=False,
+    )
+    record = RunRecord(
+        run_id="legacy",
+        metadata={OWNER_RUN_METADATA_KEY: {"option": "goal", "invocation": request.owner_run_invocation}},
+        tools=[receipt] if fulfilled else [],
+    )
+    legacy = restore_owner_run(record)
+    assert legacy is not None
+    assert legacy.fulfilled is fulfilled
+    replay, notice = await _admit(journal_store, replace(request, recovered_owner_run=legacy), "recover")
+    assert notice is None
+    assert replay.owner_run == legacy
+    assert await journal_store.goals.get(request.room_id, request.thread_id) is None
 
 
 async def test_rejected_wakes_never_touch_the_slot(journal_store: EventJournalStore) -> None:

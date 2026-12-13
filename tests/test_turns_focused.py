@@ -825,6 +825,7 @@ def _build_harness(
     )
     command_executor = CommandTurnExecutor(
         CommandTurnExecutorDeps(
+            receipt_order=AsyncMock(),
             runtime=runtime,
             logger=logger,
             runtime_paths=runtime_paths,

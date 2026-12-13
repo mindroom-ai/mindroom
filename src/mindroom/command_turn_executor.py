@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.identity import DesktopControllerIdentity
     from mindroom.dispatch_handoff import PreparedIngress
+    from mindroom.event_journal.replies import AppliedTransition
     from mindroom.inbound_turn_normalizer import InboundTurnNormalizer
     from mindroom.message_target import MessageTarget
     from mindroom.model_selection import CommandResultContent
@@ -65,6 +66,7 @@ class CommandTurnExecutorDeps:
     visible_responses: VisibleResponseReconciler
     recover_config_confirmation_setup: Callable[[str, str], Awaitable[bool]]
     controller_identity: Callable[[str], DesktopControllerIdentity]
+    receipt_order: Callable[[], Awaitable[int]]
 
 
 @dataclass
@@ -202,7 +204,8 @@ class CommandTurnExecutor:
             return bot is not None and await bot.admit_compaction(target, requester_id)
 
         context = CommandHandlerContext(
-            stop_goal_reply=self._stop_goal_reply,
+            receipt_order=await self.deps.receipt_order() if command.type is CommandType.GOAL else None,
+            after_goal_stop=self._after_goal_stop,
             goals=orchestrator.event_journal_store().goals if command.type is CommandType.GOAL else None,
             client=self._client(),
             config=config,
@@ -240,10 +243,9 @@ class CommandTurnExecutor:
         if not delivered:
             await self.deps.turn_store.record_turn(canonicalize_turn_record(active_command_turn, completed=True))
 
-    async def _stop_goal_reply(self, owner: str, reply_id: str) -> None:
-        # The command steward need not be the principal holding the reply or its approval.
+    async def _after_goal_stop(self, owner: str, stopped: AppliedTransition) -> None:
         if bot := self.deps.runtime.orchestrator.agent_bots.get(owner):
-            await bot.stop_goal_reply(reply_id)
+            await bot.after_goal_stop(stopped)
 
     async def _recover_visible_response(
         self,

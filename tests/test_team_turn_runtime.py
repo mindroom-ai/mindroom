@@ -3555,29 +3555,43 @@ def _shown(bot: AgentBot) -> str:
 
 
 @pytest.mark.asyncio
-async def test_team_goal_pauses_at_model_limit_after_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Finishing the approved member call spends the leader's last step, not an empty reply."""
+@pytest.mark.parametrize("reason", ["step_limit", "budget_limit"])
+@pytest.mark.parametrize("approval", [False, True])
+async def test_team_goal_pauses_at_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+    *,
+    approval: bool,
+) -> None:
+    """The leader's last step pauses the goal even if it can still return partial prose."""
     team = squad_turn(
         tmp_path,
         monkeypatch,
-        leader=[delegate("delegate", "checker", "Touch it")],
+        leader=[delegate("delegate", "checker", "Touch it"), answer("Partial")],
         checker=[calls(tool_call("touch", "call-touch", label="dangerous")), answer("Touched.")],
-        approval_rules=_TOUCH_NEEDS_APPROVAL,
+        approval_rules=_TOUCH_NEEDS_APPROVAL if approval else [],
     )
-    team.config.teams["squad"].max_model_calls_per_turn = 1
+    if reason == "step_limit":
+        team.config.teams["squad"].max_tool_calls_per_turn = 1
+    else:
+        team.config.teams["squad"].max_model_calls_per_turn = 1
     async with _approving_team_bot(team, streaming=False) as (bot, cards):
         await bot._response_runner.generate_team_response_helper(
             replace(_request("/goal Investigate"), disposition=SourceDisposition.GOAL),
             member_names=team.member_names,
             team_mode="coordinate",
         )
-        assert len(cards) == 1
-        await _approve(bot, "$card-1")
-    _, [member] = team.stored_runs()
+        assert len(cards) == int(approval)
+        if approval:
+            await _approve(bot, "$card-1")
+    leader, [member] = team.stored_runs()
     assert member.loop_stop_reason is None
+    if reason == "step_limit":
+        assert leader.content == "Partial"
     goal = await bot.journal_principal().goals.get(ROOM_ID, THREAD_ID)
     assert goal
-    assert (goal.status, goal.reason, goal.consecutive_empty_replies) == ("paused", "budget_limit", 0)
+    assert (goal.status, goal.reason, goal.consecutive_empty_replies) == ("paused", reason, 0)
 
 
 @pytest.mark.asyncio

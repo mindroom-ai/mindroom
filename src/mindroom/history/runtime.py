@@ -609,12 +609,13 @@ async def prepare_scope_history(
     static_tokens, policy_static_tokens = await asyncio.to_thread(frame_static_tokens, model, frame)
     persisted_replay_disabled = max_persisted_messages is not None and max_persisted_messages <= 0
     whole_history_allowed = max_persisted_messages is None
+    native_allowed = allow_native_compaction and whole_history_allowed and not frame.request().has_ephemeral_messages
     configure_native = partial(
         configure_native_history,
         model,
         plan=execution_plan,
         history_settings=resolved_inputs.history_settings,
-        allowed=allow_native_compaction and whole_history_allowed,
+        allowed=native_allowed,
         static_tokens=policy_static_tokens,
     )
     if persisted_replay_disabled or scope_context is None or scope_context.session is None:
@@ -649,7 +650,7 @@ async def prepare_scope_history(
     visible_runs = scope_visible_runs(session)
     configure_native = partial(
         configure_native,
-        allowed=allow_native_compaction and whole_history_allowed and not state.force_compact_before_next_run,
+        allowed=native_allowed and not state.force_compact_before_next_run,
     )
     native_history = configure_native(session=session, runs=visible_runs)
     size_replay = partial(

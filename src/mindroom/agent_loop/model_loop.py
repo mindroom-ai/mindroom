@@ -213,6 +213,8 @@ class ContinueText:
 class StopText:
     """End the run without consulting later continuation hooks."""
 
+    reason: LoopStopReason | None = None
+
 
 type TextContinuation = PassText | ContinueText | StopText
 type RequestDecision = SendRequest | EndRun
@@ -532,8 +534,11 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                     ):
                         record.metadata.pop(RUN_LOOP_STOP_REASON, None)
                         record.metadata.pop(RUN_LOOP_STOP_DETAIL, None)
-                if (continuation := await _continue_after_text(hooks, state, turn)) is None:
+                next_step = await _continue_after_text(hooks, state, turn)
+                if isinstance(next_step, StopText):
+                    stop_reason = next_step.reason
                     break
+                continuation = next_step
                 continue
             # From here the batch is admitted and settles even if interrupted during its work.
             batch_events = _run_tool_batch(turn, state, progress, hooks, request, nested_host)
@@ -672,9 +677,9 @@ async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision
     return SendRequest()
 
 
-async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCompleted) -> ContinueText | None:
+async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCompleted) -> ContinueText | StopText:
     if _interrupted(hooks):
-        return None
+        return StopText()
     for hook in hooks.continue_after_text:
         decision = await hook(state, turn)
         if isinstance(decision, PassText):
@@ -682,13 +687,12 @@ async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCom
         if isinstance(decision, ContinueText):
             limit = state._request_limit
             if limit == "max_tool_calls":
-                return None
+                return StopText()
             # Let the request boundary report a model budget stop without appending an unsent notice.
             if decision.notice is not None and limit is None:
                 state.messages.append(decision.notice)
-            return decision
-        break
-    return None
+        return decision
+    return StopText()
 
 
 def _notify_usage_updated(hooks: LoopHooks, state: LoopState) -> None:

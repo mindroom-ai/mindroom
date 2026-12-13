@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.identity import DesktopControllerIdentity
     from mindroom.event_journal.goals import GoalStore
+    from mindroom.event_journal.replies import AppliedTransition
     from mindroom.matrix.identity import MatrixID
     from mindroom.model_selection import CommandResultContent
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
@@ -272,7 +273,8 @@ class CommandHandlerContext:
     current_config: Callable[[], Config] | None = None
     agent_name: str = ""
     goals: GoalStore | None = None
-    stop_goal_reply: Callable[[str, str], Awaitable[None]] | None = None
+    receipt_order: int | None = None
+    after_goal_stop: Callable[[str, AppliedTransition], Awaitable[None]] | None = None
 
 
 def _format_agent_description(agent_name: str, config: Config, tools: ToolRegistry) -> str:

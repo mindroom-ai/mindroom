@@ -142,6 +142,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.event_journal.approval_signals import EndedApproval
     from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission
+    from mindroom.event_journal.replies import AppliedTransition
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime
     from mindroom.matrix.client_session import MindRoomAsyncClient
@@ -744,6 +745,7 @@ class AgentBot:
         )
         self._command_turn_executor = CommandTurnExecutor(
             CommandTurnExecutorDeps(
+                receipt_order=self._journal_dispatcher.receipt_order,
                 runtime=self._runtime_view,
                 logger=self.logger,
                 runtime_paths=self.runtime_paths,
@@ -1170,9 +1172,9 @@ class AgentBot:
         )
         self._journal_dispatcher.wake()
 
-    async def stop_goal_reply(self, reply_id: str) -> None:
-        """Apply a goal command's Stop under the reply owner's principal."""
-        await self._delivery_gateway.stop_reply_by_id(reply_id, await self._journal_dispatcher.receipt_order())
+    async def after_goal_stop(self, stopped: AppliedTransition) -> None:
+        """Wake the local span or approval after the goal command committed its Stop."""
+        await self._delivery_gateway.after_reply_commit(stopped)
 
     async def admit_compaction(self, target: MessageTarget, requester_id: str) -> bool:
         """Give a joined target a durable fold, except in contact rooms, where the flag suffices."""

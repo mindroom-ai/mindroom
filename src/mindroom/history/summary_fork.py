@@ -88,7 +88,7 @@ def remember_fork_frame(
         provider_call_sink=None,
     )
     with _WARM_FRAMES_LOCK:
-        _WARM_FRAMES[key] = (clean, system)
+        _WARM_FRAMES[key] = (clean, tuple(message for message in system if not message.ephemeral))
         _WARM_FRAMES.move_to_end(key)
         while len(_WARM_FRAMES) > _MAX_WARM_FRAMES:
             _WARM_FRAMES.popitem(last=False)
@@ -293,6 +293,7 @@ def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequ
     hold_pin = list(base.prompt_hold_pin or ()) if base.prompt_hold is not None else None
     return replace(
         base,
+        messages=tuple(message for message in base.messages if not message.ephemeral),
         overrides=replace(
             base.overrides,
             transient_retries="caller",

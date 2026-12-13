@@ -653,6 +653,7 @@ depends_on = [
     "mindroom.turn_restrictions",
 ]
 visibility = [
+    "mindroom.commands.goal_commands",
     "mindroom.owner_run_options",
     "mindroom.goal_mode",
     "mindroom.goal_admission",
@@ -22487,5 +22488,5 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.commands.goal_commands"
-depends_on = ["mindroom.matrix.client_room_admin", "mindroom.requester_identity"]
+depends_on = ["mindroom.event_journal", "mindroom.matrix.client_room_admin", "mindroom.requester_identity"]
 visibility = ["mindroom.commands.handler"]

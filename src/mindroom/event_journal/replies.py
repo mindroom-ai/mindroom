@@ -60,6 +60,7 @@ __all__ = [
     "end_entity_replies",
     "end_replies_of_deleted_source",
     "fail_row",
+    "halt_goal",
     "has_open_delivery",
     "has_unresolved_rows",
     "lock_paused_reply",
@@ -461,6 +462,30 @@ def claim(
 
 # ---------------------------------------------------------------------------
 # Stop
+
+
+async def halt_goal(
+    store: goals.GoalStore,
+    goal: goals.Goal,
+    *,
+    clear: bool,
+    receipt_order: int,
+) -> AppliedTransition | bool:
+    """Atomically halt this revision and Stop its bound reply, even while the owner is offline."""
+
+    def write(tx: Transaction) -> AppliedTransition | bool:
+        # Lock reply before goal, just as a Stop reaction does. The steward need not own the reply.
+        row = tx.fetchone("SELECT principal_id FROM reply_messages WHERE reply_id=?", (goal.bound_reply_id,))
+        reply = reply_messages.lock(tx, row["principal_id"], goal.bound_reply_id) if row else None
+        if not goals.halt(tx, goal, clear=clear):
+            return False
+        if row is None or reply is None or goal.status == "completed":
+            return True
+        principal = row["principal_id"]
+        span = reply_spans.load(tx, principal, reply.current_span_id or reply.last_span_id)
+        return _apply_stop(tx, principal, reply, span, receipt_order=receipt_order, now_ns=time.time_ns())
+
+    return await store.backend.write(write)
 
 
 def _record_stop(

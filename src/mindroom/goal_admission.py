@@ -82,7 +82,10 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
     budget = request.scheduled_history_budget
     if not _goal_eligible(origin, thread, budget.limit if budget else None):
         return request, FixedReply("Goal mode is unavailable on this turn.") if start or resume else None
-    if recovered and recovered.goal_id:
+    if recovered is not None:
+        # Pre-persistence runs, including their native completion receipts, remain reply-local.
+        if recovered.goal_id is None:
+            return replace(request, recovered_owner_run=recovered), None
         # A native receipt leaves only the final answer to replay, with no goal tools, enrichment or wake.
         if recovered.fulfilled and (goal is None or goal.goal_id == recovered.goal_id):
             return replace(request, recovered_owner_run=recovered), None

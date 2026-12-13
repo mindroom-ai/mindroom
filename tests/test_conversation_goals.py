@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
@@ -124,6 +125,25 @@ async def test_stop_fences_goal_and_old_tools(journal_store: EventJournalStore, 
     assert await principal.goals.get(ROOM, reply.thread_id) == resumed
     assert await principal.goals.clear(resumed)
     assert not await start(journal_store, reply_id=reply.reply_id)
+
+
+@pytest.mark.parametrize("clear", [False, True])
+async def test_failed_stop_rolls_back_goal_control(
+    journal_store: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    clear: bool,
+) -> None:
+    """A Stop failure inside the transaction leaves even the selected goal revision untouched."""
+    principal = journal_store.principal(PRINCIPAL)
+    reply, _ = await _claimed(principal)
+    goal = await start(journal_store, reply_id=reply.reply_id)
+    assert goal
+    monkeypatch.setattr(replies, "_apply_stop", Mock(side_effect=RuntimeError("Stop failed")))
+    with pytest.raises(RuntimeError, match="Stop failed"):
+        await replies.halt_goal(journal_store.goals, goal, clear=clear, receipt_order=7)
+    assert await principal.goals.get(ROOM, reply.thread_id) == goal
+    assert await principal.replies.load(reply.reply_id) == reply
 
 
 async def test_stop_before_binding_rejects_all_activations(journal_store: EventJournalStore) -> None:

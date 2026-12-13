@@ -2658,13 +2658,15 @@ async def _send_goal(turn: _Turn, number: int, body: str) -> None:
 
 
 @pytest.mark.parametrize("action", ["pause", "clear"])
+@pytest.mark.parametrize("owner", ["live", "reloading", "wake_failure"])
 async def test_goal_control_fences_waiting_approval(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     echo_tool: type[_EchoTools],
     action: str,
+    owner: str,
 ) -> None:
-    """A command targets the bound approval even when no model request is in flight."""
+    """The Stop and approval fence are durable before the optional live wakeup."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -2677,8 +2679,21 @@ async def test_goal_control_fences_waiting_approval(
     try:
         await _send_goal(turn, 0, "/goal echo")
         assert (await turn.reply()).state is rl.ReplyState.PAUSED
+        if owner == "reloading":
+            monkeypatch.setattr(turn.bot.orchestrator.fleet, "bots", {})
+        wake = AsyncMock(side_effect=RuntimeError("post-commit wake failed"))
+        if owner == "wake_failure":
+            monkeypatch.setattr(turn.bot, "after_goal_stop", wake)
         await _send_goal(turn, 1, f"/goal {action}")
+        if owner == "wake_failure":
+            wake.assert_awaited_once()
         principal = turn.bot.journal_principal()
+        goal = await principal.goals.get(_ROOM, _SOURCE)
+        if action == "pause":
+            assert goal
+            assert goal.reason == "user_paused"
+        else:
+            assert goal is None
         assert (await turn.reply()).stop_receipt_order is not None, turn.homeserver.bodies
         stopped = await principal.approvals.approval_continuation_for_source(_SOURCE)
         assert stopped
@@ -2691,7 +2706,16 @@ async def test_goal_control_fences_waiting_approval(
 
 @pytest.mark.parametrize(
     "case",
-    ["normal", "resumed", "owed", "suppressed", "shutdown_after_response", "shutdown_final_send"],
+    [
+        "normal",
+        "resumed",
+        "tool",
+        "tool_resumed",
+        "owed",
+        "suppressed",
+        "shutdown_after_response",
+        "shutdown_final_send",
+    ],
 )
 async def test_model_limit_pauses_goal(
     tmp_path: Path,
@@ -2710,13 +2734,17 @@ async def test_model_limit_pauses_goal(
         tools=[_ECHO_TOOL],
         scripts={
             "default": [calls(tool_call("echo", "approve", text="sample")), partial]
-            if case == "resumed"
+            if case == "resumed" or case.startswith("tool")
             else [partial],
         },
     )
-    turn.bot.config.agents["general"].max_model_calls_per_turn = 2 if case == "resumed" else 1
+    agent = turn.bot.config.agents["general"]
+    if case.startswith("tool"):
+        agent.max_tool_calls_per_turn = 1
+    else:
+        agent.max_model_calls_per_turn = 2 if case == "resumed" else 1
     request = replace(_plain_request(_target()), prompt="/goal investigate", disposition=SourceDisposition.GOAL)
-    if case == "resumed":
+    if case.endswith("resumed"):
         await _respond_auto_approved(turn, request)
         assert echo_tool.calls == ["sample"]
     elif case.startswith("shutdown"):
@@ -2751,7 +2779,8 @@ async def test_model_limit_pauses_goal(
         assert "Partial" in turn.homeserver.bodies[-1]
     goal = await turn.bot.journal_principal().goals.get(_ROOM, None)
     assert goal
-    assert (goal.status, goal.reason) == ("paused", "budget_limit")
+    expected = "step_limit" if case.startswith("tool") else "budget_limit"
+    assert (goal.status, goal.reason) == ("paused", expected)
     direct_write.assert_not_awaited()
 
 

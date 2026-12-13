@@ -411,9 +411,8 @@ class ClaudeProvider:
             message.meta = replace(message.meta, cache_routing=cache_routing)
         record_native_checkpoint_on(
             message,
-            request.native_compaction,
+            request,
             checkpoint_prefix=body.checkpoint_prefix,
-            on_demand=request.compact_on_demand,
         )
         raw_stop_reason = response.stop_reason
         stop_reason = stop_reason_of(raw_stop_reason)

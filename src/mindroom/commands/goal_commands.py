@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from mindroom.event_journal.replies import AppliedTransition, halt_goal
 from mindroom.matrix.client_room_admin import room_admin_power_user
 from mindroom.requester_identity import is_platform_administrator
 
@@ -20,7 +21,7 @@ async def handle_goal_command(  # noqa: PLR0911 - each command returns a single 
     requester: str,
     sender: str,
 ) -> str:
-    """Pause or clear the selected revision before stopping its reply, so Stop cannot race the command."""
+    """Pause or clear the selected revision together with the Stop on its reply."""
     action = command.args["action"]
     if action not in {"status", "pause", "clear"}:
         return "Usage: /goal, /goal <task>, /goal pause, /goal resume or /goal clear."
@@ -44,17 +45,12 @@ async def handle_goal_command(  # noqa: PLR0911 - each command returns a single 
         and await room_admin_power_user(context.client, target.room_id, (requester, sender)) is None
     ):
         return "Only the requester or an admin can halt or clear this goal."
-    if action == "clear":
-        changed = await store.clear(goal)
-        result = "Goal cleared."
-    elif goal.status == "completed":
+    if action == "pause" and goal.status == "completed":
         return "Goal already completed."
-    else:
-        changed = goal.status == "paused" or await store.change(goal, "pause", "user_paused") is not None
-        result = "Goal paused. Use /goal resume to continue."
-    if not changed:
+    assert context.receipt_order is not None
+    stopped = await halt_goal(store, goal, clear=action == "clear", receipt_order=context.receipt_order)
+    if not stopped:
         return "Goal changed. Check /goal."
-    if goal.status != "completed" and goal.bound_reply_id:
-        assert context.stop_goal_reply is not None
-        await context.stop_goal_reply(goal.owner_entity, goal.bound_reply_id)
-    return result
+    if isinstance(stopped, AppliedTransition) and context.after_goal_stop is not None:
+        await context.after_goal_stop(goal.owner_entity, stopped)
+    return "Goal cleared." if action == "clear" else "Goal paused. Use /goal resume to continue."

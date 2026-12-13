@@ -115,6 +115,8 @@ def is_standing_turn_context(message: Message) -> bool:
 
 def included_in_summary_input(message: Message) -> bool:
     """Return whether portable compaction should read this message."""
+    if message.ephemeral:
+        return False
     event = message.meta.runtime_event
     return event in ("handoff", "wake", "workflow_peer") or (
         not message.is_turn_context and event is None and not is_queued_notice_message(message)

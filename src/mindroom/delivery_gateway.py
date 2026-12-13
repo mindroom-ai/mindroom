@@ -1279,7 +1279,7 @@ class DeliveryGateway:
         if effects and self.deps.reply_effects is not None:
             await self.deps.reply_effects(effects)
 
-    async def _after_reply_commit(self, applied: AppliedTransition) -> None:
+    async def after_reply_commit(self, applied: AppliedTransition) -> None:
         """Run what a committed reply transition left for after its commit, then deliver what its reply owes."""
         await self._run_reply_effects(applied.post_commit)
         if applied.transition.reply is not None:
@@ -1512,7 +1512,7 @@ class DeliveryGateway:
             return None
         if applied.transition.outcome is ReplyOutcome.DEFERRED:
             return False
-        await self._after_reply_commit(applied)
+        await self.after_reply_commit(applied)
         return True
 
     async def settle_unclaimed_reply(self, source_event_ids: tuple[str, ...], *, source_deleted: bool) -> bool:
@@ -1532,7 +1532,7 @@ class DeliveryGateway:
             span_id=reply.last_span_id,
             decide=terminal_source_decision(source_deleted=source_deleted),
         )
-        await self._after_reply_commit(applied)
+        await self.after_reply_commit(applied)
         return True
 
     async def pause_shown_reply(
@@ -1693,7 +1693,7 @@ class DeliveryGateway:
                 now_ns=now_ns,
             ),
         )
-        await self._after_reply_commit(applied)
+        await self.after_reply_commit(applied)
         return True
 
     async def add_reply_stop_button(self, handle: SpanHandle, event_id: str) -> None:
@@ -1736,7 +1736,7 @@ class DeliveryGateway:
         )
         if isinstance(recorded, bool):
             return recorded
-        await self._after_reply_commit(recorded)
+        await self.after_reply_commit(recorded)
         return True
 
     async def stop_reply_by_id(self, reply_id: str, receipt_order: int, *, superseded_by_edit: bool = False) -> None:
@@ -1748,7 +1748,7 @@ class DeliveryGateway:
             superseded_by_edit=superseded_by_edit,
         )
         if recorded is not None:
-            await self._after_reply_commit(recorded)
+            await self.after_reply_commit(recorded)
 
     async def accepts_reply_stop(self, event_id: str, room_id: str) -> bool:
         """Return whether a Stop reaction on this event reaches a running reply or a pending create."""
