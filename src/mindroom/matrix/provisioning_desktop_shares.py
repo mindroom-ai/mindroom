@@ -56,16 +56,14 @@ class _AgentShare:
 
 
 def _share_snapshot(
-    config: Config | None,
+    config: Config,
     bots: Mapping[str, AgentBot],
     paths: RuntimePaths,
     *,
     diagnose: bool = False,
 ) -> list[_AgentShare]:
-    shares = []
-    if config is None:
-        return shares
     plain = not runtime_mindroom_namespace(paths)
+    shares: list[_AgentShare] = []
     for name, agent in config.agents.items():
         if not agent.desktop_pairing_users or not re.fullmatch(r"[a-z0-9_]{1,128}", name):
             continue
@@ -150,7 +148,7 @@ async def _publish_snapshot(
 async def run_desktop_pairing_share_publication(
     paths: RuntimePaths,
     *,
-    applied_config: Callable[[], Config | None],
+    applied_config: Callable[[], Config],
     running_bots: Callable[[], Mapping[str, AgentBot]],
     changed: asyncio.Event,
 ) -> None:
