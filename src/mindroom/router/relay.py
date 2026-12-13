@@ -32,7 +32,6 @@ from mindroom.matrix.media import is_matrix_media_dispatch_event
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.source_provenance import TurnSource
-from mindroom.matrix.thread_forks import has_deferred_cross_room_fork
 from mindroom.matrix_content_keys import (
     ROUTE_DISPOSITION_KEY,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
@@ -141,7 +140,7 @@ async def _select_responder(
     planning_history = before_sources(thread_history)
 
     async def history_for_ai() -> Sequence[ResolvedVisibleMessage]:
-        if thread_id is not None and (requires_model_history_refresh or has_deferred_cross_room_fork(thread_history)):
+        if thread_id is not None and requires_model_history_refresh:
             return before_sources(
                 await deps.resolver.fetch_thread_history(room.room_id, thread_id, requester_id=requester_user_id),
             )

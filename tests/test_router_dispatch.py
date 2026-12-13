@@ -238,6 +238,7 @@ async def test_router_refreshes_deferred_fork_only_for_ai_selection(tmp_path: Pa
     event = PreparedIngress(sender, "$current", body, {"content": {"msgtype": "m.text", "body": body}})
     deps = bot._turn_dispatcher.deps
     context = await deps.resolver.extract_dispatch_context(room, event, thread_id="$fork", requester_id=sender)
+    assert context.requires_model_history_refresh
     client.room_get_state.assert_not_awaited()
     candidates = [ids["general"]]
     if mode != "single":
@@ -267,7 +268,7 @@ async def test_router_refreshes_deferred_fork_only_for_ai_selection(tmp_path: Pa
             thread_id="$fork",
             requester_user_id=sender,
             restrictions=TurnRestrictions(),
-            requires_model_history_refresh=mode == "suggest" and context.requires_model_history_refresh,
+            requires_model_history_refresh=context.requires_model_history_refresh,
             handled_turn=turn,
         )
 

@@ -970,8 +970,7 @@ class TurnPolicy:
 
         That agent answers whatever access lets the writer use; mentions and every other room keep the candidates.
         """
-        context = dispatch.context
-        if context.am_i_mentioned or context.mentioned_agents or context.has_non_agent_mentions:
+        if not self._is_unmentioned(dispatch.context):
             return candidates
         answerer_id = unmentioned_message_answerer(
             self.deps.runtime.config,
@@ -1079,13 +1078,7 @@ class TurnPolicy:
             candidates.allowed,
             availability,
         )
-        if (
-            context.planning_thread_history_unavailable
-            and not context.am_i_mentioned
-            and not context.mentioned_agents
-            and not context.has_non_agent_mentions
-            and explicit_members is None
-        ):
+        if context.planning_thread_history_unavailable and self._is_unmentioned(context) and explicit_members is None:
             should_continue_active_thread = (
                 agent_is_responder_candidate
                 and self._should_queue_follow_up_in_active_response_thread(
