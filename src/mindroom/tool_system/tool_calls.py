@@ -9,7 +9,7 @@ import logging
 import math
 import traceback
 from collections import defaultdict
-from contextlib import ExitStack, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from logging.handlers import QueueHandler, RotatingFileHandler
@@ -376,7 +376,7 @@ class _RotatingLogFile(RotatingFileHandler):
         raise  # noqa: PLE0704 - called from logging's exception handlers
 
 
-def _main_log_is_queued() -> bool:
+def _main_log_is_queued(*, at_exit: bool = False) -> bool:
     # Default structlog may write directly to a stream. A full bounded QueueHandler can also report to stderr.
     if not isinstance(structlog.get_config()["logger_factory"], structlog.stdlib.LoggerFactory):
         return False
@@ -386,7 +386,10 @@ def _main_log_is_queued() -> bool:
         handlers.extend(current.handlers)
         current = current.parent if current.propagate else None
     return bool(handlers) and all(
-        isinstance(handler, QueueHandler) and isinstance(handler.queue, SimpleQueue) for handler in handlers
+        isinstance(handler, QueueHandler)
+        and isinstance(handler.queue, SimpleQueue)
+        and (not at_exit or handler.listener is not None)
+        for handler in handlers
     )
 
 
@@ -439,7 +442,7 @@ class _ToolCallLogWriter:
         _report_drops(dropped)
 
     def _take_drops(self, *, at_exit: bool = False) -> dict[Path, int]:
-        # Caller holds the lock. Save notices for exit when the main logger could block on a synchronous sink.
+        # Caller holds the lock. Keep notices until we can report without calling a synchronous sink.
         if self._pending_records or not self._dropped or (not at_exit and not _main_log_is_queued()):
             return {}
         dropped = dict(self._dropped)
@@ -516,35 +519,20 @@ class _ToolCallLogWriter:
         with self._lock:
             self._exiting = True
         dropped = self.sync(_StopItem())
-        if not dropped and self._first_write_failure is None:
+        # Only hand notices to listeners still running; do not restart or wait for main log sinks at exit.
+        if not (dropped or self._first_write_failure) or not _main_log_is_queued(at_exit=True):
             return
-        handlers = list(logging.getLogger().handlers)
-        with ExitStack() as stack:
-            for handler in handlers:
-                # A main-log atexit hook or dictConfig may have closed its listener already. Python will not
-                # start it again at exit: route its prepared records straight to the existing synchronous sink.
-                if (
-                    isinstance(handler, QueueHandler)
-                    and handler.listener is None
-                    and isinstance(target := getattr(handler, "_target", None), logging.Handler)
-                ):
-                    handler.enqueue = target.handle
-                    stack.callback(delattr, handler, "enqueue")
-            _report_drops(dropped)
-            # Library logging may also write synchronously to stderr. Report only after storage owners have unwound.
-            if self._first_write_failure is not None:
-                path, error = self._first_write_failure
-                with suppress(Exception):
-                    contextvars.Context().run(
-                        logger.warning,
-                        "Tool call log dropped records due to write errors",
-                        first_failed_path=str(path),
-                        first_error=error,
-                        dropped_records=self._failed_writes,
-                    )
-            for handler in handlers:
-                with suppress(Exception):
-                    handler.flush()
+        _report_drops(dropped)
+        if self._first_write_failure is not None:
+            path, error = self._first_write_failure
+            with suppress(Exception):
+                contextvars.Context().run(
+                    logger.warning,
+                    "Tool call log dropped records due to write errors",
+                    first_failed_path=str(path),
+                    first_error=error,
+                    dropped_records=self._failed_writes,
+                )
 
 
 _TOOL_CALL_WRITER = _ToolCallLogWriter()

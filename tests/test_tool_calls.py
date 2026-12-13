@@ -621,16 +621,13 @@ class _BlockedStderr:
 
 @pytest.mark.parametrize("stderr_mode", ["closed", "blocked"])
 def test_tool_call_log_drains_an_inaccessible_path_with_unavailable_stderr(tmp_path: Path, stderr_mode: str) -> None:
-    """A failed write must not hold up a healthy root's write, flush, or close via stderr."""
+    """A failed write must not hold up a healthy write, storage close, or interpreter exit via stderr."""
     child = """
 import asyncio
 import logging
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
-
-from structlog.contextvars import bind_contextvars
 
 from mindroom.constants import tracking_dir
 from mindroom.logging_config import use_library_logging
@@ -643,27 +640,18 @@ blocked, working = [test_runtime_paths(root / name) for name in ("blocked", "wor
 tracking_dir(blocked).parent.mkdir(parents=True)
 tracking_dir(blocked).touch()  # A file in place of the directory always prevents mkdir, even as root.
 logging.raiseExceptions = True
-release = Event()
 if sys.argv[2] == "closed":
     sys.stderr.close()
 else:
-    sys.stderr = _BlockedStderr(release)
+    sys.stderr = _BlockedStderr(Event())  # Not released, even during atexit.
 use_library_logging()
 logging.basicConfig(level=logging.WARNING)
-bind_contextvars(correlation_id="unrelated-exit-context")
 
-def drain():
-    flush_tool_call_logs()
-    asyncio.run(aclose_tool_call_logs(working.storage_root))
-
-with ThreadPoolExecutor(max_workers=1) as pool:
-    try:
-        _record_test_call(blocked, 0)
-        _record_test_call(blocked, 1)
-        _record_test_call(working, 2)
-        pool.submit(drain).result(timeout=5)
-    finally:
-        release.set()
+_record_test_call(blocked, 0)
+_record_test_call(blocked, 1)
+_record_test_call(working, 2)
+flush_tool_call_logs()
+asyncio.run(aclose_tool_call_logs(working.storage_root))
 """
     result = subprocess.run(
         [sys.executable, "-c", child, str(tmp_path), stderr_mode],
@@ -675,25 +663,17 @@ with ThreadPoolExecutor(max_workers=1) as pool:
     assert result.returncode == 0, result.stderr
     working_log = tmp_path / "working" / "mindroom_data" / "tracking" / "tool_calls.jsonl"
     assert json.loads(working_log.read_text())["result"] == 2
-    if stderr_mode == "blocked":
-        assert result.stderr.count("Tool call log dropped records due to write errors") == 1
-        assert "dropped_records=2" in result.stderr
-        assert "blocked/mindroom_data/tracking/tool_calls.jsonl" in result.stderr
-        assert "unrelated-exit-context" not in result.stderr
 
 
 @pytest.mark.parametrize("report_point", ["resume", "flush", "close"])
 def test_tool_call_log_overflow_does_not_wait_for_library_stderr(tmp_path: Path, report_point: str) -> None:
-    """Overflow notices must not block a resumed producer, flush, or storage close."""
+    """Overflow notices must not block a resumed producer, flush, storage close, or exit."""
     child = """
 import asyncio
 import logging
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
-
-from structlog.contextvars import bind_contextvars
 
 from mindroom.logging_config import use_library_logging
 from mindroom.tool_system import tool_calls
@@ -702,10 +682,9 @@ from tests.test_tool_calls import _BlockedStderr, _ObservedQueue, _record_test_c
 
 paths = test_runtime_paths(Path(sys.argv[1]))
 point = sys.argv[2]
-stderr_release, writing, write_release = Event(), Event(), Event()
+writing, write_release = Event(), Event()
 use_library_logging()
-logging.basicConfig(stream=_BlockedStderr(stderr_release), level=logging.WARNING)
-bind_contextvars(correlation_id="unrelated-exit-context")
+logging.basicConfig(stream=_BlockedStderr(Event()), level=logging.WARNING)
 
 writer = tool_calls._TOOL_CALL_WRITER
 writer._queue = queue = _ObservedQueue()
@@ -716,7 +695,15 @@ def stall_open(handler):
     assert write_release.wait(10)
     return open_file(handler)
 
-def drain():
+tool_calls._RotatingLogFile._open = stall_open
+tool_calls._MAX_QUEUED_TOOL_CALL_RECORDS = 1
+try:
+    _record_test_call(paths, 0)
+    assert writing.wait(5)
+    queue.idle.clear()
+    _record_test_call(paths, 1)  # Overflow while the first record is in flight.
+    write_release.set()
+    assert queue.idle.wait(5)
     if point == "resume":
         _record_test_call(paths, 2)
     elif point == "close":
@@ -724,21 +711,8 @@ def drain():
     tool_calls.flush_tool_call_logs()
     asyncio.run(tool_calls.aclose_tool_call_logs(paths.storage_root))
     assert not writer._handlers
-
-tool_calls._RotatingLogFile._open = stall_open
-tool_calls._MAX_QUEUED_TOOL_CALL_RECORDS = 1
-with ThreadPoolExecutor(max_workers=1) as pool:
-    try:
-        _record_test_call(paths, 0)
-        assert writing.wait(5)
-        queue.idle.clear()
-        _record_test_call(paths, 1)  # Overflow while the first record is in flight.
-        write_release.set()
-        assert queue.idle.wait(5)
-        pool.submit(drain).result(timeout=5)
-    finally:
-        write_release.set()
-        stderr_release.set()
+finally:
+    write_release.set()
 """
     result = subprocess.run(
         [sys.executable, "-c", child, str(tmp_path), report_point],
@@ -752,9 +726,6 @@ with ThreadPoolExecutor(max_workers=1) as pool:
     assert [json.loads(line)["result"] for line in log_path.read_text().splitlines()] == (
         [0, 2] if report_point == "resume" else [0]
     )
-    assert result.stderr.count("Tool call log dropped records while its writes were stalled") == 1
-    assert "dropped_records=1" in result.stderr
-    assert "unrelated-exit-context" not in result.stderr
 
 
 def test_tool_call_log_drains_at_exit_after_logging_is_reconfigured(tmp_path: Path) -> None:
@@ -809,13 +780,13 @@ atexit.register(release.set)
 
 
 @pytest.mark.parametrize("setup_first", [True, False], ids=["setup-first", "setup-after-dictconfig"])
-def test_tool_call_log_reports_drops_at_exit(
+def test_tool_call_log_reports_drops_at_exit_only_to_running_queues(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     setup_first: bool,
 ) -> None:
-    """On either exit-hook order, overflow warns once in stderr and the main log, but not in JSONL."""
+    """Exit hands off notices only if the main log listeners have not been stopped."""
     monkeypatch.setenv("MINDROOM_LOG_FORMAT", "json")
     child = """
 import atexit
@@ -824,12 +795,18 @@ import sys
 import threading
 from pathlib import Path
 
+from structlog.contextvars import bind_contextvars
+
 from mindroom import logging_config
+from mindroom.constants import tracking_dir
 from mindroom.tool_system import tool_calls
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_tool_calls import _record_test_call
 
 runtime_paths = test_runtime_paths(Path(sys.argv[1]))
+invalid_paths = test_runtime_paths(Path(sys.argv[1]) / "invalid")
+tracking_dir(invalid_paths).parent.mkdir(parents=True)
+tracking_dir(invalid_paths).touch()
 setup_first = sys.argv[2] == "True"
 stalled, release = threading.Event(), threading.Event()
 open_file = tool_calls._RotatingLogFile._open
@@ -839,10 +816,12 @@ def stall_tool_log(handler):
     assert release.wait(10)
     return open_file(handler)
 
-tool_calls._RotatingLogFile._open = stall_tool_log
-tool_calls._MAX_QUEUED_TOOL_CALL_RECORDS = 1
 if setup_first:
     logging_config.setup_logging(runtime_paths=runtime_paths)
+_record_test_call(invalid_paths, 0)
+tool_calls.flush_tool_call_logs()
+tool_calls._RotatingLogFile._open = stall_tool_log
+tool_calls._MAX_QUEUED_TOOL_CALL_RECORDS = 1
 _record_test_call(runtime_paths, 0)
 assert stalled.wait(5)
 if not setup_first:
@@ -850,6 +829,7 @@ if not setup_first:
     logging_config.setup_logging(runtime_paths=runtime_paths)
 for index in range(1, 5):
     _record_test_call(runtime_paths, index)
+bind_contextvars(correlation_id="unrelated-exit-context")
 atexit.register(release.set)
 """
     result = subprocess.run(
@@ -863,13 +843,22 @@ atexit.register(release.set)
 
     storage = tmp_path / "mindroom_data"
     tool_log = storage / "tracking" / "tool_calls.jsonl"
+    invalid_log = tmp_path / "invalid" / "mindroom_data" / "tracking" / "tool_calls.jsonl"
     assert [json.loads(line)["result"] for line in tool_log.read_text().splitlines()] == [0]
     [app_log] = (storage / "logs").glob("*.log")
     for output in (result.stderr, app_log.read_text()):
-        [warning] = [record for line in output.splitlines() if "dropped_records" in (record := json.loads(line))]
-        assert warning["event"] == "Tool call log dropped records while its writes were stalled"
-        assert warning["path"] == str(tool_log)
-        assert warning["dropped_records"] == 4
+        warnings = [record for line in output.splitlines() if "dropped_records" in (record := json.loads(line))]
+        if not setup_first:
+            assert not warnings
+            continue
+        overflow, failure = warnings
+        assert overflow["event"] == "Tool call log dropped records while its writes were stalled"
+        assert overflow["path"] == str(tool_log)
+        assert overflow["dropped_records"] == 4
+        assert failure["event"] == "Tool call log dropped records due to write errors"
+        assert failure["first_failed_path"] == str(invalid_log)
+        assert failure["dropped_records"] == 1
+        assert "unrelated-exit-context" not in output
 
 
 def test_record_tool_failure_writes_jsonl_and_rotates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
