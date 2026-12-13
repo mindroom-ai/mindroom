@@ -86,6 +86,7 @@ def remember_fork_frame(
         on_send=_DEFAULT_ON_SEND,
         prompt_hold_pin=None,
         provider_call_sink=None,
+        refused_routes=None,
     )
     with _WARM_FRAMES_LOCK:
         _WARM_FRAMES[key] = (clean, tuple(message for message in system if not message.ephemeral))
@@ -301,6 +302,7 @@ def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequ
             warm_cache_only=base.overrides.warm_cache_only or warm_only,
         ),
         prompt_hold_pin=hold_pin,
+        refused_routes=None,
         retry_budget=None,
     )
 
