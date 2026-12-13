@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 import aiohttp
 from starlette.websockets import WebSocketDisconnect
 
+from mindroom.background_tasks import run_coroutine_until_complete
+
 if TYPE_CHECKING:
     from starlette.websockets import WebSocket
 
@@ -91,6 +93,11 @@ async def relay_websocket(websocket: WebSocket, upstream: aiohttp.ClientWebSocke
     ]
     code = 1000
     cancelled = False
+
+    def mark_cancelled() -> None:
+        nonlocal cancelled
+        cancelled = True
+
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
@@ -100,14 +107,23 @@ async def relay_websocket(websocket: WebSocket, upstream: aiohttp.ClientWebSocke
                 # A side that could not be sent to was lost.
                 code = 1011
     except asyncio.CancelledError:
-        cancelled = True
+        mark_cancelled()
         raise
     finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        with suppress(aiohttp.ClientError, OSError, RuntimeError):
-            await upstream.close(code=code)
-        if not cancelled:
-            with suppress(RuntimeError, OSError):
-                await websocket.close(code=code)
+
+        async def cleanup() -> None:
+            try:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                with suppress(aiohttp.ClientError, OSError, RuntimeError):
+                    await upstream.close(code=code)
+
+        try:
+            await run_coroutine_until_complete(cleanup(), on_cancelled=mark_cancelled)
+        finally:
+            # The caller must observe cancellation before deciding who closes the client socket.
+            if not cancelled:
+                with suppress(RuntimeError, OSError):
+                    await websocket.close(code=code)

@@ -10,9 +10,11 @@ import time
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from types import ModuleType
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 from urllib.parse import quote
 
 import aiohttp
+import anyio
 import pytest
 import uvicorn
 from aiohttp import web
@@ -28,6 +30,7 @@ from mindroom.api.client_sessions import ClientSessionStore, client_session_stor
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.plugin_http import ClientUser
+from mindroom.previews.relay import relay_websocket
 from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.support.plugins import publish_test_plugins
 from tests.test_plugin_routes import _app, _write_plugin
@@ -919,6 +922,59 @@ async def test_a_relayed_stream_closes_with_the_streams_own_code_when_the_sessio
                 await upstream_closed.wait()
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_at", [None, "drain", "upstream close"])
+async def test_relay_drains_upstream_on_disconnect(cancel_at: str | None) -> None:
+    """Only an uncancelled relay sends the client close frame after draining its upstream reader."""
+    started, draining, proceed, drained = (asyncio.Event() for _ in range(4))
+    messages: asyncio.Queue[dict] = asyncio.Queue()
+    messages.put_nowait({"type": "websocket.connect"})
+    send = AsyncMock()
+    websocket = WebSocket({"type": "websocket"}, messages.get, send)
+    await websocket.accept()
+    send.reset_mock()
+
+    async def receive_upstream() -> None:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            draining.set()
+            await proceed.wait()
+            drained.set()
+
+    scope = anyio.CancelScope()
+
+    async def close_upstream(**_kwargs: object) -> None:
+        if cancel_at == "upstream close":
+            scope.cancel()
+
+    upstream = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
+    upstream.receive.side_effect = receive_upstream
+    upstream.close.side_effect = close_upstream
+
+    async def disconnect_and_finish() -> None:
+        await started.wait()
+        messages.put_nowait({"type": "websocket.disconnect", "code": 4001})
+        await draining.wait()
+        if cancel_at == "drain":
+            scope.cancel()
+        proceed.set()
+
+    async with asyncio.timeout(5), anyio.create_task_group() as group:
+        group.start_soon(disconnect_and_finish)
+        with scope:
+            await relay_websocket(websocket, upstream)
+
+        assert scope.cancelled_caught is (cancel_at is not None)
+        assert drained.is_set()
+        upstream.close.assert_awaited_once_with(code=4001)
+        if cancel_at is not None:
+            send.assert_not_awaited()
+        else:
+            send.assert_awaited_once_with({"type": "websocket.close", "code": 4001, "reason": ""})
 
 
 @pytest.mark.asyncio

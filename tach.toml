@@ -3695,7 +3695,7 @@ visibility = ["mindroom.api.client_api"]
 
 [[modules]]
 path = "mindroom.api.agent_streams"
-depends_on = ["mindroom.plugin_http"]
+depends_on = ["mindroom.background_tasks", "mindroom.plugin_http"]
 
 [[modules]]
 path = "mindroom.api.workspace_files"
@@ -14884,7 +14884,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.previews.relay"
-depends_on = []
+depends_on = ["mindroom.background_tasks"]
 
 [[modules]]
 path = "mindroom.api.worker_computer"
