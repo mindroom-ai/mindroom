@@ -70,6 +70,7 @@ async def _original(
     routed: bool = False,
     legacy: bool = False,
     goal: str | None = None,
+    mention_names: tuple[str, ...] = (),
     restrictions: TurnRestrictions = UNRESTRICTED,
 ) -> str:
     request = _plain_request(_target(thread_id="$root"))
@@ -77,6 +78,7 @@ async def _original(
         request = replace(
             request,
             prompt=goal,
+            mention_names=mention_names,
             response_envelope=replace(request.response_envelope, body=goal),
             disposition=SourceDisposition.GOAL,
         )
@@ -268,15 +270,19 @@ async def test_draft_reply_rerun_stays_out_of_skill_reviews(tmp_path: Path, monk
     assert build_session_digest(runs) == build_session_digest([])
 
 
-@pytest.mark.parametrize("restart", [False, True], ids=["uninterrupted", "restart-after-completion"])
+@pytest.mark.parametrize(
+    ("restart", "mention"),
+    [(False, ""), (True, ""), (False, "General"), (True, "Ops /goal Helper")],
+)
 async def test_reaction_rerun_has_its_own_goal_completion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     restart: bool,
+    mention: str,
 ) -> None:
-    """A rerun keeps only the original denials through prose continuation and restart."""
-    task = "/goal Summarize the report"
+    """A rerun keeps the authored task and denials, not the original goal receipt or current display names."""
+    task = (f"@{mention} " if mention else "") + "/goal Summarize the report"
     writing_final = asyncio.Event()
     target = _target(thread_id="$root")
     scope = GitHubPRScope("gh", "@user:localhost", "general", target.room_id, "$root", "1" * 64)
@@ -301,7 +307,7 @@ async def test_reaction_rerun_has_its_own_goal_completion(
             ],
         },
     )
-    original = await _original(turn, goal=task, restrictions=restrictions)
+    original = await _original(turn, goal=task, mention_names=(mention,) if mention else (), restrictions=restrictions)
     results: list[TurnRerunResult] = []
 
     @hook(EVENT_REACTION_RECEIVED)

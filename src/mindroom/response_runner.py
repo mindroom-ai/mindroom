@@ -2034,6 +2034,7 @@ class ResponseRunner:
         handle = current_span()
         reply = fixed_reply or (request.disposition.fixed_reply if request.disposition is not None else None)
         if reply is None and handle is not None and request.disposition is SourceDisposition.GOAL:
+            handle.base = replace(handle.base, mention_names=request.mention_names)
             reply = await goal_start_refusal(
                 self.deps.replies.store.goals,
                 request,

@@ -317,6 +317,7 @@ class _Hooks:
 
     fired: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     suppress: bool = False
+    hold_after: asyncio.Event | None = None
     redact_tool_trace: bool = False
     # Text the final transform appends to the answer.
     transform_suffix: str = ""
@@ -363,6 +364,9 @@ def _hook_registry(
 
     @hook(EVENT_MESSAGE_AFTER_RESPONSE)
     async def after(ctx: AfterResponseContext) -> None:
+        if hooks.hold_after is not None:
+            hooks.hold_after.set()
+            await asyncio.Event().wait()
         result = ctx.result
         hooks.fired.append(
             (
@@ -2639,13 +2643,15 @@ async def test_editing_a_goal_status_command_does_not_authorize_a_task(
         assert await other.bot.journal_principal().replies.for_sources((_SOURCE,)) is None
 
 
-@pytest.mark.parametrize("resumed", [False, True])
+@pytest.mark.parametrize(
+    "case",
+    ["normal", "resumed", "owed", "suppressed", "shutdown_after_response", "shutdown_final_send"],
+)
 async def test_partial_output_limit_pauses_goal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     echo_tool: type[_EchoTools],
-    *,
-    resumed: bool,
+    case: str,
 ) -> None:
     """Partial prose cannot hide a provider budget stop, including after an approval."""
     partial = [
@@ -2657,15 +2663,46 @@ async def test_partial_output_limit_pauses_goal(
         monkeypatch,
         streaming=False,
         tools=[_ECHO_TOOL],
-        scripts={"default": [calls(tool_call("echo", "approve", text="sample")), partial] if resumed else [partial]},
+        scripts={
+            "default": [calls(tool_call("echo", "approve", text="sample")), partial]
+            if case == "resumed"
+            else [partial],
+        },
     )
     request = replace(_plain_request(_target()), prompt="/goal investigate", disposition=SourceDisposition.GOAL)
-    if resumed:
+    if case == "resumed":
         await _respond_auto_approved(turn, request)
         assert echo_tool.calls == ["sample"]
+    elif case.startswith("shutdown"):
+        held = turn.homeserver.held
+        if case == "shutdown_final_send":
+            turn.homeserver.hold_text = "Partial"
+        else:
+            turn.hooks.hold_after = held
+        task = asyncio.create_task(turn.runner.generate_response(request))
+        try:
+            await asyncio.wait_for(held.wait(), SETTLE_TIMEOUT_SECONDS)
+            assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+            assert not await turn.pending()
+            committed = await turn.bot.journal_principal().goals.get(_ROOM, None)
+            assert committed
+            assert (committed.status, committed.reason) == ("paused", "budget_limit")
+        finally:
+            request_task_cancel(task, process_shutdown=True)
+            turn.homeserver.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
     else:
+        turn.homeserver.fail_completed = int(case == "owed")
+        turn.hooks.suppress = case == "suppressed"
         await turn.runner.generate_response(request)
-    assert "Partial" in turn.homeserver.bodies[-1]
+    if case == "suppressed":
+        assert await turn.span_outcomes() == [rl.SpanOutcome.SUPPRESSED]
+    elif case == "owed":
+        assert turn.homeserver.fail_completed == 0
+        assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+    else:
+        assert "Partial" in turn.homeserver.bodies[-1]
     goal = await turn.bot.journal_principal().goals.get(_ROOM, None)
     assert goal
     assert (goal.status, goal.reason) == ("paused", "budget_limit")

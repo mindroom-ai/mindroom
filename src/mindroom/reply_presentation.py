@@ -200,6 +200,8 @@ class Presentation:
     # Frozen provisional, status-less io.mindroom.ai_run payload last shown on this reply.
     ai_run: Mapping[str, Any] | None = None
     turn_restrictions: TurnRestrictions = UNRESTRICTED
+    # The original command's mention pills, not the names displayed when a reaction reruns the reply.
+    mention_names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Keep the trailing note a note and never carry the turn's allowance into its output."""
@@ -458,6 +460,8 @@ def encode_presentation(presentation: Presentation) -> str:
         encoded["trailing_note"] = _encode_segment(presentation.trailing_note)
     if presentation.ai_run is not None:
         encoded["ai_run"] = dict(presentation.ai_run)
+    if presentation.mention_names:
+        encoded["mention_names"] = presentation.mention_names
     if (restrictions := presentation.turn_restrictions.to_dict()) is not None:
         encoded["turn_restrictions"] = restrictions
     return json.dumps(encoded, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
@@ -478,10 +482,13 @@ def decode_presentation(stored: str) -> Presentation:
     show_tool_calls = data.get("show_tool_calls")
     trailing = data.get("trailing_note")
     ai_run = data.get("ai_run")
+    mention_names = data.get("mention_names", [])
     if (
         not isinstance(segments, list)
         or not isinstance(placeholder, str)
         or not isinstance(show_tool_calls, bool)
+        or not isinstance(mention_names, list)
+        or not all(isinstance(name, str) for name in mention_names)
         or (ai_run is not None and not isinstance(ai_run, dict))
     ):
         msg = "Stored reply presentation is malformed"
@@ -491,6 +498,7 @@ def decode_presentation(stored: str) -> Presentation:
         trailing_note=_decode_segment(trailing) if trailing is not None else None,
         placeholder=placeholder,
         show_tool_calls=show_tool_calls,
+        mention_names=tuple(mention_names),
         ai_run=cast("dict[str, Any] | None", ai_run),
         # An absent field has no denials; a present null is malformed just like any other invalid payload.
         turn_restrictions=(

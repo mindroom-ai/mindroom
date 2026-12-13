@@ -32,7 +32,7 @@ from mindroom.event_journal.replies import (
     SourcesSettled,
     WakeApproval,
 )
-from mindroom.final_delivery import Cancelled, Failed, FailureCause
+from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.matrix_delivery import ReplyRowEnqueuer
     from mindroom.event_journal.replies import PostCommitEffect
     from mindroom.event_journal.store import PrincipalStore
+    from mindroom.final_delivery import TurnEnding
     from mindroom.turn_restrictions import TurnRestrictions
 
 __all__ = [
@@ -126,12 +127,26 @@ class SpanHandle:
     ai_run_progress: ReplyAiRunProgress = field(default_factory=ReplyAiRunProgress, repr=False, compare=False)
 
     silent_schedule: dict[str, str] | None = None
+    goal_effect: Callable[[TurnEnding], rl.SettleGoal | None] | None = None
 
     def __post_init__(self) -> None:
         """Know from the start whether the claimed reply already shows an event."""
         self.note_reply(self.reply)
         if self.reply_model is not None:
             self.ai_run_progress.set_model(self.reply_model)
+
+    def with_goal(self, decide: Decide, ending: TurnEnding) -> Decide:
+        """Snapshot the turn before crossing into the journal worker, and settle only on a winning exit."""
+        if self.goal_effect is None or (effect := self.goal_effect(ending)) is None:
+            return decide
+
+        def settle(reply: rl.Reply, span: rl.Span) -> rl.Transition:
+            transition = decide(reply, span)
+            if not transition.applied or reply.unapplied_stop:
+                return transition
+            return replace(transition, effects=(*transition.effects, effect))
+
+        return settle
 
     def set_reply_model(self, model: Mapping[str, str] | None) -> None:
         """Record the active model payload on this span and its provisional progress."""
@@ -988,10 +1003,12 @@ def terminal_write(
     shown: Presentation,
     *,
     state: rl.ReplyState,
+    ending: Cancelled | Failed | None = None,
     frozen_display: Presentation | None = None,
 ) -> ReplyWrite:
     """Return the span's terminal row for one reply state, as finish, stopped, or a delivery failure decides it.
 
+    An answer counts as completed at enqueue, even if delivery remains owed.
     ``ACTIVE`` is the note an interruption shows before delivery started: an
     edit that keeps the reply's sources pending.
     """
@@ -1018,7 +1035,7 @@ def terminal_write(
         shown=shown,
         # A note is not a placeholder: a later suppression must not redact it.
         placeholder_only=render_body(shown)[0] == shown.placeholder,
-        decide=decide,
+        decide=handle.with_goal(decide, ending or Completed()),
     )
 
 

@@ -22484,6 +22484,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.goals.admission"
 depends_on = [
+    "mindroom.reply_lifecycle",
     "mindroom.commands.parsing",
     "mindroom.goals.state",
     "mindroom.owner_run_options",

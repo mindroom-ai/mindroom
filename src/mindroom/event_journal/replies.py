@@ -194,6 +194,9 @@ def _run(
                 turn_rows.deleted_events(transaction, reply.entity_name, reply.room_id, logical),
             ):
                 turn_rows.complete_turn_of(transaction, reply.entity_name, logical)
+        case rl.SettleGoal():
+            assert transition.reply is not None
+            goals.finish_bound(transaction, transition.reply, effect)
         case FenceApproval(approval_id=approval_id, kind=kind, detail=detail):
             failure = approval_continuations.ApprovalFailure(kind, detail)
             approval_continuations.fence(transaction, principal_id, approval_id=approval_id, failure=failure)

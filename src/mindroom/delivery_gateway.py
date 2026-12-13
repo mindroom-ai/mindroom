@@ -1313,7 +1313,7 @@ class DeliveryGateway:
                 reason=hook_failure_reason(ending),
                 **target.log_context,
             )
-            await self.end_reply_span(handle, suppress_decision(handle))
+            await self.end_reply_span(handle, handle.with_goal(suppress_decision(handle), ending))
             return None
         if end is not None:
             return await self._end_reply_span_with_note(handle, target, state=end.state, note=end.note, ending=ending)
@@ -1353,7 +1353,7 @@ class DeliveryGateway:
             )
             return _NoteRow(
                 reply,
-                terminal_write(handle, shown, state=row_state),
+                terminal_write(handle, shown, state=row_state, ending=ending),
                 rendered,
                 target,
                 error_info=row_error_info,
@@ -2483,6 +2483,7 @@ class DeliveryGateway:
         audit: tuple[str, dict[str, Any]] | None = None,
     ) -> FinalDeliveryOutcome:
         """End a span whose answer is not shown; the outcome names what the reply showed before, if anything."""
+        decide = handle.with_goal(decide, ending)
         if audit is None:
             await self.end_reply_span(handle, decide)
         else:

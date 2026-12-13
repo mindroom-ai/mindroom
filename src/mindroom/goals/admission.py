@@ -9,6 +9,7 @@ from mindroom.commands.parsing import command_input, is_goal_cancellation, parse
 from mindroom.final_delivery import Completed, Failed, FailureCause, Owed, Suppressed, Suppression
 from mindroom.goals.state import MAX_OBJECTIVE
 from mindroom.owner_run_options import OwnerRun
+from mindroom.reply_lifecycle import SettleGoal
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_record import FixedReply, SourceDisposition
 
@@ -90,7 +91,11 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
         if not goal or goal.goal_id != recovered.goal_id or goal.status != "active" or goal.bound_reply_id != reply_id:
             return request, FixedReply("Goal no longer active for this reply. Check /goal.")
     elif start:
-        parsed = parse_goal_text(command_input(request.prompt, request.mention_names))
+        # LEGACY_COMPAT: v2026.12.404 reply presentations lacked the original mention names.
+        # For an already classified rerun only, the durable owner still identifies its canonical mention.
+        # Coverage: tests/test_goal_wakes.py::test_rerun_without_captured_mentions
+        names = request.mention_names or ((entity,) if request.rerun_of_event_id else ())
+        parsed = parse_goal_text(command_input(request.prompt, names))
         objective = parsed[1] if parsed and parsed[0] == "start" else ""
         if not objective or len(objective) > MAX_OBJECTIVE:
             return request, FixedReply(f"Provide a goal of 1-{MAX_OBJECTIVE} characters.")
@@ -135,31 +140,24 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
     return replace(request, recovered_owner_run=OwnerRun.project(invocation, goal)), None
 
 
-async def finish_goal_turn(
-    store: GoalStore,
+def finish_goal_turn(
     request: ResponseRequest,
-    reply_id: str,
     recorder: TurnRecorder,
     ending: TurnEnding,
     *,
     steered: bool,
-) -> None:
-    """Only settle the active slot still bound to this exact reply. A clean steer or shutdown is not failure."""
+) -> SettleGoal | None:
+    """Snapshot the model outcome for the reply transaction. A clean steer or shutdown is not failure."""
     if steered or not isinstance(ending, Completed | Failed | Owed | Suppressed):
-        return
-    goal = await store.get(request.room_id, request.thread_id)
-    if not goal or goal.bound_reply_id != reply_id or goal.status != "active":
-        return
+        return None
     if recorder.model_call_limit_reached or recorder.goal_limit:
-        await store.change(goal, "pause", recorder.goal_limit or "budget_limit")
-    elif ending in (Failed(FailureCause.NOTHING_TO_SHOW), Suppressed(Suppression.SILENT_NO_REPORT)) or (
+        return SettleGoal("pause", recorder.goal_limit or "budget_limit")
+    if ending in (Failed(FailureCause.NOTHING_TO_SHOW), Suppressed(Suppression.SILENT_NO_REPORT)) or (
         isinstance(ending, Completed | Owed) and not recorder.assistant_text.strip() and not recorder.completed_tools
     ):
         if not request.response_envelope.origin.may_answer_interactive_prompt:
-            await store.change(goal, "pause", "empty_replies")
-        else:
-            await store.change(goal, "empty")
-    elif isinstance(ending, Failed):
-        await store.change(goal, "pause", "turn_error")
-    elif goal.consecutive_empty_replies:
-        await store.change(goal, "progress")
+            return SettleGoal("pause", "empty_replies")
+        return SettleGoal("empty")
+    if isinstance(ending, Failed):
+        return SettleGoal("pause", "turn_error")
+    return SettleGoal("progress")

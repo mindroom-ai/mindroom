@@ -41,6 +41,7 @@ __all__ = [
     "Reply",
     "ReplyState",
     "Rollback",
+    "SettleGoal",
     "SettleSources",
     "Span",
     "SpanKind",
@@ -339,7 +340,15 @@ class CancelSpan:
     by_stop: bool = False
 
 
-type Effect = SettleSources | FenceApproval | CancelSpan
+@dataclass(frozen=True, slots=True)
+class SettleGoal:
+    """In the transaction: settle active work still bound to this reply."""
+
+    action: Literal["pause", "empty", "progress"]
+    reason: str = ""
+
+
+type Effect = SettleSources | FenceApproval | CancelSpan | SettleGoal
 
 
 @dataclass(frozen=True, slots=True)

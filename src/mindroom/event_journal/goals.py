@@ -13,11 +13,11 @@ from .identity import encode_thread_id
 
 if TYPE_CHECKING:
     from mindroom.goals.state import Change, Outcome
-    from mindroom.reply_lifecycle import Reply
+    from mindroom.reply_lifecycle import Reply, SettleGoal
 
     from .backend import Transaction, TransactionBackend
 
-__all__ = ["GoalStore", "pause_bound"]
+__all__ = ["GoalStore", "finish_bound", "pause_bound"]
 
 _COLUMNS = tuple(f.name for f in fields(Goal))
 _KEY = "room_id=? AND thread_id=? AND goal_id=? AND revision=?"
@@ -26,6 +26,26 @@ _KEY = "room_id=? AND thread_id=? AND goal_id=? AND revision=?"
 def _read(tx: Transaction, room_id: str, thread_id: str) -> Goal | None:
     row = tx.fetchone("SELECT * FROM conversation_goals WHERE room_id=? AND thread_id=?", (room_id, thread_id))
     return Goal(**row) if row else None
+
+
+def _save(tx: Transaction, goal: Goal, new: Goal) -> Goal | None:
+    row = tx.fetchone(
+        f"UPDATE conversation_goals SET {', '.join(f'{c}=?' for c in _COLUMNS)} WHERE {_KEY} RETURNING *",  # noqa: S608
+        (*astuple(new), goal.room_id, goal.thread_id, goal.goal_id, goal.revision),
+    )
+    return Goal(**row) if row else None
+
+
+def finish_bound(tx: Transaction, reply: Reply, effect: SettleGoal) -> None:
+    """Commit the model outcome with its reply, never against a replaced, paused or fulfilled goal."""
+    goal = _read(tx, reply.room_id, encode_thread_id(reply.thread_id))
+    if not goal or goal.bound_reply_id != reply.reply_id or goal.status != "active":
+        return
+    if effect.action == "progress" and not goal.consecutive_empty_replies:
+        return
+    new = goal.transition(effect.action, effect.reason, outcome=None, reply_id=None, max_wakes=0)
+    if new is not None:
+        _save(tx, goal, new)
 
 
 def pause_bound(tx: Transaction, reply: Reply, reason: Literal["stopped_by_user", "turn_error"]) -> None:
@@ -124,14 +144,7 @@ class GoalStore:
         if new is None:
             return None
 
-        def write(tx: Transaction) -> Goal | None:
-            row = tx.fetchone(
-                f"UPDATE conversation_goals SET {', '.join(f'{c}=?' for c in _COLUMNS)} WHERE {_KEY} RETURNING *",  # noqa: S608
-                (*astuple(new), goal.room_id, goal.thread_id, goal.goal_id, goal.revision),
-            )
-            return Goal(**row) if row else None
-
-        return await self.backend.write(write)
+        return await self.backend.write(lambda tx: _save(tx, goal, new))
 
     async def clear(self, goal: Goal) -> bool:
         """Remove only the selected revision, including a completed one."""

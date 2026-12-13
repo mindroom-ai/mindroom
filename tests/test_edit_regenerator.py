@@ -1516,12 +1516,19 @@ async def test_an_empty_edit_finalizes_its_reply_before_any_team_decision(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_direct_edit_preserves_verified_cancellation_address(tmp_path: Path) -> None:
+@pytest.mark.parametrize("body", ["@Agent stop", "@Agent /goal inspect"])
+async def test_direct_edit_preserves_verified_goal_address(tmp_path: Path, body: str) -> None:
     """The same verified pill must be stripped at ingress and when admitting the regenerated request."""
     harness = _harness(tmp_path, turn_record=_turn_record())
-    event, info = _edit_event(new_body="@Agent stop")
-    facts = replace(make_ingress_facts(USER_ID, source_kind=EDIT_SOURCE_KIND), mention_names=("Agent",))
+    event, info = _edit_event(new_body=body)
+    facts = replace(
+        make_ingress_facts(USER_ID, source_kind=EDIT_SOURCE_KIND),
+        physical_sender_is_human=True,
+        mention_names=("Agent",),
+    )
     assert await harness.regenerator.handle_message_edit(harness.room, event, info, facts)
     await asyncio.gather(*harness.regenerations)
     request = harness.generate_response.await_args.args[0]
-    assert is_goal_cancellation(request.prompt, request.mention_names)
+    assert request.mention_names == ("Agent",)
+    assert request.disposition is (None if body == "@Agent stop" else SourceDisposition.GOAL)
+    assert is_goal_cancellation(request.prompt, request.mention_names) is (body == "@Agent stop")

@@ -645,6 +645,13 @@ class LockedTurns:
         target = request.response_envelope.target
         cancelled: asyncio.CancelledError | None = None
         resumed = (claimed := current_span()) is not None and claimed.span.kind is rl.SpanKind.APPROVAL_RESUME
+        if claimed is not None and goal_recorder is not None:
+            claimed.goal_effect = lambda ending: finish_goal_turn(
+                request,
+                goal_recorder,
+                ending,
+                steered=reply_ended_for_follow_up(),
+            )
         async with (
             self._live_turn(request.turn_id),
             lifecycle.turn(approval_owns_end=partial(self._approval_owns_turn, request)),
@@ -687,15 +694,6 @@ class LockedTurns:
             )
             if cancelled is not None:
                 raise cancelled
-        if goal_recorder is not None and (handle := current_span()) is not None:
-            await finish_goal_turn(
-                handle.runtime.store.goals,
-                request,
-                handle.reply_id,
-                goal_recorder,
-                outcome.ending,
-                steered=reply_ended_for_follow_up(),
-            )
         return outcome
 
     def queue_fallback_login_notice(self, request: ResponseRequest, outcome: FinalDeliveryOutcome) -> None:
@@ -789,11 +787,11 @@ class LockedTurns:
         match outcome.ending:
             case AwaitingApproval() | Owed():
                 # The approval continuation, or the outbox, owns the sources from here.
-                await gateway.end_reply_span(handle, release_decision(handle))
+                await gateway.end_reply_span(handle, handle.with_goal(release_decision(handle), outcome.ending))
                 return outcome
             case Completed() | Suppressed():
                 # Nothing was answered: a placeholder goes, substantive content stays.
-                await gateway.end_reply_span(handle, suppress_decision(handle))
+                await gateway.end_reply_span(handle, handle.with_goal(suppress_decision(handle), outcome.ending))
                 return outcome
             case Cancelled() | Failed() as ending:
                 noted = await gateway.end_interrupted_span(

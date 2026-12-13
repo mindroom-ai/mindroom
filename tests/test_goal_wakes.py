@@ -14,6 +14,7 @@ from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.goals.admission import admit_goal, finish_goal_turn
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.owner_run_options import restore_owner_run
+from mindroom.reply_scope import suppress_decision
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import DENY_ALL
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.event_journal.store import EventJournalStore
+    from mindroom.final_delivery import TurnEnding
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.turn_record import FixedReply
 
@@ -145,6 +147,38 @@ async def test_rejected_wakes_never_touch_the_slot(journal_store: EventJournalSt
     assert (await _admit(journal_store, room, "room"))[0].owner_run is None
 
 
+async def test_rerun_without_captured_mentions(journal_store: EventJournalStore) -> None:
+    """Older replies have the source disposition and owner, but no mention snapshot."""
+    request = replace(
+        _request(TurnIntent.USER_MESSAGE),
+        prompt="@General /goal investigate",
+        disposition=SourceDisposition.GOAL,
+        rerun_of_event_id="$answer",
+    )
+    active, _ = await _admit(journal_store, request, "rerun")
+    assert active.owner_run
+    assert active.owner_run.objective == "investigate"
+
+
+async def _settle(
+    journal: EventJournalStore,
+    request: ResponseRequest,
+    event: str,
+    recorder: TurnRecorder,
+    ending: TurnEnding,
+) -> None:
+    async with reply_span(
+        journal.principal("agent@alice"),
+        source_event_id=event,
+        room_id=request.room_id,
+        thread_id=request.thread_id,
+    ) as handle:
+        active, _ = await _admit(journal, request, handle.reply_id)
+        assert active.owner_run
+        handle.goal_effect = lambda result: finish_goal_turn(active, recorder, result, steered=False)
+        await handle.runtime.decide(handle, handle.with_goal(suppress_decision(handle), ending))
+
+
 async def test_clean_steer_then_empty_replies(journal_store: EventJournalStore) -> None:
     """Restart, steer and progress must not be mistaken for a failed or empty reply."""
     request = _request(TurnIntent.USER_MESSAGE)
@@ -155,26 +189,17 @@ async def test_clean_steer_then_empty_replies(journal_store: EventJournalStore) 
     assert initial
     assert initial.auto_wake_count == 0
     empty = Failed(FailureCause.NOTHING_TO_SHOW)
-    await finish_goal_turn(store, active, "first", TurnRecorder(), Cancelled("sync_restart"), steered=False)
-    await finish_goal_turn(store, active, "first", TurnRecorder(), empty, steered=True)
+    assert finish_goal_turn(active, TurnRecorder(), Cancelled("sync_restart"), steered=False) is None
+    assert finish_goal_turn(active, TurnRecorder(), empty, steered=True) is None
     assert await store.get(request.room_id, request.thread_id) == initial
     for reply in ("second", "third"):
-        active, _ = await _admit(journal_store, request, reply)
-        assert active.owner_run
-        assert active.owner_run.goal_id == initial.goal_id
-        await finish_goal_turn(store, active, reply, TurnRecorder(), empty, steered=False)
+        await _settle(journal_store, request, reply, TurnRecorder(), empty)
     paused = await store.get(request.room_id, request.thread_id)
     assert paused
+    assert paused.goal_id == initial.goal_id
     assert paused.reason == "empty_replies"
     assert await store.change(paused, "resume")
-    await finish_goal_turn(
-        store,
-        active,
-        "third",
-        TurnRecorder(model_call_limit_reached=True),
-        Completed(),
-        steered=False,
-    )
+    await _settle(journal_store, request, "fourth", TurnRecorder(model_call_limit_reached=True), Completed())
     limited = await store.get(request.room_id, request.thread_id)
     assert limited
     assert limited.reason == "budget_limit"
@@ -302,13 +327,11 @@ async def test_owed_turn_settles_limits_and_empty_replies(journal_store: EventJo
     request = _request(TurnIntent.USER_MESSAGE)
     await _wait(journal_store, request)
     store = journal_store.goals
-    active, _ = await _admit(journal_store, request, "first")
-    await finish_goal_turn(store, active, "first", TurnRecorder(), Owed(), steered=False)
+    await _settle(journal_store, request, "first", TurnRecorder(), Owed())
     goal = await store.get(request.room_id, request.thread_id)
     assert goal
     assert goal.consecutive_empty_replies == 1
-    active, _ = await _admit(journal_store, request, "second")
-    await finish_goal_turn(store, active, "second", TurnRecorder(goal_limit="step_limit"), Owed(), steered=False)
+    await _settle(journal_store, request, "second", TurnRecorder(goal_limit="step_limit"), Owed())
     goal = await store.get(request.room_id, request.thread_id)
     assert goal
     assert (goal.status, goal.reason) == ("paused", "step_limit")
