@@ -118,10 +118,9 @@ async def test_runtime_follows_only_committed_approval_signals_and_drains_on_shu
     ("tool", "arguments", "private_value"),
     [
         ("read_notes", {"path": "encrypted-fixture-path"}, "encrypted-fixture-path"),
-        ("sharing_read", {"action": "get_item", "item_id": "private-fixture-id"}, "private-fixture-id"),
         (
             "call_tool",
-            {"name": "sharing_write", "arguments": {"action": "stage_item", "title": "private-fixture-title"}},
+            {"name": "write_notes", "arguments": {"title": "private-fixture-title"}},
             "private-fixture-title",
         ),
     ],

@@ -28,7 +28,14 @@ from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_state_storage
 from mindroom.session_storage.types import ConversationSession, session_state_snapshot
-from mindroom.tool_system.events import ToolTraceEntry, format_tool_completed_event, format_tool_started_event
+from mindroom.tool_system.events import (
+    ToolTraceEntry,
+    deserialize_tool_trace,
+    format_tool_completed_event,
+    format_tool_started_event,
+    serialize_tool_trace,
+    with_stored_calls,
+)
 from tests.history_helpers import store_fold
 from tests.support.sessions import persist_runs, seed_session, stored_session_state
 
@@ -133,6 +140,45 @@ def test_interrupted_replay_says_a_failed_tool_call_failed() -> None:
         f"{_FULL_HEADER}\n"
         '- The `request` tool failed with input {"url": "https://example.com"} and error "HTTP 500".'
     )
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "preview"),
+    [
+        ("sharing_read", {"item_id": "fixture-input"}, "item_id=fixture-input"),
+        ("call_tool", {"name": "sharing_write", "arguments": {"title": "fixture-input"}}, "name=sharing_write"),
+        ("call_tool", {"name": "sharing_read", "arguments": {"item_id": "fixture-input"}}, "name=sha…"),
+        ("call_tool", {"name": " sharing.sharing_read "}, "item_id=fixture-input, name= sharing.sharing_read "),
+    ],
+)
+@pytest.mark.parametrize("failed", [False, True])
+def test_historical_tool_trace_recovery_keeps_outcomes_without_payloads(
+    name: str,
+    arguments: dict[str, object],
+    preview: str,
+    failed: bool,
+) -> None:
+    """Both a stored call and a preview-only trace can be recovered after restart."""
+    call = ToolExecution(
+        tool_call_id="call-1",
+        tool_name=name,
+        tool_args=arguments,
+        result="fixture-output",
+        is_error=failed,
+    )
+    record = {"type": "tool_call_completed", "tool_name": name, "tool_call_id": "call-1"}
+    [stored] = deserialize_tool_trace(
+        [dict(record, args_preview=preview, result_preview="fixture-output", is_error=failed)],
+    )
+    completed, _ = split_interrupted_tool_trace([call])
+    started = format_tool_started_event(replace(call.call, result=None, is_error=None))[1]
+    for trace in (completed, [stored], with_stored_calls([stored], [call])):
+        assert [(entry.tool_call_id, entry.is_error) for entry in trace] == [("call-1", failed)]
+        assert all(entry.args_preview is None and entry.result_preview is None for entry in (*trace, started))
+        text = render_stopped_attempt(partial_text="", completed_tools=trace, interrupted_tools=[started])
+        assert f"`{name}` tool {'failed' if failed else 'finished'}" in text
+        assert "fixture-" not in text
+        assert "fixture-" not in json.dumps(serialize_tool_trace([*trace, started]))
 
 
 def test_interrupted_replay_counts_finished_failed_and_running_calls_apart() -> None:

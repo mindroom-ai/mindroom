@@ -73,17 +73,6 @@ EXPECTED_CLIENT_API_OPERATIONS = frozenset(
         ("GET", f"{_ROOM}/terminals"),
         ("POST", f"{_AGENT}/terminals"),
         ("DELETE", f"{_AGENT}/terminals/{{terminal_id}}"),
-        ("GET", "/api/sharing/items"),
-        ("POST", "/api/sharing/items"),
-        ("GET", "/api/sharing/items/{item_id}"),
-        ("PATCH", "/api/sharing/items/{item_id}"),
-        ("DELETE", "/api/sharing/items/{item_id}"),
-        ("POST", "/api/sharing/items/{item_id}/share"),
-        ("POST", "/api/sharing/items/{item_id}/dismiss"),
-        ("GET", "/api/sharing/rules"),
-        ("POST", "/api/sharing/rules"),
-        ("PATCH", "/api/sharing/rules/{rule_id}"),
-        ("DELETE", "/api/sharing/rules/{rule_id}"),
         ("GET", "/api/plugins"),
         ("GET", "/api/github/status"),
         ("POST", "/api/github/request"),
@@ -114,7 +103,9 @@ def test_exact_client_http_surface() -> None:
     assert [route.path for route in routes if isinstance(route.original_route, Mount)] == ["/api/plugins"]
     assert not any(isinstance(route.original_route, APIWebSocketRoute) for route in routes)
     assert len(routes) == len(http_routes) + 1
-    assert _operations(client_app) == EXPECTED_CLIENT_API_OPERATIONS <= _operations(main.app)
+    direct_operations = _operations(main.app)
+    assert _operations(client_app) == EXPECTED_CLIENT_API_OPERATIONS <= direct_operations
+    assert not any(path.startswith((f"{_ROOM}/files", "/api/sharing")) for _, path in direct_operations)
     assert not any(_uses_dashboard_auth(route.dependant) for route in http_routes)
     assert app_state(client_app) is app_state(main.app)
     assert re.fullmatch(r"ep_[0-9a-f]{32}", app_state(client_app).boot_epoch)

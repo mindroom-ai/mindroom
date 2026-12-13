@@ -27,7 +27,7 @@ PACKAGES_BY_LAYER = {
     """,
     "integrations_and_tools": """
         call_transcripts custom_tools desktop email_invites external_triggers matrix_rtc reactive_triggers
-        report_publishing sharing skill_learning slack tailnet_ssh thread_export tools voice
+        report_publishing skill_learning slack tailnet_ssh thread_export tools voice
     """,
     "orchestration": """
         coalescing commands orchestration reply_turn router services turns
@@ -99,14 +99,12 @@ ALLOWED_BIDIRECTIONAL_PACKAGE_PAIRS = frozenset(
     },
 )
 
-# The sharing adapter joins the existing Matrix/toolkit component in the package projection.
-# The queue and rule modules do not depend on the adapter; Tach still forbids module-level cycles.
 CYCLIC_PACKAGE_NAMES = """
 agent_cli agent_loop api approval attachments automations budgets call_transcripts coalescing commands
 config contacts credentials custom_tools delegation desktop egress egress_broker email_invites embeddings
 event_journal external_triggers history hooks judgment knowledge knowledge_graph live_frames matrix mcp
 mcp_gateway memory oauth orchestration private_storage providers reactive_triggers reply_turn router
-scheduling script_runs session_storage shared_directories sharing shell skill_learning slack tailnet_ssh teams
+scheduling script_runs session_storage shared_directories shell skill_learning slack tailnet_ssh teams
 terminal thread_export thread_summary tool_jobs tool_system tools turns usage voice worker_computer
 workers workflow_runs
 """

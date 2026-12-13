@@ -8,14 +8,15 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
-## Native Room Files removal
+## Room Files, share queue, and standing sharing rules removal
 
-Remove `room_files` from your configured toolkit lists before upgrading; otherwise config validation rejects the unknown toolkit.
-If your installation requests the `room-files` package extra, remove it too.
-To export files, download them (and any versions you need) using a Room Files-capable client and backend before upgrading.
-The upgrade neither deletes nor migrates the Room Files store, but the new backend no longer serves it.
-For offline recovery, work from a copy of `tracking/room_files/` under the storage root: `index.sqlite3` maps room and entry names to versions, whose SHA-256 digests identify the files in `blobs/<first two hex digits>/<full digest>`.
-Per-agent workspace files and Matrix attachments are unaffected.
+Before upgrading, export any room files and versions, share drafts, sharing history and receipts, and standing sharing rules you want to keep using your existing client and backend.
+The upgrade does not delete or migrate these stores, but the new backend no longer serves their contents.
+Remove `room_files` and `sharing` from configured toolkit lists before upgrading, and remove any approval rules specific to their functions.
+Remove entries for both toolkits and their functions from each agent’s `listen.tools`.
+If no entries remain, remove the `listen` block to disable listening or explicitly list another supported tool the agent has: an empty list is invalid, and omitting `listen.tools` uses `memory` and `react`.
+If your installation requests the `room-files` or `sharing` package extra, remove it too.
+Per-agent workspace files, Matrix attachments, and message forwarding are unaffected.
 
 ## Automatic startup migrations and upgrade hops
 

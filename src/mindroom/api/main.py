@@ -149,7 +149,6 @@ _CLIENT_ORIGIN_PATHS = (
     "/api/reminders",
     "/api/rooms",
     "/api/github",
-    "/api/sharing",
 )
 # The trailing slash keeps a sibling such as /api/pluginsX out.
 _CLIENT_ORIGIN_PREFIXES = tuple(f"{path}/" for path in _CLIENT_ORIGIN_PATHS)

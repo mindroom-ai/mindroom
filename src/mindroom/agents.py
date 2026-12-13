@@ -178,7 +178,6 @@ _NO_OUTPUT_REDIRECT_TOOLKITS = frozenset(
         "reminders",
         "report_publishing",
         "shared_directories",
-        "sharing",
         "skill_manage",
         "sleep",
         "stop_reply",

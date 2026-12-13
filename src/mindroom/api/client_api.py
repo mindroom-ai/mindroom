@@ -24,7 +24,6 @@ from mindroom.api.reminders import router as reminders_router
 from mindroom.api.request_body_limit import RequestBodyLimitMiddleware
 from mindroom.api.room_triggers import client_router as client_triggers_router
 from mindroom.api.room_triggers import router as room_triggers_router
-from mindroom.api.sharing import router as sharing_router
 from mindroom.api.workspace_files import DIRECT_HTTP_ONLY_ENDPOINTS
 from mindroom.api.workspace_files import router as workspace_files_router
 from mindroom.call_transcripts.routes import router as call_transcripts_router
@@ -58,7 +57,6 @@ CLIENT_API_ROUTERS = (
     client_triggers_router,
     agent_terminals_router,
     agent_activity_router,
-    sharing_router,
 )
 
 _MATRIX_PLUGIN_AUTH = (require_client_user, require_room_member, require_room_reader, require_room_messenger)
