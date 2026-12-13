@@ -29,6 +29,7 @@ __all__ = [
     "Outcome",
     "finish_bound",
     "halt",
+    "objective_error",
     "pause_bound",
 ]
 
@@ -103,6 +104,17 @@ class Goal:
 
 _COLUMNS = tuple(f.name for f in fields(Goal))
 _KEY = "room_id=? AND thread_id=? AND goal_id=? AND revision=?"
+
+
+def objective_error(objective: str) -> str | None:
+    """Validate a trimmed task before proposing, admitting or storing it."""
+    if not objective:
+        return "Provide a non-blank goal."
+    if "\x00" in objective:
+        return "Remove NUL characters from the goal."
+    if len(objective) > MAX_OBJECTIVE:
+        return f"Keep the goal within {MAX_OBJECTIVE} characters."
+    return None
 
 
 def _reply_stopped(tx: Transaction, reply_id: str) -> bool:
@@ -219,7 +231,7 @@ class GoalStore:
     ) -> Goal | None:
         """Consume a reusable slot or recover the very same start after a crash."""
         objective = objective.strip()
-        if not objective or len(objective) > MAX_OBJECTIVE:
+        if objective_error(objective):
             return None
         now = datetime.now(UTC).isoformat()
         goal = Goal(

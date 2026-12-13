@@ -1540,6 +1540,36 @@ async def test_desktop_command_mentions_take_precedence_over_its_private_room(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("listed", [False, True])
+async def test_managed_room_resume_requires_a_listed_owner(
+    config: Config,
+    journal_store: EventJournalStore,
+    *,
+    listed: bool,
+) -> None:
+    """Joining the room and retaining a paused goal cannot bypass a room's responder list."""
+    config.agents["research"].rooms = [_ROOM_ID]
+    if listed:
+        config.agents["general"].rooms = [_ROOM_ID]
+    policy = _policy_for(config, "general", journal_store=journal_store)
+    room = _room_with_members(_SENDER, policy.deps.matrix_id.full_id, _entity_id(config, "research").full_id)
+    dispatch = replace(_dispatch(_context(), agent_name="general"), source_disposition=SourceDisposition.GOAL_RESUME)
+    goal = await journal_store.goals.start(
+        room.room_id,
+        dispatch.target.resolved_thread_id,
+        owner_entity="general",
+        owner_entity_kind="agent",
+        requester_id=_SENDER,
+        objective="watch",
+        invocation="original",
+        reply_id="original",
+    )
+    assert goal
+    assert await journal_store.goals.change(goal, "pause", "user_paused")
+    assert (await _plan(policy, room, dispatch)).kind == ("respond" if listed else "ignore")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("waiting", [False, True])
 async def test_unmentioned_resume_addresses_goal_owner_not_thread_responder(
     config: Config,

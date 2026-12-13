@@ -49,6 +49,13 @@ async def start(
     )
 
 
+@pytest.mark.parametrize("objective", ["\x00", "foo\x00bar"])
+async def test_nul_in_objective_never_reaches_storage(journal_store: EventJournalStore, objective: str) -> None:
+    """Both journal backends must reject NUL without executing an invalid insert."""
+    assert await start(journal_store, objective=objective) is None
+    assert await journal_store.goals.get(ROOM, "$thread") is None
+
+
 @pytest.mark.parametrize("redacted", ["$task", "$edit"])
 async def test_redacted_goal_cannot_be_republished_or_recreated(
     journal_store: EventJournalStore,

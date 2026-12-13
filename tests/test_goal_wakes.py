@@ -10,7 +10,7 @@ import pytest
 
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.models import EventKind
-from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, Owed
+from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, Owed, Suppressed, Suppression
 from mindroom.goal_admission import admit_goal, finish_goal_turn
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.turn_recorder import TurnRecorder
@@ -237,6 +237,25 @@ async def test_stale_goal_approval_cannot_resume(journal_store: EventJournalStor
             assert await principal.goals.change(goal, "bind", reply_id="other")
         with pytest.raises(PermissionError, match="no longer active"):
             await resume_owner_run(record)
+
+
+async def test_nul_in_authored_goal_returns_validation_notice(journal_store: EventJournalStore) -> None:
+    """An invalid task is a user-facing validation error, not a slot conflict."""
+    request = replace(_plain_request(_target()), prompt="/goal foo\x00bar", disposition=SourceDisposition.GOAL)
+    admitted, refusal = await _admit(journal_store, request, "reply")
+    assert not admitted.owner_run
+    assert refusal
+    assert "NUL" in refusal.text
+
+
+async def test_failed_participation_pauses_bound_goal(journal_store: EventJournalStore) -> None:
+    """A participation check that failed silently is not progress on the requested task."""
+    request = _request(TurnIntent.USER_MESSAGE)
+    await _wait(journal_store, request)
+    await _settle(journal_store, request, "reply", TurnRecorder(), Suppressed(Suppression.PARTICIPATION_FAILED))
+    goal = await journal_store.goals.get(request.room_id, request.thread_id)
+    assert goal
+    assert (goal.status, goal.reason) == ("paused", "turn_error")
 
 
 async def test_clean_steer_then_empty_replies(journal_store: EventJournalStore) -> None:

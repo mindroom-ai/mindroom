@@ -65,7 +65,10 @@ _OWNER = OwnerRun(OwnerRunOption.GOAL, "$goal")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("arguments", [{}, {"goal": "\t\n"}, {"goal": 3}, {"goal": "Check", "extra": 1}, None])
+@pytest.mark.parametrize(
+    "arguments",
+    [{}, {"goal": "\t\n"}, {"goal": "a\x00b"}, {"goal": 3}, {"goal": "Check", "extra": 1}, None],
+)
 async def test_proposal_requires_valid_arguments_and_an_exclusive_batch(arguments: dict[str, object] | None) -> None:
     """Invalid proposals give the model ordinary tool errors rather than suspending for a card."""
     proposal = START_GOAL_TOOL_OFFER.project()
@@ -525,6 +528,7 @@ async def test_a_goal_notice_replays_to_the_model_but_not_as_conversation_text()
 def test_proposal_explains_the_objective_bounds() -> None:
     """Blank and oversized goals need different corrections."""
     assert _start_goal("  ").content == "Provide a non-blank goal."
+    assert _start_goal("a\x00b").is_error
     oversized = _start_goal("x" * 4001)
     assert oversized.is_error
     assert oversized.content == "Keep the goal within 4000 characters."

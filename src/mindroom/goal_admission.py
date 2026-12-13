@@ -6,7 +6,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.commands.parsing import command_input, parse_goal_text
-from mindroom.event_journal.goals import MAX_OBJECTIVE
+from mindroom.event_journal.goals import objective_error
 from mindroom.final_delivery import Completed, Failed, FailureCause, Owed, Suppressed, Suppression
 from mindroom.llm.runs import RUN_LOOP_STOP_REASON
 from mindroom.owner_run_options import OwnerRun
@@ -98,8 +98,8 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
         names = request.mention_names or ((entity,) if request.rerun_of_event_id else ())
         parsed = parse_goal_text(command_input(request.prompt, names))
         objective = parsed[1] if parsed and parsed[0] == "start" else ""
-        if not objective or len(objective) > MAX_OBJECTIVE:
-            return request, FixedReply(f"Provide a goal of 1-{MAX_OBJECTIVE} characters.")
+        if error := objective_error(objective):
+            return request, FixedReply(error)
         goal = await store.start(
             room,
             thread,
@@ -155,6 +155,6 @@ def finish_goal_turn(
     ):
         human = request.response_envelope.origin.may_answer_interactive_prompt
         return SettleGoal("empty") if human else SettleGoal("pause", "empty_replies")
-    if isinstance(ending, Failed):
+    if isinstance(ending, Failed) or ending == Suppressed(Suppression.PARTICIPATION_FAILED):
         return SettleGoal("pause", "turn_error")
     return SettleGoal("progress")

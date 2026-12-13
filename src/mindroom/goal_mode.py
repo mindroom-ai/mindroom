@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from types import MethodType
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.event_journal.goals import MAX_OBJECTIVE, OUTCOMES, Outcome
+from mindroom.event_journal.goals import MAX_OBJECTIVE, OUTCOMES, Outcome, objective_error
 from mindroom.run_metadata_keys import OWNER_RUN_METADATA_KEY
 from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolOutcome
@@ -26,6 +26,7 @@ __all__ = [
     "GoalTools",
     "is_goal_action",
     "is_goal_start",
+    "objective_error",
     "observed_goal_owner",
     "persist_goal_outcome",
     "recorded_goal_status",
@@ -89,10 +90,8 @@ def _start_goal(goal: str) -> ToolOutcome:
     Do not use for simple questions or quick replies. Call start_goal alone, not in a batch. The user must approve it.
     """
     normalized = goal.strip() if isinstance(goal, str) else ""
-    if len(normalized) > MAX_OBJECTIVE:
-        return ToolOutcome(content=f"Keep the goal within {MAX_OBJECTIVE} characters.", is_error=True)
-    if not normalized:
-        return ToolOutcome(content="Provide a non-blank goal.", is_error=True)
+    if error := objective_error(normalized):
+        return ToolOutcome(content=error, is_error=True)
     return ToolOutcome(content="Goal mode approved and activated.", stop_after_call=True)
 
 
