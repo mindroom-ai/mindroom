@@ -86,10 +86,10 @@ _PLACEHOLDER_BODY = "Thinking..."
 
 _TRUNCATABLE_RESULT_ITEM_FIELDS = frozenset({"body_preview"})
 # LEGACY_COMPAT: Confidential tool traces for retired calls.
-# Legacy format: stored calls and trace previews, with deferred targets displayed as `name=<tool>` first.
+# Legacy format: stored calls and trace previews, with deferred targets displayed as `name=<tool>`.
 # Last legacy release: v2026.12.405 (latest tagged writer); replacement: no writer for these calls.
-# Handling: Keep identity and outcome, but omit arguments and results, including errors and ambiguous shortened targets.
-# Coverage: tests/test_interrupted_replay.py::test_historical_tool_trace_recovery_keeps_outcomes_without_payloads
+# Handling: Omit public previews, including errors and shortened deferred targets; retain same-agent replay data.
+# Coverage: tests/test_interrupted_replay.py::test_retired_tool_trace_keeps_same_agent_history_out_of_public_previews
 _LEGACY_PRIVATE_TOOLS = frozenset({"sharing_read", "sharing_write", "sharing.sharing_read", "sharing.sharing_write"})
 # The bounded redactor uses its logging suffix; trace previews use a single ellipsis instead.
 _REDACTION_TRUNCATION_SUFFIX = "... [truncated]"
@@ -1242,10 +1242,11 @@ def _render_tool_tag(entry: ToolTraceEntry) -> str:
     the judges' redaction check would then rewrite them and refuse the request.
     """
     attrs = [f'name="{entry.tool_name}"']
-    if entry.args_preview:
-        attrs.append(f'input="{entry.args_preview}"')
-    if entry.result_preview:
-        attrs.append(f'output="{entry.result_preview}"')
+    if not _hide_legacy_trace_previews(entry):
+        if entry.args_preview:
+            attrs.append(f'input="{entry.args_preview}"')
+        if entry.result_preview:
+            attrs.append(f'output="{entry.result_preview}"')
     if entry.truncated:
         attrs.append('truncated="true"')
     return f"<tool {' '.join(attrs)}/>"
@@ -1364,6 +1365,18 @@ def tool_markers_match_trace(text: str, tool_trace: Sequence[ToolTraceEntry]) ->
 def _historical_private_call(tool_name: str | None, target: object) -> bool:
     return tool_name in _LEGACY_PRIVATE_TOOLS or (
         tool_name == "call_tool" and isinstance(target, str) and target.strip() in _LEGACY_PRIVATE_TOOLS
+    )
+
+
+def _hide_legacy_trace_previews(entry: ToolTraceEntry) -> bool:
+    target = (entry.call.tool_args or {}).get("name") if entry.call is not None else None
+    return _historical_private_call(entry.tool_name, target) or (
+        entry.tool_name == "call_tool"
+        and any(
+            part == f"name={name}" or (part.endswith("…") and f"name={name}".startswith(part[:-1]))
+            for part in (field.replace(" ", "") for field in (entry.args_preview or "").split(", "))
+            for name in _LEGACY_PRIVATE_TOOLS
+        )
     )
 
 
@@ -1492,10 +1505,7 @@ def _tool_args(call: ReportedCall) -> dict[str, object]:
 
 def _identified(trace: ToolTraceEntry, call: ReportedCall, origin: ToolCallOrigin | None) -> ToolTraceEntry:
     """Stamp a trace entry with its call, and with where a hidden CLI call ran."""
-    if _historical_private_call(call.tool_name, (call.tool_args or {}).get("name")):
-        trace.call = trace.args_preview = trace.result_preview = None
-    else:
-        trace.call = call
+    trace.call = call
     trace.tool_call_id = call.tool_call_id
     if origin is not None:
         trace.parent_bash_call_id = origin.parent_bash_call_id
@@ -1516,7 +1526,7 @@ def with_stored_calls(trace: Sequence[ToolTraceEntry], tools: Sequence[ToolExecu
     for index in reversed(range(len(restored))):
         calls = stored.get(restored[index].tool_call_id or "")
         if calls:
-            restored[index] = _identified(replace(restored[index]), calls.pop(), None)
+            restored[index] = replace(restored[index], call=calls.pop())
     return restored
 
 
@@ -1576,10 +1586,11 @@ def serialize_tool_trace_entry(
         "type": entry.type,
         "tool_name": entry.tool_name,
     }
-    if entry.args_preview is not None:
-        event["args_preview"] = _redact_preview(entry.args_preview)
-    if entry.result_preview is not None:
-        event["result_preview"] = _redact_preview(entry.result_preview)
+    if include_internal or not _hide_legacy_trace_previews(entry):
+        if entry.args_preview is not None:
+            event["args_preview"] = _redact_preview(entry.args_preview)
+        if entry.result_preview is not None:
+            event["result_preview"] = _redact_preview(entry.result_preview)
     if entry.truncated:
         event["truncated"] = True
     if entry.is_error and entry.type == "tool_call_completed":
@@ -1652,15 +1663,6 @@ def deserialize_tool_trace(stored: Sequence[Mapping[str, object]]) -> list[ToolT
             or (is_error is not None and not isinstance(is_error, bool))
         ):
             raise RuntimeError(_MALFORMED_TRACE)
-        if tool_name in _LEGACY_PRIVATE_TOOLS or (
-            tool_name == "call_tool"
-            and any(
-                part == f"name={name}" or (part.endswith("…") and f"name={name}".startswith(part[:-1]))
-                for part in (field.replace(" ", "") for field in (args_preview or "").split(", "))
-                for name in _LEGACY_PRIVATE_TOOLS
-            )
-        ):
-            args_preview = result_preview = None
         restored.append(
             ToolTraceEntry(
                 type=event_type,

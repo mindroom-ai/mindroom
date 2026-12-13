@@ -629,7 +629,8 @@ class _StreamingResponse:
                 event.pop("started_at", None)
             else:
                 event = serialize_tool_trace_entry(entry)
-                if not running and entry.truncated and entry.call is not None:
+                # A missing public preview is not eligible for recovery from the full call.
+                if not running and entry.truncated and entry.call is not None and "result_preview" in event:
                     handle = recover_job_handle(entry.result_preview, entry.call.result)
                     if handle is not None:
                         event["result_preview"] = handle
