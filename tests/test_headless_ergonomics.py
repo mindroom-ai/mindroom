@@ -24,6 +24,7 @@ from mindroom.headless import (
     HeadlessApprovalRequest,
     HeadlessConfigError,
     HeadlessReasoningDelta,
+    HeadlessReasoningReset,
     HeadlessResult,
     HeadlessRun,
     HeadlessSession,
@@ -39,7 +40,7 @@ from mindroom.headless import (
 from mindroom.hooks.decorators import hook
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.messages import is_continuation_notice
-from mindroom.llm.provider import Capabilities, ModelIdentity, ReasoningDelta, TextDelta, UsageReported
+from mindroom.llm.provider import Capabilities, ModelIdentity, ReasoningDelta, ReasoningReset, TextDelta, UsageReported
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.memory import file_backend
 from mindroom.memory import functions as memory_functions
@@ -897,6 +898,39 @@ def _delegate(*members: str) -> list[Any]:
         *(tool_call("delegate_task_to_member", name, member_id=name, task="Review") for name in members),
         metrics=usage(1000, 10),
     )
+
+
+@pytest.mark.parametrize("include_reasoning", [False, True])
+async def test_team_member_reasoning_reset_reaches_headless_observers(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    include_reasoning: bool,
+) -> None:
+    """A member's reset is ordered between its reasoning deltas and follows the same visibility setting."""
+    leader = ScriptedModel([_delegate("coder"), answer("Done.")])
+    worker = ScriptedModel(
+        [[ReasoningDelta("abandoned"), ReasoningReset(), ReasoningDelta("backup"), *answer("Reviewed.")]],
+    )
+    install_model_providers(monkeypatch, {"default": leader, "worker": worker})
+    events: list[HeadlessEvent] = []
+    result = await run_team(
+        _team_config(),
+        team="squad",
+        prompt="Review",
+        on_event=events.append,
+        include_reasoning=include_reasoning,
+    )
+
+    assert result.text == "Done."
+    reasoning = [event for event in events if isinstance(event, HeadlessReasoningDelta | HeadlessReasoningReset)]
+    if include_reasoning:
+        assert reasoning == [
+            HeadlessReasoningDelta("abandoned", member="coder"),
+            HeadlessReasoningReset(member="coder"),
+            HeadlessReasoningDelta("backup", member="coder"),
+        ]
+    else:
+        assert not reasoning
 
 
 async def test_team_goal_is_leader_only_and_has_a_fresh_receipt_each_turn(

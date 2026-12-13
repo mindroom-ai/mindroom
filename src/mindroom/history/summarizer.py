@@ -8,11 +8,17 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from mindroom.ai_policy import AIPolicyError, refresh_active_ai_policy_scope
+from mindroom.ai_policy import (
+    AIPolicyError,
+    current_ai_policy_scope,
+    rebind_ai_policy_scope,
+    refresh_active_ai_policy_scope,
+)
 from mindroom.failure_text import failure_text
 from mindroom.history.replay import HistorySummaryBudgetError, estimate_summary_text_tokens
 from mindroom.history.summary_call import (
     DEFAULT_SUMMARY_RETRY_POLICY,
+    CompactionCommittedWorkError,
     CompactionForkToolCallError,
     CompactionSummaryIncompleteError,
     CompactionSummaryOutputLimitError,
@@ -42,6 +48,7 @@ from mindroom.token_counting.counts import count
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
+    from mindroom.ai_policy import AIPolicyScope
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.summary_call import SummaryUsageRecorder
@@ -71,14 +78,22 @@ _FOCUS_BUDGET_ERROR = "Not enough summary input budget; shorten focus and try ag
 class SummaryModel:
     """One routing provider with its configured alias and summary input budget."""
 
-    model: ModelProvider
+    model: ModelProvider | None
     name: str
     input_budget_tokens: int
     keeps_thinking_setting: bool = False
     eligible: Callable[[], bool] | None = None
+    loader: Callable[[], ModelProvider] | None = None
+
+    def load(self) -> SummaryModel:
+        """Load an unbound route before estimating or sending its first chunk."""
+        if self.loader is None:
+            return self
+        return replace(self, model=self.loader(), loader=None)
 
     def estimate(self, text: str) -> int:
         """Count a conservative input size for this model."""
+        assert self.model is not None
         return count(self.model.token_counter, text, upper_bound=True)
 
 
@@ -163,16 +178,29 @@ def _load_compaction_model(
     model_name: str,
     *,
     execution_identity: ToolExecutionIdentity | None = None,
+    policy_scope: AIPolicyScope | None = None,
 ) -> ModelProvider:
-    return provider_registry.build_single_model_provider(
-        config,
-        runtime_paths,
-        model_name,
-        execution_identity=execution_identity,
+    with rebind_ai_policy_scope(policy_scope):
+        return provider_registry.build_single_model_provider(
+            config,
+            runtime_paths,
+            model_name,
+            execution_identity=execution_identity,
+        )
+
+
+def _warn_model_load_failure(session_id: str, scope: HistoryScope, primary: str, name: str, error: Exception) -> None:
+    logger.warning(
+        "Compaction model failed to load; trying any remaining candidates",
+        session_id=session_id,
+        scope=scope.key,
+        compaction_model=primary,
+        model_name=name,
+        error=failure_text(error),
     )
 
 
-def load_summarizer(
+def load_summarizer(  # noqa: C901 - Keep route planning and initial provider promotion together.
     execution_plan: ResolvedHistoryExecutionPlan,
     history_settings: ResolvedHistorySettings,
     *,
@@ -187,7 +215,7 @@ def load_summarizer(
     active_config: Config | None = None,
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> Summarizer:
-    """Load summary models on a worker thread, reusing the turn's provider only for its bound alias."""
+    """Load the first usable summary model on a worker thread and plan the remaining routes."""
     plan = execution_plan
     assert plan.summary_input_budget_tokens is not None
     steer = format_compaction_focus(focus)
@@ -224,34 +252,32 @@ def load_summarizer(
                 )
                 if not eligibility():
                     continue
-            try:
-                provider = (
-                    bound
-                    if bound is not None
-                    else _load_compaction_model(
-                        route_config,
-                        runtime_paths,
-                        name,
-                        execution_identity=execution_identity,
-                    )
-                )
-            except Exception as exc:
-                if name == primary:
-                    if isinstance(exc, AIPolicyError):
-                        raise
-                    primary_error = exc
-                logger.warning(
-                    "Compaction model failed to load; trying any remaining candidates",
-                    session_id=session_id,
-                    scope=scope.key,
-                    compaction_model=primary,
-                    model_name=name,
-                    error=failure_text(exc),
-                )
-                continue
             cfg = route_config.models.get(route_name)
             keeps = bool(cfg and cfg.reasoning and cfg.reasoning.default == "off")
-            models.append(SummaryModel(provider, name, budget, keeps, eligibility))
+            loader = (
+                None
+                if bound is not None
+                else partial(
+                    _load_compaction_model,
+                    route_config,
+                    runtime_paths,
+                    name,
+                    execution_identity=execution_identity,
+                    policy_scope=current_ai_policy_scope(),
+                )
+            )
+            candidate = SummaryModel(bound, name, budget, keeps, eligibility, loader)
+            if not models:
+                try:
+                    candidate = candidate.load()
+                except Exception as exc:
+                    if name == primary:
+                        if isinstance(exc, AIPolicyError):
+                            raise
+                        primary_error = exc
+                    _warn_model_load_failure(session_id, scope, primary, name, exc)
+                    continue
+            models.append(candidate)
     if not models:
         assert primary_error is not None
         raise primary_error
@@ -335,12 +361,14 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
 ) -> SummaryChunk | None:
     fork, state.fork = state.fork, None
     assert fork is not None
+    current_provider = state.current_model.model
+    assert current_provider is not None
     fork_request, skip_reason = (
         await asyncio.to_thread(
             prepare_fork_request,
             fork,
             summary_prompt=summarizer.prompt,
-            summary_model_identity=state.current_model.model.identity,
+            summary_model_identity=current_provider.identity,
             fork_only=state.fork_only,
             clock=summarizer.clock,
         )
@@ -394,6 +422,8 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             reject_tool_calls=True,
         )
         await _validate_summary(summary, max_summary_tokens, model, validate_final_summary)
+    except CompactionCommittedWorkError as exc:
+        raise exc.failure from exc.failure.__cause__
     except WarmCacheUnavailableError as exc:
         log_outcome("Compaction fork skipped", info=True, compaction_strategy="skipped", fork_skip_reason=str(exc))
         return None
@@ -465,12 +495,19 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
     first = st.current_model
     last_error: Exception | None = None
     reusable: _BuiltInput | None = None
-    for candidate in st._xml_models():
-        if candidate is first and st.warm_failure == "safeguard_refusal" and last_error is not None:
+    for route in st._xml_models():
+        if route is first and st.warm_failure == "safeguard_refusal" and last_error is not None:
             # A distinct route was actually tried; don't send the history back to the refusing route.
             break
-        if candidate.eligible is not None and not candidate.eligible():
+        if route.eligible is not None and not route.eligible():
             continue
+        try:
+            candidate = await asyncio.to_thread(route.load) if route.loader is not None else route
+        except Exception as exc:
+            _warn_model_load_failure(summarizer.session_id, summarizer.scope, summarizer.model.name, route.name, exc)
+            continue
+        provider = candidate.model
+        assert provider is not None
         budget = candidate.input_budget_tokens
         estimate = candidate.estimate
         shrunk_budget = st.shrunk_budget_tokens if candidate is first else None
@@ -531,7 +568,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             logger.info("Compaction summary chunk request", **fields)
             try:
                 summary = await generate_compaction_summary(
-                    model=candidate.model,
+                    model=provider,
                     summary_input=summary_input,
                     summary_prompt=summarizer.prompt,
                     timeout_seconds=summarizer.timeout_seconds,
@@ -544,6 +581,8 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     model,
                     validate_final_summary if folded_count == len(runs) else None,
                 )
+            except CompactionCommittedWorkError as exc:
+                raise exc.failure from exc.failure.__cause__
             except Exception as exc:
                 fields["duration_ms"] = _elapsed_ms(started)
                 logger.warning("Compaction summary chunk failed", **fields, error=failure_text(exc))
@@ -573,7 +612,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             logger.info("Compaction summary chunk completed", **fields, compaction_strategy="xml")
             st.current_model, st.shrunk_budget_tokens = candidate, shrunk_budget
             st.warm_failure = None
-            return SummaryChunk(summary, list(runs[:folded_count]), candidate.name, candidate.model.identity.id)
+            return SummaryChunk(summary, list(runs[:folded_count]), candidate.name, provider.identity.id)
 
     if last_error is not None:
         raise last_error

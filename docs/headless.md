@@ -124,7 +124,8 @@ If `max_model_calls` prevents another request, `stop_reason` is `"max_model_call
 ## Stream events and validate the answer
 
 `run_turn()`, `run_agent()`, `run_team()`, and `session.send()` take an optional `on_event` callback.
-It receives `HeadlessTextDelta`, `HeadlessToolStarted`, `HeadlessToolProgress`, and `HeadlessToolCompleted` events as they happen, plus `HeadlessReasoningDelta` when you opt in with `include_reasoning=True`.
+It receives `HeadlessTextDelta`, `HeadlessToolStarted`, `HeadlessToolProgress`, and `HeadlessToolCompleted` events as they happen, plus `HeadlessReasoningDelta` and `HeadlessReasoningReset` when you opt in with `include_reasoning=True`.
+On a `HeadlessReasoningReset`, discard the reasoning from the abandoned attempt for that event's member.
 Callbacks may be synchronous or asynchronous and run in order; the next event waits for the current callback.
 Tool argument dictionaries are detached copies, and raising in an event callback stops the turn and propagates the exception.
 Do not call `send()` or `close()` on the same session from a callback.

@@ -166,9 +166,11 @@ async def test_a_compaction_model_at_off_keeps_its_thinking_switch(
         on_usage=None,
     )
 
+    provider = summarizer.model.model
+    assert provider is not None
     with pytest.raises(ProviderError):
         await generate_compaction_summary(
-            model=summarizer.model.model,
+            model=provider,
             summary_input="Current prompt",
             summary_prompt=COMPACTION_SUMMARY_PROMPT,
             timeout_seconds=42.0,

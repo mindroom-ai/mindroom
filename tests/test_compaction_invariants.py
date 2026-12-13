@@ -11,6 +11,7 @@ These tests exercise the owning interfaces directly, not the bot runtime.
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -66,9 +67,9 @@ from mindroom.history.types import (
     HistoryScopeState,
     with_force_compaction,
 )
-from mindroom.llm.errors import ContextWindowExceeded, ModelSafeguardRefusal, ProviderError
+from mindroom.llm.errors import ContextWindowExceeded, ModelSafeguardRefusal, ProviderError, ProviderUnavailable
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelIdentity
+from mindroom.llm.provider import ModelIdentity, StreamProgress
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics
 from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
@@ -80,7 +81,7 @@ from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import counter_for_model, load_o200k
 from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from tests.fakes.scripted_model import ScriptedModel
+from tests.fakes.scripted_model import Await, ScriptedModel
 from tests.fakes.summary_model import summary_model, summary_turn
 from tests.fakes.token_counter import quarter_tokens
 from tests.history_helpers import (
@@ -93,6 +94,7 @@ from tests.history_helpers import (
     seed_summary,
 )
 from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.scripted_agent_helpers import raising
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers
 from tests.support.turn_preparation import prepare_history_for_run_for_test
@@ -1137,6 +1139,24 @@ async def test_summary_chunk_exhausting_transient_retry_still_switches_to_fallba
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("deadline", [False, True], ids=["provider-outage", "wall-deadline"])
+async def test_summary_chunk_does_not_retry_or_fail_over_after_committed_work(*, deadline: bool) -> None:
+    outage = ProviderUnavailable("upstream unavailable", provider="fake")
+    failure_step = Await(asyncio.Event().wait) if deadline else raising(outage)
+    primary = summary_model([StreamProgress(commits=True), failure_step], "would answer on retry")
+    fallback = summary_model("would answer on fallback", model_id="backup")
+    summarizer = _summarizer(primary, fallback=SummaryModel(fallback, "backup", 16_000), timeout_seconds=0.05)
+
+    with pytest.raises(TimeoutError if deadline else ProviderUnavailable) as raised:
+        await summarize_chunk(summarizer, None, [_completed_run("one")])
+
+    if not deadline:
+        assert raised.value is outage
+    assert len(primary.requests) == 1
+    assert not fallback.requests
+
+
+@pytest.mark.asyncio
 async def test_summary_chunk_uses_fallback_when_the_result_exceeds_the_replay_budget() -> None:
     primary = summary_model("too big " * 800, default=None)
     fallback = summary_model("A short summary", model_id="backup")
@@ -1447,11 +1467,59 @@ def test_authored_fallback_reuses_only_the_same_bound_alias(
         ["backup", "default"] if alias == "backup" else ["default"]
     )
     assert summarizer.fallbacks[-1].model is active
-    assert builds == ([None, "test-backup"] if alias == "backup" else [None])
+    assert builds == [None]
     assert (
         summarizer.fallbacks[-1].input_budget_tokens
         == inputs.execution_plan.compaction_fallbacks[-1].input_budget_tokens
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary_refuses", [False, True], ids=["healthy-primary", "fallback-needed"])
+async def test_compaction_builds_fallbacks_only_when_reached(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    primary_refuses: bool,
+) -> None:
+    config, paths = _make_config(tmp_path)
+    config.defaults.compaction = CompactionConfig(reserve_tokens=500)
+    config.models["default"].fallbacks = ["cloud", "backup", "unused"]
+    config.models["default"].tags = ["local"]
+    credentials = get_runtime_shared_credentials_manager(paths)
+    for name in ("cloud", "backup", "unused"):
+        config.models[name] = ModelConfig(
+            provider="openai",
+            id=name,
+            context_window=48_000,
+            tags=["cloud" if name == "cloud" else "local"],
+        )
+        credentials.save_credentials(f"model:{name}", {"api_key": f"test-{name}"})
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
+    builds: list[tuple[str, str | None]] = []
+
+    def build_adapter(model: ModelConfig, *_args: object, **_kwargs: object) -> ModelProvider:
+        builds.append((model.id, model.api_key))
+        reply = (
+            ModelSafeguardRefusal(provider="openai")
+            if primary_refuses and model.id == "test-model"
+            else f"Summary by {model.id}"
+        )
+        return summary_model(reply, provider=model.provider, model_id=model.id)
+
+    monkeypatch.setattr(registry, "_build_adapter", build_adapter)
+    live = config
+    with live_config_context(lambda: live):
+        summarizer = _load_fallback_summarizer(inputs, config, paths)
+        assert [candidate.name for candidate in summarizer.fallbacks] == ["cloud", "backup", "unused"]
+        assert [model_id for model_id, _ in builds] == ["test-model"]
+        # A formerly eligible fallback must be skipped before its credentials or SDK are loaded.
+        live = config.model_copy(update={"ai_policy": AIPolicyConfig(default=["local"])})
+        expected = ("Summary by backup", "backup") if primary_refuses else ("Summary by test-model", "default")
+        assert await summarize_runs(summarizer, None, [_completed_run("one")]) == expected
+
+    assert builds[1:] == ([("backup", "test-backup")] if primary_refuses else [])
 
 
 @pytest.mark.asyncio

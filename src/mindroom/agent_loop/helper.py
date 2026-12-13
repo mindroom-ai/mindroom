@@ -20,13 +20,20 @@ from mindroom.agent_loop.structured import output_format_prompt, parse_structure
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, ProviderCallSink, RequestOverrides, complete, count_turn_usage
+from mindroom.llm.provider import (
+    ModelRequest,
+    ProviderCallSink,
+    RequestOverrides,
+    StreamTracker,
+    complete,
+    count_turn_usage,
+)
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.usage.evidence import unsplit_boundary
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from mindroom.llm.provider import ModelProvider, StopReason, ToolChoice
     from mindroom.llm.usage import ProviderCall
@@ -50,13 +57,24 @@ class HelperResult[T: BaseModel]:
     fallback_model: str | None = None
 
 
-def _refusal_usage(error: ModelSafeguardRefusal, default_model: str, run_id: str, started_at: float) -> HelperUsage:
-    model, provider = error.model_id or default_model, error.provider
-    calls, usage = error.provider_calls, error.usage
+def _failed_usage(
+    tracker: StreamTracker,
+    error: BaseException,
+    calls: tuple[ProviderCall, ...],
+    run_id: str,
+    started_at: float,
+) -> HelperUsage | None:
+    model, provider = tracker.identity.id, tracker.identity.provider
+    prior, usage = tracker.prior_usage, tracker.reported.received
+    if isinstance(error, ModelSafeguardRefusal):
+        model, provider = error.model_id or model, error.provider
+        prior = error.prior_usage  # complete() has already prepended the tracker's prior reports.
+        usage = error.usage if error.usage.reported else usage
     metrics = RunMetrics()
-    for identity, billed in error.prior_usage:
+    for identity, billed in prior:
         metrics.add(billed, model_id=identity.id, provider=identity.provider)
-    metrics.add(usage, model_id=model, provider=provider)
+    if usage is not None and usage.reported:
+        metrics.add(usage, model_id=model, provider=provider)
     observed = {(entry.provider, entry.id): entry.tokens for entry in (metrics.details or {}).get("model", ())}
     dispatched: defaultdict[tuple[str, str], TokenCounts] = defaultdict(TokenCounts)
     seen: set[str] = set()
@@ -69,8 +87,10 @@ def _refusal_usage(error: ModelSafeguardRefusal, default_model: str, run_id: str
         missing = tokens - observed.get((route, model_id), TokenCounts())
         if remainder := {key: value for key, value in missing.to_dict().items() if value > 0}:
             metrics.add(MessageMetrics(tokens=TokenCounts(**remainder)), model_id=model_id, provider=route)
+    if not metrics.reported:
+        return None
     requests = ()
-    if not calls and usage.reported and unsplit_boundary(provider) == "request":
+    if not calls and usage is not None and usage.reported and unsplit_boundary(provider) == "request":
         requests = (RequestUsage(created_at=started_at, metrics=usage, model=ModelProvenance(model, provider)),)
     return HelperUsage(
         run_id=run_id,
@@ -92,12 +112,13 @@ async def complete_prompt[T: BaseModel](
     overrides: RequestOverrides = _NO_OVERRIDES,
     tool_choice: ToolChoice | None = None,
     run_id: str | None = None,
+    on_failed_usage: Callable[[HelperUsage], None] | None = None,
 ) -> HelperResult[T]:
     """Send ``prompt`` as one request under a system message of the caller's ``instructions``, each as written.
 
     The instructions join with one blank line between them. Returns the answer with the call's usage, under ``run_id``
-    when given, which the caller records (``helper_usage.py``). A safeguard refusal raises with the same accounting
-    input on the exception.
+    when given, which the caller records (``helper_usage.py``). On failure, ``on_failed_usage`` receives any observed
+    billed usage before the error is re-raised. A safeguard refusal also carries that usage on the exception.
     ``schema`` asks for structured output the way ``provider`` supports it: a ``forced_tool`` route answers with a
     forced tool call, and a JSON-mode route also gets the JSON prompt at the end of the system message.
     """
@@ -113,11 +134,18 @@ async def complete_prompt[T: BaseModel](
         overrides=overrides,
         provider_call_sink=ProviderCallSink(record=provider_calls.append, run_id=usage_id),
     )
+    tracker = StreamTracker(provider.identity)
     try:
-        turn = await complete(provider, request)
-    except ModelSafeguardRefusal as error:
-        error.provider_calls = tuple(provider_calls) or error.provider_calls
-        error.helper_usage = _refusal_usage(error, provider.identity.id, usage_id, messages[-1].created_at)
+        turn = await complete(provider, request, tracker=tracker)
+    except BaseException as error:
+        calls = tuple(provider_calls)
+        if isinstance(error, ModelSafeguardRefusal):
+            error.provider_calls = calls = calls or error.provider_calls
+        failed_usage = _failed_usage(tracker, error, calls, usage_id, messages[-1].created_at)
+        if isinstance(error, ModelSafeguardRefusal):
+            error.helper_usage = failed_usage
+        if failed_usage is not None and on_failed_usage is not None:
+            on_failed_usage(failed_usage)
         raise
     reply = turn.message
     capabilities = turn.capabilities or provider.capabilities

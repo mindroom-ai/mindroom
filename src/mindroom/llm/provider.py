@@ -605,14 +605,20 @@ class ModelProvider(Protocol):
         ...
 
 
-async def complete(provider: ModelProvider, request: ModelRequest) -> ModelTurn:
+async def complete(
+    provider: ModelProvider,
+    request: ModelRequest,
+    *,
+    tracker: StreamTracker | None = None,
+) -> ModelTurn:
     """Drain one request's stream and return its finished turn.
 
     The request pipeline already turns a stream that ends without its turn into ``incomplete_stream_error``; a bare
-    adapter's stream raises it here.
+    adapter's stream raises it here. Callers can supply a tracker to read usage even if the stream fails.
     """
     completed: TurnCompleted | None = None
-    tracker = StreamTracker(provider.identity)
+    if tracker is None:
+        tracker = StreamTracker(provider.identity)
     try:
         async for event in provider.stream(request):
             tracker.observe(event)

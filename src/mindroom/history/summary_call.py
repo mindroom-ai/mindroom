@@ -29,6 +29,7 @@ from mindroom.llm.provider import (
     ModelTurn,
     ProviderCallSink,
     RequestOverrides,
+    StreamProgress,
     StreamTracker,
     TurnCompleted,
     answering_identity,
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DEFAULT_SUMMARY_RETRY_POLICY",
+    "CompactionCommittedWorkError",
     "CompactionForkToolCallError",
     "CompactionSummaryIncompleteError",
     "CompactionSummaryOutputLimitError",
@@ -80,6 +82,14 @@ class SummaryUsageRecorder(Protocol):
     ) -> Awaitable[None]:
         """Persist summary usage and its optional attempt detail."""
         ...
+
+
+class CompactionCommittedWorkError(Exception):
+    """A portable summary request failed after starting irreversible provider work."""
+
+    def __init__(self, failure: Exception) -> None:
+        super().__init__(str(failure))
+        self.failure = failure
 
 
 class _CompactionSummaryTimeoutError(TimeoutError):
@@ -246,6 +256,7 @@ async def _request_summary(
     request: ModelRequest,
     provider_done: asyncio.Future[None],
     on_usage: SummaryUsageRecorder | None,
+    committed_work: asyncio.Event | None,
 ) -> ModelTurn:
     """Send a pinned summary, persisting dispatch evidence even when it is cancelled."""
     tracker = StreamTracker(model.identity)
@@ -260,14 +271,15 @@ async def _request_summary(
                 tracker.observe(event)
                 if isinstance(event, TurnCompleted):
                     completed = event
+                elif committed_work is not None and isinstance(event, StreamProgress) and event.commits:
+                    committed_work.set()
     except (Exception, asyncio.CancelledError) as error:
         failure = error
     finally:
         provider_done.set_result(None)
     if on_usage is not None:
         identity, usage = _summary_usage_entry(tracker, completed=completed, failure=failure)
-        if isinstance(failure, asyncio.CancelledError):
-            usage = MessageMetrics()
+        usage = MessageMetrics() if isinstance(failure, asyncio.CancelledError) else usage
         try:
             if calls:
                 await on_usage(identity, usage, provider_calls=tuple(calls))
@@ -287,6 +299,7 @@ async def _request_compaction_turn(
     request: ModelRequest,
     timeout_seconds: float,
     on_usage: SummaryUsageRecorder | None,
+    committed_work: asyncio.Event | None = None,
 ) -> ModelTurn:
     """Bound one compaction request and persist usage before the caller validates the result."""
     request = replace(request, overrides=replace(request.overrides, allow_fallbacks=False))
@@ -295,7 +308,7 @@ async def _request_compaction_turn(
         request = request.without_tools()
     provider_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     response_task = asyncio.create_task(
-        _request_summary(model, request, provider_done, on_usage),
+        _request_summary(model, request, provider_done, on_usage, committed_work),
         name="compaction_summary_request",
     )
     try:
@@ -349,12 +362,20 @@ async def request_compaction_summary(
     reject_tool_calls: bool = False,
 ) -> str:
     """Return a completed text summary, never a provider-native checkpoint."""
-    turn = await _request_compaction_turn(
-        model=model,
-        request=request,
-        timeout_seconds=timeout_seconds,
-        on_usage=on_usage,
-    )
+    # The deadline must also see a commit while the provider task is still running.
+    committed_work = asyncio.Event()
+    try:
+        turn = await _request_compaction_turn(
+            model=model,
+            request=request,
+            timeout_seconds=timeout_seconds,
+            on_usage=on_usage,
+            committed_work=committed_work,
+        )
+    except Exception as error:
+        if committed_work.is_set():
+            raise CompactionCommittedWorkError(error) from error
+        raise
     if native_checkpoint_id(turn.message) is not None:
         msg = "provider compacted during a text summary request; refusing to persist its output"
         raise CompactionSummaryIncompleteError(msg)

@@ -90,7 +90,7 @@ from mindroom.legacy_state_root_records import migrate_state_root_records
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ReasoningDelta, TextDelta
+from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPConnectionError, MCPError
@@ -169,6 +169,7 @@ __all__ = [
     "HeadlessError",
     "HeadlessEvent",
     "HeadlessReasoningDelta",
+    "HeadlessReasoningReset",
     "HeadlessResult",
     "HeadlessRun",
     "HeadlessSession",
@@ -222,6 +223,13 @@ class HeadlessReasoningDelta:
 
 
 @dataclass(frozen=True, slots=True)
+class HeadlessReasoningReset:
+    """Discard the reasoning streamed for this member's abandoned model attempt."""
+
+    member: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class HeadlessToolStarted:
     """A tool call was announced, with a detached snapshot of its arguments."""
 
@@ -253,7 +261,12 @@ class HeadlessToolCompleted:
 
 
 type HeadlessEvent = (
-    HeadlessTextDelta | HeadlessReasoningDelta | HeadlessToolStarted | HeadlessToolProgress | HeadlessToolCompleted
+    HeadlessTextDelta
+    | HeadlessReasoningDelta
+    | HeadlessReasoningReset
+    | HeadlessToolStarted
+    | HeadlessToolProgress
+    | HeadlessToolCompleted
 )
 type EventHandler = Callable[[HeadlessEvent], Awaitable[None] | None]
 type _Schema = Mapping[str, Any] | type[BaseModel]
@@ -278,6 +291,8 @@ class _Events:
                 event = HeadlessTextDelta(text, separate, member)
             case ReasoningDelta(text=text) if self._include_reasoning:
                 event = HeadlessReasoningDelta(text, member)
+            case ReasoningReset() if self._include_reasoning:
+                event = HeadlessReasoningReset(member)
             case ToolStarted(call=call):
                 self._names[run_id, call.tool_call_id] = call.tool_name
                 event = HeadlessToolStarted(call.tool_call_id, call.tool_name, deepcopy(call.tool_args or {}), member)

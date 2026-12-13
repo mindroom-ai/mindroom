@@ -33,7 +33,7 @@ from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
-from mindroom.llm.errors import AuthenticationFailed, ModelSafeguardRefusal, ProviderUnavailable
+from mindroom.llm.errors import AuthenticationFailed, ModelSafeguardRefusal, ProviderError, ProviderUnavailable
 from mindroom.llm.provider import TurnCompleted, UsageReported
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers import registry
@@ -122,6 +122,8 @@ class _Api:
 
     def usage_rows(self) -> list[str]:
         db = self.paths.storage_root / "system" / "sessions" / "system.db"
+        if not db.exists():
+            return []
         with closing(sqlite3.connect(db)) as conn:
             return [usage for (usage,) in conn.execute("SELECT usage_data FROM system_sessions_usage")]
 
@@ -687,19 +689,31 @@ async def test_refusal_pricing_uses_proven_request_boundaries(api: _Api, dispatc
         )
 
 
-async def test_fallback_refusal_counts_both_failed_requests_once(api: _Api) -> None:
-    """The refusal belongs to the fallback route, but both requests count toward the same user's budget."""
+@pytest.mark.parametrize("failure", ["refusal", "outage", "timeout"])
+async def test_failed_fallback_counts_billed_attempts_once(
+    api: _Api,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """A terminal failure cannot discard earlier billed attempts, even when the rewrite deadline cancels it."""
     primary_id = api.provider.identity
     prior = MessageMetrics(tokens=TokenCounts(input_tokens=10).with_totals())
-    primary = ScriptedModel(
-        [[UsageReported(prior), raising(AuthenticationFailed("rejected", provider=primary_id.provider))]],
-        identity=primary_id,
+    primary_error = (
+        AuthenticationFailed("rejected", provider=primary_id.provider)
+        if failure == "refusal"
+        else ModelSafeguardRefusal(provider=primary_id.provider, usage=prior)
     )
+    primary = ScriptedModel([[UsageReported(prior), raising(primary_error)]], identity=primary_id)
     backup = _Provider(
         identity=replace(primary_id, id="backup", provider="OpenAI Responses"),
         metrics=MessageMetrics(tokens=TokenCounts(input_tokens=20).with_totals()),
         stop_reason="refusal",
     )
+    if failure == "outage":
+        backup.failure = ProviderError("upstream unavailable", provider=backup.identity.provider, status_code=503)
+    elif failure == "timeout":
+        backup.gate = asyncio.Event()
+        monkeypatch.setattr(composer, "_REWRITE_TIMEOUT_SECONDS", 1)
     config = api.publish(
         models={
             "default": _PRIMARY
@@ -724,20 +738,23 @@ async def test_fallback_refusal_counts_both_failed_requests_once(api: _Api) -> N
 
     response = await api.request("POST")
     assert (response.status_code, response.json()) == (502, {"detail": "Could not rewrite the draft."})
-    [raw] = api.usage_rows()
-    row = json.loads(raw)
+    assert not backup.arrived.empty()
+    rows = api.usage_rows()
+    assert len(rows) == 1
+    row = json.loads(rows[0])
     assert (row["model"], row["model_provider"], row["user_id"]) == (
         backup.identity.id,
         backup.identity.provider,
         _ALICE,
     )
-    assert {(m["provider"], m["id"]): m["input_tokens"] for m in row["metrics"]["details"]["model"]} == {
-        (primary_id.provider, primary_id.id): 10,
-        (backup.identity.provider, backup.identity.id): 20,
-    }
-    assert [call["outcome"] for call in row["provider_calls"]] == ["failed", "failed"]
+    billed = {(primary_id.provider, primary_id.id): 10}
+    if failure == "refusal":
+        billed[backup.identity.provider, backup.identity.id] = 20
+        assert [call["outcome"] for call in row["provider_calls"]] == ["failed", "failed"]
+    assert {(m["provider"], m["id"]): m["input_tokens"] for m in row["metrics"]["details"]["model"]} == billed
     [spent] = monitor.status().users
-    assert (spent.user_id, spent.spend_usd) == (_ALICE, pytest.approx(0.0021))
+    expected_spend = 0.0021 if failure == "refusal" else 0.0001
+    assert (spent.user_id, spent.spend_usd) == (_ALICE, pytest.approx(expected_spend))
     await monitor._scan(requested=True)
     assert monitor.status().users == (spent,)
 
@@ -756,11 +773,7 @@ async def test_refusal_without_usage_does_not_charge_for_a_request(api: _Api) ->
 
     response = await api.request("POST")
     assert (response.status_code, response.json()) == (502, {"detail": "Could not rewrite the draft."})
-    [raw] = api.usage_rows()
-    row = json.loads(raw)
-    assert not row["requests"]
-    assert not row.get("provider_calls")
-    assert not row["metrics"].get("input_tokens")
+    assert not api.usage_rows()
     assert not monitor.status().users
     await monitor._scan(requested=True)
     assert not monitor.status().users

@@ -85,6 +85,8 @@ from mindroom.llm.provider import (
     ModelRequest,
     NativeCompactionReplay,
     RequestOverrides,
+    StreamProgress,
+    TextDelta,
     ToolCallReady,
     ToolSpec,
     TurnCompleted,
@@ -1803,6 +1805,31 @@ async def test_fork_fallback_to_primary_xml() -> None:
         assert any(entry.get("fork_fallback_reason") == expected_reason for entry in logs)
 
     assert (len(recorded), recorded[0][1].tokens.cache_read_tokens) == (1, 900)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [True, False], ids=["hosted-work", "buffered-text"])
+async def test_warm_fork_refusal_falls_back_only_before_committed_work(*, committed: bool) -> None:
+    refusal = ModelSafeguardRefusal(provider=_ID.provider)
+    xml_primary = summary_model("unused", model_id=_ID.id, provider=_ID.provider)
+    xml_fallback = summary_model("fallback summary")
+    first_event = StreamProgress(commits=True) if committed else TextDelta("discardable summary")
+    fork_model, summarizer, fork, runs = _fork_case(
+        [first_event, _raise_step(refusal)],
+        xml_primary,
+        xml_fallback=xml_fallback,
+    )
+
+    if committed:
+        with pytest.raises(ModelSafeguardRefusal) as raised:
+            await summarize_runs(summarizer, None, runs, fork=fork)
+        assert raised.value is refusal
+        assert not xml_fallback.requests
+    else:
+        assert await summarize_runs(summarizer, None, runs, fork=fork) == ("fallback summary", "fallback")
+        assert len(xml_fallback.requests) == 1
+    assert len(fork_model.requests) == 1
+    assert not xml_primary.requests
 
 
 @pytest.mark.asyncio
