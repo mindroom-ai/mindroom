@@ -573,14 +573,6 @@ class CompactionOverrideConfig(BaseModel):
         description="Optional model config name to use for summary generation",
         json_schema_extra=dashboard_hint(reference="model"),
     )
-    fallback_model: str | None = Field(
-        default=None,
-        description=(
-            "Optional model config name tried after the primary summary model fails or refuses, before trying the "
-            "agent's active model if distinct and able to fit summary input"
-        ),
-        json_schema_extra=dashboard_hint(reference="model"),
-    )
     timeout_seconds: float | None = Field(
         default=None,
         gt=0,
@@ -640,14 +632,6 @@ class CompactionConfig(BaseModel):
     model: str | None = Field(
         default=None,
         description="Optional model config name to use for summary generation",
-        json_schema_extra=dashboard_hint(reference="model"),
-    )
-    fallback_model: str | None = Field(
-        default=None,
-        description=(
-            "Optional model config name tried after the primary summary model fails or refuses, before trying the "
-            "agent's active model if distinct and able to fit summary input"
-        ),
         json_schema_extra=dashboard_hint(reference="model"),
     )
     timeout_seconds: float = Field(
@@ -1187,7 +1171,7 @@ class ModelConfig(BaseModel):
         description=(
             "Actual provider context window size in tokens. MindRoom uses it for compaction summary input and as "
             "the default replay-planning window unless compaction.replay_window_tokens sets a smaller replay cap. "
-            "An explicit compaction.model or compaction.fallback_model also needs its own context_window for "
+            "An explicit compaction.model also needs its own context_window for "
             "summary generation. "
             "With compaction enabled, every model request of a reply is also checked against it, and the reply "
             "compacts when its next request would not fit"
@@ -1216,7 +1200,7 @@ class ModelConfig(BaseModel):
         default_factory=list,
         description=(
             "Names of other configured models to answer with, in order, when this model's provider cannot serve a "
-            "request: a quota or usage limit, an outage after automatic retries, or missing or rejected credentials"
+            "request: a safeguard refusal, a quota or usage limit, an outage after automatic retries, or missing or rejected credentials"
         ),
     )
 

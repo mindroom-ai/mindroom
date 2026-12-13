@@ -83,7 +83,6 @@ from mindroom.config.resolution import (
     ResolvedScope,
     agent_policy,
     agent_tool_facts,
-    authored_compaction_model_fields,
     authored_tool_entries,
     automation_block_reason,
     configured_entity,
@@ -898,16 +897,14 @@ class Config(BaseModel):
             *((f"teams.{team_name}", team_config.compaction) for team_name, team_config in self.teams.items()),
         ]
         return [
-            (f"{scope_label}.compaction.{field_name}", authored_model.value)
+            (f"{scope_label}.compaction.model", compaction.model)
             for scope_label, compaction in scoped_compactions
-            if compaction is not None
-            for field_name, authored_model in authored_compaction_model_fields(compaction).items()
-            if authored_model.value is not None
+            if compaction is not None and compaction.model is not None
         ]
 
     @model_validator(mode="after")
     def validate_compaction_model_references(self) -> Config:
-        """Ensure explicit compaction model and fallback_model references are statically valid."""
+        """Ensure explicit compaction model references are statically valid."""
         references = self._explicit_compaction_model_references()
         for label, model in references:
             if reason := unsupported_level_message(self.models, model):

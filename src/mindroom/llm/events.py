@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from mindroom.llm.provider import ReasoningDelta, TextDelta
+from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 
 if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
@@ -64,7 +64,7 @@ class RunFinished:
     record: AnyRunRecord
 
 
-type RunEvent = TextDelta | ReasoningDelta | ToolStarted | ToolProgress | ToolCompleted | RunFinished
+type RunEvent = TextDelta | ReasoningDelta | ReasoningReset | ToolStarted | ToolProgress | ToolCompleted | RunFinished
 
 __all__ = [
     "ReportedCall",

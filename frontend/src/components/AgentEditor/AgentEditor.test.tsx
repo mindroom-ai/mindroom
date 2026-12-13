@@ -1094,11 +1094,6 @@ describe("AgentEditor", () => {
       expected: { model: null },
     },
     {
-      name: "preserves explicit compaction fallback model clears during normalization",
-      compaction: { fallback_model: null },
-      expected: { fallback_model: null },
-    },
-    {
       name: "enables authored compaction overrides and clears the inherited sibling threshold",
       compaction: { threshold_percent: 0.6, threshold_tokens: null },
       expected: {
@@ -1199,12 +1194,6 @@ describe("AgentEditor", () => {
     {
       name: "shows automatic required compaction as disabled for a pure model clear when defaults are disabled",
       compaction: { model: null },
-      defaults: disabledCompactionDefaults,
-      checked: false,
-    },
-    {
-      name: "shows automatic required compaction as disabled for a pure fallback model clear when defaults are disabled",
-      compaction: { fallback_model: null },
       defaults: disabledCompactionDefaults,
       checked: false,
     },
@@ -1775,11 +1764,6 @@ describe("AgentEditor", () => {
             type: "object",
             properties: {
               model: { anyOf: [{ type: "string" }, { type: "null" }] },
-              fallback_model: {
-                anyOf: [{ type: "string" }, { type: "null" }],
-                default: null,
-                "x-mindroom": { reference: "model" },
-              },
               timeout_seconds: {
                 anyOf: [
                   { exclusiveMinimum: 0, type: "number" },
@@ -1799,7 +1783,7 @@ describe("AgentEditor", () => {
     const section = screen.getByRole("button", {
       name: /More compaction settings/,
     });
-    expect(section).toHaveTextContent("Fallback model, Timeout seconds");
+    expect(section).toHaveTextContent("Timeout seconds");
     fireEvent.click(section);
     fireEvent.change(
       screen.getByRole("spinbutton", { name: "Timeout seconds" }),

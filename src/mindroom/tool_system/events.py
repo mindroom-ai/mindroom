@@ -17,7 +17,7 @@ from mindroom.constants import (
     ToolTracePreviewLimits,
 )
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.provider import ReasoningDelta, TextDelta
+from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.logging_config import get_logger
 from mindroom.matrix_content_keys import (
     DURABLE_DELIVERY_ID_KEY,
@@ -195,6 +195,7 @@ type StreamInputChunk = (
     | StructuredStreamChunk
     | TextDelta
     | ReasoningDelta
+    | ReasoningReset
     | FailedReply
     | RunFinished
     | ToolStarted

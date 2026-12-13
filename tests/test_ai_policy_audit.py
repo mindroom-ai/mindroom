@@ -122,7 +122,7 @@ def mixed_trust() -> Config:
                     "display_name": "Mind",
                     "model": "default@high",
                     "cheap_model": "onbox",
-                    "compaction": {"model": "default", "fallback_model": "onbox"},
+                    "compaction": {"model": "default"},
                     "participation": {},
                     "mid_turn": {},
                     "cold_cache": {},
@@ -252,9 +252,13 @@ def test_audit_mixed_trust(mixed_trust: Config) -> None:
     )
     assert (second["destination"], second["verdict"]) == ("models.backup", "ALLOW")
     assert first["hint"] == "purposes.chat replaces default; include 'local' to allow both"
-    assert "agents.mind.compaction.fallback_model" in {
-        row["site"] for row in report["entries"] if row["fallback_of"] == "agents.mind.compaction.model"
-    }
+    assert [
+        row["destination"] for row in report["entries"] if row["fallback_of"] == "agents.mind.compaction.model"
+    ] == [
+        "models.onbox",
+        "models.backup",
+        "models.default@high",
+    ]
     assert "unresolved" in report["ungoverned_egress"]["plugins[0]"]
     assert report["ungoverned_egress"].keys() == {
         "mcp_servers.extra",
@@ -306,34 +310,37 @@ def test_audit_manual_compaction_when_automatic_compaction_is_disabled() -> None
             "agents": {
                 "mind": {
                     "display_name": "Mind",
-                    "compaction": {"enabled": False, "model": "summary", "fallback_model": "backup"},
+                    "compaction": {"enabled": False, "model": "summary"},
                 },
             },
         },
     )
-    destinations = {row["site"]: row["destination"] for row in audit_ai_policy(config)["entries"]}
-    assert destinations["agents.mind.compaction.model"] == "models.summary"
-    assert destinations["agents.mind.compaction.fallback_model"] == "models.backup"
+    config.models["summary"].fallbacks = ["backup"]
+    assert [
+        row["destination"]
+        for row in audit_ai_policy(config)["entries"]
+        if row["site"] == "agents.mind.compaction.model"
+    ] == ["models.summary", "models.backup", "models.default"]
 
 
 def test_audit_ad_hoc_team_compaction_when_every_agent_overrides_it() -> None:
-    """Ad hoc teams use defaults for compaction even when their members clear the fallback."""
+    """Ad hoc teams use defaults for compaction even when their members clear the summary model."""
     config = Config.model_validate(
         {
             "models": {
                 name: {"provider": "openai", "id": name, "context_window": 100_000}
                 for name in ("default", "member", "backup")
             },
-            "defaults": {"compaction": {"fallback_model": "backup"}},
+            "defaults": {"compaction": {"model": "backup"}},
             "agents": {
-                name: {"display_name": name, "model": "member", "compaction": {"fallback_model": None}}
+                name: {"display_name": name, "model": "member", "compaction": {"model": None}}
                 for name in ("mind", "guest")
             },
         },
     )
-    destinations = {row["site"]: row["destination"] for row in audit_ai_policy(config)["entries"]}
-    assert destinations["defaults.compaction.model"] == "models.default"
-    assert destinations["defaults.compaction.fallback_model"] == "models.backup"
+    assert [
+        row["destination"] for row in audit_ai_policy(config)["entries"] if row["site"] == "defaults.compaction.model"
+    ] == ["models.backup", "models.default"]
     solo = config.model_copy(update={"agents": {"mind": config.agents["mind"]}})
     assert not any(".compaction." in row["site"] for row in audit_ai_policy(solo)["entries"])
 

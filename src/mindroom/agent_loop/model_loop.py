@@ -55,6 +55,7 @@ from mindroom.llm.provider import (
     ModelSelected,
     ProviderCallSink,
     ReasoningDelta,
+    ReasoningReset,
     StreamProgress,
     StreamTracker,
     TextDelta,
@@ -375,7 +376,7 @@ class LoopEnded:
     stop_reason: LoopStopReason | None = None
 
 
-type LoopEvent = TextDelta | ReasoningDelta | ToolStarted | ToolProgress | ToolCompleted | LoopEnded
+type LoopEvent = TextDelta | ReasoningDelta | ReasoningReset | ToolStarted | ToolProgress | ToolCompleted | LoopEnded
 
 
 @dataclass
@@ -500,7 +501,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                             if isinstance(streamed, TextDelta) and streamed.text and not started_prose:
                                 started_prose = True
                                 yield replace(streamed, separate=True) if earlier_prose else streamed
-                            elif isinstance(streamed, TextDelta | ReasoningDelta):
+                            elif isinstance(streamed, TextDelta | ReasoningDelta | ReasoningReset):
                                 yield streamed
                             else:
                                 turn = streamed
@@ -1230,7 +1231,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
     steer: StreamSteerHook | None,
     retry_notice: Message | None,
     retrying_without_tail: bool,
-) -> AsyncIterator[TextDelta | ReasoningDelta | _TurnResult]:
+) -> AsyncIterator[TextDelta | ReasoningDelta | ReasoningReset | _TurnResult]:
     """Stream one request, yielding its deltas and then its finished turn.
 
     The finished turn records the identity of ``request`` (``llm.request_identity``), unless a pipeline stage answered
@@ -1274,7 +1275,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
                 elif isinstance(event, TextDelta):
                     shown.append(event.text)
                     yield event
-                elif isinstance(event, ReasoningDelta):
+                elif isinstance(event, ReasoningDelta | ReasoningReset):
                     yield event
                 elif isinstance(event, ModelSelected):
                     committed_hosted_work = False
@@ -1318,6 +1319,10 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
         yield replace(turn, omitted_optional_tail=True) if retrying_without_tail else turn
         # The consumer asked for more, so it holds the turn and accepts it before its next suspension point.
         handed_off = True
+    except ModelSafeguardRefusal as error:
+        if error.usage.reported and tracker.reported.received is None:
+            tracker.reported.observe(UsageReported(error.usage))
+        raise
     except (ContextWindowExceeded, RequiredInputUnavailableError):
         if request.optional_tail_id is None or committed or (turn is not None and turn.message.tool_calls):
             raise

@@ -1464,7 +1464,7 @@ async def test_prepare_history_for_run_failure_notice_reports_serving_fallback_m
         # Holds each summary message.
         limit_history=100,
         summary_input_budget=summary_input_budget,
-        compaction_fallbacks=(CompactionFallbackCandidate("fallback-model", summary_input_budget, authored=True),),
+        compaction_fallbacks=(CompactionFallbackCandidate("fallback-model", summary_input_budget),),
     )
     # Chunk 1: primary refuses, the fallback serves the retry; chunk 2 then
     # fails hard on the fallback.
@@ -1533,7 +1533,7 @@ async def test_prepare_history_for_run_compacts_on_primary_when_fallback_constru
         # Holds the summary message.
         limit_history=100,
         summary_input_budget=16_000,
-        compaction_fallbacks=(CompactionFallbackCandidate("fallback-model", 16_000, authored=True),),
+        compaction_fallbacks=(CompactionFallbackCandidate("fallback-model", 16_000),),
     )
 
     def _load_model(_config: object, _paths: object, name: str = "default", **_kwargs: object) -> ScriptedSummaryModel:

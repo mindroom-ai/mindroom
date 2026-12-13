@@ -83,7 +83,6 @@ from mindroom.llm.provider import (
     Capabilities,
     ModelIdentity,
     ModelRequest,
-    ModelSelected,
     NativeCompactionReplay,
     RequestOverrides,
     ToolCallReady,
@@ -1698,7 +1697,7 @@ async def test_promoted_fallback_uses_its_own_provider_even_with_a_warm_fork(
     config, paths, _ = _fork_config(tmp_path, model="other", reserve_tokens=500)
     config.models["backup"] = config.models["default"].model_copy()
     assert config.defaults.compaction is not None
-    config.defaults.compaction.fallback_model = alias
+    config.models["other"].fallbacks = [alias]
     active = ScriptedModel([summary_steps("Active fork summary")])
     backup = summary_model("Backup XML summary", model_id=active.identity.id, provider=active.identity.provider)
     install_model_providers(monkeypatch, {"default": active, "backup": backup})
@@ -1847,10 +1846,11 @@ async def test_fork_fallback_refusal_and_timeout_budget() -> None:
     [
         AuthenticationFailed("bad key", provider="openai"),
         ProviderError("no quota", provider="openai", code=QUOTA_EXHAUSTED),
+        ModelSafeguardRefusal(provider="openai"),
     ],
-    ids=["auth", "quota"],
+    ids=["auth", "quota", "refusal"],
 )
-async def test_warm_fork_reserves_the_outer_fallback_for_xml(error: ProviderError) -> None:
+async def test_warm_fork_pins_the_primary_and_uses_fallback_only_for_cold_xml(error: ProviderError) -> None:
     primary = summary_model(error, error, model_id=_ID.id, provider=_ID.provider, default=None)
     fallback = summary_model("Fallback summary", model_id="outer-fallback", provider="openai", default=None)
     chain = (ChainModel("fallback", None, lambda: fallback, "fork-outer-backup"),)
@@ -1873,70 +1873,13 @@ async def test_warm_fork_reserves_the_outer_fallback_for_xml(error: ProviderErro
     [request] = fallback.requests
     assert "<new_conversation>" in request.messages[-1].get_content_string()
     assert not request.portable_replay  # Direct XML dispatch, not the primary model's provider fallback.
-    if isinstance(error, AuthenticationFailed):
-        assert len(primary.requests) == 1
+    assert len(primary.requests) == 1
+    assert not primary.requests[0].overrides.allow_fallbacks
+    assert not request.overrides.allow_fallbacks
 
 
 @pytest.mark.asyncio
-async def test_warm_fork_remembers_failed_routes_before_a_provider_fallback_refuses() -> None:
-    auth_error = AuthenticationFailed("bad key", provider=_ID.provider)
-    primary = summary_model(auth_error, auth_error, model_id=_ID.id, provider=_ID.provider, default=None)
-    inner = summary_model(
-        ModelSafeguardRefusal(provider="openai", usage=MessageMetrics()),
-        model_id="inner-fallback",
-        provider="openai",
-        default=None,
-    )
-    outer = summary_model("XML fallback summary", model_id="outer-fallback", provider="openai", default=None)
-    chain = (ChainModel("inner", None, lambda: inner, "fork-auth-refusal-inner"),)
-    wrapped = WrappedProvider(
-        primary,
-        partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="fork-auth-refusal-primary"),
-    )
-    run = _warm_run(primary, ModelRequest(messages=()), 1_000)
-    fork = SummaryFork(
-        RequestSizer(wrapped, "openai"),
-        ModelRequest(messages=(*_SYS, *run.messages)),
-        100_000,
-        4_096,
-        False,
-    )
-
-    assert await summarize_runs(_summarizer(wrapped, fallback=outer), None, [run], fork=fork) == (
-        "XML fallback summary",
-        "fallback",
-    )
-    assert len(primary.requests) == len(inner.requests) == 1
-    assert is_transient_context(primary.requests[0].messages[-1].content)
-    [request] = outer.requests
-    assert "<new_conversation>" in request.messages[-1].get_content_string()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("refused", [False, True])
-async def test_fork_attributes_an_inner_fallback_without_disqualifying_the_xml_primary(*, refused: bool) -> None:
-    primary = summary_model("Primary XML", model_id=_ID.id, provider=_ID.provider)
-    fallback = summary_model("Outer fallback", model_id="outer-fallback", provider=_ID.provider)
-    selected = ModelSelected(
-        identity=ModelIdentity(id="inner-fallback", provider=_ID.provider),
-        model_name="inner",
-        capabilities=primary.capabilities,
-    )
-    refusal = ModelSafeguardRefusal(provider=_ID.provider, usage=MessageMetrics(), model_id=selected.identity.id)
-    steps = [_raise_step(refusal)] if refused else summary_steps("Inner fork summary")
-    _, summarizer, fork, runs = _fork_case([selected, *steps], primary, xml_fallback=fallback)
-    state = ChunkState(summarizer.model, summarizer.fallbacks, fork=fork)
-
-    chunk = await summarize_chunk(summarizer, None, runs, state=state)
-
-    assert chunk is not None
-    assert (chunk.model_name, chunk.model_id) == (("primary", _ID.id) if refused else ("inner", selected.identity.id))
-    assert len(primary.requests) == int(refused)
-    assert not fallback.requests
-
-
-@pytest.mark.asyncio
-async def test_fork_timeout_caps_primary_xml_retries_but_does_not_block_fallback() -> None:
+async def test_fork_timeout_downgrades_to_cold_fallback() -> None:
     primary = summary_model(
         ProviderUnavailable("primary XML failed", provider=_ID.provider),
         model_id=_ID.id,
@@ -1954,7 +1897,7 @@ async def test_fork_timeout_caps_primary_xml_retries_but_does_not_block_fallback
     summary, served = await summarize_runs(summarizer, None, runs, fork=fork)
 
     assert len(fork_model.requests) == 1
-    assert (summary, served, len(primary.requests), len(fallback.requests)) == ("fallback XML", "fallback", 1, 1)
+    assert (summary, served, len(primary.requests), len(fallback.requests)) == ("fallback XML", "fallback", 0, 1)
 
 
 @pytest.mark.asyncio

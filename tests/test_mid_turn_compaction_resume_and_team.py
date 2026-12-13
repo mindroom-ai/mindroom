@@ -112,7 +112,8 @@ def _personal_fallback(config: Config, monkeypatch: pytest.MonkeyPatch) -> tuple
     alias = "personal-summary"
     compaction = config.defaults.compaction
     assert compaction is not None
-    compaction.fallback_model = alias
+    assert compaction.model == "summary"
+    config.models["summary"].fallbacks = [alias]
     config.models[alias] = ModelConfig(provider="codex", id="gpt-6.2-sol", context_window=100_000)
     refusal = ModelSafeguardRefusal(provider="openai", usage=MessageMetrics())
     primary = summary_model(refusal, provider="openai")

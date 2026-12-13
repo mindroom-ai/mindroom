@@ -88,6 +88,7 @@ __all__ = [
     "build_model_provider",
     "check_extra_kwargs",
     "configured_model",
+    "fallback_eligibility",
     "model_token_counter",
     "supports_tool_free_requests",
 ]
@@ -259,8 +260,9 @@ def build_model_provider(
     *,
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
+    allow_fallbacks: bool = True,
 ) -> ModelProvider:
-    """Build a configured provider with its full request pipeline and configured fallbacks.
+    """Build a configured provider with its full request pipeline and, by default, its configured fallbacks.
 
     ``execution_identity`` scopes Codex and Kimi sessions and Claude Code and GitHub Copilot processes.
     Raises ``ValueError`` for an unknown model, unsupported provider, or unsupported provider settings.
@@ -271,6 +273,7 @@ def build_model_provider(
         model_name,
         execution_identity=execution_identity,
         purpose=purpose,
+        allow_fallbacks=allow_fallbacks,
     )
 
 
@@ -360,6 +363,7 @@ def _build_model_provider(
     purpose: AIPurpose = "chat",
     budget_monitor: BudgetMonitor | None = None,
     fallback_models: Sequence[str] | None = None,
+    allow_fallbacks: bool = True,
 ) -> ModelProvider:
     bound_scope = current_ai_policy_scope()
     provider = _build_single_provider(
@@ -370,37 +374,19 @@ def _build_model_provider(
         purpose=purpose,
         bound_scope=bound_scope,
     )
-    chain = _fallback_chain(
-        config,
-        runtime_paths,
-        model_name,
-        execution_identity=execution_identity,
-        purpose=purpose,
-        references=fallback_models,
+    chain = (
+        _fallback_chain(
+            config,
+            runtime_paths,
+            model_name,
+            execution_identity=execution_identity,
+            purpose=purpose,
+            references=fallback_models,
+        )
+        if allow_fallbacks
+        else ()
     )
     if chain:
-        bound_requester = execution_identity.requester_id if execution_identity is not None else None
-
-        def allow_fallback(candidate_ref: str) -> bool:
-            live = live_runtime_config() or config
-            with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
-                if _model_denial(
-                    config,
-                    candidate_ref,
-                    purpose,
-                    site="model_fallback",
-                    consequence="excluded_fallback",
-                    live=live,
-                ):
-                    return False
-            return config.budgets is None or _budget_allows_fallback(
-                config,
-                runtime_paths,
-                bound_requester,
-                candidate_ref,
-                budget_monitor,
-            )
-
         stage = partial(
             fallback_stream,
             model_name=model_name,
@@ -411,12 +397,63 @@ def _build_model_provider(
                 runtime_paths=runtime_paths,
                 execution_identity=execution_identity,
             ),
-            allow_fallback=allow_fallback,
+            allow_fallback=fallback_eligibility(
+                config,
+                runtime_paths,
+                execution_identity=execution_identity,
+                purpose=purpose,
+                budget_monitor=budget_monitor,
+            ),
         )
         # Cooldown can put a fallback first; require primary authorization before every chain entry.
         policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
         provider = WrappedProvider(WrappedProvider(provider, stage), policy_guard)
     return WrappedProvider(provider, partial(connectivity_retry_stream, runtime_paths=runtime_paths))
+
+
+def fallback_eligibility(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    execution_identity: ToolExecutionIdentity | None = None,
+    purpose: AIPurpose = "chat",
+    budget_monitor: BudgetMonitor | None = None,
+) -> Callable[[str], bool]:
+    """Bind the requester and policy scope, checking current policy and budget spend at each candidate attempt."""
+    bound_scope = current_ai_policy_scope()
+    requester = execution_identity.requester_id if execution_identity is not None else None
+
+    def allowed(candidate: str) -> bool:
+        live = live_runtime_config() or config
+        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
+            if _model_denial(
+                config,
+                candidate,
+                purpose,
+                site="model_fallback",
+                consequence="excluded_fallback",
+                live=live,
+            ):
+                return False
+        # Use live budget settings when they describe the bound destination, not a replacement route.
+        budget_config = config
+        if live is not config:
+            pinned, current = config.models.get(candidate), live.models.get(candidate)
+            if (
+                pinned is not None
+                and current is not None
+                and pinned.configured_destination() == current.configured_destination()
+            ):
+                budget_config = live
+        return budget_config.budgets is None or _budget_allows_fallback(
+            budget_config,
+            runtime_paths,
+            requester,
+            candidate,
+            budget_monitor,
+        )
+
+    return allowed
 
 
 def _budget_allows_fallback(

@@ -26,11 +26,12 @@ from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.request_size import RequestSizer
-from mindroom.history.summarizer import SummaryModel, summarize_chunk
-from mindroom.history.summary_call import SummaryRetryPolicy, generate_compaction_summary
+from mindroom.history.summary_call import generate_compaction_summary
 from mindroom.llm import errors
 from mindroom.llm.errors import (
+    DLP_BLOCKED,
     QUOTA_EXHAUSTED,
+    SAFEGUARD_REFUSAL,
     TOKENS_PER_MINUTE,
     AuthenticationFailed,
     ContextWindowExceeded,
@@ -52,6 +53,10 @@ from mindroom.llm.provider import (
     ModelRequest,
     ModelSelected,
     NativeCompactionReplay,
+    ReasoningDelta,
+    ReasoningReset,
+    RequestOverrides,
+    StreamProgress,
     TextDelta,
     ToolCallReady,
     ToolSpec,
@@ -93,6 +98,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelProvider, StreamEvent, TokenCounter
 
 type _Step = StreamEvent | BaseException | Callable[[], None]
@@ -188,6 +194,7 @@ async def _persisted_run(
     run_id: str = "run",
     session_id: str = "session",
     raises: type[BaseException] | None = None,
+    events: list[RunEvent] | None = None,
 ) -> RunRecord:
     saved: list[RunRecord] = []
 
@@ -207,8 +214,9 @@ async def _persisted_run(
             async for _ in stream:
                 pass
     else:
-        async for _ in stream:
-            pass
+        async for event in stream:
+            if events is not None:
+                events.append(event)
     [record] = saved
     return record
 
@@ -235,11 +243,11 @@ async def test_a_quota_failure_fails_over_to_the_chain_in_order_and_logs_it() ->
     "error",
     [
         InvalidRequest("bad body", provider="P", status_code=400),
-        ModelSafeguardRefusal(provider="P", usage=MessageMetrics()),
+        ProviderError("enterprise block", provider="P", status_code=403, code=DLP_BLOCKED),
         ContextWindowExceeded("too long", provider="P", status_code=400),
         ProviderError("forbidden", provider="P", status_code=403),
     ],
-    ids=["invalid-request", "refusal", "context-window", "unknown"],
+    ids=["invalid-request", "dlp", "context-window", "unknown"],
 )
 @pytest.mark.asyncio
 async def test_a_failure_any_model_would_repeat_never_fails_over(error: ProviderError) -> None:
@@ -249,6 +257,52 @@ async def test_a_failure_any_model_would_repeat_never_fails_over(error: Provider
         await drain(_with_fallbacks(_Model("primary", [[error]]), fallback), _request())
 
     assert fallback.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [TextDelta("visible"), StreamProgress(commits=True)])
+async def test_refusal_never_switches_after_committed_output(committed: StreamEvent) -> None:
+    primary = _Model("primary", [[committed, ModelSafeguardRefusal(provider="P")]])
+    fallback = _Model("fallback", [_answer("fallback")])
+    with pytest.raises(ModelSafeguardRefusal):
+        await drain(_with_fallbacks(primary, fallback), _request())
+    assert not fallback.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "marker"])
+async def test_refusal_never_sets_cooldown_or_invokes_sticky_recovery(*, typed: bool) -> None:
+    error = (
+        ModelSafeguardRefusal(provider="P") if typed else ProviderError("refused", provider="P", code=SAFEGUARD_REFUSAL)
+    )
+    error.retry_after_seconds = 3_600
+
+    def recovery(*_args: object) -> Never:
+        pytest.fail("A safeguard refusal is not a sticky replay rejection")
+
+    primary = _Model(
+        "primary",
+        [[error], _answer("primary", "Primary recovered")],
+        capabilities=Capabilities(sticky_replay_recovery=recovery),
+    )
+    fallback = _Model("fallback", [_answer("fallback")])
+    chain = partial(fallback_stream, model_name=primary.name, chain=_chain(fallback), cooldown_key=primary.name)
+    provider = WrappedProvider(pipeline_provider(primary), chain)
+    assert _text(await drain(provider, _request())) == "answer"
+    assert not fallback_stage._COOLDOWN_UNTIL
+    assert _text(await drain(provider, _request())) == "Primary recovered"
+    assert (len(primary.requests), len(fallback.requests)) == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_allow_fallbacks_false_bypasses_cooldown_and_selection() -> None:
+    fallback_stage._COOLDOWN_UNTIL["primary"] = time.monotonic() + 3_600
+    primary = _Model("primary", [_answer("primary", "Pinned route")])
+    fallback = _Model("fallback", [_answer("fallback")])
+    request = _request(overrides=RequestOverrides(allow_fallbacks=False))
+    assert await drain(_with_fallbacks(primary, fallback), request) == primary.attempts[0]
+    assert primary.requests == [request]
+    assert not fallback.requests
 
 
 @pytest.mark.parametrize(
@@ -373,7 +427,16 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
     )
     primary_usage = MessageMetrics(tokens=TokenCounts(input_tokens=1_000_000, total_tokens=1_000_000))
     fallback_usage = MessageMetrics(tokens=TokenCounts(input_tokens=500_000, total_tokens=500_000))
-    primary = _Model("paid", [[UsageReported(primary_usage, final=False), _quota()]])
+    primary = _Model(
+        "paid",
+        [
+            [
+                ReasoningDelta("Discard this thought"),
+                UsageReported(primary_usage, final=False),
+                ModelSafeguardRefusal(provider="Anthropic"),
+            ],
+        ],
+    )
     primary.identity = ModelIdentity(id="claude-opus-5-5", provider="Anthropic")
     answer = Message(
         role="assistant",
@@ -393,7 +456,13 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
     )
     fallback.identity = ModelIdentity(id="gpt-6-mini", provider="OpenAI")
 
-    record = await _persisted_run(_with_fallbacks(primary, fallback))
+    events: list[RunEvent] = []
+    record = await _persisted_run(_with_fallbacks(primary, fallback), events=events)
+    assert [event for event in events if isinstance(event, ReasoningDelta | ReasoningReset | TextDelta)] == [
+        ReasoningDelta("Discard this thought"),
+        ReasoningReset(),
+        TextDelta("hi"),
+    ]
     assert (record.model_provider, record.model, record.model_name) == ("OpenAI", "gpt-6-mini", "cheap")
     assert record.metrics is not None
     assert record.metrics.tokens.input_tokens == 1_500_000
@@ -657,44 +726,18 @@ async def test_media_fallback_does_not_retry_a_tool_free_refusal() -> None:
 
 
 @pytest.mark.asyncio
-async def test_compaction_summary_fails_over_on_quota_but_defers_transient_retries() -> None:
-    billed = MessageMetrics(tokens=TokenCounts(input_tokens=40, output_tokens=10, total_tokens=50))
-    answer = Message(
-        role="assistant",
-        content="Compact summary.",
-        meta=MessageMeta(model=ModelProvenance("fallback-id", "fallback-provider")),
-        metrics=billed,
-    )
-    fallback = _Model("fallback", [[TextDelta("Compact summary."), TurnCompleted(message=answer, stop_reason="end")]])
-    recorded: list[tuple[ModelIdentity, MessageMetrics]] = []
-
-    async def on_usage(identity: ModelIdentity, usage: MessageMetrics) -> None:
-        recorded.append((identity, usage))
-
-    summary = await generate_compaction_summary(
-        model=_with_fallbacks(_Model("primary", [[_quota()]]), fallback),
-        summary_input="Conversation.",
-        summary_prompt="Summarize.",
-        timeout_seconds=10,
-        on_usage=on_usage,
-    )
-
-    assert summary == "Compact summary."
-    assert [(identity.id, identity.provider, usage.tokens.total_tokens) for identity, usage in recorded] == [
-        ("fallback-id", "fallback-provider", 50),
-    ]
-
-    # Retryable transient errors stay with compaction's own retry policy instead of failing over immediately.
-    transient_fallback = _Model("fallback", [_answer("fallback")])
-    with pytest.raises(ProviderUnavailable):
+async def test_compaction_summary_stream_is_pinned_even_on_quota() -> None:
+    primary = _Model("primary", [[_quota()]])
+    fallback = _Model("fallback", [_answer("fallback")])
+    with pytest.raises(ProviderError, match="usage limit"):
         await generate_compaction_summary(
-            model=_with_fallbacks(_Model("primary", [[_transient()]]), transient_fallback),
+            model=_with_fallbacks(primary, fallback),
             summary_input="Conversation.",
             summary_prompt="Summarize.",
             timeout_seconds=10,
             on_usage=None,
         )
-    assert transient_fallback.requests == []
+    assert not fallback.requests
 
 
 @pytest.mark.asyncio
@@ -795,7 +838,7 @@ async def test_a_fallback_that_cannot_be_built_is_skipped_and_the_real_failure_s
 
 
 @pytest.mark.asyncio
-async def test_a_cooling_primary_does_not_override_a_fallbacks_refusal() -> None:
+async def test_refusal_advances_to_next_authored_route_before_a_cooling_primary() -> None:
     primary = _Model("primary", [[_quota(reset_in=3600)], _answer("primary", "must not run")])
     first_fallback = _Model(
         "fb1",
@@ -805,10 +848,9 @@ async def test_a_cooling_primary_does_not_override_a_fallbacks_refusal() -> None
     provider = _with_fallbacks(primary, first_fallback, second_fallback)
 
     await drain(provider, _request())
-    with pytest.raises(ModelSafeguardRefusal):
-        await drain(provider, _request())
-
-    assert (len(primary.requests), len(first_fallback.requests), len(second_fallback.requests)) == (1, 2, 0)
+    events = await drain(provider, _request())
+    assert _text(events) == "must not run"
+    assert (len(primary.requests), len(first_fallback.requests), len(second_fallback.requests)) == (1, 2, 1)
 
 
 @pytest.mark.asyncio
@@ -1381,50 +1423,3 @@ async def test_build_model_provider_enforces_exact_level_on_budget_fallback(
     events = await drain(low_provider, _request())
     assert _text(events) == "answered:paid@low"
     assert calls == ["paid@low"]
-
-
-@pytest.mark.asyncio
-async def test_compaction_chunk_final_transient_failover_and_distinct_refuser_check(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Compaction retries transient primary once then fails over on final retry, and never retries the same refuser."""
-    from mindroom.history import summarizer as compaction_module  # noqa: PLC0415
-    from tests.history_helpers import _summarizer  # noqa: PLC0415
-
-    monkeypatch.setattr(
-        compaction_module,
-        "DEFAULT_SUMMARY_RETRY_POLICY",
-        SummaryRetryPolicy(max_attempts=2, same_input_retry_delay_seconds=0.0),
-    )
-    runs = [
-        RunRecord(
-            run_id="r1",
-            status=RunStatus.completed,
-            messages=[Message(role="user", content="hello"), Message(role="assistant", content="world")],
-        ),
-    ]
-
-    # 1. Sustained 503 on primary: attempt 1 retries primary, final attempt fails over to healthy backup.
-    primary = _Model("primary", [[_transient()], [_transient()]])
-    backup = _Model("backup", [_answer("backup", "Compact summary.")])
-    chunk = await summarize_chunk(_summarizer(_with_fallbacks(primary, backup), 16_000, name="primary"), None, runs)
-    assert chunk is not None
-    assert chunk.summary == "Compact summary."
-    assert (len(primary.requests), len(backup.requests)) == (2, 1)
-
-    # 2. The outer loop owns B. After B refuses, its duplicate in the provider chain must not run.
-    fallback_stage._COOLDOWN_UNTIL.clear()
-    quota_primary = _Model("primary", [[_quota()]])
-    refusal = ModelSafeguardRefusal(provider="backup-provider", model_id="backup-id", usage=MessageMetrics())
-    inner_b = _Model("backup", [_answer("backup", "must not run")])
-    outer_b = _Model("backup", [[refusal]])
-    summarizer_same_b = _summarizer(
-        _with_fallbacks(quota_primary, inner_b),
-        16_000,
-        name="primary",
-        fallback=SummaryModel(outer_b, "backup", 16_000),
-    )
-    with pytest.raises(ModelSafeguardRefusal):
-        await summarize_chunk(summarizer_same_b, None, runs)
-    assert inner_b.requests == []
-    assert len(outer_b.requests) == 1

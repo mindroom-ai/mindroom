@@ -122,6 +122,7 @@ async def test_the_summary_request_is_one_call_without_provider_retries_a_thinki
     assert request.tool_choice is None
     assert request.overrides == RequestOverrides(
         transient_retries="caller",
+        allow_fallbacks=False,
         prompt_cache=False,
         omit_thinking_setting=True,
     )

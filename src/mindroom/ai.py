@@ -69,7 +69,7 @@ from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolSt
 from mindroom.llm.message_meta import EMPTY_META
 from mindroom.llm.messages import Message, is_parent_steering_message, wake_prompt_event
 from mindroom.llm.prompt_cache import PromptCachePolicy
-from mindroom.llm.provider import ReasoningDelta, TextDelta
+from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus
 from mindroom.logging_config import get_logger
@@ -182,7 +182,9 @@ __all__ = [
     "run_delegated_child_response",
     "stream_agent_response",
 ]
-AIStreamChunk = TextDelta | ReasoningDelta | ToolStarted | ToolProgress | ToolCompleted | RunFinished | FailedReply
+AIStreamChunk = (
+    TextDelta | ReasoningDelta | ReasoningReset | ToolStarted | ToolProgress | ToolCompleted | RunFinished | FailedReply
+)
 
 
 def _compose_current_turn_prompt(
@@ -1572,6 +1574,10 @@ async def _process_stream_events(  # noqa: C901, PLR0912
     try:
         async for event in events:
             await observe_child_event(event)
+            if isinstance(event, ReasoningReset):
+                if show_reasoning:
+                    yield event
+                continue
             if isinstance(event, ReasoningDelta):
                 if show_reasoning and event.text:
                     yield event

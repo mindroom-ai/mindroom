@@ -12,7 +12,6 @@ from mindroom.ai_policy import (
     check_tags_allowed,
     entity_ai_policy_scope,
     intersect_allowlists,
-    is_model_allowed,
 )
 from mindroom.config import judgment_resolution as judgments
 from mindroom.config.agent import AgentConfig
@@ -55,7 +54,7 @@ class _Site(NamedTuple):
     name: str
     purpose: AIPurpose
     target: str | _Target | None
-    fallback_model: str | None = None
+    implicit_fallback: str | None = None
     fallback_of: str | None = None
     owner: str | tuple[str, ...] | None = None
 
@@ -89,11 +88,8 @@ def _rows(config: Config, use: _Site) -> Iterator[dict[str, Any] | _Warning]:
     refs = [(use.name, target)]
     if isinstance(target, str):
         refs.extend((use.name, ref) for ref in fallback_references(config.models, target))
-    if (backup := use.fallback_model) is not None and backup in config.models:
-        site = f"{use.name.removesuffix('.model')}.fallback_model"
-        refs.append((site, backup))
-        if is_model_allowed(config.ai_policy, config.models, backup, purpose=use.purpose):
-            refs.extend((site, ref) for ref in fallback_references(config.models, backup))
+    if (backup := use.implicit_fallback) is not None and backup in config.models and (use.name, backup) not in refs:
+        refs.append((use.name, backup))
     primary_blocked = False
     for i, (site, ref) in enumerate(refs):
         if isinstance(ref, str):
@@ -140,8 +136,7 @@ def _judgment(site: str, judge: JudgmentConfig | None, *, owner: str | None = No
 
 def _compaction(site: str, settings: CompactionConfig, model: str, *, owner: str | None = None) -> _Site:
     # Manual compaction still uses these destinations when automatic compaction is disabled.
-    ref = settings.model or (model if settings.fallback_model else None)
-    return _Site(f"{site}.compaction.model", "chat", ref, settings.fallback_model, owner=owner)
+    return _Site(f"{site}.compaction.model", "chat", settings.model, implicit_fallback=model, owner=owner)
 
 
 def _agent_site(name: str) -> str:

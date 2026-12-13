@@ -21,7 +21,7 @@ from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LiveDocs, recover_j
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import homeserver_relays_live_frames
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.provider import ReasoningDelta, TextDelta
+from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content, edit_message_result
 from mindroom.matrix.large_messages import should_send_oversized_nonterminal_streaming_edit
@@ -460,6 +460,7 @@ class _StreamingResponse:
     # The model's reasoning this stream showed, which the terminal update keeps, and how long it was observed.
     reasoning_text: str = field(default="", init=False)
     _reasoning_segment_started_at: float | None = field(default=None, init=False, repr=False)
+    _reasoning_segment_prev_len: int | None = field(default=None, init=False, repr=False)
     _reasoning_seconds: float = field(default=0.0, init=False, repr=False)
     # Each segment's UTF-16 start in the reasoning, the visible tool calls before it, and, once closed, its duration.
     _reasoning_segments: list[dict[str, int]] = field(default_factory=list, init=False, repr=False)
@@ -569,6 +570,7 @@ class _StreamingResponse:
             return
         if self._reasoning_segment_started_at is None:
             self._reasoning_segment_started_at = time.monotonic() if started_at is None else started_at
+            self._reasoning_segment_prev_len = len(self.reasoning_text)
             if self.reasoning_text and not self.reasoning_text.endswith("\n"):
                 self.reasoning_text += "\n\n"
             self._reasoning_segments.append(
@@ -586,6 +588,15 @@ class _StreamingResponse:
             self._reasoning_seconds += elapsed
             self._reasoning_segments[-1]["duration_ms"] = round(elapsed * 1000)
             self._reasoning_segment_started_at = None
+            self._reasoning_segment_prev_len = None
+
+    def discard_open_reasoning_segment(self) -> None:
+        """Roll back only the current attempt's unfinished reasoning, including its separator."""
+        if self._reasoning_segment_prev_len is not None:
+            self._reasoning_segments.pop()
+            self.reasoning_text = self.reasoning_text[: self._reasoning_segment_prev_len]
+            self._reasoning_segment_started_at = None
+            self._reasoning_segment_prev_len = None
 
     def visible_tool_trace(self) -> tuple[ToolTraceEntry, ...]:
         """Return the visible tool trace in reply order, including work from earlier spans."""
@@ -1445,7 +1456,7 @@ async def _flush_phase_boundary_if_needed(
     await completion
 
 
-async def _consume_streaming_chunks(  # noqa: C901
+async def _consume_streaming_chunks(  # noqa: C901, PLR0912 - one branch per chunk or delivery trigger
     response_stream: AsyncIterator[StreamInputChunk],
     streaming: _StreamingResponse,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
@@ -1454,10 +1465,19 @@ async def _consume_streaming_chunks(  # noqa: C901
     # Close the producer in this task, so a Stop or shutdown reaches the turn driver here, not at garbage collection.
     async with closing_async_stream(response_stream):
         async for chunk in response_stream:
-            if isinstance(chunk, ReasoningDelta):
-                streaming.add_reasoning(chunk.text, started_at=chunk.started_at)
+            if isinstance(chunk, ReasoningDelta | ReasoningReset):
+                reset = isinstance(chunk, ReasoningReset)
+                if isinstance(chunk, ReasoningReset):
+                    streaming.discard_open_reasoning_segment()
+                else:
+                    streaming.add_reasoning(chunk.text, started_at=chunk.started_at)
                 if streaming.event_id is not None and streaming._shows_stream and not streaming.live_active:
-                    _queue_delivery_request(delivery_queue, progress_hint=True)
+                    _queue_delivery_request(
+                        delivery_queue,
+                        progress_hint=not reset,
+                        force_refresh=reset,
+                        allow_empty_progress=reset,
+                    )
                 continue
             if not isinstance(chunk, ToolProgress):
                 streaming.end_reasoning_segment()

@@ -296,7 +296,8 @@ def _reloaded_compaction_config(config: Config, change: str) -> Config:
         reloaded.defaults.compaction = CompactionConfig(enabled=False, reserve_tokens=500)
     if change == "ad-hoc-team":
         reloaded.models["emergency"] = ModelConfig(provider="openai", id="team-backup", context_window=48_000)
-        reloaded.defaults.compaction = CompactionConfig(reserve_tokens=500, fallback_model="emergency")
+        reloaded.defaults.compaction = CompactionConfig(reserve_tokens=500)
+        reloaded.models["local"].fallbacks = ["emergency"]
     if change.startswith("deny-"):
         reloaded.agents["test_agent"].allow_ai_tags = ["local"]
     return reloaded
@@ -335,7 +336,6 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
     uses_pinned_window = change in {"explicit-window", "inherit-runtime-window", "retag-active"}
     compaction = CompactionConfig(
         reserve_tokens=500,
-        fallback_model="backup",
         replay_window_tokens=8_000 if change == "enable" else None,
     )
     config, paths = _make_config(
@@ -343,7 +343,13 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         defaults_compaction=compaction,
         models={
             "default": ModelConfig(provider="openai", id="reply"),
-            "local": ModelConfig(provider="openai", id="old-primary", context_window=window, tags=["cloud"]),
+            "local": ModelConfig(
+                provider="openai",
+                id="old-primary",
+                context_window=window,
+                tags=["cloud"],
+                fallbacks=["backup"],
+            ),
             "backup": ModelConfig(provider="openai", id="old-backup", context_window=48_000),
         },
     )
@@ -511,7 +517,9 @@ async def test_failed_automatic_compaction_retries_after_config_reload(
         name: str,
         *,
         execution_identity: ToolExecutionIdentity | None,
+        allow_fallbacks: bool,
     ) -> ModelProvider:
+        assert not allow_fallbacks
         assert execution_identity is identity
         return summaries[cfg.models[name].id]
 

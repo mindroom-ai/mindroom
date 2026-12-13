@@ -5,11 +5,12 @@ from __future__ import annotations
 import re
 
 from mindroom.llm.errors import (
+    DLP_BLOCKED,
     QUOTA_EXHAUSTED,
-    SAFEGUARD_REFUSAL,
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    ModelSafeguardRefusal,
     ProviderError,
     RateLimited,
 )
@@ -45,12 +46,11 @@ def classify_copilot_error(
     refusal_detail = " ".join((*codes, *error_types, message)).casefold().replace("_", " ")
     if dlp_block or re.search(r"\b(?:dlp[ -]block(?:ed)?|inline[ -]restricted|data loss prevention)\b", refusal_detail):
         hint = "GitHub Copilot blocked the request under its data loss prevention policy. Remove restricted content."
-        return ProviderError(hint, provider=provider, status_code=status_code, code=SAFEGUARD_REFUSAL)
+        return ProviderError(hint, provider=provider, status_code=status_code, code=DLP_BLOCKED)
     if "policy" in error_types or any(
         re.search(r"(?:policy_violation|cyber_policy|content_filter|safety)", value) for value in codes
     ):
-        hint = "GitHub Copilot rejected the request under its policy."
-        return ProviderError(hint, provider=provider, status_code=status_code, code=SAFEGUARD_REFUSAL)
+        return _policy_refusal(provider, status_code, provider_code or code)
 
     code = codes[0] if codes else None
     error_type = error_types[0] if error_types else None
@@ -80,6 +80,8 @@ def classify_copilot_error(
         code=code,
         error_type=error_type,
     )
+    if isinstance(failure, ModelSafeguardRefusal):
+        return _policy_refusal(provider, status_code, failure.provider_code)
     hint = _QUOTA_HINT if failure.code == QUOTA_EXHAUSTED else _PUBLIC_HINTS.get(type(failure), _GENERIC_HINT)
     # Build the public error without the runtime-supplied provider_code.
     return type(failure)(
@@ -88,4 +90,14 @@ def classify_copilot_error(
         status_code=failure.status_code,
         code=failure.code,
         explicit_rejection=failure.explicit_rejection,
+    )
+
+
+def _policy_refusal(provider: str, status_code: int | None, provider_code: str | None) -> ModelSafeguardRefusal:
+    return ModelSafeguardRefusal(
+        message="GitHub Copilot rejected the request under its policy.",
+        provider=provider,
+        status_code=status_code,
+        provider_code=provider_code,
+        explicit_rejection=True,
     )

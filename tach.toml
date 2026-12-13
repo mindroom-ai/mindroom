@@ -5604,7 +5604,6 @@ depends_on = [
     "mindroom.history.summary_input",
     "mindroom.llm",
     "mindroom.native_compaction",
-    "mindroom.providers.names",
     "mindroom.providers.registry",
     "mindroom.token_counting.counts",
     "mindroom.logging_config",
@@ -5716,6 +5715,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.history.policy"
 depends_on = [
+    "mindroom.config.models",
     "mindroom.history.types",
 ]
 

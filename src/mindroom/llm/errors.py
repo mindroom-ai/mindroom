@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar
 
+from mindroom.llm.usage import MessageMetrics
+
 if TYPE_CHECKING:
-    from mindroom.llm.usage import HelperUsage, MessageMetrics, ProviderCall
+    from mindroom.llm.provider import ModelIdentity
+    from mindroom.llm.usage import HelperUsage, ProviderCall
 
 # MindRoom's own ``ProviderError.code`` markers, which a code the provider sent never matches.
 # The marker for a tool call the provider could not parse from the model's output, such as Gemini's
@@ -20,6 +23,8 @@ CONNECTION_ERROR = "connection_error"
 # The marker of a response the model's safeguards refused: neither a retry nor a resend without the request's media can
 # change the answer.
 SAFEGUARD_REFUSAL = "refusal"
+# An enterprise data loss prevention block must not be sent to another route.
+DLP_BLOCKED = "dlp_blocked"
 # The marker of a request whose route has no credential at all, so the reply can say how to add one.
 MISSING_API_KEY = "missing_api_key"
 # This requester must connect their own account in Connections.
@@ -157,7 +162,7 @@ class ModelOutputLimitError(RuntimeError):
 
 
 class ModelSafeguardRefusal(ProviderError):  # noqa: N818
-    """The model's safeguards stopped the response; final, so it is never retried or resent without media.
+    """The model's safeguards stopped the response; another model may answer, but the same route is not retried.
 
     ``usage`` is the refused response's usage, for a caller that reads only the finished turn, such as ``complete``.
     ``provider_calls`` holds any dispatches the caller captured before the refusal. ``helper_usage`` is set by
@@ -168,11 +173,14 @@ class ModelSafeguardRefusal(ProviderError):  # noqa: N818
         self,
         *,
         provider: str,
-        usage: MessageMetrics,
+        usage: MessageMetrics | None = None,
         message: str | None = None,
+        status_code: int | None = None,
         provider_code: str | None = None,
         model_id: str | None = None,
         provider_calls: tuple[ProviderCall, ...] = (),
+        explicit_rejection: bool = False,
+        prior_usage: tuple[tuple[ModelIdentity, MessageMetrics], ...] = (),
     ) -> None:
         if message is None:
             message = (
@@ -184,10 +192,13 @@ class ModelSafeguardRefusal(ProviderError):  # noqa: N818
         super().__init__(
             message,
             provider=provider,
+            status_code=status_code,
             code=SAFEGUARD_REFUSAL,
             provider_code=provider_code,
+            explicit_rejection=explicit_rejection,
         )
-        self.usage = usage
+        self.usage = usage if usage is not None else MessageMetrics()
+        self.prior_usage = prior_usage
         self.model_id = model_id
         self.provider_calls = provider_calls
         self.helper_usage: HelperUsage | None = None
@@ -204,11 +215,18 @@ def is_transient_status(status: int | None) -> bool:
     return status in _TRANSIENT_CLIENT_STATUSES or status in _SERVER_ERROR_RANGE
 
 
-def fails_over(error: ProviderError) -> bool:
-    """Return whether ``error`` means the provider cannot serve now, so another model may answer the request."""
-    if error.code in {QUOTA_EXHAUSTED, TOKENS_PER_MINUTE, TLS_CERTIFICATE_ERROR}:
+def fails_over(error: BaseException) -> bool:
+    """Return whether another route may answer a request this provider could not serve."""
+    if not isinstance(error, ProviderError):
+        return False
+    if isinstance(error, ModelSafeguardRefusal) or error.code in {
+        SAFEGUARD_REFUSAL,
+        QUOTA_EXHAUSTED,
+        TOKENS_PER_MINUTE,
+        TLS_CERTIFICATE_ERROR,
+    }:
         return True
-    if isinstance(error, ContextWindowExceeded):
+    if error.code == DLP_BLOCKED or isinstance(error, InvalidRequest | ContextWindowExceeded):
         return False
     if isinstance(error, RateLimited | ProviderUnavailable | AuthenticationFailed | ToolFreeRequestUnsupported):
         return True
@@ -223,6 +241,7 @@ def fails_over(error: ProviderError) -> bool:
 
 __all__ = [
     "CONNECTION_ERROR",
+    "DLP_BLOCKED",
     "ENCRYPTED_REPLAY_REJECTED",
     "MALFORMED_TOOL_CALL",
     "MISSING_API_KEY",

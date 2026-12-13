@@ -7,6 +7,7 @@ Provider errors propagate as ``mindroom.llm.errors`` exceptions instead of becom
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 from time import perf_counter
 from typing import TYPE_CHECKING
@@ -20,7 +21,7 @@ from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, ProviderCallSink, RequestOverrides, complete, count_turn_usage
-from mindroom.llm.usage import HelperUsage, MessageMetrics, RequestUsage, RunMetrics
+from mindroom.llm.usage import HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.usage.evidence import unsplit_boundary
 
@@ -53,18 +54,21 @@ def _refusal_usage(error: ModelSafeguardRefusal, default_model: str, run_id: str
     model, provider = error.model_id or default_model, error.provider
     calls, usage = error.provider_calls, error.usage
     metrics = RunMetrics()
+    for identity, billed in error.prior_usage:
+        metrics.add(billed, model_id=identity.id, provider=identity.provider)
     metrics.add(usage, model_id=model, provider=provider)
-    # The last completed dispatch may already report the refusal's counters.
-    prior = calls
-    if (
-        calls
-        and (last := calls[-1]).outcome == "completed"
-        and (last.provider, last.model_id, last.tokens) == (provider, model, usage.tokens)
-    ):
-        prior = calls[:-1]
-    for call in prior:
-        if call.tokens is not None and call.model_id is not None:
-            metrics.add(MessageMetrics(tokens=call.tokens), model_id=call.model_id, provider=call.provider)
+    observed = {(entry.provider, entry.id): entry.tokens for entry in (metrics.details or {}).get("model", ())}
+    dispatched: defaultdict[tuple[str, str], TokenCounts] = defaultdict(TokenCounts)
+    seen: set[str] = set()
+    for call in calls:
+        if call.provider_attempt_id not in seen and call.tokens is not None and call.model_id is not None:
+            dispatched[call.provider, call.model_id] += call.tokens
+            seen.add(call.provider_attempt_id)
+    # Stream usage can already sum several dispatches, including failed ones. Only add the ledger's remainder.
+    for (route, model_id), tokens in dispatched.items():
+        missing = tokens - observed.get((route, model_id), TokenCounts())
+        if remainder := {key: value for key, value in missing.to_dict().items() if value > 0}:
+            metrics.add(MessageMetrics(tokens=TokenCounts(**remainder)), model_id=model_id, provider=route)
     requests = ()
     if not calls and usage.reported and unsplit_boundary(provider) == "request":
         requests = (RequestUsage(created_at=started_at, metrics=usage, model=ModelProvenance(model, provider)),)

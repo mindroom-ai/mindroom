@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING
 
+from mindroom.config.models import fallback_references
 from mindroom.history.types import (
     COMPACTION_SUMMARY_MIN_INPUT_TOKENS,
     COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS,
@@ -241,20 +242,19 @@ def _resolve_compaction_fallbacks(
     active: str,
     active_context_window: int | None,
 ) -> tuple[CompactionFallbackCandidate, ...]:
-    candidates: list[CompactionFallbackCandidate] = []
-
-    def add(name: str, window: int | None, *, authored: bool = False) -> None:
+    refs = fallback_references(config.models, primary) if primary in config.models else []
+    if primary != active and active not in refs:
+        refs.append(active)
+    candidates = []
+    for name in refs:
         budget, reason = _resolve_summary_input_budget(
-            compaction_context_window=window,
+            compaction_context_window=active_context_window
+            if name == active
+            else config.get_model_context_window(name),
             reserve_tokens=compaction.reserve_tokens,
         )
         if budget is not None and reason is None:
-            candidates.append(CompactionFallbackCandidate(name, budget, authored=authored))
-
-    if (explicit := compaction.fallback_model) is not None:
-        add(explicit, config.get_model_context_window(explicit), authored=True)
-    if primary != active:
-        add(active, active_context_window)
+            candidates.append(CompactionFallbackCandidate(name, budget))
     return tuple(candidates)
 
 

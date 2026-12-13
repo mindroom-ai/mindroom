@@ -28,6 +28,7 @@ from google.oauth2.credentials import Credentials
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
+from mindroom.agent_loop.helper import complete_prompt
 from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope, rebind_ai_policy_scope
 from mindroom.budgets.pricing import model_prices
 from mindroom.config.main import Config, iter_config_validation_messages
@@ -37,7 +38,17 @@ from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, MISSING_API_KEY, ModelSafeguardRefusal, ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, ProviderCallSink, ToolSpec, TurnCompleted, UsageReported, complete
+from mindroom.llm.provider import (
+    ModelRequest,
+    ModelSelected,
+    ProviderCallSink,
+    ReasoningDelta,
+    ReasoningReset,
+    ToolSpec,
+    TurnCompleted,
+    UsageReported,
+    complete,
+)
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.providers import names, registry
@@ -1311,6 +1322,13 @@ def _claude_refusal(_request: httpx.Request) -> httpx.Response:
     }
     events = [
         {"type": "message_start", "message": message},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "Abandoned thought."},
+        },
+        {"type": "content_block_stop", "index": 0},
         {
             "type": "message_delta",
             "delta": {"stop_reason": "refusal", "stop_sequence": None},
@@ -1344,6 +1362,113 @@ async def test_a_refusal_fails_the_request_once_and_its_usage_is_counted(
     assert [(usage.tokens.input_tokens, usage.tokens.output_tokens) for usage in final_usage] == [(40, 9)]
     (usage_line,) = [entry for entry in logs if entry["event"] == "LLM usage"]
     assert (usage_line["input_tokens"], usage_line["output_tokens"]) == (40, 9)
+
+
+@pytest.mark.asyncio
+async def test_configured_refusal_chain_streams_thinking_and_accounts_for_all_failed_attempts(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+) -> None:
+    routes = {
+        name: ModelConfig(provider="anthropic", id=f"claude-{name}", api_key="sk-test")
+        for name in ("primary", "z-first", "a-last")
+    }
+    routes["primary"].fallbacks = ["z-first", "a-last"]
+    config = Config(models=routes)
+    provider = build_model_provider(config, runtime_paths, "primary")
+    wire.replies.extend([_claude_refusal] * 3)
+
+    with pytest.raises(ModelSafeguardRefusal) as raised:
+        await complete_prompt(provider, "Summarize this")
+
+    error = raised.value
+    assert [identity.id for identity, _ in error.prior_usage] == ["claude-primary", "claude-z-first"]
+    assert error.model_id == "claude-a-last"
+    assert error.helper_usage is not None
+    assert error.helper_usage.metrics.tokens.total_tokens == 3 * 49
+    assert error.helper_usage.provider_calls == error.provider_calls
+    assert [
+        (call.model_name, call.outcome, call.tokens.total_tokens) for call in error.provider_calls if call.tokens
+    ] == [(name, "failed", 49) for name in routes]
+    assert len(wire.requests) == len(routes)
+
+    good = load_golden(FIXTURE_ROOT / "openai_chat" / "plain_turn.json")
+    config.models["a-last"] = ModelConfig(
+        provider="openai",
+        id="gpt-6-astra",
+        api="chat_completions",
+        api_key="sk-test",
+    )
+    provider = build_model_provider(config, runtime_paths, "primary")
+    wire.replies.extend([_claude_refusal, _claude_refusal, lambda _: encoded_response(good["response_raw"])])
+    events: list[StreamEvent] = []
+    with capture_logs() as logs:
+        await drain_into(events, provider, ModelRequest(messages=[_user("Try again")]))
+
+    assert [
+        event.model_name if isinstance(event, ModelSelected) else event
+        for event in events
+        if isinstance(event, ModelSelected | ReasoningDelta | ReasoningReset)
+    ] == [
+        "primary",
+        ReasoningDelta("Abandoned thought."),
+        ReasoningReset(),
+        "z-first",
+        ReasoningDelta("Abandoned thought."),
+        ReasoningReset(),
+        "a-last",
+    ]
+    assert isinstance(turn := events[-1], TurnCompleted)
+    assert turn.message.meta.fallback_model == "a-last"
+    assert [log["provider_code"] for log in logs if log["event"] == "model_fallback_used"] == ["refusal", "refusal"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "payload", "provider_code"),
+    [
+        ("anthropic", {"type": "invalid_request_error", "message": "Output blocked by content filtering policy"}, None),
+        ("openai", {"code": "content_policy_violation", "message": "Rejected"}, "content_policy_violation"),
+        (
+            "openrouter",
+            {"code": 403, "message": "Rejected", "metadata": {"reasons": ["safety"], "flagged_input": "example"}},
+            "moderation_blocked",
+        ),
+        (
+            "openrouter",
+            {"code": 400, "message": "Rejected", "metadata": {"raw": '{"error":{"code":"content_policy_violation"}}'}},
+            "content_policy_violation",
+        ),
+        (
+            "google",
+            {"code": 400, "message": "Rejected", "status": "INVALID_ARGUMENT", "details": [{"reason": "SAFETY"}]},
+            "SAFETY",
+        ),
+    ],
+)
+async def test_http_model_safeguards_normalize_to_a_refusal(
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+    route: str,
+    payload: dict[str, Any],
+    provider_code: str | None,
+) -> None:
+    status = 403 if payload.get("code") == 403 else 400
+    wire.replies.append(lambda _: httpx.Response(status, json={"type": "error", "error": payload}))
+    config = (
+        _gemini_config(wire)
+        if route == "google"
+        else Config(models={route: ModelConfig(provider=route, id="test-model", api_key="sk-test")})
+    )
+    if route in {"openai", "openrouter"}:
+        config.models[route].api = "chat_completions"
+    with pytest.raises(ModelSafeguardRefusal) as refused:
+        await complete(
+            build_model_provider(config, runtime_paths, "gemini" if route == "google" else route),
+            ModelRequest(messages=[_user()]),
+        )
+    assert (refused.value.status_code, refused.value.provider_code) == (status, provider_code)
+    assert len(wire.requests) == 1
 
 
 def _gemini_malformed(_request: httpx.Request) -> httpx.Response:

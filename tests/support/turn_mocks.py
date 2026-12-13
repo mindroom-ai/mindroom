@@ -313,12 +313,20 @@ def install_model_providers(monkeypatch: pytest.MonkeyPatch, providers: Mapping[
         *,
         purpose: AIPurpose = "chat",
         execution_identity: "ToolExecutionIdentity | None" = None,
+        allow_fallbacks: bool = True,
     ) -> "ModelProvider":
         if model_name in providers:
             return providers[model_name]
         if earlier is _REAL_BUILD_MODEL_PROVIDER:
             msg = f"no provider installed for model {model_name!r}"
             raise LookupError(msg)
-        return earlier(config, paths, model_name, execution_identity=execution_identity, purpose=purpose)
+        return earlier(
+            config,
+            paths,
+            model_name,
+            execution_identity=execution_identity,
+            purpose=purpose,
+            allow_fallbacks=allow_fallbacks,
+        )
 
     monkeypatch.setattr(provider_registry, "build_model_provider", build)

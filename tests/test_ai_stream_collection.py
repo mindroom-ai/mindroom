@@ -15,7 +15,7 @@ from mindroom.ai import (
 )
 from mindroom.config.main import Config
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.provider import ReasoningDelta, TextDelta
+from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.llm.runs import RunRecord, RunRequirement, ToolExecution
 from mindroom.response_turn import (
     PausedAttempt,
@@ -464,6 +464,7 @@ async def test_reasoning_reaches_the_stream_only_when_the_turn_shows_it(show_rea
 
     async def stream() -> AsyncGenerator[object]:
         yield ReasoningDelta("Checking the cache")
+        yield ReasoningReset()
         yield TextDelta("Answer")
 
     chunks = [
@@ -477,7 +478,9 @@ async def test_reasoning_reaches_the_stream_only_when_the_turn_shows_it(show_rea
         )
     ]
 
-    expected = [ReasoningDelta("Checking the cache"), TextDelta("Answer")] if show_reasoning else [TextDelta("Answer")]
+    expected = ([ReasoningDelta("Checking the cache"), ReasoningReset()] if show_reasoning else []) + [
+        TextDelta("Answer"),
+    ]
     assert chunks == expected
 
 

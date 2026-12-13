@@ -537,7 +537,7 @@ async def test_compaction_fallback_uses_the_active_codex_login(
 ) -> None:
     config, paths = _make_config(
         tmp_path,
-        defaults_compaction=CompactionConfig(model="summary", fallback_model=fallback, reserve_tokens=500),
+        defaults_compaction=CompactionConfig(model="summary", reserve_tokens=500),
         models={
             "default": _CODEX.model_copy(update={"context_window": 48_000}),
             "codex-alias": _CODEX.model_copy(update={"context_window": 48_000}),
@@ -549,7 +549,7 @@ async def test_compaction_fallback_uses_the_active_codex_login(
                 provider="anthropic",
                 id="summary-model",
                 context_window=48_000,
-                fallbacks=["default"] if overlap else [],
+                fallbacks=["default"] if overlap else ([fallback] if fallback else []),
             ),
         },
     )

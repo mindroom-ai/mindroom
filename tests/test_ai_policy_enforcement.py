@@ -388,7 +388,6 @@ def test_load_summarizer_uses_reloaded_principal_caps(runtime_paths: RuntimePath
     config = Config.model_validate(
         {
             "agents": {"agent": {"display_name": "Agent", "model": "primary"}},
-            "defaults": {"compaction": {"fallback_model": "backup"}},
             "models": {
                 name: {
                     "provider": "openai",
@@ -400,6 +399,7 @@ def test_load_summarizer_uses_reloaded_principal_caps(runtime_paths: RuntimePath
             },
         },
     )
+    config.models["primary"].fallbacks = ["backup"]
     live = config.model_copy(deep=True)
     live.agents["agent"].allow_ai_tags = ["local"]
     inputs = resolve_history_preparation_inputs(

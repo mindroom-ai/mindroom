@@ -18,6 +18,7 @@ from mindroom.llm.errors import (
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -123,11 +124,11 @@ async def test_runtime_policy_code_is_not_masked_by_upstream_code() -> None:
         message="Rejected by the runtime.",
     )
 
-    with pytest.raises(ProviderError, match="under its policy") as raised:
+    with pytest.raises(ModelSafeguardRefusal, match="under its policy") as raised:
         await _handoff(event)
 
     assert raised.value.code == SAFEGUARD_REFUSAL
-    assert fails_over(raised.value) is False
+    assert fails_over(raised.value)
 
 
 @pytest.mark.asyncio

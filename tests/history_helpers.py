@@ -97,7 +97,7 @@ if TYPE_CHECKING:
     from mindroom.history.session_runs import DueConversation
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.types import ScopeSummary
-    from mindroom.llm.provider import ModelProvider, ModelSelected
+    from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -816,9 +816,6 @@ class SummaryCalls:
         timeout_seconds: float,  # noqa: ARG002
         on_usage: SummaryUsageRecorder | None = None,
         keep_thinking_setting: bool = False,  # noqa: ARG002
-        allow_transient_fallback: bool = False,  # noqa: ARG002
-        excluded_fallbacks: frozenset[tuple[str, str]] = frozenset(),  # noqa: ARG002
-        on_model_selected: Callable[[ModelSelected], None] | None = None,  # noqa: ARG002
     ) -> str:
         self.inputs.append(summary_input)
         self.prompts.append(summary_prompt)

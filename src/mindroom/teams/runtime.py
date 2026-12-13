@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.spec import AgentSpec, RunContext
     from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.llm.events import RunEvent
-    from mindroom.llm.provider import ModelRequest, ReasoningDelta, TextDelta, ToolSpec
+    from mindroom.llm.provider import ModelRequest, ReasoningDelta, ReasoningReset, TextDelta, ToolSpec
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRequirement
     from mindroom.llm.usage import Decoded
     from mindroom.teams.delegate_tools import MemberRunner
@@ -62,7 +62,7 @@ class MemberEvent:
     member_id: str
     member_name: str
     run_id: str
-    event: TextDelta | ReasoningDelta | ToolStarted | ToolProgress | ToolCompleted
+    event: TextDelta | ReasoningDelta | ReasoningReset | ToolStarted | ToolProgress | ToolCompleted
 
 
 type TeamRunEvent = RunEvent | MemberEvent

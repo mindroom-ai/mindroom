@@ -395,7 +395,6 @@ class CompactionFallbackCandidate:
 
     model_name: str
     input_budget_tokens: int
-    authored: bool = False
 
 
 @dataclass(frozen=True)

@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import media_items, tool_result_view
 from mindroom.llm.provider import (
@@ -690,6 +691,8 @@ class ResponsesStream:
             error_type=error_type,
             retry_after_seconds=body_retry_after(failure),
         )
+        if isinstance(normalized, ModelSafeguardRefusal) and isinstance(usage := response.get("usage"), Mapping):
+            normalized.usage = _usage(usage)
         normalized.rejected_media = rejected_download_media(normalized, self.sent_messages, error_type=error_type)
         return normalized
 
