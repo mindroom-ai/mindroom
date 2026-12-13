@@ -7,10 +7,14 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from math import inf
 from typing import TYPE_CHECKING
 
 import aiohttp
+from aiohttp.client_ws import DEFAULT_WS_CLIENT_TIMEOUT
 from starlette.websockets import WebSocketDisconnect
+
+from mindroom.background_tasks import run_coroutine_until_complete
 
 if TYPE_CHECKING:
     from starlette.websockets import WebSocket
@@ -54,6 +58,16 @@ def _close_code(code: int | None) -> int:
     return code if code in _SENDABLE_CLOSE_CODES or 3000 <= code <= 4999 else 1011
 
 
+def _upstream_close_timeout(upstream: aiohttp.ClientWebSocketResponse) -> float:
+    # aiohttp has no public accessor for this setting; its private attributes can change.
+    timeout = getattr(getattr(upstream, "_timeout", None), "ws_close", None)
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and 0 < timeout < inf:
+        return timeout
+    default = DEFAULT_WS_CLIENT_TIMEOUT.ws_close
+    assert default is not None
+    return default
+
+
 async def _client_to_upstream(websocket: WebSocket, upstream: aiohttp.ClientWebSocketResponse) -> int:
     while True:
         message = await websocket.receive()
@@ -91,6 +105,11 @@ async def relay_websocket(websocket: WebSocket, upstream: aiohttp.ClientWebSocke
     ]
     code = 1000
     cancelled = False
+
+    def mark_cancelled() -> None:
+        nonlocal cancelled
+        cancelled = True
+
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
@@ -100,14 +119,25 @@ async def relay_websocket(websocket: WebSocket, upstream: aiohttp.ClientWebSocke
                 # A side that could not be sent to was lost.
                 code = 1011
     except asyncio.CancelledError:
-        cancelled = True
+        mark_cancelled()
         raise
     finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        with suppress(aiohttp.ClientError, OSError, RuntimeError):
-            await upstream.close(code=code)
-        if not cancelled:
-            with suppress(RuntimeError, OSError):
-                await websocket.close(code=code)
+
+        async def cleanup() -> None:
+            try:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                with suppress(aiohttp.ClientError, OSError, RuntimeError, TimeoutError):
+                    # aiohttp's own timeout does not bound the writer drain or the entire close handshake.
+                    async with asyncio.timeout(_upstream_close_timeout(upstream)):
+                        await upstream.close(code=code)
+
+        try:
+            await run_coroutine_until_complete(cleanup(), on_cancelled=mark_cancelled)
+        finally:
+            # The caller must observe cancellation before deciding who closes the client socket.
+            if not cancelled:
+                with suppress(RuntimeError, OSError):
+                    await websocket.close(code=code)
