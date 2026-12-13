@@ -70,12 +70,14 @@ def _config(paths: RuntimePaths, *, guests: list[str], desktop_pairing: str = "s
     )
 
 
+@pytest.mark.parametrize("clear_failure", [404, 405, 503])
 @pytest.mark.asyncio
 async def test_publisher_reconciles_applied_config_and_ready_agent_identity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    clear_failure: int,
 ) -> None:
-    """Readiness and applied changes wake publication, retries mint fresh proof, and disabling clears."""
+    """Readiness wakes publication, renewal mints fresh proof, and a failed clear is retried."""
     paths = _paths(tmp_path)
     applied = _config(paths, guests=[_OWNER, _GUEST])
     bot = SimpleNamespace(
@@ -86,7 +88,7 @@ async def test_publisher_reconciles_applied_config_and_ready_agent_identity(
     changed = asyncio.Event()
     bodies: asyncio.Queue[dict[str, object]] = asyncio.Queue()
     tokens_minted = 0
-    result = 404  # Service-first rollout: the task must survive an older instance.
+    clear_results = iter((clear_failure, 204))
     real_client = httpx.AsyncClient
 
     def request(req: httpx.Request) -> httpx.Response:
@@ -113,8 +115,9 @@ async def test_publisher_reconciles_applied_config_and_ready_agent_identity(
         assert req.headers["X-Local-MindRoom-Client-Id"] == "example-id"
         assert req.headers["X-Local-MindRoom-Client-Secret"] == "example-secret"
         assert b"example-matrix-token" not in req.content
-        bodies.put_nowait(json.loads(req.content))
-        return httpx.Response(result)
+        body = json.loads(req.content)
+        bodies.put_nowait(body)
+        return httpx.Response(204 if body["shares"] else next(clear_results, 204))
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(request), **kw))
     monkeypatch.setattr(shares, "_REFRESH_SECONDS", 0.02)
@@ -135,13 +138,14 @@ async def test_publisher_reconciles_applied_config_and_ready_agent_identity(
         changed.set()
         first = await asyncio.wait_for(bodies.get(), timeout=2)
         assert first == {"shares": [{"user_id": _AGENT, "openid_token": "proof-1", "recipients": [_GUEST]}]}
-        result = 204
         # Without a notification another reconcile still renews the lease using fresh proof.
         second = await asyncio.wait_for(bodies.get(), timeout=2)
         assert second == {"shares": [{"user_id": _AGENT, "openid_token": "proof-2", "recipients": [_GUEST]}]}
         applied = _config(paths, guests=[_GUEST], desktop_pairing="disabled")
         changed.set()
-        assert await asyncio.wait_for(bodies.get(), timeout=2) == {"shares": []}
+        # A failed clear stays pending until the service accepts an empty snapshot.
+        for _ in range(2):
+            assert await asyncio.wait_for(bodies.get(), timeout=2) == {"shares": []}
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(bodies.get(), timeout=0.05)
     finally:

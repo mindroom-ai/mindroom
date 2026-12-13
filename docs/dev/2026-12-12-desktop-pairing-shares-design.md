@@ -21,19 +21,18 @@ A linked installation must also own the namespace (or have an explicit plain-ID 
 The service verifies a bounded batch before replacing the snapshot atomically, then expires discovery if the running deployment stops renewing it.
 Discovery is never a substitute for a fresh check at pairing time.
 
-For the authenticated guest, `GET /v1/local-mindroom/connections` can include:
+For the authenticated guest, `GET /v1/local-mindroom/connections` returns their connections and a `desktop_pairing_shares` array, which is empty when no shares are available:
 
 ```json
 {
+  "connections": [],
   "desktop_pairing_shares": [
     {"user_id":"@mindroom_lark_ab12cd34:mindroom.chat","agent_name":"lark","namespace":"ab12cd34"},
     {"user_id":"@mindroom_wren:mindroom.chat","agent_name":"wren","namespace":""}
-  ],
-  "desktop_pairing_grants": ["@mindroom_wren:mindroom.chat"]
+  ]
 }
 ```
 
 The structured field is recipient-specific, never conveys ownership, and does not disclose other recipients, operators, or foreign connections.
-An empty namespace explicitly describes a plain ID; the compatibility field contains only plain IDs.
-Deploy provisioning first, then the matching Chat and deployment backend with sharing configured.
-Verify the new structured response privately as the intended recipient before removing any deprecated plain-ID grant file entry; the old field alone does not demonstrate publication or runtime permission.
+An empty namespace explicitly describes a plain ID.
+See [Hosted Matrix](../deployment/hosted-matrix.md#coordinate-the-desktop-pairing-upgrade) for the coordinated upgrade and per-agent sharing configuration.

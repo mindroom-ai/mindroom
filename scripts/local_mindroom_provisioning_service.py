@@ -101,18 +101,8 @@ only installs you fully control. The OpenID-authenticated ownership check is
 narrower: only an active namespaced connection confers ownership of names in
 its claimed namespace, and the bare ``mindroom_router`` is never reported.
 
-Deprecated desktop pairing discovery grants: optionally set ``MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE``
-(``desktopPairingGrantsFile`` on NixOS) to a private JSON file such as
-``{"@alice:example.org": ["@mindroom_lark:example.org"]}``.
-Keep the file in an operator-controlled directory outside the Nix store, readable only by the service and trusted operators.
-List only same-server human accounts and exact plain agent accounts you control and approve for them.
-The grants are visible only to the named human in ``GET /v1/local-mindroom/connections``, even without a paired install.
-Names ending in claimed or generated-looking namespace suffixes are not offered.
-They do not confer agent ownership or change registration or runtime access policy.
-An unset path disables the legacy input; an invalid file prevents startup.
-Remove a migrated entry and restart the service after checking the new ``desktop_pairing_shares`` response.
-A linked runtime publishes those renewable shares with an exact-agent OpenID proof per agent.
-Neither discovery input grants runtime permission or affects an already paired desktop.
+A linked runtime publishes renewable desktop pairing shares with an exact-agent OpenID proof per agent.
+The shares are visible only to their recipients in ``GET /v1/local-mindroom/connections`` and do not grant runtime permission.
 """
 
 from __future__ import annotations
@@ -129,7 +119,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -164,7 +154,6 @@ NAMESPACE_LENGTH = 8
 _PROVISIONED_NAMESPACE_RE = re.compile(rf"(?:[{re.escape(NAMESPACE_ALPHABET)}]{{{NAMESPACE_LENGTH}}}|[0-9a-f]{{8}})")
 MANAGED_AGENT_USERNAME_PREFIX = "mindroom_"
 MATRIX_LOCALPART_RE = re.compile(r"\A[-a-z0-9._=/+]+\Z")
-_DESKTOP_PAIRING_GRANTS_FILE_ENV = "MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE"
 _DESKTOP_PAIRING_AGENT_RE = re.compile(rf"{MANAGED_AGENT_USERNAME_PREFIX}[a-z0-9_]{{1,128}}")
 _DESKTOP_SHARE_AUDIENCE = "https://mindroom.chat/local-mindroom/desktop-pairing-shares"
 _DESKTOP_SHARE_LEASE = timedelta(minutes=6)  # Three 2-minute refresh intervals.
@@ -261,7 +250,6 @@ class ServiceConfig:
     forwarded_allow_ips: tuple[str, ...] = DEFAULT_FORWARDED_ALLOW_IPS
     required_room: str | None = None
     matrix_homeserver_api_url: str | None = None
-    desktop_pairing_grants: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def homeserver_api_url(self) -> str:
@@ -357,8 +345,7 @@ class ConnectionsResponse(BaseModel):
     """User-owned local connections and desktop pairing shares for this recipient."""
 
     connections: list[LocalConnectionOut]
-    desktop_pairing_grants: list[str] = Field(default_factory=list)
-    desktop_pairing_shares: list[DesktopPairingShareOut] = Field(default_factory=list)
+    desktop_pairing_shares: list[DesktopPairingShareOut]
 
 
 class CheckAgentsRequest(BaseModel):
@@ -605,53 +592,6 @@ def _canonical_localpart(user_id: object, matrix_server_name: str) -> str | None
     return None
 
 
-def _grant_localpart(user_id: object, matrix_server_name: str) -> str:
-    if (localpart := _canonical_localpart(user_id, matrix_server_name)) is not None:
-        return localpart
-    msg = f"{_DESKTOP_PAIRING_GRANTS_FILE_ENV} requires canonical Matrix user IDs on the configured server"
-    raise ValueError(msg)
-
-
-def _unique_desktop_grant_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    grants = dict(pairs)
-    if len(grants) != len(pairs):
-        msg = f"{_DESKTOP_PAIRING_GRANTS_FILE_ENV} must not contain duplicate human keys"
-        raise ValueError(msg)
-    return grants
-
-
-def _read_desktop_pairing_grants(raw: str | None, *, matrix_server_name: str) -> dict[str, tuple[str, ...]]:
-    """Load and validate the operator's private mapping of human to agent MXIDs."""
-    if not raw or not raw.strip():
-        return {}
-    try:
-        data = json.loads(
-            Path(raw.strip()).expanduser().read_text(encoding="utf-8"),
-            object_pairs_hook=_unique_desktop_grant_keys,
-        )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        msg = f"{_DESKTOP_PAIRING_GRANTS_FILE_ENV} must point to a readable JSON file"
-        raise ValueError(msg) from None
-
-    human_mapping_error = f"{_DESKTOP_PAIRING_GRANTS_FILE_ENV} must map human MXIDs to arrays of agent MXIDs"
-    if not isinstance(data, dict):
-        raise ValueError(human_mapping_error)  # noqa: TRY004 - malformed file contents, not an argument type error
-    grants: dict[str, tuple[str, ...]] = {}
-    for human_id, agent_ids in data.items():
-        human = _grant_localpart(human_id, matrix_server_name)
-        if human.startswith(MANAGED_AGENT_USERNAME_PREFIX) or not isinstance(agent_ids, list):
-            raise ValueError(human_mapping_error)
-        for agent_id in agent_ids:
-            localpart = _grant_localpart(agent_id, matrix_server_name)
-            if localpart == f"{MANAGED_AGENT_USERNAME_PREFIX}router" or not _DESKTOP_PAIRING_AGENT_RE.fullmatch(
-                localpart,
-            ):
-                msg = f"{_DESKTOP_PAIRING_GRANTS_FILE_ENV} requires managed agent MXIDs other than the router"
-                raise ValueError(msg)
-        grants[human_id] = tuple(dict.fromkeys(agent_ids))
-    return grants
-
-
 def _load_service_config_from_env() -> ServiceConfig:
     raw_matrix_homeserver = os.getenv("MATRIX_HOMESERVER", "https://mindroom.chat").strip()
     if not raw_matrix_homeserver:
@@ -731,10 +671,6 @@ def _load_service_config_from_env() -> ServiceConfig:
         forwarded_allow_ips=forwarded_allow_ips,
         required_room=required_room,
         matrix_homeserver_api_url=matrix_homeserver_api_url,
-        desktop_pairing_grants=_read_desktop_pairing_grants(
-            os.getenv(_DESKTOP_PAIRING_GRANTS_FILE_ENV),
-            matrix_server_name=matrix_server_name,
-        ),
     )
 
 
@@ -1480,20 +1416,9 @@ async def list_connections(
     async with state.lock:
         _enforce_rate_limit_unlocked(state, key=f"connections:list:{user_id}", limit=60, window_seconds=60)
         connections = [_serialize_connection(c) for c in state.connections.values() if c.user_id == user_id]
-        grants = [
-            agent_id
-            for agent_id in config.desktop_pairing_grants.get(user_id, ())
-            if not _has_provisioned_namespace_suffix(agent_id[1:].partition(":")[0], state.claimed_namespaces)
-        ]
         shares = _list_desktop_shares(state, config.matrix_server_name, user_id)
-    # Only plain identities have a safe legacy representation.
-    grants.extend(share.user_id for share in shares if share.namespace == "")
     response.headers["Cache-Control"] = "private, no-store"
-    return ConnectionsResponse(
-        connections=connections,
-        desktop_pairing_grants=list(dict.fromkeys(grants)),
-        desktop_pairing_shares=shares,
-    )
+    return ConnectionsResponse(connections=connections, desktop_pairing_shares=shares)
 
 
 def _desktop_share_name(user_id: str, namespace: str, server: str, claimed_namespaces: set[str]) -> str | None:

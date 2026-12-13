@@ -144,7 +144,7 @@ async def _publish_snapshot(
             headers=headers,
             json={"shares": projection},
         )
-    if (response.status_code == 204 and not shares) or response.status_code in {404, 405}:
+    if response.status_code == 204 and not shares:
         marker.unlink(missing_ok=True)
     return response
 

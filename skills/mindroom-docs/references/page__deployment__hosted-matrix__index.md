@@ -161,18 +161,10 @@ This does not delete or disable any device already paired, or change what the Ma
 To stop an existing pairing, the computer owner can use Stop, disconnect, or Revoke on their own device.
 An offline install's shared entries disappear from discovery after a few minutes.
 
-### Replace legacy operator grants
+### Coordinate the Desktop pairing upgrade
 
-**Before upgrading a plain-ID deployment that relies on legacy grants**, check whether it has a linked owner and credentials.
-A legacy discovery grant alone will not allow new pairing after the backend upgrade; existing devices stay paired.
-If the deployment already had a namespace-exempt link, [recover that same link's owner and credentials](#pair-again) when possible to keep plain IDs eligible for sharing.
-For a truly unlinked deployment, run `mindroom connect`, restart MindRoom, and share an agent with an ID in the assigned namespace; have recipients use that new ID.
-Connecting alone does not migrate old plain IDs.
+Upgrade the provisioning service first, then upgrade the MindRoom backend and recipients' MindRoom Chat clients together.
+Remove any operator grant-file setting from the provisioning configuration before upgrading; configure sharing with `desktop_pairing_users` on each agent instead.
 
-Upgrade the provisioning service first, then deploy the matching backend with `desktop_pairing_users` and upgrade the recipients' MindRoom Chat clients.
-Before removing a legacy grant, privately verify that `GET /v1/local-mindroom/connections` as the intended recipient lists the exact agent in `desktop_pairing_shares`, and that new pairing works.
-The older `desktop_pairing_grants` list alone is not proof: it includes deprecated operator grants as well as plain agent IDs from the new projection, and never namespaced IDs.
-
-The optional `MINDROOM_PROVISIONING_DESKTOP_PAIRING_GRANTS_FILE` (`services.mindroom-local-provisioning.desktopPairingGrantsFile` on NixOS) remains a deprecated plain-ID discovery input, not a runtime permission.
-Keep it private, outside the Nix store and writable only by trusted operators.
-Remove migrated entries and restart the provisioning service, or unset the setting (use `null` on NixOS) and restart when no legacy entries remain.
+If an existing namespace-exempt install has lost its linked owner or credentials, [recover that same link](#pair-again) to keep sharing its plain IDs.
+If the install was never linked, run `mindroom connect`, restart MindRoom, and ask recipients to use the shared agent's ID in the assigned namespace.
