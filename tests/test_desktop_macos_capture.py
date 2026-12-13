@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import platform
 import sys
+import weakref
 from contextlib import nullcontext
 from functools import partial
 from types import SimpleNamespace
@@ -97,6 +98,48 @@ def framework(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         window=window,
         display=display,
     )
+
+
+@pytest.mark.asyncio
+async def test_direct_capture_check_discards_content_without_accessing_metadata_or_capturing(
+    framework: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even a retained completion block must not keep the window list alive."""
+
+    class OpaqueContent:
+        __slots__ = ("__weakref__",)
+
+    payloads: list[weakref.ReferenceType[OpaqueContent]] = []
+
+    def enumerate_content(_exclude: bool, _on_screen: bool, complete: Callable[[object, None], None]) -> None:
+        content = OpaqueContent()
+        payloads.append(weakref.ref(content))
+        complete(content, None)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ScreenCaptureKit",
+        SimpleNamespace(SCShareableContent=framework.api.SCShareableContent),
+    )
+    framework.shared.side_effect = enumerate_content
+    assert await macos_capture.check_direct_capture(lambda: True) is None
+    assert framework.shared.call_args[0][:2] == (True, True)
+    framework.shared.assert_called_once()
+    assert [payload() for payload in payloads] == [None]
+
+
+@pytest.mark.asyncio
+async def test_direct_capture_check_times_out_with_no_callback(
+    framework: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lost OS reply gives the caller a deadline and doesn't cause a retry."""
+    monkeypatch.setattr(macos_capture, "_CAPTURE_TIMEOUT_SECONDS", 0.2)
+    framework.shared.side_effect = lambda *_args: None
+    with pytest.raises(TimeoutError):
+        await macos_capture.check_direct_capture(lambda: True)
+    framework.shared.assert_called_once()
 
 
 def test_window_capture_uses_exact_content_and_retina_size(framework: SimpleNamespace) -> None:

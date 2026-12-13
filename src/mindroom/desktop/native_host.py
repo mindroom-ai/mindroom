@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import platform
 import stat
 import sys
 from contextlib import contextmanager, suppress
@@ -79,6 +80,7 @@ _DEVICE_ACTIONS = frozenset(
         "dashboard_configuration",
         "request_permission",
         "inspect_browser_extension",
+        "check_direct_capture",
         "install_browser_extension",
     },
 )
@@ -192,11 +194,14 @@ class _NativeDesktopHost:
     def status(self) -> dict[str, object]:
         """Return device-wide state and each account's redacted status."""
         state = "stopping" if self._shutting_down else "stopped" if self._helper_stopped else "running"
+        permissions = _permission_status()
+        if _direct_capture_check_supported():
+            permissions["direct_capture_check_supported"] = True
         return {
             "device": {
                 **native_computer_metadata(),
                 "helper": {"state": state, "version": self._helper_version},
-                "permissions": _permission_status(),
+                "permissions": permissions,
                 "extension_peer": self._extension_hub.status_summary(),
             },
             "accounts": {key: self._account_status(slot) for key, slot in sorted(self._slots.accounts.items())},
@@ -316,6 +321,7 @@ class _NativeDesktopHost:
             "stop",
             "dashboard_configuration",
             "inspect_browser_extension",
+            "check_direct_capture",
         }:
             return await self._handle_guarded(request)
         async with self._setup_lock:
@@ -386,6 +392,13 @@ class _NativeDesktopHost:
 
             _expect_keys(parameters, set())
             return {"installation": await asyncio.to_thread(inspect_browser_extension)}
+        if action == "check_direct_capture":
+            _expect_keys(parameters, set())
+            self._require_available()
+            if self._helper_stopped:
+                raise NativeProtocolError("not_running", "The native desktop helper has stopped.")
+            await _check_direct_capture()
+            return {}
         if action == "install_browser_extension":
             from mindroom.desktop.browser_extension_install import install_browser_extension
 
@@ -1780,6 +1793,32 @@ def _optional_controller_key(parameters: dict[str, object]) -> tuple[dict[str, o
         return parameters, None
     controller_key = _required_text(parameters, "controller_key")
     return {key: value for key, value in parameters.items() if key != "controller_key"}, controller_key
+
+
+def _direct_capture_check_supported() -> bool:
+    if sys.platform != "darwin":
+        return False
+    major = platform.mac_ver()[0].partition(".")[0]
+    return major.isdecimal() and int(major) >= 14
+
+
+async def _check_direct_capture() -> None:
+    try:
+        if _direct_capture_check_supported():
+            from mindroom.desktop.macos_capture import check_direct_capture
+
+            await check_direct_capture(lambda: _permission_status()["gui_permissions_ready"] is True)
+            return
+    except PermissionError:
+        raise NativeProtocolError(
+            "permission_missing",
+            "Grant Accessibility and Screen Recording before checking.",
+        ) from None
+    except TimeoutError:
+        raise NativeProtocolError("direct_capture_check_timeout", "The macOS direct capture check timed out.") from None
+    except Exception:
+        raise NativeProtocolError("direct_capture_check_failed", "The macOS direct capture check failed.") from None
+    raise NativeProtocolError("direct_capture_check_unavailable", "Direct capture checks require macOS 14 or later.")
 
 
 def _permission_status() -> dict[str, object]:

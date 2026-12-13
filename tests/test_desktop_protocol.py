@@ -172,6 +172,7 @@ def test_browser_commands_share_the_pinned_desktop_wire_protocol(action: str) ->
     ("field", "value", "match"),
     [
         ("action", "shell", "Unsupported desktop action"),
+        ("action", "check_direct_capture", "Unsupported desktop action"),
         ("sequence", -1, "non-negative"),
         ("expires_at_ms", 1_000, "TTL"),
         ("expires_at_ms", 1_000 + MAX_COMMAND_TTL_MS + 1, "TTL"),
