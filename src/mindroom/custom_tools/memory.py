@@ -302,7 +302,7 @@ class MemoryTools(Toolkit):
                 require_mem0_llm_allowed(config)
             # A plugin's duplicate check belongs inside its write, never in a broader search.
             lookup = backend in {"file", "mem0"}
-            similar = await self._similar_memories(content, config) if lookup else []
+            related = await self._similar_memories(content, config) if lookup else []
             with self._live_scope():
                 if lookup:
                     # The live zone or destination tags may have tightened during the lookup.
@@ -321,18 +321,16 @@ class MemoryTools(Toolkit):
             return f"Failed to store memory: {detail}"
         if result is None:
             return "Nothing stored."
-        if backend.startswith("plugin:"):
-            message = {
-                "created": f"Memorized: {content}",
-                "updated": f"Updated memory: {content}",
-                "duplicate": "Memory already present.",
-                "similar": "Similar memory found; nothing stored.",
-            }[result.status]
+        message = {
+            "created": f"Memorized: {content}",
+            "updated": f"Updated memory: {content}",
+            "duplicate": "Memory already present.",
+            "similar": "Similar memory found; nothing stored.",
+        }[result.status]
+        if result.status != "created" or not related:
             return _with_matches(message, result.similar[:_SIMILAR_MEMORY_LIMIT])
-        if not similar:
-            return f"Memorized: {content}"
-        lines = [f"Memorized: {content}", "", "Similar existing memories:"]
-        lines.extend(_numbered_rows(similar))
+        lines = [message, "", "Similar existing memories:"]
+        lines.extend(_numbered_rows(related))
         lines.append(
             'If the new memory corrects one of these, rewrite that entry with memory(action="update", ...), '
             "keeping its other details, so no stored memory contradicts the correction.",
