@@ -17,7 +17,7 @@ import scripts.local_mindroom_provisioning_service as provisioning
 from mindroom import requester_identity
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
-from mindroom.matrix import provisioning_desktop_shares as shares
+from mindroom.desktop import share_publication as shares
 from mindroom.matrix.state import matrix_state_for_runtime
 from tests.test_local_mindroom_provisioning_service import (
     _CONNECTIONS_URL,

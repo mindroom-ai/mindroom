@@ -54,6 +54,7 @@ from mindroom.config.runtime import validate_tool_registry
 from mindroom.constants import ROUTER_AGENT_NAME, tracking_dir
 from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.desktop.identity import controller_identity_for_live_bot
+from mindroom.desktop.share_publication import run_desktop_pairing_share_publication
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.embeddings.embedder_health import check_embedder_health, handle_embedder_config_reload
 from mindroom.event_journal.approval_signals import DecidedCard
@@ -82,7 +83,6 @@ from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.health import reset_matrix_sync_health
 from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.matrix.provenance import TurnOutput
-from mindroom.matrix.provisioning_desktop_shares import run_desktop_pairing_share_publication
 from mindroom.matrix.provisioning_heartbeat import run_provisioning_heartbeat
 from mindroom.matrix.room_cleanup import cleanup_all_orphaned_bots
 from mindroom.matrix.users import load_agent_user

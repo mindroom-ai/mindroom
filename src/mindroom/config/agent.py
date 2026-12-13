@@ -52,8 +52,7 @@ from mindroom.config.validation import (
     validate_matrix_localpart,
     validate_unique_entries,
 )
-from mindroom.matrix.identity import parse_current_matrix_user_id
-from mindroom.matrix_identifiers import has_agent_username
+from mindroom.matrix_identifiers import has_agent_username, validate_matrix_user_id
 from mindroom.tool_system.worker_routing import WorkerScope, agent_workspace_relative_path
 
 __all__ = [
@@ -628,7 +627,8 @@ class AgentConfig(BaseModel):
         """Require distinct, exact human account IDs, not managed bot names or globs."""
         for value in values:
             try:
-                if not has_agent_username(value) and parse_current_matrix_user_id(value) == value:
+                if not has_agent_username(value):
+                    validate_matrix_user_id(value)
                     continue
             except ValueError:
                 pass

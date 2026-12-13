@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from typing import TYPE_CHECKING
 
@@ -24,14 +25,20 @@ __all__ = [
     "namespaced_username_localpart",
     "server_emoji_alias_localpart",
     "split_concrete_matrix_user_ids",
+    "split_matrix_user_id",
     "storable_matrix_id",
     "storable_text",
     "unnamespaced_agent_name_from_username_localpart",
+    "valid_matrix_server_name",
+    "validate_matrix_user_id",
 ]
 
 _AGENT_USERNAME_PREFIX = "mindroom_"
 _NAMESPACE_PATTERN = re.compile(r"^[a-z0-9]{4,32}$")
 _MAX_MATRIX_ID_BYTES = 255  # Matrix limits complete IDs to 255 UTF-8 bytes.
+_CURRENT_USER_LOCALPART_PATTERN = re.compile(r"^[a-z0-9._=/+-]+$")
+_SERVER_DNS_LABEL_PATTERN = re.compile(r"^[A-Za-z0-9-]{1,63}$")
+_SERVER_IPV6_LITERAL_PATTERN = re.compile(r"^[0-9A-Fa-f:.]{2,45}$")
 
 
 def _normalize_namespace(namespace: str | None) -> str | None:
@@ -147,6 +154,97 @@ def storable_text(value: object) -> str | None:
 def storable_matrix_id(value: object) -> str | None:
     """Return storable ID text within Matrix's byte limit, without imposing an ID format."""
     return _storable_text(value, max_bytes=_MAX_MATRIX_ID_BYTES)
+
+
+def split_matrix_user_id(matrix_id: str) -> tuple[str, str]:
+    """Split a Matrix user ID without imposing the current creation grammar."""
+    if not matrix_id.startswith("@"):
+        msg = f"Invalid Matrix ID: {matrix_id}"
+        raise ValueError(msg)
+    username, separator, domain = matrix_id[1:].partition(":")
+    if not separator:
+        msg = f"Invalid Matrix ID, missing domain: {matrix_id}"
+        raise ValueError(msg)
+    if "\x00" in username:
+        msg = f"Invalid Matrix ID localpart: {matrix_id}"
+        raise ValueError(msg)
+    return username, domain
+
+
+def validate_matrix_user_id(matrix_id: str, *, allow_historical_localpart: bool = False) -> None:
+    """Validate a complete ID against the current grammar unless legacy localparts are allowed."""
+    username, domain = split_matrix_user_id(matrix_id)
+    invalid_localpart = (
+        any(0xD800 <= ord(char) <= 0xDFFF for char in username)
+        if allow_historical_localpart
+        else _CURRENT_USER_LOCALPART_PATTERN.fullmatch(username) is None
+    )
+    if invalid_localpart:
+        msg = f"Invalid Matrix ID localpart: {matrix_id}"
+        raise ValueError(msg)
+    if not valid_matrix_server_name(domain):
+        msg = f"Invalid Matrix ID server name: {matrix_id}"
+        raise ValueError(msg)
+    try:
+        encoded_matrix_id = matrix_id.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        msg = f"Invalid Matrix ID: {matrix_id}"
+        raise ValueError(msg) from exc
+    if len(encoded_matrix_id) > _MAX_MATRIX_ID_BYTES:
+        msg = f"Invalid Matrix ID length: {matrix_id}"
+        raise ValueError(msg)
+
+
+def valid_matrix_server_name(server_name: str) -> bool:
+    """Return whether a value matches the Matrix server_name grammar."""
+    if not server_name:
+        return False
+
+    if server_name.startswith("["):
+        return _valid_bracketed_ipv6_server_name(server_name)
+
+    if ":" in server_name:
+        host, port = server_name.rsplit(":", 1)
+        return _valid_unbracketed_server_host(host) and _valid_port(port)
+
+    return _valid_unbracketed_server_host(server_name)
+
+
+def _valid_unbracketed_server_host(host: str) -> bool:
+    if not host or len(host) > 255:
+        return False
+    return all(_SERVER_DNS_LABEL_PATTERN.fullmatch(label) is not None for label in host.split("."))
+
+
+def _valid_bracketed_ipv6_server_name(server_name: str) -> bool:
+    host, port = _split_bracketed_server_name(server_name)
+    if host is None or not _valid_port(port):
+        return False
+    ipv6_literal = host[1:-1]
+    if _SERVER_IPV6_LITERAL_PATTERN.fullmatch(ipv6_literal) is None:
+        return False
+    try:
+        ipaddress.IPv6Address(ipv6_literal)
+    except ValueError:
+        return False
+    return True
+
+
+def _split_bracketed_server_name(server_name: str) -> tuple[str | None, str | None]:
+    closing_bracket_index = server_name.find("]")
+    if closing_bracket_index == -1:
+        return None, None
+    host = server_name[: closing_bracket_index + 1]
+    remainder = server_name[closing_bracket_index + 1 :]
+    if not remainder:
+        return host, None
+    if not remainder.startswith(":"):
+        return None, None
+    return host, remainder[1:]
+
+
+def _valid_port(port: str | None) -> bool:
+    return port is None or (1 <= len(port) <= 5 and port.isdecimal() and int(port) <= 65535)
 
 
 def is_concrete_matrix_user_id(user_id: str) -> bool:

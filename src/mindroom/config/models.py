@@ -56,7 +56,7 @@ from mindroom.constants import (
 )
 from mindroom.credentials.policy import credential_service_policy
 from mindroom.credentials.service_names import validate_service_name
-from mindroom.matrix.identity import valid_matrix_server_name
+from mindroom.matrix_identifiers import valid_matrix_server_name
 from mindroom.model_defaults import OPENAI_EMBEDDING_SMALL
 from mindroom.providers.names import PROVIDER_ROUTES, provider_route
 from mindroom.tool_system.worker_routing import WorkerScope  # noqa: TC001

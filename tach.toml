@@ -6140,20 +6140,6 @@ depends_on = [
 ]
 
 [[modules]]
-path = "mindroom.matrix.provisioning_desktop_shares"
-depends_on = [
-    "mindroom.constants",
-    "mindroom.desktop.configuration",
-    "mindroom.logging_config",
-    "mindroom.matrix.provisioning",
-    "mindroom.matrix.provisioning_env",
-    "mindroom.matrix_identifiers",
-    "mindroom.matrix_openid",
-    "mindroom.path_confinement",
-]
-visibility = ["mindroom.orchestrator"]
-
-[[modules]]
 path = "mindroom.matrix.provisioning_heartbeat"
 depends_on = [
     "mindroom.matrix.provisioning",
@@ -6459,11 +6445,11 @@ depends_on = [
     "mindroom.constants",
     "mindroom.delegation.recovery",
     "mindroom.desktop.identity",
+    "mindroom.desktop.share_publication",
     "mindroom.embeddings.embedder_health",
     "mindroom.event_journal.opening",
     "mindroom.integrations",
     "mindroom.knowledge.watch",
-    "mindroom.matrix.provisioning_desktop_shares",
     "mindroom.matrix.provisioning_heartbeat",
     "mindroom.matrix.room_cleanup",
     "mindroom.matrix.users",
@@ -7087,7 +7073,7 @@ depends_on = [
     "mindroom.config.legacy_fields",
     "mindroom.config.room_activity",
     "mindroom.config.validation",
-    "mindroom.matrix.identity",
+    "mindroom.matrix_identifiers",
     "mindroom.model_defaults",
     "mindroom.credentials.service_names",
 ]
@@ -8191,6 +8177,20 @@ depends_on = [
     "mindroom.matrix_identifiers",
     "mindroom.requester_identity",
 ]
+
+[[modules]]
+path = "mindroom.desktop.share_publication"
+depends_on = [
+    "mindroom.constants",
+    "mindroom.desktop.configuration",
+    "mindroom.logging_config",
+    "mindroom.matrix.provisioning",
+    "mindroom.matrix.provisioning_env",
+    "mindroom.matrix_identifiers",
+    "mindroom.matrix_openid",
+    "mindroom.path_confinement",
+]
+visibility = ["mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.desktop.credentials"
@@ -9572,7 +9572,7 @@ depends_on = [
     "mindroom.cli.env_file",
     "mindroom.cli.owner",
     "mindroom.constants",
-    "mindroom.matrix.identity",
+    "mindroom.matrix_identifiers",
 ]
 visibility = ["mindroom.cli.config"]
 
@@ -15367,7 +15367,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.model_catalog"
-depends_on = ["mindroom.matrix.identity", "mindroom.logging_config"]
+depends_on = ["mindroom.matrix_identifiers", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.command_catalog_receiver"
@@ -20704,7 +20704,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.matrix.identity"
-depends_on = ["mindroom.matrix.state"]
+depends_on = ["mindroom.matrix.state", "mindroom.matrix_identifiers"]
 
 [[modules]]
 path = "mindroom.matrix.image_handler"
@@ -20803,7 +20803,7 @@ path = "mindroom.matrix.message_builder"
 depends_on = [
     "mindroom.matrix_content_keys",
     "mindroom.matrix.event_info",
-    "mindroom.matrix.identity",
+    "mindroom.matrix_identifiers",
     "mindroom.matrix.inline_dollar_math",
 ]
 
@@ -20991,7 +20991,6 @@ depends_on = [
     "mindroom.config.skill_learning",
     "mindroom.config.tool_aliases",
     "mindroom.config.validation",
-    "mindroom.matrix.identity",
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.worker_routing",
 ]

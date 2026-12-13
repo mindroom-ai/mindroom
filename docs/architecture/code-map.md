@@ -593,7 +593,6 @@ Matrix sync callback
 | `matrix/inline_dollar_math.py` | Inline dollar math and currency boundary matching for formatted messages |
 | `matrix/guarded_rooms.py` | The one room a task context may send into only from an allowed scope, checked by every Matrix send: a contact turn guards its contact room, and `matrix_message` allows the sends its contact policy approved |
 | `matrix/provisioning.py` | Hosted provisioning client flow used for local pairing and server-side agent registration |
-| `matrix/provisioning_desktop_shares.py` | Renewable discovery for applied Desktop pairing shares, proven by the authenticated agents themselves; not an authorization source |
 | `matrix/provisioning_heartbeat.py` | Best-effort startup and periodic "last seen" heartbeat from paired installs to the hosted provisioning service |
 | `matrix/provisioning_env.py` | Slim environment readers deciding whether a hosted install registers by token, shared secret, or pairing, plus the paired-install client-credential headers (no Matrix/HTTP imports) |
 | `matrix/image_handler.py` | Image message download, decryption, and AI processing |
@@ -606,7 +605,8 @@ Matrix sync callback
 | `matrix/thread_membership.py` | Canonical Matrix thread identity and transitive relation membership |
 | `matrix/projected_thread_membership.py` | Thread-root proofs for tools and outbound mutations, read from the conversation projection like turns |
 | `matrix/thread_forks.py` | Forked threads: the parent chain's messages up to each fork point in front of a fork's reads, fork-root detection, and the parent threads a fork's attachments may come from |
-| `matrix/identity.py` | Matrix ID parsing and utilities |
+| `matrix_identifiers.py` | Matrix ID syntax validation and naming independent of the Matrix runtime |
+| `matrix/identity.py` | Matrix ID parsing and persisted account identity helpers |
 | `matrix/mentions.py` | Matrix mention formatting |
 | `matrix/joined_members.py` | A room's joined members, read again while the durable client refuses a read that a membership change raced |
 | `matrix/member_display_names.py` | Current member display names snapshotted from the synced nio room cache for model-facing `<msg>` tags |
@@ -702,6 +702,7 @@ Matrix sync callback
 | `custom_tools/read_tool_output.py` | `read_tool_output`: bounded paging and literal search of pruned inline results |
 | `thread_export/workspace_sync.py` | Always-on debounced runner that keeps `<workspace>/thread_exports/` current through the live bots' clients and journal principals |
 | `background_tasks.py` | Background task management for non-blocking operations, and `SupervisedLoop`, which restarts a crashed long-running loop with backoff |
+| `desktop/share_publication.py` | Renewable discovery for applied Desktop pairing shares, proven by the authenticated agents themselves; not an authorization source |
 | `desktop/session.py` | Owns the desktop device's durable NIO session and storage binding |
 | `desktop/transport.py` | Polls owned to-device work and acknowledges only after durable command admission |
 | `desktop/command_journal.py` | Persists command admission, execution outcomes, and pending responses |
