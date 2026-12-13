@@ -9,11 +9,12 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from contextvars import Context
 from dataclasses import asdict, dataclass
 from time import monotonic
-from typing import TYPE_CHECKING, Annotated, Any, NoReturn, cast
+from typing import TYPE_CHECKING, Annotated, Any, NoReturn, Protocol, cast, runtime_checkable
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 import mcp.types as mcp_types
+from anyio import ClosedResourceError
 from httpx2 import HTTPStatusError
 from mcp import ClientSession
 from mcp import MCPError as SdkMCPError
@@ -73,16 +74,20 @@ from mindroom.tool_system.filters import tool_name_allowed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
+    from typing import Self
 
+    from mcp.client._transport import WriteStream
     from mcp.client.session import IncomingMessage, MessageHandlerFnT
     from mcp.shared.dispatcher import ProgressFnT
-    from mcp.shared.message import ClientMessageMetadata
+    from mcp.shared.message import ClientMessageMetadata, SessionMessage
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.tool_system.tool_function import ToolValue
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+    type _SessionStartupResult = tuple[ClientSession, MCPServerCatalog, WriteStream[SessionMessage]]
 
 __all__ = ["MCPServerManager"]
 
@@ -183,9 +188,26 @@ def _healthy_approval_catalog(state: MCPServerState) -> MCPServerCatalog | None:
     return state.catalog
 
 
+@runtime_checkable
+class _CloneableWriteStream(Protocol):
+    """Local memory stream operations supported by the built-in MCP transports."""
+
+    def clone(self) -> Self: ...
+    def close(self) -> None: ...
+
+
 def _session_is_alive(state: MCPServerState) -> bool:
     owner_task = state.session_owner_task
-    return state.connected and state.session is not None and (owner_task is None or not owner_task.done())
+    if not state.connected or state.session is None or (owner_task is not None and owner_task.done()):
+        return False
+    if isinstance(writer := state.session_write_stream, _CloneableWriteStream):
+        # The SSE writer can close its channel while the owner and GET reader are still running.
+        # Cloning checks the local channel without sending a message or accessing SDK internals.
+        try:
+            writer.clone().close()
+        except ClosedResourceError:
+            return False
+    return True
 
 
 def _oauth_lease_version(access_token: str, credential_generation: str) -> MCPOAuthLeaseVersion:
@@ -1600,7 +1622,7 @@ class MCPServerManager:
     ) -> MCPServerCatalog:
         self._require_active_state(state)
         loop = asyncio.get_running_loop()
-        ready: asyncio.Future[tuple[ClientSession, MCPServerCatalog]] = loop.create_future()
+        ready: asyncio.Future[_SessionStartupResult] = loop.create_future()
         close_request: asyncio.Future[float] = loop.create_future()
         handle = build_transport_handle(
             state.server_id,
@@ -1627,7 +1649,7 @@ class MCPServerManager:
                 initialize_result = await session.initialize()
                 catalog = await self._discover_catalog(state.server_id, state.config, session, initialize_result)
                 if not ready.done():
-                    ready.set_result((session, catalog))
+                    ready.set_result((session, catalog, write_stream))
                 await asyncio.shield(close_request)
             except asyncio.CancelledError:
                 if not ready.done():
@@ -1652,7 +1674,7 @@ class MCPServerManager:
         state.session_owner_task, state.session_close_request = owner_task, close_request
 
         try:
-            session, catalog = await asyncio.wait_for(
+            session, catalog, write_stream = await asyncio.wait_for(
                 asyncio.shield(ready),
                 timeout=state.config.startup_timeout_seconds,
             )
@@ -1665,7 +1687,7 @@ class MCPServerManager:
                 raise MCPTimeoutError(state.server_id, msg) from exc
             self._raise_runtime_exception(state.server_id, exc)
 
-        state.session = session
+        state.session, state.session_write_stream = session, write_stream
         logger.info(
             "MCP server connected",
             server_id=state.server_id,
@@ -1678,7 +1700,7 @@ class MCPServerManager:
         self,
         state: MCPServerState,
         owner_task: asyncio.Task[None],
-        ready: asyncio.Future[tuple[ClientSession, MCPServerCatalog]],
+        ready: asyncio.Future[_SessionStartupResult],
         close_request: asyncio.Future[float],
     ) -> None:
         state.session_owner_task = state.session_close_request = None
@@ -1919,7 +1941,7 @@ class MCPServerManager:
         state.session_close_request = None
         if state.connected:
             logger.info("MCP server disconnected", server_id=state.server_id, transport=state.config.transport)
-        state.session = None
+        state.session, state.session_write_stream = None, None
         state.connected = False
         state.oauth_session_lease_version = None
         state.oauth_transport_authorization_rejected = None

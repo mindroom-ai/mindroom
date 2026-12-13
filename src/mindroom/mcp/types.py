@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
     from mcp import ClientSession
+    from mcp.client._transport import WriteStream
+    from mcp.shared.message import SessionMessage
 
     from mindroom.mcp.config import MCPServerConfig
     from mindroom.mcp.errors import MCPError
@@ -123,6 +125,7 @@ class MCPServerState:
     call_lock: _AsyncReadWriteLock = field(default_factory=_AsyncReadWriteLock)
     catalog: MCPServerCatalog | None = None
     session: ClientSession | None = None
+    session_write_stream: WriteStream[SessionMessage] | None = None
     session_owner_task: asyncio.Task[None] | None = None
     session_close_request: asyncio.Future[float] | None = None
     semaphore: asyncio.Semaphore = field(init=False)

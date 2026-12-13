@@ -17,12 +17,13 @@ from httpcore2._backends.anyio import AnyIOBackend
 from mcp import ClientSession, MCPError
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CONNECTION_CLOSED, INTERNAL_ERROR, REQUEST_TIMEOUT
+from starlette.responses import Response
 
 import mindroom.mcp.transports as transport_module
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.mcp.config import MCPServerConfig
-from mindroom.mcp.errors import MCPTimeoutError
+from mindroom.mcp.errors import MCPConnectionError, MCPTimeoutError
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import MindRoomMCPToolkit
 from mindroom.mcp.transports import (
@@ -984,6 +985,52 @@ async def test_stalled_remote_post_acknowledgment_closes_the_serial_writer(
                 assert exc_info.value.code == CONNECTION_CLOSED
             finally:
                 release.set()
+
+
+@pytest.mark.asyncio
+async def test_manager_recovers_after_one_sse_message_post_fails(tmp_path: Path) -> None:
+    """Reconnect after a rejected POST closes the writer without replaying the failed call."""
+    server = MCPServer("SSE writer failure")
+    calls: list[str] = []
+    fail_next_post = False
+
+    @server.tool()
+    def echo(text: str) -> str:
+        calls.append(text)
+        return text
+
+    mcp_app = server.sse_app()
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        nonlocal fail_next_post
+        if fail_next_post and scope["type"] == "http" and scope["method"] == "POST":
+            fail_next_post = False
+            await Response(status_code=503)(scope, receive, send)
+            return
+        await mcp_app(scope, receive, send)
+
+    async with _serve_loopback(app, "/sse") as url:
+        runtime_paths = _runtime_paths(tmp_path)
+        config = validate_config_with_runtime(
+            {
+                "models": {"default": {"provider": "openai", "id": "test-model"}},
+                "mcp_servers": {"demo": {"transport": "sse", "url": url, "allow_loopback": True}},
+            },
+            runtime_paths,
+        )
+        manager = MCPServerManager(runtime_paths)
+        try:
+            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                await manager.sync_servers(config)
+                fail_next_post = True
+                with pytest.raises(MCPConnectionError, match="remote call outcome is unknown; retry manually") as exc:
+                    await manager.call_tool("demo", "echo", {"text": "do not replay"}, timeout_seconds=0.2)
+                assert isinstance(exc.value.__cause__, MCPTimeoutError)
+                result = await manager.call_tool("demo", "echo", {"text": "next call"})
+            assert result.content.startswith("next call")
+            assert calls == ["next call"]
+        finally:
+            await manager.shutdown()
 
 
 @pytest.mark.asyncio
