@@ -849,12 +849,13 @@ async def test_watch_pr_reports_seeded_ci_without_replaying_it(
             else [],
             "truncated": False,
         }
-        note_fragment = (
-            "will not re-notify; inspect ci.failed_checks now"
-            if already_failing
-            else "no ci_passing notification will fire for this baseline"
-        )
-        assert note_fragment in result["note"]
+        if already_failing:
+            assert "will not re-notify; inspect ci.failed_checks now" in result["note"]
+        else:
+            assert result["note"] == (
+                "All observed Check Runs already passed for this head SHA; "
+                "no ci_passing notification will fire for this baseline."
+            )
         expected_calls = ["/repos/ext/repo/pulls/4689", check_path]
         if not already_failing:
             expected_calls.append(suites_path)
@@ -1091,6 +1092,220 @@ async def test_ci_settle_from_seed(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        pytest.param({"mergeable_state": "dirty"}, "conflicting", id="dirty-state"),
+        pytest.param({"mergeable": False}, "conflicting", id="not-mergeable"),
+        pytest.param({"mergeable": False, "mergeable_state": "unknown"}, "conflicting", id="false-over-unknown"),
+        pytest.param({"mergeable": None, "mergeable_state": "dirty"}, "conflicting", id="dirty-over-null"),
+        pytest.param({"mergeable": None}, "unknown", id="null-mergeable"),
+        pytest.param({"mergeable_state": "unknown"}, "unknown", id="unknown-state"),
+        pytest.param({"mergeable": True}, "clear", id="mergeable"),
+        pytest.param({"mergeable_state": "blocked"}, "clear", id="blocked-state"),
+        pytest.param({}, "unavailable", id="missing-fields"),
+    ],
+)
+async def test_seed_pr_mergeability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fields: dict[str, str | bool | None],
+    expected: str,
+) -> None:
+    """Classify each GitHub mergeability field and give conflicts precedence over unknowns."""
+    repo, number = "ext/repo", 5
+    cfg, paths = _config(tmp_path)
+    fake = _FakeGitHub()
+    fake.set_json(f"/repos/{repo}/pulls/{number}", _pr(repo, number) | fields)
+    monkeypatch.setattr(ghc, "resolve_owner_github_token", AsyncMock(return_value=(None, "anonymous")))
+    async with fake.client() as http:
+        seeded = await github_pr.seed_github_pr_watch(
+            repo,
+            number,
+            ["merge"],
+            owner_user_id=_OWNER,
+            config=cfg,
+            runtime_paths=paths,
+            poll_interval_seconds=60,
+            webhook_source_id=None,
+            now=1.0,
+            client=http,
+        )
+    assert seeded.checkpoint.state["pr_mergeability"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resolution", "conclusion", "seed_gated"),
+    [
+        ("push", "skipped", False),
+        ("base", "skipped", False),
+        ("base", "skipped", True),
+        ("base-unknown", "skipped", False),
+        ("unknown", "skipped", False),
+        ("unknown", "skipped", True),
+        ("unknown", "success", False),
+        ("unknown", "success", True),
+    ],
+)
+async def test_ci_passing_waits_for_mergeability(  # noqa: PLR0915 - exercise the full once-watch lifecycle.
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    resolution: str,
+    conclusion: str,
+    seed_gated: bool,
+) -> None:
+    """A passing checks snapshot cannot consume a once-watch until mergeability clears."""
+    repo, tid = "ext/repo", "mergeability-ci"
+    fake = _FakeGitHub()
+    fake.seed_open(repo, 5)
+    pr_path = f"/repos/{repo}/pulls/5"
+    pr_etag = '"gated"'
+    checks = f"/repos/{repo}/commits/sha1/check-runs?per_page=100&page=1"
+    unknown = resolution == "unknown"
+    mergeable, mergeable_state = (None, "unknown") if unknown else (False, "dirty")
+    gated_pr = _pr(repo, 5) | {"mergeable": mergeable, "mergeable_state": mergeable_state}
+    runs = {"check_runs": [_chk(n, f"app-{n}", conclusion) for n in range(1, 4)]}
+    src = _gh_source([repo], allowed_events=["pull_request", "check_run"])
+    cfg, paths = _config(tmp_path, event_sources={"gh": src}, github_pr_polling_enabled=False)
+    store = ReactiveTriggerStore(paths)
+    if seed_gated:
+        fake.set_json(pr_path, gated_pr, etag=pr_etag)
+        fake.set_json(checks, runs, etag='"completed"')
+    async with _patch_github(monkeypatch, fake) as http:
+        with tool_runtime_context(_tool_ctx(cfg, paths)):
+            watch = await _watch(TriggersTools(), repo=repo, number=5, events=["ci"], trigger_id=tid, once=True)
+        assert (watch["status"], watch["delivery_mode"]) == ("ok", "webhook"), watch
+        poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
+        seed = _cp(store, tid)
+        now = seed.updated_at
+        if seed_gated:
+            assert watch["ci"]["status"] == "pending"
+            assert ("still computing PR mergeability" if unknown else "merge conflicts") in watch["note"]
+        else:
+            now += 120  # Initial head has already had time to settle.
+            fake.set_json(pr_path, gated_pr, etag=pr_etag)
+            fake.set_json(checks, runs, etag='"completed"')
+            assert _deliver_gh(src, cfg, paths, store, "check_run", repo, "skipped", now, action="completed")[2]
+            assert await poller.poll_due_once(now=now) == 0
+        gated = _cp(store, tid)
+        assert gated.state["pr_mergeability"] == ("unknown" if unknown else "conflicting")
+        assert (gated.state["last_ci_overall"], gated.state["checks_etag"]) == ("pending", None)
+        assert gated.state["ci_head_seen_at"] == seed.updated_at
+        assert gated.next_poll_at == gated.state["ci_suite_gate_poll_at"] == now + 60
+        assert not any("/check-suites?" in path for path, _, _ in fake.calls)
+        if resolution == "base-unknown":
+            computing_pr = _pr(repo, 5) | {"mergeable": None, "mergeable_state": "unknown"}
+            fake.set_json(pr_path, computing_pr, etag=pr_etag)
+        assert await poller.poll_due_once(now=now + 60) == 0  # No new webhook required.
+        if resolution == "base-unknown":
+            assert _cp(store, tid).state["pr_mergeability"] == "unknown"
+        assert [etag for path, etag, _ in fake.calls if path == pr_path][-1] is None
+        assert _cp(store, tid).next_poll_at == now + 180
+        assert _rule(store, tid).enabled
+        assert store.list_firings(trigger_id=tid) == []
+
+        sha = "sha2" if resolution == "push" else "sha1"
+        if sha == "sha2":
+            fake.seed_open(repo, 5, sha=sha)
+            checks = checks.replace("sha1", sha)
+            fake.set_json(checks, {"check_runs": [_chk(4, "unit", "success")]}, etag='"passed"')
+        resolved_etag = pr_etag if sha == "sha1" else '"push"'
+        fake.set_json(pr_path, _pr(repo, 5, sha=sha) | {"mergeable": True}, etag=resolved_etag)
+        now += 180
+        fake.calls.clear()
+        assert await poller.poll_due_once(now=now) == int(unknown)
+        assert [(path, etag) for path, etag, _ in fake.calls[:2]] == [(pr_path, None), (checks, None)]
+        if not unknown:
+            settling = _cp(store, tid)
+            assert settling.state["ci_head_seen_at"] == now
+            assert "ci_suite_gate_attempts" not in settling.state
+            assert settling.next_poll_at == now + 60
+            now += 60
+            assert await poller.poll_due_once(now=now) == 1
+        (firing,) = store.list_firings(trigger_id=tid)
+        assert [(item["type"], item["sha"]) for item in firing.event.data["items"]] == [("ci_passing", sha)]
+        assert store.claim_firing(firing.id, now=now) == "claimed"
+        assert _rule(store, tid).disabled_reason == "once_consumed"
+
+
+@pytest.mark.asyncio
+async def test_transient_unknown_keeps_passing_ci_baseline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unchanged head becoming unknown and then clear cannot re-notify a passing baseline."""
+    repo, tid = "ext/repo", "passing-ci"
+    fake = _FakeGitHub()
+    fake.seed_open(repo, 5)
+    pr_path = f"/repos/{repo}/pulls/5"
+    checks = f"/repos/{repo}/commits/sha1/check-runs?per_page=100&page=1"
+    fake.set_json(pr_path, _pr(repo, 5) | {"mergeable": True}, etag='"clear"')
+    fake.set_json(checks, {"check_runs": [_chk(1, "unit", "success")]}, etag='"baseline"')
+    cfg, paths = _config(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    async with _patch_github(monkeypatch, fake) as http:
+        with tool_runtime_context(_tool_ctx(cfg, paths)):
+            watch = await _watch(TriggersTools(), repo=repo, number=5, events=["ci"], trigger_id=tid)
+        assert watch["ci"]["status"] == "passing"
+        # Exercise the state field independently of null, including normalization.
+        fake.set_json(pr_path, _pr(repo, 5) | {"mergeable_state": " UNKNOWN "}, etag='"async"')
+        fake.set_json(checks, {"check_runs": [_chk(2, "unit", "success")]}, etag='"passing"')
+        poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
+        now = _cp(store, tid).updated_at + 1_000
+        assert await poller.poll_due_once(now=now) == 0
+        state = _cp(store, tid).state
+        assert (state["pr_mergeability"], state["last_ci_overall"], state["checks_etag"]) == (
+            "unknown",
+            "passing",
+            '"passing"',
+        )
+        fake.set_json(pr_path, _pr(repo, 5) | {"mergeable": True}, etag='"async"')
+        fake.calls.clear()
+        assert await poller.poll_due_once(now=now + 1_000) == 0
+        assert [(path, etag) for path, etag, _ in fake.calls[:2]] == [(pr_path, None), (checks, None)]
+        assert store.list_firings(trigger_id=tid) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mergeable_state", "conclusions", "breakdown"),
+    [
+        ("blocked", ["skipped"] * 3, "3 skipped, none passed"),
+        ("behind", ["neutral"], "1 neutral, none passed"),
+        ("unstable", ["neutral", "skipped", "skipped"], "1 neutral, 2 skipped, none passed"),
+        ("blocked", ["success", "neutral", "skipped"], "1 passed, 1 neutral, 1 skipped"),
+    ],
+)
+async def test_non_clean_prs_report_truthful_ci_passing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mergeable_state: str,
+    conclusions: list[str],
+    breakdown: str,
+) -> None:
+    """Non-conflict states allow skipped and neutral checks with truthful event and seed text."""
+    repo, tid = "ext/repo", "non-clean-ci"
+    fake = _FakeGitHub()
+    fake.seed_open(repo, 5)
+    fake.set_json(f"/repos/{repo}/pulls/5", _pr(repo, 5) | {"mergeable_state": mergeable_state}, etag='"pr"')
+    cfg, paths = _config(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    async with _patch_github(monkeypatch, fake) as http:
+        with tool_runtime_context(_tool_ctx(cfg, paths)):
+            assert (await _watch(TriggersTools(), repo=repo, number=5, events=["ci"], trigger_id=tid))["status"] == "ok"
+            runs = [_chk(idx, f"app-{idx}", conclusion) for idx, conclusion in enumerate(conclusions, 1)]
+            fake.set_json(f"/repos/{repo}/commits/sha1/check-runs?per_page=100&page=1", {"check_runs": runs})
+            seeded = await _watch(TriggersTools(), repo=repo, number=5, events=["ci"], trigger_id="seeded")
+        assert seeded["ci"]["status"] == "passing"
+        assert seeded["note"] == (
+            f"Observed Check Runs for this head SHA already completed ({breakdown}); "
+            "no ci_passing notification will fire for this baseline."
+        )
+        poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
+        assert await poller.poll_due_once(now=_cp(store, tid).updated_at + 1_000) == 1
+        (item,) = store.list_firings(trigger_id=tid)[0].event.data["items"]
+        assert (item["type"], item["summary"]) == ("ci_passing", f"GitHub Check Runs for sha1: {breakdown}")
+
+
+@pytest.mark.asyncio
 async def test_force_push_resets_ci_settle_but_does_not_delay_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1123,11 +1338,13 @@ async def test_force_push_resets_ci_settle_but_does_not_delay_failure(
         assert (pending.state["ci_head_seen_at"], pending.next_poll_at) == (now, now + 60)
         assert "ci_suite_gate_attempts" not in pending.state
 
+        fake.set_json(f"/repos/{repo}/pulls/5", _pr(repo, 5, sha="forced") | {"mergeable": False}, etag='"dirty"')
         fake.set_json(checks, {"check_runs": [_chk(2, "unit", "failure")]})
         assert _deliver_gh(src, cfg, paths, store, "check_run", repo, "failed", now + 1, action="completed")[2]
         assert await poller.poll_due_once(now=now + 1) == 1
         items = store.list_firings(trigger_id=tid)[0].event.data["items"]
         assert [(item["type"], item["sha"]) for item in items] == [("ci_failure", "forced")]
+        assert _cp(store, tid).state["pr_mergeability"] == "conflicting"
         assert _cp(store, tid).next_poll_at is None
 
 
@@ -1230,18 +1447,23 @@ async def test_poller_learns_check_suites_before_rerun_from_legacy_checkpoint(
         seed = _cp(store, tid)
         assert (seed.state["last_ci_overall"], seed.state["checks_etag"]) == ("failing", '"failed"')
         seed.state.pop("seen_check_suite_ids")
+        seed.state.pop("pr_mergeability")
         store.upsert_github_pr_checkpoint(tid, seed)
 
         poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
+        pr_path = f"/repos/{repo}/pulls/20"
+        fake.set_json(pr_path, _pr(repo, 20) | {"mergeable_state": "blocked"}, etag='"ep"')
         t0 = time.time() + 1_000
         assert await poller.poll_due_once(now=t0) == 0
         caught_up = _cp(store, tid)
+        assert caught_up.state["pr_mergeability"] == "clear"
 
         fake.set_json(checks, {"check_runs": [passing]}, etag='"rerun"')
         fake.set_json(suites, {"check_suites": [_suite(10, "completed", 1), _suite(20, "queued", 0)]})
         enqueued = await poller.poll_due_once(now=t0 + 1_000)
         assert enqueued == 0, [f.event.data["items"] for f in store.list_firings(trigger_id=tid)]
         assert caught_up.state["seen_check_suite_ids"] == ["10", "20"]
+        assert [etag for path, etag, _ in fake.calls if path == pr_path] == [None, None, '"ep"']
         assert _cp(store, tid).state["last_ci_overall"] == "pending"
 
 
@@ -1428,7 +1650,7 @@ async def test_poller_ci_check_runs_transitions_cancelled_truncation_and_sha_res
     assert await poller.poll_due_once(now=t0 + 50_000) == 1
     first_pass = store.list_firings(trigger_id="pr-ci")[0].event
     assert first_pass.data["items"][0]["type"] == "ci_passing"
-    assert "GitHub Check Runs passed" in first_pass.data["items"][0]["summary"]
+    assert first_pass.data["items"][0]["summary"] == "GitHub Check Runs for shaC: 1 passed, 1 skipped"
     assert await poller.poll_due_once(now=t0 + 60_000) == 0
     # Pass -> fail -> pass recovery on the same SHA must not be dropped by event dedupe.
     fake.set_json(c_c, {"check_runs": [_chk(31, "unit", "success"), _chk(33, "opt", "failure")]}, etag='"kC3"')
@@ -1438,6 +1660,7 @@ async def test_poller_ci_check_runs_transitions_cancelled_truncation_and_sha_res
     assert await poller.poll_due_once(now=t0 + 80_000) == 1
     recovery_pass = store.list_firings(trigger_id="pr-ci")[0].event
     assert recovery_pass.data["items"][0]["type"] == "ci_passing"
+    assert recovery_pass.data["items"][0]["summary"] == "All 2 GitHub Check Runs passed for shaC"
     assert recovery_pass.event_id != first_pass.event_id
 
 
