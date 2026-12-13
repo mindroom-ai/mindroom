@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
     from nio.client.async_client import AsyncDataT
     from nio.durable import DurableSync
+    from nio.durable.crypto import CryptoRequest
 
 
 logger = get_logger(__name__)
@@ -365,15 +366,22 @@ class MindRoomAsyncClient(nio.AsyncClient):
         if (session := self._durable_session) is not None:
             await session._make_durable()
             outbound = session._outbound
-            pending, fingerprint = outbound.crypto._pending_state()
-            if pending is None:
+
+            def matching_request() -> CryptoRequest | None:
+                pending, fingerprint = outbound.crypto._pending_state()
+                if pending is None:
+                    return None
+                request, _ = pending
+                matches = fingerprint is not None if expected_tx_id is None else request.request_id == expected_tx_id
+                return request if matches else None
+
+            if matching_request() is None:
                 return
-            request = pending[0]
-            matches = fingerprint is not None if expected_tx_id is None else request.request_id == expected_tx_id
-            if not matches:
-                return
-            # Consume the request as nio would on acknowledgment, without rewinding Olm.
             async with outbound.async_transaction():
+                # Transaction entry can await a commit that changed the pending request.
+                if (request := matching_request()) is None:
+                    return
+                # Consume the request as nio would on acknowledgment, without rewinding Olm.
                 _, observations = outbound.crypto.apply(request, {})
                 if observations:
                     session._publish_records(
