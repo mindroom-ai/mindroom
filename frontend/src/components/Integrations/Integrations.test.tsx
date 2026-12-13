@@ -894,6 +894,32 @@ describe("Integrations", () => {
     },
   );
 
+  it("offers Connect and custom setup before an OAuth client is provisioned", async () => {
+    const { oauthIntegrationProvider } = await vi.importActual<
+      typeof import("./integrations/index")
+    >("./integrations/index");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({
+        connected: false,
+        has_client_config: false,
+        can_provision_client: true,
+        client_config_service: "google_oauth_client",
+      }),
+    );
+    const provider = oauthIntegrationProvider("google_drive", "Google Drive");
+    mockOAuthLoadStatus.mockImplementation((id) =>
+      id === "google_drive" ? provider.loadStatus() : { status: "available" },
+    );
+
+    render(<Integrations />);
+
+    const card = within(await findCard("Google Drive"));
+    expect(card.getByRole("button", { name: "Use custom client" })).toBeEnabled();
+    fireEvent.click(card.getByRole("button", { name: "Connect" }));
+    expect(mockOAuthConnect).toHaveBeenCalledTimes(1);
+    expect(mockEnhancedConfigDialogProps).not.toHaveBeenCalled();
+  });
+
   it("lets the dashboard manager edit the Atlassian destination or disconnect the saved grant", async () => {
     const detail =
       "This account can access several Atlassian sites. Configure a site URL or cloud ID.";

@@ -10,6 +10,7 @@ from .recorder import ActivityContext, is_configured_activity_agent, record_acti
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.event_journal.approval_calls import DecisionStatus
     from mindroom.event_journal.approval_signals import DecidedCard, ShownCard
 
 __all__ = ["record_approval_activity"]
@@ -20,7 +21,7 @@ def record_approval_activity(
     runtime_paths: RuntimePaths,
     card: ShownCard | DecidedCard,
     *,
-    decision_status: str | None,
+    decision_status: DecisionStatus | None,
     related_agents: tuple[str, ...],
 ) -> None:
     """Record card metadata only; reading its arguments requires access to the original Matrix event."""
@@ -30,8 +31,8 @@ def record_approval_activity(
         return
     key = (card.principal_id, card.delivery_id)
     if decision_status is not None:
-        status = "approved" if decision_status == "approved" else "denied"
-        summary = "Tool approval decided"
+        status = decision_status
+        summary = "Tool approval expired" if status == "expired" else "Tool approval decided"
         raw_status = decision_status
         if not all(is_configured_activity_agent(config, name) for name in (agent, *related_agents)):
             settle_activity(runtime_paths, "approval", key, status, summary, raw_status=raw_status)

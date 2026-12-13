@@ -142,6 +142,64 @@ def test_cursor_orders_timestamp_ties_and_has_more_counts_only_authorized_rows(a
 
 
 @pytest.mark.asyncio
+async def test_status_filter_pages_current_and_legacy_expired_approvals(audit: AuditAPI) -> None:
+    """The first-class expiry status includes upgraded rows, but not actual denials."""
+    bind_test_embedded_runtime(
+        audit.https_app,
+        activity_store=audit.store,
+        redacted_event_ids=AsyncMock(return_value=set()),
+    )
+    stamp = now_ms() - 1000
+    legacy = action(
+        "legacy-expired",
+        timestamp=stamp - 1,
+        source_kind="approval",
+        category="approval",
+        status="denied",
+        summary="Tool approval decided",
+        metadata={"raw_status": "expired"},
+    )
+    denied = action("denied", timestamp=stamp + 1, source_kind="approval", category="approval", status="denied")
+    audit.store.write([legacy, denied])
+    card = ShownCard(
+        "expiry",
+        "$card",
+        ROOM,
+        {
+            "agent_name": "helper",
+            "tool_name": "read_notes",
+            "requested_at": ActivityRecord.timestamp_at(stamp).isoformat(),
+        },
+    )
+    async with recording(audit.paths.storage_root):
+        record_approval_activity(audit.config, audit.paths, card, decision_status=None, related_agents=())
+    [running] = audit.get(category="approval", status="running").json()["items"]
+    async with recording(audit.paths.storage_root):
+        record_approval_activity(audit.config, audit.paths, card, decision_status="expired", related_agents=())
+
+    response = audit.get(category="approval", status="expired", limit=1)
+    assert response.status_code == 200, response.text
+    first = response.json()
+    [current] = first["items"]
+    assert (current["action_id"], current["status"], current["summary"]) == (
+        running["action_id"],
+        "expired",
+        "Tool approval expired",
+    )
+    assert first["has_more"] is True
+    second = audit.get(category="approval", status="expired", limit=1, cursor=first["next_cursor"]).json()
+    [upgraded] = second["items"]
+    assert (upgraded["action_id"], upgraded["status"], upgraded["summary"]) == (
+        legacy.detail.action_id,
+        "expired",
+        "Tool approval expired",
+    )
+    assert second["has_more"] is False
+    assert second["next_cursor"] is None
+    assert [item["action_id"] for item in audit.get(status="denied").json()["items"]] == [denied.detail.action_id]
+
+
+@pytest.mark.asyncio
 async def test_approval_arguments_are_not_returned_or_searchable(audit: AuditAPI) -> None:
     """Shared history visibility makes the row visible, not the Matrix card's argument text."""
     bind_test_embedded_runtime(

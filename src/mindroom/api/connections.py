@@ -331,7 +331,7 @@ async def _connection_status(
 ) -> oauth.OAuthStatusResponse:
     """Read the connection a viewer sees: the managed scope for a manager, else the agent's scope for this user.
 
-    `listing` skips the token refresh and the OAuth client bootstrap.
+    `listing` skips token refresh and checks only whether the stored connection is usable.
     """
     if service.can_manage:
         credential_context = oauth.dashboard_oauth_context(request, service.provider, agent_name=agent_name)
@@ -345,7 +345,13 @@ async def _connection_status(
             execution_identity=agent.execution_identity,
             config=agent.config,
         )
-    return await oauth.connection_status(request, credential_context, refresh=not listing, agent_name=agent_name)
+    return await oauth.connection_status(
+        request,
+        credential_context,
+        refresh=not listing,
+        offer_client_setup=not listing and service.can_manage,
+        agent_name=agent_name,
+    )
 
 
 async def _service_connected(
@@ -356,10 +362,9 @@ async def _service_connected(
 ) -> bool:
     """Say whether the status route would report the service connected, without refreshing its token.
 
-    It reads state the way that route does, so a viewer sees the same answer in the agent's state and in the expanded
-    row. It never bootstraps an OAuth client over the network, which every service of the page would otherwise
-    attempt: a provider with no stored client reads as not connected. Any failure also reads as not connected: one
-    unreadable service must not fail the agent's state.
+    Like the expanded row, this never bootstraps an OAuth client: a personal connection without a stored client
+    reads as not connected. Any failure also reads as not connected: one unreadable service must not fail the
+    agent's state.
     """
     try:
         result = await _connection_status(request, context, agent_name, service, listing=True)

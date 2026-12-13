@@ -126,6 +126,7 @@ export function oauthIntegrationProvider(
         }
         const data = await response.json();
         const hasClientConfig = data.has_client_config === true;
+        const canProvisionClient = data.can_provision_client === true;
         const resetRequired = data.reset_required === true;
         const issue = !resetRequired
           ? CONNECTION_ISSUES.find((candidate) => candidate === data.issue)
@@ -136,10 +137,11 @@ export function oauthIntegrationProvider(
               ? "connected"
               : !resetRequired &&
                   issue !== "temporarily_unavailable" &&
-                  hasClientConfig
+                  (hasClientConfig || canProvisionClient)
                 ? "available"
                 : "not_connected",
           oauth_client_configured: hasClientConfig,
+          oauth_can_provision_client: canProvisionClient,
           oauth_custom_client_configured:
             data.has_custom_client_config === true,
           oauth_client_config_service:

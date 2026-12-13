@@ -191,8 +191,8 @@ class OAuthStatusResponse(BaseModel):
     default_redirect_uri: str
     connected: bool
     has_client_config: bool
-    # Internal hint for offline views that offer first-time client setup on Connect.
-    can_provision_client: bool = Field(default=False, exclude=True)
+    # Connect can attempt client setup even when no suitable client is stored.
+    can_provision_client: bool = False
     has_custom_client_config: bool = False
     has_service_account_config: bool = False
     # A grant can still be removed even when refresh or destination verification says it cannot be used.
@@ -1597,7 +1597,7 @@ async def status(
 ) -> OAuthStatusResponse:
     """Return scoped connection status for one provider."""
     context = dashboard_oauth_context(request, provider_id, agent_name=agent_name)
-    return await connection_status(request, context, agent_name=agent_name)
+    return await connection_status(request, context, offer_client_setup=True, agent_name=agent_name)
 
 
 def dashboard_oauth_context(
@@ -1776,16 +1776,15 @@ async def connection_status(
 ) -> OAuthStatusResponse:
     """Load connection state after the caller has authorized the credential target.
 
-    `refresh=False` skips refresh and access verification and does not create a credential store.
-    Consent-group Connect may still bootstrap an OAuth client with `bootstrap_client=True`.
-    `offer_client_setup` lets Agent Keys offer Connect when the provider can attempt to provision a client.
-    Only Connect provisions it in that flow; `has_client_config` stays false until a client is stored.
+    `refresh=False` skips token refresh and access verification and does not create a credential store.
+    Only an explicit Connect may bootstrap a client, including consent-group Connect with `bootstrap_client=True`.
+    `offer_client_setup` lets views offer Connect without provisioning a client during a status read.
     """
     provider, runtime_paths = context.provider, context.runtime_paths
     credential_status = await load_oauth_credentials_status(context, create_store=refresh)
     credentials = credential_status.credentials or {}
     has_service_account_config = oauth_provider_service_account_configured(provider, runtime_paths)
-    if (refresh or bootstrap_client) and not has_service_account_config:
+    if bootstrap_client and not has_service_account_config:
         client_config_resolution = await _client_config_resolution_for_request(
             request,
             provider,

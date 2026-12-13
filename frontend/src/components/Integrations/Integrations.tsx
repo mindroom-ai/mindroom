@@ -630,6 +630,7 @@ export function Integrations() {
 
       if (
         integration.oauth_client_configured === false &&
+        !integration.oauth_can_provision_client &&
         openOAuthClientConfigDialog(integration)
       ) {
         return;
@@ -794,7 +795,8 @@ export function Integrations() {
 
     const canConfigureOAuthClient =
       integration.setup_type === "oauth" &&
-      integration.oauth_client_configured === true &&
+      (integration.oauth_client_configured === true ||
+        integration.oauth_can_provision_client === true) &&
       integration.oauth_service_account_configured !== true &&
       Boolean(integration.oauth_client_config_service);
     const oauthClientConfigButton = canConfigureOAuthClient ? (
@@ -1060,6 +1062,7 @@ export function Integrations() {
     if (
       integration.setup_type === "oauth" &&
       integration.oauth_client_configured === false &&
+      !integration.oauth_can_provision_client &&
       integration.oauth_service_account_configured !== true
     ) {
       return (

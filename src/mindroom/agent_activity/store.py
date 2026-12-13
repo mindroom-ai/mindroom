@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import TYPE_CHECKING
 
+from .legacy_approval_status import migrate_expired_approvals
 from .models import (
     AUTOMATION_RUN_FALLBACK_MS,
     RETENTION_MS,
@@ -83,7 +84,7 @@ def _write_statement(record: ActivityRecord | ActivitySettlement) -> str:
     if isinstance(record, ActivitySettlement):
         return _UPDATE_ACTIVITY
     action = record.detail
-    if (action.source_kind == "approval" and action.status in ("approved", "denied")) or (
+    if (action.source_kind == "approval" and action.status in ("approved", "denied", "expired")) or (
         action.source_kind == "delegation" and action.status in ("completed", "failed")
     ):
         return _SETTLE_ACTIVITY
@@ -179,6 +180,7 @@ class ActivityStore:
                 "UPDATE agent_actions SET redacted_args_preview = NULL "
                 "WHERE source_kind = 'approval' AND redacted_args_preview IS NOT NULL",
             )
+            migrate_expired_approvals(db)
         self.prune(expire_automations=True)
         with closing(self._writer()) as db:
             return {

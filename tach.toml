@@ -22320,6 +22320,11 @@ path = "mindroom.agent_activity.classify"
 depends_on = []
 
 [[modules]]
+path = "mindroom.agent_activity.legacy_approval_status"
+depends_on = []
+visibility = ["mindroom.agent_activity.store"]
+
+[[modules]]
 path = "mindroom.agent_activity.models"
 depends_on = []
 
@@ -22352,6 +22357,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_activity.store"
 depends_on = [
+    "mindroom.agent_activity.legacy_approval_status",
     "mindroom.agent_activity.models",
 ]
 
