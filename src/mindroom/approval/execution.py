@@ -237,6 +237,7 @@ async def _stamp_goal_start(
                 invocation=owner.invocation,
                 reply_id=span.reply_id,
                 sources=continuation.sources,
+                run_metadata=record.metadata,
             )
             if goal is None:
                 msg = "Goal not started: the reply stopped or another goal is already open. Check /goal."

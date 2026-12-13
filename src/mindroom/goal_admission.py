@@ -110,6 +110,7 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
             invocation=invocation,
             reply_id=reply_id,
             sources=request.sources,
+            run_metadata=request.matrix_run_metadata,
         )
         if not goal:
             return request, _CONFLICT

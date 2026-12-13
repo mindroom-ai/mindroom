@@ -102,7 +102,9 @@ async def test_goal_status_requires_the_responders_own_projection(
         reply_id="prior",
     )
     assert goal
-    assert await steward.goals.change(goal, "wait", "secret reason")
+    later = await steward.goals.change(goal, "bind", reply_id="later")
+    assert later
+    assert await steward.goals.change(later, "wait", "secret reason")
     await _send_goal(turn, 0, "/goal")
     hidden = turn.homeserver.bodies[-1]
     assert "secret" not in hidden
@@ -113,7 +115,7 @@ async def test_goal_status_requires_the_responders_own_projection(
     await _send_goal(turn, 1, "/goal")
     visible = turn.homeserver.bodies[-1]
     assert "secret objective" in visible
-    assert "secret reason" in visible
+    assert "secret reason" not in visible
     await journal_tests.admit(
         turn.bot.orchestrator.event_journal_store().principal("writer@other"),
         "$delete",

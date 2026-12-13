@@ -37,7 +37,8 @@ async def handle_goal_command(  # noqa: PLR0911 - each command returns a single 
         principal = journal_principal_id(context.agent_name, context.client.user_id)
         visible = await store.can_show(goal, principal)
         objective = goal.objective if visible else "Objective hidden from this bot; check with the goal owner."
-        reason = f"\nReason: {goal.reason}" if visible and goal.reason else ""
+        owner = context.agent_name == goal.owner_entity
+        reason = f"\nReason: {goal.reason}" if owner and goal.reason else ""
         last = f" (last: {goal.last_wake_at})" if goal.last_wake_at else ""
         return (
             f"Goal: {goal.status}{result} — {objective}\nOwner: {goal.owner_entity}; requester: {goal.requester_id}"

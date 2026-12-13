@@ -43,7 +43,8 @@ A redaction one login observes is applied to the projection, pending journal row
 - `approval_calls.reason` can hold the text of a human's denial reply to any approval card, and `tool_name`, `invoking_agent`, `approver_user_id`, and `resolved_by` name the call and the people involved.
   A paused reply's call is deleted with its continuation, or when the last card that shows it retires if that is later; a scheduled call's goes with its binding, and a script or job run's when retention prunes the run, never before its cards retire.
 - `conversation_goals` holds the current or last completed objective, requester and owner, thread and reply identifiers, wake counters, outcome, and wait, pause or completion text until cleared, replaced or redacted.
-  Goal status and control metadata are shared across responders, but `/goal` shows the objective and reason only to the owner or a bot whose own projection has readable content for every source.
+  Goal status and control metadata are shared across responders, but `/goal` shows the objective only to the owner or a bot whose own projection has readable content for every source.
+  Only the owner shows the reason because it may contain text from a later turn.
   `conversation_goal_sources` binds the goal to its original event IDs, including edits and coalesced sources, even after later replies take over.
   A redaction of any source observed by the owner deletes the goal and its bindings in the same transaction; the owner's tombstone also prevents a late start.
 - `reply_messages.presentation_json` and `possibly_shown_json` hold what each AI reply shows and what its latest progress edit may have shown: visible text, tool trace, and team presentation state.

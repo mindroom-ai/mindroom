@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mindroom.dispatch_source import ScheduledHistoryBudget
+from mindroom.event_journal.models import EventKind
 from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, Owed
 from mindroom.goal_admission import admit_goal, finish_goal_turn
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
@@ -20,6 +21,7 @@ from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KE
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import DENY_ALL
+from tests import test_event_journal_store as journal_tests
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.goal_helpers import goal_context
 from tests.reply_span_helpers import reply_span, seed_finished_reply
@@ -334,6 +336,28 @@ async def test_ad_hoc_team_goal_refused_before_selection(
     assert ("existing goal" if conflict else "configured team") in turn.homeserver.bodies[-1]
     assert await goals.get(request.room_id, None) == before
     assert not turn.models["default"].requests
+
+
+async def test_redacting_a_queued_edit_invalidates_the_goal(journal_store: EventJournalStore) -> None:
+    """The original remains pending when an edit changes the selected task before dispatch."""
+    request = replace(
+        _plain_request(_target(thread_id="$thread"), source_event_id="$task"),
+        prompt="/goal revised task",
+        disposition=SourceDisposition.GOAL,
+        matrix_run_metadata={MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$task": [2, "$edit"]}},
+    )
+    assert (await _admit(journal_store, request, "reply"))[0].owner_run
+    await journal_tests.admit(
+        journal_store.principal("general@bot"),
+        "$delete",
+        kind=EventKind.REDACTION,
+        room_id=request.room_id,
+        redacts="$edit",
+        content={},
+    )
+    assert await journal_store.goals.get(request.room_id, request.thread_id) is None
+    assert (await _admit(journal_store, request, "late"))[0].owner_run is None
+    assert await journal_store.goals.get(request.room_id, request.thread_id) is None
 
 
 @pytest.mark.parametrize("waiting", [False, True])

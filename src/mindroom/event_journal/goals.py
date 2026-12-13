@@ -7,10 +7,14 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, get_args
 from uuid import uuid4
 
+from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
+
 from .identity import agent_of_principal, encode_thread_id
 from .turn_rows import redacted_events
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from mindroom.reply_lifecycle import Reply, SettleGoal
     from mindroom.response_sources import ResponseSources
 
@@ -211,6 +215,7 @@ class GoalStore:
         invocation: str,
         reply_id: str,
         sources: ResponseSources | None = None,
+        run_metadata: Mapping[str, object] | None = None,
     ) -> Goal | None:
         """Consume a reusable slot or recover the very same start after a crash."""
         objective = objective.strip()
@@ -269,6 +274,10 @@ class GoalStore:
                     *sources.pending_event_ids,
                 }
             )
+            # Edits selected while queued only appear in the turn's revision metadata.
+            revisions = (run_metadata or {}).get(MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY)
+            if isinstance(revisions, dict):
+                ids.update(event_id for _, event_id in revisions.values())
             saved = None if redacted_events(tx, owner_entity, room_id, ids) else claim(tx)
             if saved and saved.goal_id == goal.goal_id:
                 _bind_sources(tx, goal.goal_id, ids)
