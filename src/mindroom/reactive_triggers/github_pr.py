@@ -242,6 +242,7 @@ async def seed_github_pr_watch(
     client: httpx.AsyncClient | None = None,
 ) -> _SeededPRState:
     """Validate an open PR and seed initial checkpoint state so baseline history does not replay."""
+    min_poll = float(config.triggers.min_github_pr_poll_interval_seconds)
     try:
         token, auth_mode = await ghc.resolve_owner_github_token(owner_user_id, config, runtime_paths)
     except (CredentialsUnreadableError, OAuthProviderError) as exc:
@@ -263,20 +264,21 @@ async def seed_github_pr_watch(
             webhook_source_id=webhook_source_id,
         )
         try:
-            pr_state, head_sha, state, _, ci = await _sync_pr(source_spec, None, _fetch, now=now, require_open=True)
+            pr_state, head_sha, state, _, ci = await _sync_pr(
+                source_spec,
+                None,
+                _fetch,
+                now=now,
+                min_poll=min_poll,
+                require_open=True,
+            )
         except _API_ERRORS as exc:
             _fail(f"Failed to reach GitHub API for {repo}#{number}: {exc}", exc)
     checkpoint = rm.GitHubPRCheckpoint(
         head_sha=head_sha,
         pr_state=pr_state,
         seeded=True,
-        next_poll_at=_next_poll_at(
-            source_spec,
-            state,
-            now,
-            float(poll_interval_seconds),
-            min_poll=float(config.triggers.min_github_pr_poll_interval_seconds),
-        ),
+        next_poll_at=_next_poll_at(source_spec, state, now, float(poll_interval_seconds), min_poll=min_poll),
         state=state,
         updated_at=now,
     )
@@ -323,13 +325,18 @@ def _next_poll_at(
     slowdown: float = 1.0,
 ) -> float | None:
     state.pop("ci_suite_gate_poll_at", None)
+    settle_poll_at = state.pop("ci_settle_poll_at", None)
     if source_spec.webhook_source_id is None:
         return now + poll_delay
     # The completing run's webhook can arrive before the suite is reported completed.
     attempts = state.get("ci_suite_gate_attempts", 0)
-    if not attempts:
+    if attempts > 0:
+        poll_at = now + min(_MAX_BACKOFF_SECONDS, min_poll * slowdown * (2 ** (attempts - 1)))
+    elif isinstance(settle_poll_at, int | float) and not isinstance(settle_poll_at, bool):
+        poll_at = max(float(settle_poll_at), now + min_poll * slowdown) if slowdown > 1.0 else float(settle_poll_at)
+    else:
         return None
-    poll_at = now + min(_MAX_BACKOFF_SECONDS, min_poll * slowdown * (2 ** (attempts - 1)))
+    # Startup catch-up recognizes both kinds of follow-up by this marker.
     state["ci_suite_gate_poll_at"] = poll_at
     return poll_at
 
@@ -483,13 +490,14 @@ class GitHubPRPoller:
 
         is_seed = checkpoint is None or not checkpoint.seeded
         previous_pr_state = "open" if is_seed or checkpoint is None else checkpoint.pr_state
+        min_poll = float(config.triggers.min_github_pr_poll_interval_seconds)
         pr_state, head_sha, next_state, event_pairs, _ = await _sync_pr(
             source_spec,
             None if is_seed else checkpoint,
             _fetch,
             now=now,
+            min_poll=min_poll,
         )
-        min_poll = float(config.triggers.min_github_pr_poll_interval_seconds)
         base_interval = max(min_poll, float(source_spec.poll_interval_seconds))
         low_quota = 10 if auth_mode == "anonymous" else 100
         slowdown = 2.0 if remaining_limits and min(remaining_limits) < low_quota else 1.0
@@ -552,6 +560,7 @@ async def _sync_pr(
     fetch: _FetchFn,
     *,
     now: float,
+    min_poll: float,
     require_open: bool = False,
 ) -> _SyncResult:
     base = checkpoint if checkpoint is not None and checkpoint.seeded else None
@@ -590,9 +599,20 @@ async def _sync_pr(
         await _poll_review_comments(source_spec, state, fetch, pairs, seed_only=is_seed, now=now)
     ci = None
     if "ci" in source_spec.events and pr_state == "open" and head_sha:
-        ci = await _poll_check_runs(source_spec, head_sha, state, fetch, pairs, seed_only=is_seed)
+        ci = await _poll_check_runs(
+            source_spec,
+            head_sha,
+            state,
+            fetch,
+            pairs,
+            seed_only=is_seed,
+            now=now,
+            min_poll=min_poll,
+        )
     else:
         state.pop("ci_suite_gate_attempts", None)
+        state.pop("ci_head_seen_at", None)
+        state.pop("ci_settle_poll_at", None)
     terminal_event_type = {"merged": "merge", "closed": "close"}.get(pr_state)
     if not is_seed and previous_pr_state == "open" and terminal_event_type in source_spec.events:
         summary = f"PR #{source_spec.number} {'merged' if pr_state == 'merged' else 'closed without merge'}"
@@ -727,7 +747,20 @@ async def _poll_review_comments(
     _group_review_comments(new_rows, out)
 
 
-async def _poll_check_runs(
+def _ci_settle_until(state: _JsonDict, *, now: float, min_poll: float) -> float | None:
+    # LEGACY_COMPAT: Prior PR checkpoints may lack ci_head_seen_at.
+    # Legacy format: Per-SHA CI state without a first-observed timestamp.
+    # Last legacy release at this base: v2026.12.417; the replacement records when the head was first seen.
+    # Handling: Treat a missing timestamp as settled; only a newly observed SHA starts a window.
+    # Coverage: tests/test_github_pr_watcher.py::test_ci_settle_from_seed[legacy].
+    seen_at = state.get("ci_head_seen_at")
+    if isinstance(seen_at, int | float) and not isinstance(seen_at, bool) and 0.0 <= now - float(seen_at) < min_poll:
+        return float(seen_at) + min_poll
+    state.pop("ci_head_seen_at", None)
+    return None
+
+
+async def _poll_check_runs(  # noqa: C901 - keep suite gating, settling, and CI transitions in one owner.
     source_spec: rm.GitHubPRSourceSpec,
     head_sha: str,
     state: _JsonDict,
@@ -735,16 +768,20 @@ async def _poll_check_runs(
     out: _EventPairs,
     *,
     seed_only: bool,
+    now: float,
+    min_poll: float,
 ) -> _JsonDict | None:
     if seed_only or state.get("ci_head_sha") != head_sha:
         state.update(
             ci_head_sha=head_sha,
+            ci_head_seen_at=now,
             checks_etag=None,
             notified_failed_checks=[],
             last_ci_overall="none",
             seen_check_suite_ids=[],
         )
         state.pop("ci_suite_gate_attempts", None)
+    state.pop("ci_settle_poll_at", None)
     suite_gate_attempts = state.pop("ci_suite_gate_attempts", 0)
     # LEGACY_COMPAT: Prior PR checkpoints may lack seen_check_suite_ids.
     # Legacy format: Per-SHA CI state without check suite history.
@@ -782,6 +819,16 @@ async def _poll_check_runs(
             single_page_etag = None
             if pending_suite:
                 state["ci_suite_gate_attempts"] = min(suite_gate_attempts + 1, _MAX_SUITE_GATE_ATTEMPTS)
+        elif (
+            not seed_only
+            and state.get("last_ci_overall") != "passing"
+            and (settle_until := _ci_settle_until(state, now=now, min_poll=min_poll)) is not None
+        ):
+            overall = "pending"
+            single_page_etag = None  # Recheck at settle expiry even if the runs are unchanged.
+            state["ci_settle_poll_at"] = settle_until
+        else:
+            state.pop("ci_head_seen_at", None)
     notified_failed = (
         set(failed) if seed_only else {key for key in state.get("notified_failed_checks", []) if isinstance(key, str)}
     )
@@ -825,6 +872,7 @@ async def _poll_check_suites(commit_path: str, fetch: _FetchFn, seen_suite_ids: 
         for suite in raw_suites if isinstance(raw_suites, list) else ():
             suite_map = _as_mapping(suite)
             status = (_clean_str(suite_map.get("status")) or "").lower()
+            app_slug = (_clean_str(_as_mapping(suite_map.get("app")).get("slug")) or "").lower()
             latest_count = suite_map.get("latest_check_runs_count")
             has_runs = isinstance(latest_count, int) and not isinstance(latest_count, bool) and latest_count > 0
             suite_id = _check_suite_id(suite_map.get("id"))
@@ -833,7 +881,9 @@ async def _poll_check_suites(commit_path: str, fetch: _FetchFn, seen_suite_ids: 
                 seen_suite_ids.pop(suite_id, None)
                 seen_suite_ids[suite_id] = None
             # Untouched third-party app suites can sit queued indefinitely with no runs.
-            if active or (status == "queued" and (has_runs or suite_id in seen_suite_ids)):
+            if active or (
+                status == "queued" and (has_runs or suite_id in seen_suite_ids or app_slug == "github-actions")
+            ):
                 pending = True
             elif status == "completed" and has_runs:
                 # A rerun can finish after we fetched the passing check runs.
