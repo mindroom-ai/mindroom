@@ -891,7 +891,7 @@ class ChatStream:
         function = _mapping(call.get("function")) or {}
         name, arguments = function.get("name"), function.get("arguments")
         idx = call.get("index")
-        if isinstance(idx, float):
+        if isinstance(idx, float | str):
             idx = stream_int(idx)
         index = idx if isinstance(idx, int) and not isinstance(idx, bool) else position
         entry = self._calls.setdefault(index, {"id": None, "type": None, "function": {"name": "", "arguments": ""}})

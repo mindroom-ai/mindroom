@@ -536,11 +536,16 @@ async def test_chat_stream_tolerates_sparse_tool_call_indexes(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_chat_stream_keeps_integral_float_tool_call_indexes_separate(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("first_index", "second_index"), [(0.0, 1.0), ("0", "1")], ids=["floats", "strings"])
+async def test_chat_stream_keeps_coerced_tool_call_indexes_separate(
+    tmp_path: Path,
+    first_index: float | str,
+    second_index: float | str,
+) -> None:
     second = {"id": "call_2", "type": "function", "function": {"name": "get_time", "arguments": '{"city": "Rome"}'}}
     reply = _chat_reply(
-        _chunk({"tool_calls": [{**_CALL, "index": 0.0}]}),
-        _chunk({"tool_calls": [{**second, "index": 1.0}]}, finish_reason="tool_calls"),
+        _chunk({"tool_calls": [{**_CALL, "index": first_index}]}),
+        _chunk({"tool_calls": [{**second, "index": second_index}]}, finish_reason="tool_calls"),
     )
     built = _Built(tmp_path, _OPENAI_CHAT, reply)
 
@@ -550,7 +555,11 @@ async def test_chat_stream_keeps_integral_float_tool_call_indexes_separate(tmp_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fallback", [{}, {"index": False}, {"index": 0.5}], ids=["missing", "boolean", "fractional"])
+@pytest.mark.parametrize(
+    "fallback",
+    [{}, {"index": False}, {"index": 0.5}, {"index": "invalid"}],
+    ids=["missing", "boolean", "fractional", "invalid-string"],
+)
 async def test_chat_stream_places_calls_by_explicit_index_or_position(tmp_path: Path, fallback: dict[str, Any]) -> None:
     """An explicit zero wins over position; a missing or invalid index uses its position after a malformed entry."""
     calls = [
