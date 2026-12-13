@@ -1931,7 +1931,8 @@ Each attempt uses the currently serving instance of the saved selector, even aft
 
 These replies show typing but no previews or approval cards, still require tool consent, and support only one inline text answer or replacement.
 Use one protected selector across all contributing agents; configured team memory selection rules still apply.
-Interactive choices use numbered answers rather than reaction buttons, and the reply does not trigger a separate title or tag update.
+Interactive choices use numbered answers rather than reaction buttons.
+Protected replies do not trigger separate title or tag updates or automatic skill learning, even after delivery.
 Already delivered answers remain part of ordinary conversation history.
 Listening turns and detached work without a bound Matrix reply cannot contribute protected memory to a Matrix answer; voice and other non-Matrix replies are outside this contract.
 If a device or encryption change makes a safe resend impossible, a reply with no confirmed delivery can remain pending without being sent again.

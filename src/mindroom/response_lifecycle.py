@@ -53,6 +53,7 @@ from mindroom.matrix_content_keys import is_silent_schedule_no_report_response
 from mindroom.message_target import ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage, message_text_for_judgment
 from mindroom.post_response_effects import apply_post_response_effects
+from mindroom.reply_scope import current_span
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_result_if_needed
 from mindroom.streaming import strip_matching_visible_tool_markers
@@ -1311,10 +1312,22 @@ class ResponseLifecycle:
         """Finalize a reply whose run waits for approval, or whose answer is recorded but not yet acknowledged.
 
         A run paused for approval has not finished, so nothing applies. An owed answer's run finished, so its run's
-        effects apply unless the process is stopping; effects and hooks that need a delivered completed answer skip.
+        effects apply unless the process is stopping or approval recovery owns them. Effects and hooks that need a
+        delivered completed answer skip.
         The outbox owns the answer by then, so an effect that fails or is cancelled must not settle it again.
         """
-        if post_response_outcome.run_succeeded and not self.deps.process_shutdown_requested():
+        # An approval that owns a protected FINAL also owns its completion effects once delivery settles.
+        approval_owns_effects = (
+            post_response_outcome.protected_reply
+            and isinstance(final_delivery_outcome.ending, Owed)
+            and (handle := current_span()) is not None
+            and handle.reply.approval_id is not None
+        )
+        if (
+            post_response_outcome.run_succeeded
+            and not approval_owns_effects
+            and not self.deps.process_shutdown_requested()
+        ):
             try:
                 await apply_post_response_effects(final_delivery_outcome, post_response_outcome, post_response_deps())
             except asyncio.CancelledError:

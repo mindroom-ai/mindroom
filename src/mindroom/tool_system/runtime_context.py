@@ -56,7 +56,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.relation_lookup import RelationLookup
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
-    from mindroom.memory.contracts import MemoryExposure, MemoryReplyBinding
+    from mindroom.memory.contracts import MemoryExposure
+    from mindroom.memory_reply_binding import MemoryReplyBinding
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
     from mindroom.tool_jobs.detached import DetachedJobTurn

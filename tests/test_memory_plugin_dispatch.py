@@ -18,11 +18,11 @@ from mindroom.memory.contracts import (
     MemoryBackendUnavailableError,
     MemoryExposure,
     MemoryPolicyError,
-    MemoryReplyBinding,
 )
 from mindroom.memory.entrypoint_snapshots import ConversationRef
 from mindroom.memory.runtime import bind_memory, retire_memory
 from mindroom.memory.shared import MemoryEntrypointContext
+from mindroom.memory_reply_binding import MemoryReplyBinding
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.plugins import ConfigPlugins, prepare_plugins, publish_plugins

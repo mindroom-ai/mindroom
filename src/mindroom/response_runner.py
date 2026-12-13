@@ -71,8 +71,9 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
 )
-from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError, MemoryReplyBinding
+from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
 from mindroom.memory.functions import protected_memory_selector
+from mindroom.memory_reply_binding import MemoryReplyBinding
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.orchestration.runtime import log_cancelled_response

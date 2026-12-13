@@ -13,7 +13,7 @@ from mindroom.dispatch_source import (
     ScheduledHistoryBudget,
 )
 from mindroom.history.types import HistoryScope
-from mindroom.memory.reply_binding import decode_exposures, decode_reply_binding, encode_reply_binding
+from mindroom.memory_reply_binding import decode_exposures, decode_reply_binding, encode_reply_binding
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
@@ -26,7 +26,7 @@ from .identity import matrix_user_of_principal
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from mindroom.memory.contracts import MemoryReplyBinding
+    from mindroom.memory_reply_binding import MemoryReplyBinding
     from mindroom.response_sources import ResponseSources
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 

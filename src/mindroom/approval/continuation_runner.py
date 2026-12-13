@@ -108,7 +108,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
 )
-from mindroom.memory.contracts import MemoryExposure, MemoryPolicyError, MemoryReplyBinding
+from mindroom.memory.contracts import MemoryExposure, MemoryPolicyError
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_presentation import (
@@ -159,6 +159,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_signals import EndedApproval
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.llm.runs import AnyRunRecord, RunRequirement
+    from mindroom.memory_reply_binding import MemoryReplyBinding
     from mindroom.message_target import MessageTarget
     from mindroom.post_response_effects import PostResponseEffectsDeps
     from mindroom.reply_turn.locked_turn import LockedTurns, ReplyTurnDeps

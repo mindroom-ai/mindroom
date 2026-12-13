@@ -650,7 +650,7 @@ depends_on = [
     "mindroom.sqlite_utils",
     "mindroom.tool_approval_grants",
     "mindroom.turn_origin",
-    "mindroom.turn_restrictions", "mindroom.memory.reply_binding",
+    "mindroom.turn_restrictions", "mindroom.memory_reply_binding",
 ]
 visibility = [
     "mindroom.orchestrator",
@@ -5427,7 +5427,7 @@ depends_on = [
     "mindroom.message_target",
     "mindroom.requester_identity",
     "mindroom.response_shutdown_diagnostics",
-    "mindroom.cancellation", "mindroom.memory.runtime", "mindroom.hooks.state", "mindroom.memory.contracts", "mindroom.memory.reply_binding", "mindroom.matrix.client_session",
+    "mindroom.cancellation", "mindroom.memory.runtime", "mindroom.hooks.state", "mindroom.memory.contracts", "mindroom.memory_reply_binding", "mindroom.matrix.client_session",
 ]
 
 [[modules]]
@@ -6749,7 +6749,7 @@ depends_on = [
     "mindroom.cancellation",
     "mindroom.tool_jobs.instances",
     "mindroom.usage.turn",
-    "mindroom.usage.turn_storage", "mindroom.memory.contracts", "mindroom.delegation.lifecycle", "mindroom.memory.functions",
+    "mindroom.usage.turn_storage", "mindroom.memory.contracts", "mindroom.memory_reply_binding", "mindroom.delegation.lifecycle", "mindroom.memory.functions",
 ]
 
 [[modules]]
@@ -6794,6 +6794,7 @@ visibility = [
 [[modules]]
 path = "mindroom.response_lifecycle"
 depends_on = [
+    "mindroom.reply_scope",
     "mindroom.bot_runtime_view",
     "mindroom.response_admission",
     "mindroom.cancellation",
@@ -7240,12 +7241,11 @@ visibility = []
 
 [[modules]]
 path = "mindroom.memory.contracts"
-depends_on = []
+depends_on = ["mindroom.memory_reply_binding"]
 visibility = [
     "mindroom.delivery_gateway",
     "mindroom.approval.continuation_runner",
     "mindroom.delegation.lifecycle",
-    "mindroom.memory.reply_binding",
     "mindroom.response_runner",
     "mindroom.reply_turn.locked_turn",
     "mindroom.custom_tools.memory",
@@ -7258,9 +7258,9 @@ visibility = [
 ]
 
 [[modules]]
-path = "mindroom.memory.reply_binding"
-depends_on = ["mindroom.memory.contracts", "mindroom.turn_origin"]
-visibility = ["mindroom.delivery_gateway", "mindroom.event_journal"]
+path = "mindroom.memory_reply_binding"
+depends_on = ["mindroom.turn_origin"]
+visibility = ["mindroom.delivery_gateway", "mindroom.event_journal", "mindroom.memory.contracts", "mindroom.response_runner"]
 
 [[modules]]
 path = "mindroom.memory.runtime"

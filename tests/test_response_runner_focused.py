@@ -123,8 +123,8 @@ from mindroom.matrix_content_keys import (
 )
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory import functions as memory
-from mindroom.memory.contracts import MemoryAddResult, MemoryExposure, MemoryReplyBinding
-from mindroom.memory.reply_binding import decode_reply_binding
+from mindroom.memory.contracts import MemoryAddResult, MemoryBackendUnavailableError, MemoryExposure
+from mindroom.memory_reply_binding import MemoryReplyBinding, decode_reply_binding
 from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
@@ -9813,16 +9813,19 @@ async def _approve_cli_call_in_place(request: ResponseRequest) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cli_approval", [False, True], ids=["standalone", "cli-approved"])
-async def test_protected_reply_projection_recovery_preserves_completed_run_effects(  # noqa: PLR0915
+@pytest.mark.parametrize("delivery", ["accepted", "unavailable", "projection-retry"])
+async def test_protected_reply_keeps_bookkeeping_without_separate_publication(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     cli_approval: bool,
+    delivery: str,
 ) -> None:
-    """An accepted FINAL with a failed event read still runs completed-turn effects exactly once."""
+    """Protected live and recovered replies only publish FINAL, but still run private effects once."""
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     request = _plain_request(_target(thread_id="$thread", reply_to_event_id="$source"), source_event_id="$source")
+    session_id = request.response_envelope.target.session_id
     store = runner.deps.replies.store
     await _admit_approval_source(store)
     bot.config.agents["general"].skill_learning.enabled = True
@@ -9856,7 +9859,7 @@ async def test_protected_reply_projection_recovery_preserves_completed_run_effec
     async def observe(_http: web.Request) -> web.Response:
         nonlocal reads
         reads += 1
-        if reads == 1:
+        if reads == 1 and delivery == "projection-retry":
             return web.json_response({"errcode": "M_UNKNOWN", "error": "try again"}, status=503)
         return web.json_response(
             {
@@ -9883,6 +9886,9 @@ async def test_protected_reply_projection_recovery_preserves_completed_run_effec
         async with bound_memory_plugins(bot.config, runner.deps.runtime_paths) as serving, TestServer(app) as server:
             publish_plugins(serving.generation)
             provider = memory_provider(serving)
+            if delivery == "unavailable":
+                original_authorize = provider.authorize_delivery
+                provider.authorize_delivery = AsyncMock(side_effect=MemoryBackendUnavailableError)
             client = MindRoomAsyncClient(str(server.make_url("")), bot.matrix_id.full_id)
             client.restore_login(bot.matrix_id.full_id, "DEVICE", "test-token")
             client.rooms[request.room_id] = nio.MatrixRoom(request.room_id, bot.matrix_id.full_id)
@@ -9892,33 +9898,45 @@ async def test_protected_reply_projection_recovery_preserves_completed_run_effec
                 with patch_response_runner_module(typing_indicator=_noop_typing):
                     assert await runner.generate_response(request) == Owned()
                 assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=runner.deps.runtime)
-                assert len(sent) == reads == len(provider.authorizations) == 1
                 source_ids = ("$source",)
-                assert await store.acknowledged_response_outcomes(source_ids) == {}
-                notices_before_recovery = len(automations.finished)
-                writes_before_recovery = [call[0] for call in provider.calls].count("store")
+                assert await store.acknowledged_response_outcomes(source_ids) == (
+                    {"$source": True} if delivery == "accepted" else {}
+                )
+                if delivery == "unavailable":
+                    provider.authorize_delivery.assert_awaited_once()
+                    provider.authorize_delivery = original_authorize
+                    assert sent == provider.authorizations == []
+                    assert reads == 0
+                else:
+                    assert len(sent) == reads == len(provider.authorizations) == 1
+                assert [action for action, _ in reviews.calls] == ["cancel"]
+                # An owed FINAL with an approval leaves its bookkeeping for approval recovery.
+                live_effects = int(delivery == "accepted" or not cli_approval)
+                assert len(automations.finished) == [call[0] for call in provider.calls].count("store") == live_effects
 
                 gateway = runner.deps.delivery_gateway
                 claimed = await store.approvals.approval_continuation_for_source("$source")
-                if cli_approval:
+                if cli_approval and delivery != "accepted":
                     assert claimed is not None
                     assert claimed.state == "claimed"
-                    # Dispatch finds the approval, recovers its FINAL, and finishes it without replaying the model.
+                    # Dispatch recovers the protected FINAL without replaying the model.
                     assert await runner.generate_response(request) == Owned()
                     assert await store.approvals.approval_continuation_for_source("$source") is None
                     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS, owner=runner.deps.runtime)
                 else:
                     assert claimed is None
-                    assert (await gateway.recover_deliveries()).recovered == 1
+                    assert (await gateway.recover_deliveries()).recovered == (delivery != "accepted")
                 assert await store.acknowledged_response_outcomes(source_ids) == {"$source": True}
                 assert (await gateway.recover_deliveries()).recovered == 0
-                assert reads == 2
+                assert reads == (2 if delivery == "projection-retry" else 1)
                 assert len(model.requests) == len(sent) == len(provider.authorizations) == 1
                 assert automations.finished == [(source_ids, True)]
                 assert [call[0] for call in provider.calls].count("store") == 1
-                assert notices_before_recovery == writes_before_recovery == (0 if cli_approval else 1)
-                assert [action for action, _ in reviews.calls] == ["cancel", "maybe_review"]
-                assert reviews.calls[-1][1]["session_id"] == request.response_envelope.target.session_id
+                assert [action for action, _ in reviews.calls] == ["cancel"]
+                if delivery == "accepted" or cli_approval:
+                    [run] = stored_runs(bot.config, runner.deps.runtime_paths, session_id)
+                    assert run.metadata is not None
+                    assert run.metadata[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] == "$accepted"
             finally:
                 await client.close()
 

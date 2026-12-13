@@ -258,46 +258,12 @@ def _mark_delivered_thread(
     return target.room_id, target.resolved_thread_id
 
 
-async def apply_post_response_effects(
-    final_delivery_outcome: FinalDeliveryOutcome,
+async def _persist_response(
+    response_event_id: str | None,
     outcome: ResponseOutcome,
     deps: PostResponseEffectsDeps,
 ) -> None:
-    """Apply the shared side effects that happen after response delivery is known."""
-    response_event_id = final_delivery_outcome.final_visible_event_id
-    # Before any await, so a prompt title still generating sees the answer is out.
-    delivered_thread = _mark_delivered_thread(final_delivery_outcome, outcome)
-    _notify_response_finished(final_delivery_outcome, outcome, deps)
-    # Authorizing FINAL does not authorize separate reactions or a title/tag derived from this answer.
-    if (
-        not outcome.protected_reply
-        and response_event_id is not None
-        and deps.add_interactive_buttons is not None
-        and final_delivery_outcome.completed
-        and final_delivery_outcome.final_visible_body is not None
-        and final_delivery_outcome.interactive_metadata is not None
-    ):
-        await deps.add_interactive_buttons(
-            response_event_id,
-            final_delivery_outcome.interactive_metadata,
-        )
-    elif (
-        not outcome.protected_reply
-        and response_event_id is not None
-        and (
-            "React with an emoji or type the number to respond." in (final_delivery_outcome.final_visible_body or "")
-            or final_delivery_outcome.interactive_metadata is not None
-        )
-    ):
-        deps.logger.warning(
-            "Interactive question buttons skipped",
-            response_event_id=response_event_id,
-            add_interactive_buttons_is_none=deps.add_interactive_buttons is None,
-            ending=type(final_delivery_outcome.ending).__name__,
-            final_visible_body_is_none=final_delivery_outcome.final_visible_body is None,
-            interactive_metadata_is_none=final_delivery_outcome.interactive_metadata is None,
-        )
-
+    """Link the response event to its run and save conversation memory."""
     if (
         outcome.response_run_id is not None
         and response_event_id is not None
@@ -324,6 +290,48 @@ async def apply_post_response_effects(
                 thread_id=(outcome.response_target.resolved_thread_id if outcome.response_target is not None else None),
             )
 
+
+async def apply_post_response_effects(
+    final_delivery_outcome: FinalDeliveryOutcome,
+    outcome: ResponseOutcome,
+    deps: PostResponseEffectsDeps,
+) -> None:
+    """Apply the shared side effects that happen after response delivery is known."""
+    response_event_id = final_delivery_outcome.final_visible_event_id
+    # Before any await, so a prompt title still generating sees the answer is out.
+    delivered_thread = _mark_delivered_thread(final_delivery_outcome, outcome)
+    _notify_response_finished(final_delivery_outcome, outcome, deps)
+    # FINAL is the only publication for a protected reply. Skill learning can publish file diffs too.
+    if outcome.protected_reply:
+        await _persist_response(response_event_id, outcome, deps)
+        return
+
+    if (
+        response_event_id is not None
+        and deps.add_interactive_buttons is not None
+        and final_delivery_outcome.completed
+        and final_delivery_outcome.final_visible_body is not None
+        and final_delivery_outcome.interactive_metadata is not None
+    ):
+        await deps.add_interactive_buttons(
+            response_event_id,
+            final_delivery_outcome.interactive_metadata,
+        )
+    elif response_event_id is not None and (
+        "React with an emoji or type the number to respond." in (final_delivery_outcome.final_visible_body or "")
+        or final_delivery_outcome.interactive_metadata is not None
+    ):
+        deps.logger.warning(
+            "Interactive question buttons skipped",
+            response_event_id=response_event_id,
+            add_interactive_buttons_is_none=deps.add_interactive_buttons is None,
+            ending=type(final_delivery_outcome.ending).__name__,
+            final_visible_body_is_none=final_delivery_outcome.final_visible_body is None,
+            interactive_metadata_is_none=final_delivery_outcome.interactive_metadata is None,
+        )
+
+    await _persist_response(response_event_id, outcome, deps)
+
     if outcome.run_succeeded and deps.queue_skill_review is not None and outcome.response_run_id is not None:
         try:
             await deps.queue_skill_review(outcome.response_run_id)
@@ -335,8 +343,7 @@ async def apply_post_response_effects(
             )
 
     if (
-        not outcome.protected_reply
-        and not outcome.turn_disallows_tools
+        not outcome.turn_disallows_tools
         and delivered_thread is not None
         and response_event_id is not None
         and (

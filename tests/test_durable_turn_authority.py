@@ -383,7 +383,7 @@ def test_tool_runtime_context_field_classification() -> None:
         "identity": "agent_name target requester_id",  # execution identity; reply target lives in the journal
         "live": (
             "client config runtime_paths plugins conversation_reader relations agent_reply_memberships "
-            "room storage_path hooks orchestrator membership config_provider cli_approval_handler"
+            "room storage_path hooks orchestrator membership config_provider cli_approval_handler _voice_call"
         ),
         "routing": "transport_agent_name persona _delegated_child fork_parent_scopes",  # identity/child routing
         "inherited": "turn_restrictions",  # only exact approval keeps the PR exception
@@ -394,8 +394,8 @@ def test_tool_runtime_context_field_classification() -> None:
         "turn_local": (
             "active_model_name attachment_ids runtime_attachment_ids runtime_media_attachments "
             "tool_function_filter tool_output_paths tool_calls_shown _matrix_reply_available _resolved_thread_ids "
-            "_memory_exposures _memory_exposure_turn_id"
-        ),
+            "_memory_exposures _memory_exposure_turn_id _memory_reply_binding"
+        ),  # approval restores its binding and ledger from the continuation, not from generic tool authority
     }
     classification = {name: kind for kind, names in by_kind.items() for name in names.split()}
     assert len(classification) == sum(len(names.split()) for names in by_kind.values())

@@ -6,6 +6,8 @@ from abc import abstractmethod
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
+from mindroom.memory_reply_binding import MemoryReplyBinding
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -14,7 +16,6 @@ if TYPE_CHECKING:
     from mindroom.hooks.types import HookRoomStateEventsQuerier, HookRoomStateSnapshotQuerier, RoomStateEvent
     from mindroom.memory.shared import MemoryEntrypointContext, MemoryResult, MemorySearchOutcome
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-    from mindroom.turn_origin import TurnOrigin
 
 __all__ = [
     "MemoryAddResult",
@@ -27,7 +28,6 @@ __all__ = [
     "MemoryOperation",
     "MemoryPolicyError",
     "MemoryProvider",
-    "MemoryReplyBinding",
 ]
 
 
@@ -55,26 +55,6 @@ class MemoryExposure:
 
     backend: str
     token: str
-
-
-@dataclass(frozen=True, kw_only=True)
-class MemoryReplyBinding:
-    """Identity of the root Matrix reply, not of a team member or delegated caller."""
-
-    selector: str
-    caller: str
-    members: tuple[str, ...]
-    sender_id: str
-    room_id: str
-    thread_id: str | None
-    turn_id: str
-    origin: TurnOrigin
-    protected_callers: tuple[str, ...] = ()
-
-    @property
-    def requester_id(self) -> str:
-        """The admitted requester, never the approver of a resumed turn."""
-        return self.origin.requester_id
 
 
 @dataclass(frozen=True, kw_only=True)

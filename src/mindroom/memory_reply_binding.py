@@ -2,12 +2,35 @@
 
 from __future__ import annotations
 
-from typing import cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
 
-from mindroom.memory.contracts import MemoryReplyBinding
 from mindroom.turn_origin import origin_from_dict, origin_to_dict
 
-__all__ = ["decode_exposures", "decode_reply_binding", "encode_reply_binding"]
+if TYPE_CHECKING:
+    from mindroom.turn_origin import TurnOrigin
+
+__all__ = ["MemoryReplyBinding", "decode_exposures", "decode_reply_binding", "encode_reply_binding"]
+
+
+@dataclass(frozen=True, kw_only=True)
+class MemoryReplyBinding:
+    """Identity of the root Matrix reply, not of a team member or delegated caller."""
+
+    selector: str
+    caller: str
+    members: tuple[str, ...]
+    sender_id: str
+    room_id: str
+    thread_id: str | None
+    turn_id: str
+    origin: TurnOrigin
+    protected_callers: tuple[str, ...] = ()
+
+    @property
+    def requester_id(self) -> str:
+        """The admitted requester, never the approver of a resumed turn."""
+        return self.origin.requester_id
 
 
 def encode_reply_binding(binding: MemoryReplyBinding) -> dict[str, object]:

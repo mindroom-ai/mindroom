@@ -95,8 +95,8 @@ from mindroom.memory.contracts import (
     MemoryExposure,
     MemoryPolicyError,
 )
-from mindroom.memory.reply_binding import decode_exposures, decode_reply_binding, encode_reply_binding
 from mindroom.memory.runtime import authorize_memory_delivery
+from mindroom.memory_reply_binding import decode_exposures, decode_reply_binding, encode_reply_binding
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import NoteKind, ReplyState
 from mindroom.reply_lifecycle import Outcome as ReplyOutcome
@@ -162,7 +162,7 @@ if TYPE_CHECKING:
     )
     from mindroom.hooks.context import MessageEnvelope, ResponseDraft
     from mindroom.matrix.provenance import OutboundProvenance
-    from mindroom.memory.contracts import MemoryReplyBinding
+    from mindroom.memory_reply_binding import MemoryReplyBinding
     from mindroom.response_lifecycle import ResponseHookService
     from mindroom.response_sources import ResponseSources
     from mindroom.streaming import (
@@ -1142,19 +1142,12 @@ class DeliveryGateway:
             )
 
     async def recover_deliveries(self) -> RecoveryOutcome:
-        """Resend every delivery whose Matrix outcome this process cannot know.
+        """Recover pending writes, reusing the frozen send identity when it is safe to retry.
 
-        A delivery the homeserver already accepted is resent under the same
-        transaction ID and collapses back onto the same event, so recovery
-        cannot duplicate a visible answer -- which is what makes resending
-        unconditionally the safe choice over trying to work out what happened.
-        That holds for as long as the device holding the transaction ID's
-        namespace is the one retrying, so this pass carries the current device
-        and the room lookup that covers the case where it is not.
-
-        A send that fails again leaves its row unacknowledged and is counted in
-        the returned outcome, which is how the caller knows to come back.
-        Nothing escapes here.
+        A known receipt or a matching room event settles the write without another send. Otherwise recovery can retry
+        under the original transaction ID while it still has the same deduplication namespace. A protected write
+        needs fresh authorization for every send attempt and must not retry an inconclusive old attempt outside that
+        namespace. A denied write is withheld; a transient failure remains pending and is reported in the outcome.
         """
         outcome = await self._recovery_worker().recover()
         audit = await self._silent_run_worker().recover()

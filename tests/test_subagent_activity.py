@@ -46,7 +46,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import RunMetrics, TokenCounts
-from mindroom.memory.contracts import MemoryReplyBinding
+from mindroom.memory_reply_binding import MemoryReplyBinding
 from mindroom.providers.identity import model_identity
 from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_jobs.instances import pin_background_tool_jobs

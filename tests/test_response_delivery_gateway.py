@@ -91,8 +91,8 @@ from mindroom.memory.contracts import (
     MemoryDeliveryAuthorizationContext,
     MemoryExposure,
     MemoryPolicyError,
-    MemoryReplyBinding,
 )
+from mindroom.memory_reply_binding import MemoryReplyBinding
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage

@@ -146,7 +146,7 @@ if TYPE_CHECKING:
 
 class _NoopResponseLifecycle:
     def __init__(self) -> None:
-        self.identity = SimpleNamespace(correlation_id="$event", response_kind="ai")
+        self.identity = SimpleNamespace(correlation_id="$event", response_kind="ai", _memory_reply_binding=None)
 
     async def finalize(
         self,

@@ -43,7 +43,7 @@ from mindroom.final_delivery import (
 )
 from mindroom.judgment.conversation import conversation_context_before_sources
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError, MemoryReplyBinding
+from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
 from mindroom.memory.functions import MemorySource, memory_capabilities, store_conversation_memory
 from mindroom.providers.login_notices import (
     connections_model_accounts_url,
@@ -96,6 +96,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.utils import KnowledgeAccessSupport
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.memory.contracts import MemoryExposure
+    from mindroom.memory_reply_binding import MemoryReplyBinding
     from mindroom.message_target import MessageTarget
     from mindroom.participation import ParticipationGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport, ResponseOutcome
@@ -683,23 +684,11 @@ class LockedTurns:
                 )
             progress.ending = outcome.ending
 
-            def live_effects_deps() -> PostResponseEffectsDeps:
-                deps = post_response_deps()
-                if (
-                    protected
-                    and isinstance(outcome.ending, Owed)
-                    and handle is not None
-                    and handle.reply.approval_id is not None
-                ):
-                    # Approval recovery runs these effects once FINAL settles; skill review stays with the live run.
-                    return replace(deps, queue_memory_persistence=None, notify_response_finished=None)
-                return deps
-
             await self._finalize_locked_outcome(
                 lifecycle,
                 outcome,
                 post_response_outcome=build_post_response_outcome(outcome),
-                post_response_deps=live_effects_deps,
+                post_response_deps=post_response_deps,
             )
             if cancelled is not None:
                 raise cancelled
