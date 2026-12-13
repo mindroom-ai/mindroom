@@ -154,17 +154,25 @@ def update_matrix_state(runtime_paths: constants.RuntimePaths, mutate: Callable[
         _write_matrix_state_file(state_file, state.model_dump(mode="json"))
 
 
-def matrix_state_for_runtime(runtime_paths: constants.RuntimePaths) -> MatrixState:
+def matrix_state_for_runtime(
+    runtime_paths: constants.RuntimePaths,
+    *,
+    current_domain: str | None = None,
+) -> MatrixState:
     """Return persisted Matrix state cached by write generation and file signature.
 
     The returned object is shared across callers and must not be mutated;
-    ``update_matrix_state`` changes the file.
+    ``update_matrix_state`` changes the file. Callers that already resolved the domain can pass it in.
     """
+    if current_domain is None:
+        current_domain = _current_runtime_domain(runtime_paths)
+    return _matrix_state_for_runtime(runtime_paths, current_domain=current_domain)
+
+
+def _matrix_state_for_runtime(runtime_paths: constants.RuntimePaths, *, current_domain: str) -> MatrixState:
+    """Load the shared state when the caller already knows the runtime domain."""
     state_file = constants.matrix_state_file(runtime_paths=runtime_paths)
-    return _load_matrix_state_file_cached(
-        *_matrix_state_cache_key(state_file),
-        current_domain=_current_runtime_domain(runtime_paths),
-    )
+    return _load_matrix_state_file_cached(*_matrix_state_cache_key(state_file), current_domain=current_domain)
 
 
 def load_rooms(runtime_paths: constants.RuntimePaths) -> dict[str, MatrixRoom]:

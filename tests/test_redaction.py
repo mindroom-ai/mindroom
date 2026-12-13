@@ -2283,3 +2283,111 @@ def test_the_log_redactor_hides_a_url_the_parser_rejects_whole() -> None:
     redacted = redact_log_event(None, "warning", {"event": "git_failed", "url": url, "error": f"cannot reach '{url}'"})
 
     assert redacted == {"event": "git_failed", "url": "***", "error": "cannot reach '***'"}
+
+
+def _legacy_secret_assignments(value: str, *, document: bool) -> tuple[str, bool]:
+    """Run the original scanner, which visits every assignment prefix."""
+    if ":" not in value and "=" not in value:
+        return value, False
+    spans: list[tuple[int, int]] = []
+    incomplete = False
+    literal_terminator = redaction._forward_match_start(redaction._ASSIGNMENT_VALUE_TERMINATOR_PATTERN, value)
+    next_assignment = redaction._forward_match_start(redaction._NEXT_ASSIGNMENT_PATTERN, value)
+
+    def unquoted_value_end(value_start: int) -> int:
+        return min(literal_terminator(value_start), next_assignment(value_start))
+
+    search_start = 0
+    while prefix_match := redaction._ASSIGNMENT_PREFIX_PATTERN.search(value, search_start):
+        search_start = prefix_match.end()
+        classification = redaction._classify_key(prefix_match.group("key"))
+        if not classification.is_secret:
+            continue
+        key_quote, key_close = prefix_match.group("open", "close")
+        if (
+            document
+            and prefix_match.group("sep") == ":"
+            and search_start < len(value)
+            and (value[search_start - 1] in " \t" or key_close)
+            and (value[search_start] in "&!#" or redaction._YAML_BLOCK_SCALAR_INDICATOR.match(value, search_start))
+        ):
+            value_start, end, search_start = redaction._yaml_decorated_span(
+                value,
+                search_start,
+                prefix_match.start(),
+                quoted_key=bool(key_quote) and key_quote == key_close,
+            )
+            value_end = len(value) if end is None else end
+        else:
+            value_span = redaction._assignment_value_span(
+                value,
+                search_start,
+                key_quote="" if key_close else key_quote,
+                unquoted_value_end=unquoted_value_end,
+            )
+            if value_span is None:
+                continue
+            value_start, end, search_start = value_span
+            value_end = len(value) if end is None else end
+            if (
+                classification.normalized == "authorization"
+                and value_end - value_start <= len(f"bearer {REDACTED}")
+                and value[value_start:value_end].lower() in {"basic", "bearer", f"bearer {REDACTED}"}
+            ) or (
+                classification.normalized == "id_token"
+                and redaction._ID_TOKEN_PERMISSION_PATTERN.match(value, value_start, value_end)
+            ):
+                # A value that is not a credential may still hold later assignments, as the rest of a text does.
+                search_start = value_start
+                continue
+        spans.append((value_start, value_end))
+        incomplete |= end is None
+
+    return redaction._replace_spans_with_redaction(value, spans), incomplete
+
+
+def test_key_chars_match_assignment_regex_across_unicode() -> None:
+    """The pre-scan must expand exactly the same key runs as the prefix regex."""
+    pattern = re.compile(r"[A-Za-z0-9_.-]", re.IGNORECASE)
+    assert frozenset(ch for ch in map(chr, range(0x110000)) if pattern.fullmatch(ch)) == redaction._KEY_CHARS
+
+
+@pytest.mark.parametrize("document", [False, True])
+def test_secret_assignment_prescan_matches_legacy_oracle(document: bool) -> None:
+    """Skip only prefixes the old scanner cannot redact, preserving its quote, value, and EOF behavior."""
+    tricky = (
+        '""token=1',
+        'a"token=1',
+        'foo:"token=1',
+        'a":"token=1',
+        'secret="a"token=1',
+        'password=""token=1',
+        "p_a_s_s_w_o_r_d=x",
+        "apiKey=x",
+        "pa\u017fssword=x",
+        "pa\u0131ssword=x",
+        "ap\u0130key=x",
+        "ap\u0131\u0130key=x",
+        "api_\u212aey=x",
+        'authorization: bearer "secret=1"',
+        "id_token: write",
+        'password: &anchor !str "x"\npublic: ok',
+        '"secret": !tag &name "x"',
+        "secret: |+\n  x\npublic: ok",
+        "password:\n",
+        "foo: token==1",
+    )
+    rng = random.Random(5081)  # noqa: S311 - reproducible differential cases
+    noise = ('"', "'", "@", "z", "_", ".", "=", ":", "\n", "\u2028", "\ud800", " 😀 ", " ", "\t")
+    keys = (*sorted(redaction._SECRET_KEYS), "key", "tokenizer", "name")
+    inputs = [*tricky, json.dumps({f"field_{i}": i for i in range(4000)} | {"secret": "x"}, separators=(",", ":"))]
+    inputs.extend("".join(rng.choices((*tricky, *noise, *keys), k=rng.randrange(15))) for _ in range(3000))
+    for _ in range(1000):
+        # Insert both ordinary and Unicode separators into keys; also sample arbitrary Unicode on either side.
+        key = "".join(ch + rng.choice(("", "", "", "-", ".", "_", "\u0131", "\u017f")) for ch in rng.choice(keys))
+        inputs.append(f'{chr(rng.randrange(0x110000))}"{key}: x{chr(rng.randrange(0x110000))}')
+    for value in inputs:
+        assert redaction._redact_secret_assignments(value, document=document) == _legacy_secret_assignments(
+            value,
+            document=document,
+        ), ascii(value)

@@ -382,7 +382,7 @@ class RuntimePaths:
     def __reduce__(
         self,
     ) -> tuple[type[RuntimePaths], tuple[Path, Path, Path, Path, Path | None, dict[str, str], dict[str, str]]]:
-        """Pickle and copy via the constructor, restoring read-only env layers without the cached digest."""
+        """Pickle and copy via the constructor, restoring read-only env layers without cached properties."""
         return type(self), (
             self.config_path,
             self.config_dir,
@@ -410,8 +410,21 @@ class RuntimePaths:
             return str(self.storage_root)
         if name == CONTROL_STATE_PATH_ENV:
             return str(self.control_state_root) if self.control_state_root is not None else default
-        plain = self.plain_env_value((name,))
-        return default if plain is None else plain[0]
+        cache = self._env_value_cache
+        if name not in cache:
+            plain = self.plain_env_value((name,))
+            cache[name] = None if plain is None else plain[0]
+        value = cache[name]
+        return default if value is None else value
+
+    @cached_property
+    def _env_value_cache(self) -> dict[str, str | None]:
+        return {}
+
+    @cached_property
+    def matrix_state_path(self) -> Path:
+        """Reuse the immutable path across lookups in the Matrix state caches."""
+        return self.storage_root / "matrix_state.yaml"
 
     def plain_env_value_with_source(self, names: Sequence[str]) -> tuple[str, str, EnvValueSource] | None:
         """Return the first usable value of ``names``, the variable that set it, and which layer supplied it.
@@ -1305,7 +1318,7 @@ def runtime_mindroom_namespace(runtime_paths: RuntimePaths) -> str | None:
 
 def matrix_state_file(runtime_paths: RuntimePaths) -> Path:
     """Return the matrix-state file for one runtime context."""
-    return runtime_paths.storage_root / "matrix_state.yaml"
+    return runtime_paths.matrix_state_path
 
 
 def tracking_dir(runtime_paths: RuntimePaths) -> Path:

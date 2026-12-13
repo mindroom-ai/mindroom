@@ -90,7 +90,7 @@ class LivePublisher:
             )
         if frame is None or not self._fits(frame):
             bare = self.bare
-            snapshot, fitted, snapshot_fits = self._fitted_snapshot(reply_event_id, docs)
+            snapshot, fitted, snapshot_fits = self._fitted_snapshot(reply_event_id, docs, require_fit=frame is not None)
             if frame is None or snapshot_fits:
                 snapshot_due, frame, shown = True, snapshot, fitted
             else:
@@ -115,7 +115,13 @@ class LivePublisher:
     def _fits(self, frame: dict[str, object]) -> bool:
         return frame_fits(self.client, self.room_id, frame, event_type=LIVE_EVENT_TYPE)
 
-    def _fitted_snapshot(self, reply_event_id: str, docs: LiveDocs) -> tuple[dict[str, object], LiveDocs, bool]:
+    def _fitted_snapshot(
+        self,
+        reply_event_id: str,
+        docs: LiveDocs,
+        *,
+        require_fit: bool,
+    ) -> tuple[dict[str, object], LiveDocs, bool | None]:
         """Return a snapshot frame within the size limit, without the previews of the fewest more oldest tool entries.
 
         When even no previews do not fit, as when the Markdown alone is too big, the transport refuses the frame and
@@ -136,6 +142,9 @@ class LivePublisher:
         self.bare = min(self.bare, count)
         frame, shown = built(self.bare)
         if "_fits" not in self.__dict__ and type(self)._fits is _DEFAULT_FITS:
+            if not require_fit and self.bare == count:
+                # With nothing left to strip and no delta to prefer, only the transport needs to size it.
+                return frame, shown, None
             plaintext_size, encrypted = frame_plaintext_size(
                 self.client,
                 self.room_id,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -15,7 +16,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.server_features import homeserver_unstable_features
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
 __all__ = [
     "RETRY_BACKOFF_SECONDS",
@@ -80,10 +81,51 @@ def _serialized_size(content: Mapping[str, object]) -> int:
 
     nio sends compact JSON with ASCII escapes, so a character outside ASCII takes 6 bytes and one outside the BMP 12.
     """
-    return len(Api.to_json(dict(content)))
+    return len(Api.to_json(content if type(content) is dict else dict(content)))
+
+
+def _json_object_upper_bound(items: Iterable[tuple[object, object]], count: int, limit: int, depth: int) -> int | None:
+    size = 2 + max(0, count - 1)
+    for key, item in items:
+        if type(key) is not str:
+            return None
+        size += 3 + len(key) * (6 if key.isascii() else 12)  # quotes and colon
+        child = _json_size_upper_bound(item, limit=limit - size, _depth=depth + 1)
+        if child is None:
+            return None
+        size += child
+    return size if size <= limit else None
+
+
+def _json_size_upper_bound(value: object, *, limit: int, _depth: int = 0) -> int | None:
+    """Bound compact ASCII JSON size, or defer to exact serialization for uncertain or oversized values."""
+    # Defer deep or cyclic containers to the serializer rather than hitting Python's recursion limit here.
+    if limit < 0 or _depth > 32:
+        return None
+    if type(value) is str:
+        size = 2 + len(value) * (6 if value.isascii() else 12)
+    elif value is None or type(value) is bool:
+        size = 4 if value is None else 5
+    elif type(value) is int:
+        size = len(str(value))
+    elif type(value) is float and math.isfinite(value):
+        size = len(repr(value))
+    elif type(value) is dict:
+        return _json_object_upper_bound(value.items(), len(value), limit, _depth)
+    elif type(value) is list or type(value) is tuple:
+        size = 2 + max(0, len(value) - 1)
+        for item in value:
+            child = _json_size_upper_bound(item, limit=limit - size, _depth=_depth + 1)
+            if child is None:
+                return None
+            size += child
+    else:
+        return None
+    return size if size <= limit else None
 
 
 def _encrypted_size_for_plaintext(plaintext: int) -> int:
+    # nio encrypts the compact ASCII JSON, pads to whole 16-byte blocks and sends it base64-encoded.
     ciphertext = (plaintext // 16 + 1) * 16 + _MEGOLM_OVERHEAD_BYTES
     return (ciphertext * 4 + 2) // 3 + _ENVELOPE_BYTES
 
@@ -110,18 +152,12 @@ def plaintext_size_fits(plaintext_size: int, *, encrypted: bool) -> bool:
 def frame_fits(client: nio.AsyncClient, room_id: str, frame: dict[str, object], *, event_type: str) -> bool:
     """Return whether the frame is within the size limit as it goes out to the room, encrypted in an encrypted room."""
     room = client.rooms.get(room_id)
-    if room is None or not room.encrypted:
-        return _serialized_size(frame) <= _MAX_FRAME_BYTES
-    return _encrypted_size(room_id, frame, event_type=event_type) <= _MAX_FRAME_BYTES
-
-
-def _encrypted_size(room_id: str, frame: dict[str, object], *, event_type: str) -> int:
-    """Return at most how big the encrypted content of the frame is.
-
-    nio encrypts the event as JSON with ASCII escapes, padded to whole 16-byte blocks, and sends it base64-encoded, so a
-    character outside ASCII can take 8 bytes and one outside the BMP 16.
-    """
-    return _encrypted_size_for_plaintext(_serialized_size({"content": frame, "type": event_type, "room_id": room_id}))
+    encrypted = room is not None and room.encrypted
+    content = {"content": frame, "type": event_type, "room_id": room_id} if encrypted else frame
+    bound = _json_size_upper_bound(content, limit=_MAX_FRAME_BYTES)
+    if bound is not None and plaintext_size_fits(bound, encrypted=encrypted):
+        return True
+    return plaintext_size_fits(_serialized_size(content), encrypted=encrypted)
 
 
 async def send_live_frame(
@@ -173,7 +209,7 @@ async def _send(
         )
         content = {"v": FRAME_VERSION, "encrypted": encrypted}
     # Megolm only grows the serialized plaintext, so check the actual outgoing body in either case.
-    if _serialized_size(content) > _MAX_FRAME_BYTES:
+    if _json_size_upper_bound(content, limit=_MAX_FRAME_BYTES) is None and _serialized_size(content) > _MAX_FRAME_BYTES:
         logger.info("live_frames_too_large", room_id=room_id)
         return LiveSendOutcome.STOP
     response = await client.room_send_ephemeral(room_id, event_type, content, tx_id=transaction_id)

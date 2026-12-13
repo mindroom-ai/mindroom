@@ -17,6 +17,7 @@ from contextlib import closing
 from dataclasses import replace
 from textwrap import dedent
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 from weakref import ref
 
 import pytest
@@ -33,6 +34,7 @@ from mindroom.session_storage.activity import (
     subscribe_session_activity,
 )
 from mindroom.session_storage.agent_storage import create_agent_state_storage
+from mindroom.session_storage.postgres_backend import PostgresBackend, StoreKey
 from mindroom.session_storage.schema import LOG_VERSION
 from mindroom.session_storage.store import (
     ConversationStore,
@@ -55,6 +57,43 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import SessionKind
 
 _NON_VISIBLE = [RunStatus.paused, RunStatus.cancelled, RunStatus.error]
+
+
+def test_sqlite_identity_resolves_at_construction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A SQLite handle retains its identity, and replacing it resolves the new handle independently."""
+    link = tmp_path / "link.db"
+    left, right = (tmp_path.resolve() / name for name in ("left.db", "right.db"))
+    link.symlink_to(left)
+    path_class = type(link)
+    resolutions = Mock(side_effect=path_class.resolve)
+    monkeypatch.setattr(path_class, "resolve", lambda path: resolutions(path))
+    store = ConversationStore(link)
+    for _ in range(5):
+        assert store.identity_key == left
+    resolutions.assert_called_once_with(link)
+
+    link.unlink()
+    link.symlink_to(right)
+    same_fields = replace(store)
+    assert same_fields.identity_key == right
+    assert same_fields == store
+    assert hash(same_fields) == hash(store)
+    assert repr(same_fields) == repr(store)
+    assert replace(store, path=left).identity_key == left
+    assert resolutions.call_count == 3
+
+
+def test_postgres_identity_uses_live_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A PostgreSQL handle never resolves its local path and tracks changes in the backend generation."""
+    resolve = Mock(side_effect=AssertionError("PostgreSQL identity resolved a local path"))
+    monkeypatch.setattr(type(tmp_path), "resolve", resolve)
+    backend = PostgresBackend(pool=Mock(), schema="sessions", generation="old")
+    key = StoreKey("code", "code", "shared_agent", "agent", "code")
+    store = ConversationStore(tmp_path / "ephemeral", postgres=backend, store_key=key)
+    assert store.identity_key == "postgres:sessions:old:code"
+    backend.generation = "new"
+    assert store.identity_key == "postgres:sessions:new:code"
+    resolve.assert_not_called()
 
 
 def _session(session_id: str = "s1", *, kind: SessionKind = "agent", owner: str = "code") -> ConversationSession:

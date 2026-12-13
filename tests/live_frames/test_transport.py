@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
@@ -63,8 +63,8 @@ async def test_an_encrypted_room_gets_the_frame_encrypted_without_counting_towar
 
     with patch.object(Api, "to_json", wraps=Api.to_json) as serialize:
         assert await send_live_frame(client, _ROOM_ID, _FRAME, transaction_id="sid.0") is LiveSendOutcome.SENT
-    # Only size-check the outgoing content; nio itself serializes the plaintext for encryption.
-    serialize.assert_called_once_with({"v": 1, "encrypted": _MEGOLM})
+    # The small outgoing envelope is proven to fit without another serialization.
+    serialize.assert_not_called()
     client.room_encrypt.assert_awaited_once_with(
         _ROOM_ID,
         "io.mindroom.live",
@@ -127,7 +127,13 @@ def test_the_encrypted_size_bounds_what_megolm_sends(text: str) -> None:
     """The size estimate is never below the real encrypted content and stays within a few hundred bytes of it."""
     frame = {**_FRAME, "snapshot": {"md": text}}
     sent = len(json.dumps(_megolm_content(_ROOM_ID, "io.mindroom.subagents", frame), separators=(",", ":")))
-    estimate = transport_module._encrypted_size(_ROOM_ID, frame, event_type="io.mindroom.subagents")
+    plaintext, _ = transport_module.frame_plaintext_size(
+        _client(encrypted=True, response=None),
+        _ROOM_ID,
+        frame,
+        event_type="io.mindroom.subagents",
+    )
+    estimate = transport_module._encrypted_size_for_plaintext(plaintext)
     assert sent <= estimate <= sent + 300
 
 
@@ -138,6 +144,55 @@ def test_a_frame_fits_by_the_size_it_goes_out_at() -> None:
     encrypted = _client(encrypted=True, response=None)
     assert frame_fits(plaintext, _ROOM_ID, frame, event_type="io.mindroom.live")
     assert not frame_fits(encrypted, _ROOM_ID, frame, event_type="io.mindroom.live")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, False, 10**24, -1.25e-31, ["plain", "日本", "😀", '\x00\x1f\n\\"'], {"😀": ([], {}, [1, True])}],
+)
+def test_json_bound_covers_nio_json(value: object) -> None:
+    """The upper bound never understates the wire size, and exhaustion defers to exact serialization."""
+    payload = {"value": value}
+    bound = transport_module._json_size_upper_bound(payload, limit=60_000)
+    assert bound is not None
+    assert bound >= len(Api.to_json(payload))
+    assert transport_module._json_size_upper_bound(payload, limit=bound) == bound
+    assert transport_module._json_size_upper_bound(payload, limit=bound - 1) is None
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), MappingProxyType({"x": 1}), {3: "x"}])
+def test_json_bound_leaves_uncertain_values_to_nio(value: object) -> None:
+    """The shortcut is not a replacement JSON encoder."""
+    assert transport_module._json_size_upper_bound({"value": value}, limit=60_000) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_json_bound_uses_exact_fallback_at_the_limit(encrypted: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A loose bound may not reject an exactly fitting frame or accept one byte beyond the limit."""
+    client = _client(encrypted=encrypted, response=nio.RoomSendEphemeralResponse(_ROOM_ID))
+    frame = {**_FRAME, "snapshot": {"md": "a" * 500}}
+    event_type = "io.mindroom.live"
+    size, _ = transport_module.frame_plaintext_size(client, _ROOM_ID, frame, event_type=event_type)
+    if encrypted:
+        size = transport_module._encrypted_size_for_plaintext(size)
+    with patch.object(Api, "to_json", wraps=Api.to_json) as serialize:
+        assert frame_fits(client, _ROOM_ID, frame, event_type=event_type)
+        serialize.assert_not_called()
+        monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", size)
+        assert frame_fits(client, _ROOM_ID, frame, event_type=event_type)
+        monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", size - 1)
+        assert not frame_fits(client, _ROOM_ID, frame, event_type=event_type)
+        assert serialize.call_count == 2
+
+    actual = _megolm_content(_ROOM_ID, event_type, frame) if encrypted else frame
+    client.room_encrypt.return_value = actual.get("encrypted")
+    actual_size = len(Api.to_json(actual))
+    monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", actual_size)
+    assert await send_live_frame(client, _ROOM_ID, frame, transaction_id="sid.0") is LiveSendOutcome.SENT
+    monkeypatch.setattr(transport_module, "_MAX_FRAME_BYTES", actual_size - 1)
+    assert await send_live_frame(client, _ROOM_ID, frame, transaction_id="sid.1") is LiveSendOutcome.STOP
+    client.room_send_ephemeral.assert_awaited_once()
 
 
 @pytest.mark.asyncio
