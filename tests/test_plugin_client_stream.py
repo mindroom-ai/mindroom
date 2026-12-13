@@ -951,7 +951,7 @@ async def test_relay_drains_upstream_on_disconnect(cancel_at: str | None) -> Non
         if cancel_at == "upstream close":
             scope.cancel()
 
-    upstream = AsyncMock(spec=aiohttp.ClientWebSocketResponse, _timeout=aiohttp.ClientWSTimeout())
+    upstream = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
     upstream.receive.side_effect = receive_upstream
     upstream.close.side_effect = close_upstream
 
@@ -980,7 +980,7 @@ async def test_relay_drains_upstream_on_disconnect(cancel_at: str | None) -> Non
 @pytest.mark.asyncio
 async def test_cancelled_relay_times_out_stalled_upstream_close() -> None:
     """A stalled upstream close cannot block relay cancellation or take over closing the client."""
-    closing, close_cancelled, release_close = (asyncio.Event() for _ in range(3))
+    close_cancelled, release_close = asyncio.Event(), asyncio.Event()
     scope = anyio.CancelScope()
     messages: asyncio.Queue[dict] = asyncio.Queue()
     messages.put_nowait({"type": "websocket.connect"})
@@ -990,7 +990,7 @@ async def test_cancelled_relay_times_out_stalled_upstream_close() -> None:
     send.reset_mock()
 
     async def stall_close(**_kwargs: object) -> None:
-        closing.set()
+        scope.cancel()
         try:
             await release_close.wait()
         except asyncio.CancelledError:
@@ -1001,18 +1001,16 @@ async def test_cancelled_relay_times_out_stalled_upstream_close() -> None:
     upstream.receive.return_value = aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 4001, "")
     upstream.close.side_effect = stall_close
 
-    async def cancel_while_closing() -> None:
+    async def watch_close() -> None:
         try:
             async with asyncio.timeout(2):
-                await closing.wait()
-                scope.cancel()
                 await close_cancelled.wait()
         finally:
             # A regression should fail the test, not leave the shielded close blocked.
             release_close.set()
 
     async with anyio.create_task_group() as group:
-        group.start_soon(cancel_while_closing)
+        group.start_soon(watch_close)
         with scope:
             await relay_websocket(websocket, upstream)
 

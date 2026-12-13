@@ -59,9 +59,9 @@ def _close_code(code: int | None) -> int:
 
 
 def _upstream_close_timeout(upstream: aiohttp.ClientWebSocketResponse) -> float:
-    # aiohttp doesn't expose the socket's configured close timeout publicly.
-    timeout = upstream._timeout.ws_close
-    if isinstance(timeout, (int, float)) and 0 < timeout < inf:
+    # aiohttp has no public accessor for this setting; its private attributes can change.
+    timeout = getattr(getattr(upstream, "_timeout", None), "ws_close", None)
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and 0 < timeout < inf:
         return timeout
     default = DEFAULT_WS_CLIENT_TIMEOUT.ws_close
     assert default is not None
