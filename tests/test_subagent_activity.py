@@ -357,6 +357,33 @@ def test_retired_tool_activity_keeps_the_outcome_without_previews() -> None:
     assert (item.tool.args_preview, item.tool.result_preview) == (None, None)
 
 
+@pytest.mark.asyncio
+async def test_subagent_frame_keeps_a_named_deferred_failure_diagnostic() -> None:
+    """The wire keeps the activity's public snapshot fields without restoring the call or rechecking its target."""
+    activity = _activity()
+    diagnostic = "Pass a JSON object"
+    for target in ("shared_directories_read", "sharing_read"):
+        call = ReportedCall(target, "call_tool", {"name": target, "arguments": 42}, result=diagnostic, is_error=True)
+        activity.tool_completed(ToolCompleted(call), now=2.0)
+    room = FrameRoom()
+    stream = subagents_module._Stream(sid="test", snapshot=activity.snapshot(), previews=True)
+
+    await stream.send_next(room.client, room.room_id, 3.0)
+
+    [frame] = room.sent
+    [ordinary, retired] = frame["snapshot"]["tools"]
+    assert ordinary["args_preview"] == "name=shared_directories_read, arguments=42"
+    assert ordinary["result_preview"] == diagnostic
+    assert ordinary["is_error"] is True
+    assert retired == {
+        "type": "tool_call_completed",
+        "tool_name": "call_tool",
+        "is_error": True,
+        "started_at": None,
+        "ended_at": 2.0,
+    }
+
+
 def test_text_past_6000_characters_is_cut_to_the_newest_5000() -> None:
     """The oldest text loses its head first; the order of items stays."""
     a = _activity()
