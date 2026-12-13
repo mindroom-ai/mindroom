@@ -3540,7 +3540,7 @@ async def test_mcp_request_timeout_keeps_live_session_for_parallel_and_later_cal
         catalog = manager.get_catalog("demo")
 
         async def timed_call() -> None:
-            message = "'echo' timed out after 2s; remote call outcome is unknown"
+            message = r"'echo' timed out \(limit 2s\); remote call outcome is unknown"
             with pytest.raises(MCPTimeoutError, match=message) as exc:
                 await manager.call_tool("demo", "echo", {}, timeout_seconds=2)
             assert exc.value.__cause__ is sdk_timeout

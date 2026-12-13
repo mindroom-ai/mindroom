@@ -1143,13 +1143,7 @@ class MCPServerManager:
     ) -> ToolValue:
         self._require_desired_oauth_lease(state, authorization_lease)
         self._require_active_state(state)
-        if authorization_lease is not None:
-            rejection = await self._oauth_transport_rejection(state, authorization_lease)
-            if rejection is not None:
-                await run_coroutine_until_complete(
-                    self._disconnect_rejected_oauth_scope_state(authorization_lease.session_key, state),
-                )
-                raise rejection
+        await self._raise_if_oauth_transport_rejected(state, authorization_lease)
         refresh_revision = state.refresh_revision
         ambiguous_dispatch_error: MCPConnectionError | MCPTimeoutError | None = None
         try:
@@ -1319,6 +1313,8 @@ class MCPServerManager:
     ) -> None:
         """Discover or recover a session before request-time catalog use or dispatch."""
         if _request_session_needs_refresh(state, refresh_stale=refresh_stale):
+            # A failed SSE POST can close the writer and latch a 401 that refresh would erase.
+            await self._raise_if_oauth_transport_rejected(state, authorization_lease)
             await self._refresh_server_catalog(
                 state,
                 notify=False,
@@ -1406,7 +1402,7 @@ class MCPServerManager:
     ) -> NoReturn:
         if exc.code == mcp_types.REQUEST_TIMEOUT:
             msg = (
-                f"MCP tool call '{remote_tool_name}' timed out after {timeout_seconds:g}s; "
+                f"MCP tool call '{remote_tool_name}' timed out (limit {timeout_seconds:g}s); "
                 "remote call outcome is unknown"
             )
             raise MCPTimeoutError(state.server_id, msg) from exc
@@ -2152,6 +2148,20 @@ class MCPServerManager:
             authorization_lease.credential_context,
             reason=OAUTH_ACCESS_REJECTED_REASON,
         )
+
+    async def _raise_if_oauth_transport_rejected(
+        self,
+        state: MCPServerState,
+        authorization_lease: _MCPAuthorizationLease | None,
+    ) -> None:
+        if authorization_lease is None:
+            return
+        rejection = await self._oauth_transport_rejection(state, authorization_lease)
+        if rejection is not None:
+            await run_coroutine_until_complete(
+                self._disconnect_rejected_oauth_scope_state(authorization_lease.session_key, state),
+            )
+            raise rejection
 
     async def _post_dispatch_oauth_rejection(
         self,
