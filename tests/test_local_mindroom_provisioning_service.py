@@ -2813,7 +2813,8 @@ def test_desktop_pairing_shares_are_exact_private_leases(  # noqa: PLR0915 - one
         assert client.get(_CONNECTIONS_URL, headers=ALICE_OPENID_HEADERS).json()["desktop_pairing_shares"] == []
         assert _check_agents(client, [username], BOB_OPENID_HEADERS).json() == {"owned_usernames": []}
         assert _check_agents(client, [username]).json() == {"owned_usernames": [username]}
-        assert set(_stored_rows(path, "desktop_pairing_shares")[0]) == {
+        stored_shares = _stored_rows(path, "desktop_pairing_shares")
+        assert set(stored_shares[0]) == {
             "connection_id",
             "namespace",
             "user_id",
@@ -2829,6 +2830,7 @@ def test_desktop_pairing_shares_are_exact_private_leases(  # noqa: PLR0915 - one
             ],
         }
         assert client.put(_SHARES_URL, headers=headers, json=rejected).status_code == 403
+        assert _stored_rows(path, "desktop_pairing_shares") == stored_shares
         assert (
             client.put(
                 _SHARES_URL,

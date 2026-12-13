@@ -5,7 +5,7 @@ This changes eligibility to pair, not authority to talk to the agent, permission
 The computer owner's consent and Stop, disconnect, and Revoke controls remain independent.
 The applied deployment policy, not provisioning discovery, decides if a new setup, pending claim, confirmation, or rotation is allowed alongside normal agent access.
 The public homeserver requires the linked owner or an explicit share; generated and personal agent ownership stays stricter, and custom homeservers retain their existing behavior.
-A missing public owner is not open access: reconnect the installation to restore owner identity.
+A missing public owner is not open access: reconnect only if you cannot [restore the original link](../deployment/hosted-matrix.md#pair-again).
 
 ## Wire contract
 

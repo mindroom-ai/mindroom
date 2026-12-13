@@ -155,8 +155,11 @@ If the install has no linked owner, [recover or replace the link](#pair-again) b
 Personal and user-created agents keep their own owner rules, and this setting does not change pairing on custom homeservers.
 
 Supported agents appear as shared, not owned, in compatible versions of MindRoom Chat.
-Discovery supports the standard `mindroom_<agent_name>_<namespace>` identity and the plain `mindroom_<agent_name>` identity on an explicitly namespace-exempt install; use lowercase agent keys of letters, digits and underscores.
+Discovery requires both the effective Matrix homeserver and provisioning URLs to be `https://mindroom.chat`.
+An install using an internal Matrix URL for `mindroom.chat` can still enforce hosted pairing policy, but it does not advertise shares.
+Discovery supports the standard `mindroom_<agent_name>_<namespace>` identity and the plain `mindroom_<agent_name>` identity on an explicitly namespace-exempt install; agent keys must match `[a-z0-9_]{1,128}` (1–128 characters: lowercase ASCII letters, digits, or underscores).
 Plain discovery excludes agent keys with an underscore suffix that is a claimed namespace or matches the generated (`[abcdefghjkmnpqrstuvwxyz23456789]{8}`) or legacy (`[0-9a-f]{8}`) namespace format.
+If a plain ID with a claimed namespace suffix is submitted, the service rejects the whole share snapshot and leaves the previous snapshot unchanged.
 Sharing neither grants conversation access nor gives the agent access to a computer: the computer owner still has to approve pairing and choose what access to grant.
 Only pair with an agent whose operator you trust with that access.
 
@@ -175,4 +178,4 @@ If an existing namespace-exempt install has lost its linked owner or credentials
 If the install was never linked, run `mindroom connect` and restart MindRoom.
 Connecting and restarting do not rename existing agents.
 With a namespaced link, provision and share a new agent in the assigned namespace rather than reusing an existing plain-ID agent.
-To share an existing plain ID, use a trusted link that the provisioning operator has explicitly made namespace-exempt.
+To share an existing plain ID, use a trusted link that the provisioning operator has explicitly made namespace-exempt and unset `MINDROOM_NAMESPACE` before restarting MindRoom.
