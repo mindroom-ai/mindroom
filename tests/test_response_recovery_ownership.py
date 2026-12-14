@@ -383,14 +383,33 @@ async def test_inbox_response_task_logs_retriable_handoff_errors_at_info(
         logger.info.assert_not_called()
 
 
-@pytest.mark.parametrize("placeholder_only", [True, False], ids=["placeholder", "progress"])
-async def test_supersede_replay_releases_deferred_sources_without_lost_owner_warning(  # noqa: PLR0915
-    journal_store: EventJournalStore,
-    tmp_path: Path,
+async def _assert_supersession_cleanup_is_durable(
+    principal: PrincipalStore,
+    sources: ResponseSources,
     *,
     placeholder_only: bool,
 ) -> None:
-    """A newer FINAL during lock wait ends the old reply before claim and releases its deferred sources."""
+    """Read the terminal reply and its pending Matrix cleanup from the reopened journal."""
+    reply = await principal.replies.for_sources(sources.logical_source_event_ids)
+    assert reply is not None
+    assert reply.terminal is True
+    if placeholder_only:
+        assert reply.redaction_pending == ("$reply",)
+    else:
+        assert await principal.unresolved_reply_rows(reply.reply_id) == ((sources.delivery_id, DeliveryStage.FINAL),)
+
+
+@pytest.mark.parametrize("placeholder_only", [True, False], ids=["placeholder", "progress"])
+@pytest.mark.parametrize("shutdown", [False, True], ids=["delivery", "shutdown"])
+async def test_supersede_replay_releases_deferred_sources_without_lost_owner_warning(  # noqa: PLR0915
+    journal_store: EventJournalStore,
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+    *,
+    placeholder_only: bool,
+    shutdown: bool,
+) -> None:
+    """A newer FINAL ends the old reply before claim, even if shutdown interrupts Matrix cleanup."""
     principal = journal_store.principal("general@alice")
     room_id = "!room:localhost"
     room = nio.MatrixRoom(room_id, BOT_USER_ID)
@@ -562,6 +581,21 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
             generation=replies.generation,
         )
 
+    matrix_started, release_matrix = asyncio.Event(), asyncio.Event()
+    if shutdown:
+        client = gateway.deps.runtime.client
+        transport = client.room_redact if placeholder_only else client.room_send
+
+        async def blocked_matrix_call(
+            *_args: object,
+            **_kwargs: object,
+        ) -> nio.RoomRedactResponse | nio.RoomSendResponse:
+            matrix_started.set()
+            await release_matrix.wait()
+            return transport.return_value
+
+        transport.side_effect = blocked_matrix_call
+
     # An interrupted replay is owned by the task waiting on the lock, not by the old deferred worker.
     owned.clear()
     with (
@@ -570,7 +604,22 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
     ):
         async with asyncio.TaskGroup() as group:
             await runner.lifecycle_coordinator.run_locked(target, runner.deps.runtime, finish_newer_while_replay_waits)
-        await runner.inbox.wait_for_source_owned_inbox_responses()
+        try:
+            if shutdown:
+                await asyncio.wait_for(matrix_started.wait(), timeout=5)
+                [task] = runner.inbox._inbox_response_tasks
+                runner.inbox.begin_process_shutdown()
+                assert await runner.inbox.finish_process_shutdown_recovery(timeout_seconds=1)
+                assert task.cancelled()
+                assert await store.response_recovery_ready(prepared.handled_turn)
+                await _assert_supersession_cleanup_is_durable(
+                    journal_database().principal("general@alice"),
+                    sources,
+                    placeholder_only=placeholder_only,
+                )
+        finally:
+            release_matrix.set()
+            await runner.inbox.wait_for_source_owned_inbox_responses()
     claim.assert_not_awaited()
     for event_id in source_ids:
         assert not await principal.is_pending(event_id)

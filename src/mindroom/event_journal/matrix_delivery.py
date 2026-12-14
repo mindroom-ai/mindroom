@@ -119,8 +119,8 @@ class _DeliveryPass:
     """Track retry policy, failed predecessors and deferred cancellation for one pass."""
 
     process_shutdown_requested: Callable[[], bool]
-    # A live write must not let a user Stop overtake a claim that already started.
-    drain_claimed_delivery: bool = False
+    # Shield live writes from claim (a Stop cannot overtake them), and recovery only from send.
+    shield_from: Literal["claim", "send", "none"] = "send"
     for_recovery: bool = False
     unsent: dict[tuple[str, DeliveryStage], StuckDelivery] = field(default_factory=dict)
     error: asyncio.CancelledError | None = None
@@ -301,7 +301,7 @@ class MatrixDeliveryWorker:
                 logger.info("matrix_delivery_refused_for_ended_membership", delivery_id=delivery_id, stage=stage.value)
             return transaction_id is not None
 
-        cancellation = _DeliveryPass(self.process_shutdown_requested, drain_claimed_delivery=True)
+        cancellation = _DeliveryPass(self.process_shutdown_requested, shield_from="claim")
         async with self._delivery_lock(delivery_id):
             enqueued = await cancellation.finish(record())
             outcome = _FlushOutcome(event_id=None)
@@ -321,6 +321,7 @@ class MatrixDeliveryWorker:
         enqueue: ReplyRowEnqueuer | None = None,
         on_enqueued: Callable[[ReplyRowEnqueue], None] | None = None,
         failed_deliveries: Mapping[tuple[str, DeliveryStage], StuckDelivery] | None = None,
+        cancellable_send: bool = False,
     ) -> ReplyRowDelivery:
         """Decide and record one row of a reply, then send the reply's rows in write order.
 
@@ -333,6 +334,9 @@ class MatrixDeliveryWorker:
         A rule that refuses (a Stop committed meanwhile) enqueues nothing and
         the caller re-renders. ``on_enqueued`` hears what committed before any
         send can fail.
+
+        When a terminal reply already owns its cleanup, ``cancellable_send``
+        lets cancellation leave the enqueued row for recovery.
         """
 
         async def record() -> ReplyRowEnqueue | None:
@@ -352,7 +356,7 @@ class MatrixDeliveryWorker:
 
         cancellation = _DeliveryPass(
             self.process_shutdown_requested,
-            drain_claimed_delivery=True,
+            shield_from="none" if cancellable_send else "claim",
             for_recovery=failed_deliveries is not None,
             unsent=dict(failed_deliveries) if failed_deliveries is not None else {},
         )
@@ -555,7 +559,7 @@ class MatrixDeliveryWorker:
         if cancellation.stopping():
             return _FlushOutcome(event_id=None)
         claim_and_send = self._claim_and_flush(delivery_id, stage, cancellation)
-        if cancellation.drain_claimed_delivery:
+        if cancellation.shield_from == "claim":
             return await cancellation.finish(claim_and_send)
         return await claim_and_send
 
@@ -627,9 +631,7 @@ class MatrixDeliveryWorker:
         # Only advance the device marker after reconciliation. A failed room
         # scan must not make recovery mistake the previous attempt for its own.
         send = self._send_and_acknowledge(claimed, cancellation)
-        # Live delivery already shields the whole claim-to-ACK section. A recovery
-        # send has its own shield so the preceding history lookup stays cancellable.
-        return await send if cancellation.drain_claimed_delivery else await cancellation.finish(send)
+        return await cancellation.finish(send) if cancellation.shield_from == "send" else await send
 
     async def _reconcile_stale_delivery(self, claimed: MatrixDelivery) -> _FlushOutcome:
         """Adopt or retire an old membership's attempt without sending it now."""
@@ -656,7 +658,7 @@ class MatrixDeliveryWorker:
         claimed: MatrixDelivery,
         cancellation: _DeliveryPass,
     ) -> _FlushOutcome:
-        """Finish an accepted Matrix attempt before propagating local cancellation."""
+        """Send a durable attempt and record the outcome Matrix returns."""
         await self.store.record_matrix_delivery_device(
             delivery_id=claimed.delivery_id,
             stage=claimed.stage,

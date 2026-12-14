@@ -882,6 +882,8 @@ class ReplyWrite:
     create: ReplyCreation | None = None
     # Records the row coupled to another durable step instead of on its own.
     enqueue: ReplyRowEnqueuer | None = None
+    # Cleanup for an already-terminal reply can leave its send to recovery.
+    cancellable_send: bool = False
 
     @property
     def reply_id(self) -> str:

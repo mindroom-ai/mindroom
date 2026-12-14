@@ -1199,6 +1199,7 @@ class DeliveryGateway:
                 enqueue=write.enqueue,
                 on_enqueued=enqueued,
                 failed_deliveries=failed_deliveries,
+                cancellable_send=write.cancellable_send,
             )
         except _DeliveryRefusedError as exc:
             # Refused before or while sending: what was recorded still ran its transaction.
@@ -1280,11 +1281,11 @@ class DeliveryGateway:
         if effects and self.deps.reply_effects is not None:
             await self.deps.reply_effects(effects)
 
-    async def after_reply_commit(self, applied: AppliedTransition) -> None:
+    async def after_reply_commit(self, applied: AppliedTransition, *, cancellable_send: bool = False) -> None:
         """Run what a committed reply transition left for after its commit, then deliver what its reply owes."""
         await self._run_reply_effects(applied.post_commit)
         if applied.transition.reply is not None:
-            await self.settle_reply_debt(applied.transition.reply.reply_id)
+            await self._settle_reply_debt(applied.transition.reply.reply_id, cancellable_send=cancellable_send)
 
     async def end_reply_span(self, handle: SpanHandle, decide: Decide) -> None:
         """Apply a span exit that writes nothing itself, then settle what it left owed."""
@@ -1513,7 +1514,7 @@ class DeliveryGateway:
             return None
         if applied.transition.outcome is ReplyOutcome.DEFERRED:
             return False
-        await self.after_reply_commit(applied)
+        await self.after_reply_commit(applied, cancellable_send=True)
         return True
 
     async def settle_unclaimed_reply(self, source_event_ids: tuple[str, ...], *, source_deleted: bool) -> bool:
@@ -1764,6 +1765,7 @@ class DeliveryGateway:
         reply_id: str,
         *,
         failed_deliveries: _FailedDeliveries | None = None,
+        cancellable_send: bool = False,
     ) -> RecoveryReason | None:
         """Return the reason reply debt remains unsettled, if any.
 
@@ -1792,7 +1794,11 @@ class DeliveryGateway:
                 )
             note_failure = None
             if reply.owed_write is not None:
-                note_failure = await self._flush_owed_write(reply_id, failed_deliveries=failed_deliveries)
+                note_failure = await self._flush_owed_write(
+                    reply_id,
+                    failed_deliveries=failed_deliveries,
+                    cancellable_send=cancellable_send,
+                )
             return "redaction_pending" if len(done) != len(reply.redaction_pending) else note_failure
 
     async def _redact_owed(self, room_id: str, event_id: str) -> bool:
@@ -1816,6 +1822,7 @@ class DeliveryGateway:
         reply_id: str,
         *,
         failed_deliveries: _FailedDeliveries | None,
+        cancellable_send: bool,
     ) -> RecoveryReason | None:
         """Send the owed note; return why it still needs sending, if it does."""
 
@@ -1836,7 +1843,7 @@ class DeliveryGateway:
             target = MessageTarget.resolve(room_id=reply.room_id, thread_id=reply.thread_id, reply_to_event_id=None)
             return _NoteRow(
                 reply,
-                write,
+                replace(write, cancellable_send=cancellable_send),
                 render(shown, state=reply.state),
                 target,
                 error_info=with_error_fallback(owed.error_info, note.text),

@@ -11499,6 +11499,7 @@ visibility = [
 [[modules]]
 path = "mindroom.visible_response_reconciliation"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.matrix.provenance",
     "mindroom.model_selection",
     "mindroom.matrix.room_history_reads",

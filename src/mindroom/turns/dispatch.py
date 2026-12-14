@@ -12,7 +12,7 @@ from uuid import uuid4
 from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.authorization import ReplyMembershipPendingError, addressable_responder_names, is_requester_joined_to_room
-from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
+from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
@@ -890,13 +890,7 @@ class TurnDispatcher:
         ):
             return False
 
-        async def _commit_supersession() -> bool:
-            superseded = await self.deps.visible_responses.settle_superseded_turn(record)
-            if superseded:
-                on_superseded()
-            return superseded
-
-        if not await run_coroutine_until_complete(_commit_supersession()):
+        if not await self.deps.visible_responses.settle_superseded_turn(record, on_unreplied_settled=on_superseded):
             return False
         self.deps.logger.info(
             "Skipping older message — a newer answered turn from same sender in thread superseded it",

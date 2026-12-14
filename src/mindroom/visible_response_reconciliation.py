@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import VISIBLE_ROUTER_VOICE_ECHO_KEY
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, TurnOutput
@@ -138,12 +139,24 @@ class VisibleResponseReconciler:
         """Settle exact callback obligations without recording a turn."""
         await self.deps.settle_ignored_sources(handled_turn.source_event_ids)
 
-    async def settle_superseded_turn(self, handled_turn: TurnRecord) -> bool:
+    async def settle_superseded_turn(
+        self,
+        handled_turn: TurnRecord,
+        *,
+        on_unreplied_settled: Callable[[], None] | None = None,
+    ) -> bool:
         """Discard a superseded replay unless the reply it would continue keeps it; return whether it was discarded."""
+        # An existing reply's durable recovery proof commits before its cancellable Matrix cleanup.
         superseded = await self.deps.delivery_gateway.supersede_replay(handled_turn.source_event_ids)
         if superseded is not None:
             return superseded
-        await self.settle_source_events_ignored(handled_turn)
+
+        async def _settle_unreplied() -> None:
+            await self.settle_source_events_ignored(handled_turn)
+            if on_unreplied_settled is not None:
+                on_unreplied_settled()
+
+        await run_coroutine_until_complete(_settle_unreplied())
         return True
 
     async def settle_deleted_sources(self, pending_turn: PendingTurn, *, room_id: str) -> bool:
