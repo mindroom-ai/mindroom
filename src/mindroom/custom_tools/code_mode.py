@@ -532,7 +532,8 @@ class _ScriptCalls:
                     self._media.record(index, media)
                     self.calls[index] = name, "ok"
                     return result, None
-                return None, f"Tool {name} returned data Code Mode cannot use. Call it directly instead."
+                requested_name = self.calls[index][0]
+                return None, f"Tool {requested_name} returned data Code Mode cannot use. Call it directly instead."
         return None, await _guest_failure(event, binding) or ""
 
     async def _invoke(self, index: int, parts: Sequence[object], arguments: object) -> object:
@@ -540,13 +541,16 @@ class _ScriptCalls:
         selector = _selector(parts)
         kwargs = _tool_arguments(arguments)
         failure = _TOOL_UNAVAILABLE
+        if isinstance(selector, ToolKey):
+            name = f"{selector.toolkit}.{selector.function}"
+            failure = f"Tool {name} failed or rejected its arguments; check the tool's schema and availability."
+        else:
+            name = selector
         try:
             key = self.catalog.exact_key(selector) if isinstance(selector, str) else selector
             if key is None:
                 raise UnknownToolError(failure)  # noqa: TRY301 - share the filtered refusal path
             binding = await self.catalog.bind(key)
-            name = f"{key.toolkit}.{key.function}"
-            failure = f"Tool {name} failed or rejected its arguments; check the tool's schema and availability."
             self.calls[index] = name, "failed"
             authorize = partial(self._authorize, binding, invoking=True)
             events = execute_agent_tool_call(

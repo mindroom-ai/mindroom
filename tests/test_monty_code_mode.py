@@ -1343,6 +1343,7 @@ async def test_batch_is_concurrent_ordered_and_reports_partial_failure(authority
         """\
 rows = batch([('data','fetch',{'value': 2}), ('data','fetch',{'value': 1}), ('invalid',), ('data', 'opaque', {})])
 print(rows[3]['error'])
+print(batch([('opaque', {})])[0]['error'])
 (rows[0]['result'], rows[1]['ok'], rows[2]['ok'], rows[3]['ok'])
 """,
         authority,
@@ -1352,6 +1353,8 @@ print(rows[3]['error'])
     assert "Result: (2, False, False, False)" in result
     assert "data.fetch failed" in result
     assert "data.opaque returned data Code Mode cannot use" in result
+    assert "Tool opaque returned data Code Mode cannot use" in result
+    assert "data.opaque failed x1" in result.splitlines()[-1]
     assert "invalid failed x1" in result.splitlines()[-1]
     assert "private arguments" not in result
 
@@ -2520,6 +2523,29 @@ async def test_guest_host_failures_log_only_safe_breadcrumbs(
     if stage == "reply":
         breadcrumb["helper"] = "describe_tool"
     assert [log for log in logs if log["event"] == event] == [breadcrumb]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("where", "error_type"),
+    [("bind", ValueError), ("authorize", ValueError), ("authorize", PermissionError)],
+)
+async def test_bare_tool_host_failures_hide_the_owner(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+    where: str,
+    error_type: type[Exception],
+) -> None:
+    """An inferred toolkit is not a diagnostic when the call fails to bind or authorize."""
+    fault = AsyncMock(side_effect=error_type("private host payload"))
+    if where == "bind":
+        monkeypatch.setattr(PreparedAgentToolCatalog, "bind", fault)
+    else:
+        monkeypatch.setattr(code_mode, "authorize_prepared_tool_call", fault)
+    result = await _script_result("tool('total', scores=[2, 3])", authority, _data(), error=True)
+    assert "This tool is not available to Code Mode in this run." in result
+    assert "data.total" not in result
+    assert "private host payload" not in result
 
 
 @pytest.mark.asyncio
