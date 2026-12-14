@@ -53,6 +53,7 @@ _PROVIDER_SCOPES = {
 _IDENTITY_SCOPES = {"openid", "email", "profile", f"{_SCOPE_PREFIX}userinfo.email", f"{_SCOPE_PREFIX}userinfo.profile"}
 _TENANT_LIMITER = FixedWindowRateLimiter(MemoryStorage())
 _TENANT_LIMIT = parse("120/minute")
+_GRANT_PREFIXES = {"code": "mr1c.", "refresh": "mr1r."}
 
 
 class _TokenError(HTTPException):
@@ -127,7 +128,8 @@ def _verified_state(token: str, providers: tuple[str, ...]) -> dict[str, Any]:
             and claims["st"]
             and type(iat) is int
             and type(exp) is int
-            and iat <= now < exp <= iat + 900
+            and iat <= now + 30
+            and now < exp <= iat + 900
         ):
             return claims
     except jwt.InvalidTokenError:
@@ -135,12 +137,13 @@ def _verified_state(token: str, providers: tuple[str, ...]) -> dict[str, Any]:
     raise HTTPException(400, "Invalid relay state", headers=NO_STORE)
 
 
-def _seal(prefix: str, iid: str, **claims: object) -> str:
-    payload = json.dumps({"iid": iid, "cid": GOOGLE_OAUTH_CLIENT_ID, **claims}).encode()
-    return prefix + provisioner_service.google_oauth_relay_fernet().encrypt(payload).decode()
+def _seal(kind: str, iid: str, **claims: object) -> str:
+    payload = json.dumps({"iid": iid, "cid": GOOGLE_OAUTH_CLIENT_ID, "typ": kind, **claims}).encode()
+    return _GRANT_PREFIXES[kind] + provisioner_service.google_oauth_relay_fernet().encrypt(payload).decode()
 
 
-def _unseal(handle: str, prefix: str, iid: str, kind: str) -> dict[str, Any]:
+def _unseal(handle: str, kind: str, iid: str) -> dict[str, Any]:
+    prefix = _GRANT_PREFIXES[kind]
     if handle.startswith(prefix) and handle.isascii():
         try:
             claims = json.loads(provisioner_service.google_oauth_relay_fernet().decrypt(handle[len(prefix) :]))
@@ -165,10 +168,11 @@ async def callback(request: Request) -> RedirectResponse:
     if error := params.get("error"):
         result["error"] = error
     elif code := params.get("code"):
-        result["code"] = _seal("mr1c.", iid, typ="code", code=code, exp=int(time.time()) + 300)
+        result["code"] = _seal("code", iid, code=code, exp=int(time.time()) + 300)
     else:
         raise HTTPException(400, "Missing authorization result", headers=NO_STORE)
-    target = f"https://{iid}.{INSTANCE_BASE_DOMAIN}/api/oauth/{pid}/callback?{urlencode(result)}"
+    base_domain = INSTANCE_BASE_DOMAIN or PLATFORM_DOMAIN
+    target = f"https://{iid}.{base_domain}/api/oauth/{pid}/callback?{urlencode(result)}"
     return RedirectResponse(target, status_code=302, headers={**NO_STORE, "Referrer-Policy": "no-referrer"})
 
 
@@ -207,7 +211,7 @@ def _check_scopes(scopes: list[str], allowed: set[str], *, refreshing: bool) -> 
 def _google_grant(form: dict[str, str], iid: str, allowed: set[str]) -> tuple[dict[str, str], list[str]]:
     grant = form.get("grant_type")
     if grant == "authorization_code":
-        claims = _unseal(form.get("code", ""), "mr1c.", iid, "code")
+        claims = _unseal(form.get("code", ""), "code", iid)
         if claims["exp"] <= time.time():
             raise _TokenError(400, "invalid_grant", "Expired relay code")
         data = {"code": claims["code"], "redirect_uri": _url("callback")}
@@ -215,7 +219,7 @@ def _google_grant(form: dict[str, str], iid: str, allowed: set[str]) -> tuple[di
             data["code_verifier"] = verifier
         return data, []
     if grant == "refresh_token":
-        claims = _unseal(form.get("refresh_token", ""), "mr1r.", iid, "refresh")
+        claims = _unseal(form.get("refresh_token", ""), "refresh", iid)
         scopes = claims["scopes"]
         _check_scopes(scopes, allowed, refreshing=True)
         return {"refresh_token": claims["rt"]}, scopes
@@ -313,6 +317,6 @@ async def _redeem_grant(request: Request) -> JSONResponse:
     _check_scopes(granted, allowed, refreshing=form["grant_type"] == "refresh_token")
     payload["scope"] = " ".join(granted)
     if isinstance(refresh := payload.pop("refresh_token", None), str) and refresh:
-        payload["refresh_token"] = _seal("mr1r.", iid, typ="refresh", rt=refresh, scopes=granted)
+        payload["refresh_token"] = _seal("refresh", iid, rt=refresh, scopes=granted)
     fields = "access_token expires_in scope token_type refresh_token id_token refresh_token_expires_in".split()
     return JSONResponse({key: payload[key] for key in fields if key in payload}, headers=NO_STORE)

@@ -26,11 +26,10 @@ from mindroom.tool_system.worker_routing import runtime_tenant_id
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
-__all__ = ["GOOGLE_SHARED_OAUTH_CLIENT_SERVICE", "PLATFORM_RELAY_MARKER", "PlatformGoogleOAuthRelay"]
+__all__ = ["PLATFORM_RELAY_MARKER", "PlatformGoogleOAuthRelay"]
 
 logger = get_logger(__name__)
 
-GOOGLE_SHARED_OAUTH_CLIENT_SERVICE = "google_oauth_client"
 PLATFORM_RELAY_MARKER = "_oauth_platform_relay"
 _RELAY_URL_ENV = "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL"
 _METADATA_BACKOFF_SECONDS = 60
@@ -153,7 +152,7 @@ class PlatformGoogleOAuthRelay:
             token_url=self._token_url,
             token_endpoint_auth_method="client_secret_post",  # noqa: S106
             prepare_authorization_state=prepare_state,
-            extra_auth_params_overrides={"include_granted_scopes": None},
+            omitted_auth_params=("include_granted_scopes",),
         )
 
     async def fetch_client_metadata(self) -> dict[str, Any] | None:

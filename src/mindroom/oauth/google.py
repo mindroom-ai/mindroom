@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -20,11 +20,7 @@ from mindroom.matrix.provisioning_env import (
     local_provisioning_client_credentials_from_env,
     provisioning_url_from_env,
 )
-from mindroom.oauth.google_platform_relay import (
-    GOOGLE_SHARED_OAUTH_CLIENT_SERVICE,
-    PLATFORM_RELAY_MARKER,
-    PlatformGoogleOAuthRelay,
-)
+from mindroom.oauth.google_platform_relay import PLATFORM_RELAY_MARKER, PlatformGoogleOAuthRelay
 from mindroom.oauth.providers import (
     OAuthClaimValidationError,
     OAuthConsentGroup,
@@ -56,6 +52,7 @@ logger = get_logger(__name__)
 
 _GOOGLE_AUTHORIZATION_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105
+_GOOGLE_SHARED_OAUTH_CLIENT_SERVICE = "google_oauth_client"
 _GOOGLE_PROVISIONING_PATH = "/v1/local-mindroom/oauth/google-client"
 _GOOGLE_CONSENT_GROUP = OAuthConsentGroup("google", "Google")
 _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY = "_oauth_client_runtime_bootstrap_fetched_at"
@@ -196,24 +193,44 @@ def _paired_desktop_request(runtime_paths: RuntimePaths) -> tuple[str, Mapping[s
     return f"{provisioning_url}{_GOOGLE_PROVISIONING_PATH}", local_client_headers(*credentials)
 
 
+def _can_bootstrap_shared_cache(
+    provider_id: str,
+    runtime_paths: RuntimePaths,
+    allowed_from_cache: Callable[[Mapping[str, Any]], Collection[str] | None],
+) -> bool:
+    cached = get_runtime_credentials_manager(runtime_paths).load_credentials(_GOOGLE_SHARED_OAUTH_CLIENT_SERVICE)
+    if not cached:
+        return True
+    return cached.get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is True and (
+        not _is_fresh(cached) or (allowed := allowed_from_cache(cached)) is None or provider_id in allowed
+    )
+
+
 def _can_attempt_client_setup(provider_id: str, runtime_paths: RuntimePaths, on_loopback: bool) -> bool:
     """Check whether Connect could provision a client, without contacting a provisioning service."""
     if PlatformGoogleOAuthRelay.configured(runtime_paths):
         relay = PlatformGoogleOAuthRelay.from_runtime(runtime_paths)
         if on_loopback or relay is None or relay.key is None:
             return False
-        manager = get_runtime_credentials_manager(runtime_paths)
-        cached = manager.load_credentials(GOOGLE_SHARED_OAUTH_CLIENT_SERVICE)
-        return not cached or (
-            cached.get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is True
-            and (not _is_fresh(cached) or not relay.matches_cache(cached) or provider_id in cached["allowed_providers"])
+        return _can_bootstrap_shared_cache(
+            provider_id,
+            runtime_paths,
+            lambda cached: cached["allowed_providers"] if relay.matches_cache(cached) else None,
         )
-    if not on_loopback:
-        return False
     try:
-        return _paired_desktop_request(runtime_paths) is not None
+        if not on_loopback or _paired_desktop_request(runtime_paths) is None:
+            return False
     except (OAuthProviderError, httpx.InvalidURL):
         return False
+    return _can_bootstrap_shared_cache(
+        provider_id,
+        runtime_paths,
+        lambda cached: (
+            metadata.get("allowed_providers", _GOOGLE_PROVIDERS)
+            if (metadata := _desktop_client_metadata(cached)) is not None
+            else None
+        ),
+    )
 
 
 def _desktop_client_metadata(payload: object) -> dict[str, Any] | None:
@@ -250,9 +267,9 @@ async def _google_runtime_bootstrapper(provider: OAuthProvider, runtime_paths: R
     relay = PlatformGoogleOAuthRelay.for_bootstrap(runtime_paths)
     endpoints = relay.endpoints(provider.id, provider.authorization_url) if relay else direct
     manager = await asyncio.to_thread(get_runtime_credentials_manager, runtime_paths)
-    existing = await asyncio.to_thread(manager.load_credentials, GOOGLE_SHARED_OAUTH_CLIENT_SERVICE) or {}
+    existing = await asyncio.to_thread(manager.load_credentials, _GOOGLE_SHARED_OAUTH_CLIENT_SERVICE) or {}
     if existing and existing.get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is not True:
-        return endpoints  # Leave operator-managed metadata alone.
+        return direct  # Leave operator-managed metadata alone.
     cache_matches = relay.matches_cache(existing) if relay else _desktop_client_metadata(existing) is not None
     if cache_matches and _is_fresh(existing):
         return endpoints
@@ -263,11 +280,11 @@ async def _google_runtime_bootstrapper(provider: OAuthProvider, runtime_paths: R
             raise
         logger.warning("google_oauth_client_bootstrap_unavailable", error_type=type(exc).__name__)
         return endpoints
-    latest = await asyncio.to_thread(manager.load_credentials, GOOGLE_SHARED_OAUTH_CLIENT_SERVICE)
+    latest = await asyncio.to_thread(manager.load_credentials, _GOOGLE_SHARED_OAUTH_CLIENT_SERVICE)
     if credentials is not None and (not latest or latest.get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is True):
         credentials[RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY] = True
         credentials[_GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY] = time.time()
-        await run_blocking_until_complete(manager.save_credentials, GOOGLE_SHARED_OAUTH_CLIENT_SERVICE, credentials)
+        await run_blocking_until_complete(manager.save_credentials, _GOOGLE_SHARED_OAUTH_CLIENT_SERVICE, credentials)
     return endpoints
 
 
@@ -410,7 +427,7 @@ def google_oauth_provider(provider_id: str) -> OAuthProvider:
         consent_group=None if spec.provisioned_client_unverified else _GOOGLE_CONSENT_GROUP,
         tool_config_service=spec.tool_config_service,
         client_config_services=(f"{provider_id}_oauth_client",),
-        shared_client_config_services=(GOOGLE_SHARED_OAUTH_CLIENT_SERVICE,),
+        shared_client_config_services=(_GOOGLE_SHARED_OAUTH_CLIENT_SERVICE,),
         allowed_email_domains_env=_google_domain_env_names(provider_id, "ALLOWED_EMAIL_DOMAINS"),
         allowed_hosted_domains_env=_google_domain_env_names(provider_id, "ALLOWED_HOSTED_DOMAINS"),
         extra_auth_params=extra_auth_params,

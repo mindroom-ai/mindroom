@@ -1837,6 +1837,23 @@ def test_group_connect_skips_a_member_that_signs_in_elsewhere(
     assert _requested_scopes(response) == {"drive.scope"}
 
 
+def test_group_connect_masks_endpoint_errors_from_a_provider_with_a_stored_client(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Endpoint resolution for a configured group member can still fail during Connect."""
+    bootstrap = AsyncMock(side_effect=OAuthProviderError("Internal endpoint resolution failure"))
+    _use_providers(google_group_portal, monkeypatch, _drive(), replace(_sheets(), runtime_bootstrapper=bootstrap))
+
+    response = _group_connect(google_group_portal, "alice")
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == "Could not start account connection"
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    bootstrap.assert_awaited_once()
+
+
 def test_group_connect_with_nothing_to_connect_is_409(google_group_portal: dict[str, Any]) -> None:
     """A group with no member left to connect, or an unknown group, is refused; an unlisted agent is not found."""
     page, _ = _finish_group_connect(google_group_portal, "alice")

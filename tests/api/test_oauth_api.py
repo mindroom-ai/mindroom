@@ -7552,11 +7552,40 @@ def test_dashboard_oauth_routes_refuse_an_unauthenticated_request(tmp_path: Path
     assert response.status_code == 401
 
 
+_RELAY_URL = "https://api.mindroom.chat/oauth/google"
+_RELAY_ORIGIN = "https://12.mindroom.chat"
+
+
+def _relay_paths(tmp_path: Path, *, omit: tuple[str, ...] = (), **overrides: str) -> constants.RuntimePaths:
+    process_env = {
+        constants.OWNER_MATRIX_USER_ID_ENV: "@alice:example.org",
+        "CUSTOMER_ID": "12",
+        "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL": _RELAY_URL,
+        "MINDROOM_PLATFORM_SSO_SECRET": "test-sso-secret",
+        "MINDROOM_PUBLIC_URL": _RELAY_ORIGIN,
+        **overrides,
+    }
+    return _runtime_paths(tmp_path, {key: value for key, value in process_env.items() if key not in omit})
+
+
+def _mock_relay_transport(monkeypatch: pytest.MonkeyPatch, handler: Callable[[Request], Response]) -> None:
+    transport = MockTransport(handler)
+    monkeypatch.setattr(
+        "mindroom.oauth.google_platform_relay.httpx.AsyncClient",
+        lambda **kw: AsyncClient(transport=transport, **kw),
+    )
+
+
+def _drive_relay_metadata(request: Request) -> Response:
+    assert str(request.url) == f"{_RELAY_URL}/client"
+    return Response(200, json={"client_id": "relay-client", "allowed_providers": ["google_drive"]})
+
+
 @pytest.mark.parametrize(
     ("public_url", "hostname", "expected"),
     [
-        ("https://12.mindroom.chat", "12.mindroom.chat", 307),
-        ("https://12.mindroom.chat", "34.mindroom.chat", 503),
+        (_RELAY_ORIGIN, "12.mindroom.chat", 307),
+        (_RELAY_ORIGIN, "34.mindroom.chat", 503),
         (None, "12.mindroom.chat", 503),
     ],
 )
@@ -7568,32 +7597,13 @@ def test_relay_connect_admits_only_the_configured_public_host(
     expected: int,
 ) -> None:
     """A platform relay is not a blanket exemption for provisioned clients on remote hosts."""
-    relay = "https://api.mindroom.chat/oauth/google"
-    paths = _runtime_paths(
-        tmp_path,
-        {
-            constants.OWNER_MATRIX_USER_ID_ENV: "@alice:example.org",
-            "CUSTOMER_ID": "12",
-            "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL": relay,
-            "MINDROOM_PLATFORM_SSO_SECRET": "test-sso-secret",
-            **({"MINDROOM_PUBLIC_URL": public_url} if public_url else {}),
-        },
+    paths = (
+        _relay_paths(tmp_path, MINDROOM_PUBLIC_URL=public_url)
+        if public_url is not None
+        else _relay_paths(tmp_path, omit=("MINDROOM_PUBLIC_URL",))
     )
     api_app = _make_test_app(paths, _config_payload())
-    transport = MockTransport(
-        lambda request: (
-            Response(
-                200,
-                json={
-                    "client_id": "relay-client",
-                    "allowed_providers": ["google_drive"],
-                },
-            )
-            if str(request.url) == f"{relay}/client"
-            else Response(404)
-        ),
-    )
-    monkeypatch.setattr("mindroom.oauth.google.httpx.AsyncClient", lambda **kw: AsyncClient(transport=transport, **kw))
+    _mock_relay_transport(monkeypatch, _drive_relay_metadata)
     with TestClient(api_app, base_url=f"https://{hostname}") as client:
         login_with_api_key(client)
         response = client.get("/api/oauth/google_drive/authorize?agent_name=general", follow_redirects=False)
@@ -7601,7 +7611,36 @@ def test_relay_connect_admits_only_the_configured_public_host(
     if expected == 503:
         assert "Open MindRoom at its configured MINDROOM_PUBLIC_URL" in _error_detail(response)
     if expected == 307:
-        assert parse_qs(urlparse(response.headers["location"]).query)["redirect_uri"] == [f"{relay}/callback"]
+        assert parse_qs(urlparse(response.headers["location"]).query)["redirect_uri"] == [f"{_RELAY_URL}/callback"]
+
+
+@pytest.mark.parametrize(
+    ("omit", "origin"),
+    [((), "https://34.mindroom.chat"), (("MINDROOM_PUBLIC_URL",), _RELAY_ORIGIN)],
+    ids=["wrong-host", "no-public-url"],
+)
+def test_relay_status_does_not_offer_a_cached_client_on_the_wrong_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    omit: tuple[str, ...],
+    origin: str,
+) -> None:
+    """A client cached by Connect is only offered on a remote host that can receive the callback."""
+    _mock_relay_transport(monkeypatch, _drive_relay_metadata)
+    paths = _relay_paths(tmp_path)
+    with TestClient(_make_test_app(paths, _config_payload()), base_url=_RELAY_ORIGIN) as client:
+        login_with_api_key(client)
+        connect = client.get("/api/oauth/google_drive/authorize?agent_name=general", follow_redirects=False)
+        assert connect.status_code == 307, connect.text
+        assert client.get("/api/oauth/google_drive/status").json()["has_client_config"] is True
+
+    paths = _relay_paths(tmp_path, omit=omit)
+    with TestClient(_make_test_app(paths, _config_payload()), base_url=origin) as client:
+        login_with_api_key(client)
+        status = client.get("/api/oauth/google_drive/status")
+        assert status.status_code == 200, status.text
+        assert status.json()["has_client_config"] is False
+        assert status.json()["can_provision_client"] is False
 
 
 @pytest.mark.parametrize("problem", ["disabled", "network", "missing_sso_secret", "missing_customer_id"])
@@ -7611,18 +7650,8 @@ def test_relay_status_offers_client_setup_when_bootstrap_is_unavailable(
     problem: str,
 ) -> None:
     """Only Connect tries fetching relay metadata; status can offer it without an up-front network call."""
-    origin = "https://12.mindroom.chat"
-    relay = "https://api.mindroom.chat/oauth/google"
-    runtime_paths = _runtime_paths(
-        tmp_path,
-        {
-            constants.OWNER_MATRIX_USER_ID_ENV: "@alice:example.org",
-            "MINDROOM_PUBLIC_URL": origin,
-            "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL": relay,
-            **({"CUSTOMER_ID": "12"} if problem != "missing_customer_id" else {}),
-            **({"MINDROOM_PLATFORM_SSO_SECRET": "test-sso-secret"} if problem != "missing_sso_secret" else {}),
-        },
-    )
+    omitted_keys = {"missing_customer_id": "CUSTOMER_ID", "missing_sso_secret": "MINDROOM_PLATFORM_SSO_SECRET"}
+    runtime_paths = _relay_paths(tmp_path, omit=(omitted_keys[problem],) if problem in omitted_keys else ())
     payload = _config_payload()
     payload["agents"]["general"]["tools"] = ["google_calendar"]
     api_app = _make_test_app(runtime_paths, payload)
@@ -7630,19 +7659,15 @@ def test_relay_status_offers_client_setup_when_bootstrap_is_unavailable(
 
     def metadata_unavailable(request: Request) -> Response:
         requests.append(request)
-        assert str(request.url) == f"{relay}/client"
+        assert str(request.url) == f"{_RELAY_URL}/client"
         if problem == "network":
             msg = "relay unavailable"
             raise ConnectError(msg, request=request)
         return Response(503)
 
-    transport = MockTransport(metadata_unavailable)
     monkeypatch.setattr("mindroom.oauth.google_platform_relay._metadata_retry_after", {})
-    monkeypatch.setattr(
-        "mindroom.oauth.google_platform_relay.httpx.AsyncClient",
-        lambda **kw: AsyncClient(transport=transport, **kw),
-    )
-    with TestClient(api_app, base_url=origin) as client:
+    _mock_relay_transport(monkeypatch, metadata_unavailable)
+    with TestClient(api_app, base_url=_RELAY_ORIGIN) as client:
         login_with_api_key(client)
         response = client.get("/api/oauth/google_calendar/status")
         assert response.status_code == 200, response.text
@@ -7668,33 +7693,18 @@ def test_custom_excluded_google_client_setup_does_not_replace_the_shared_relay(
     tool: str,
 ) -> None:
     """Configuring a provider that the relay excludes must not disconnect providers it serves."""
-    origin = "https://12.mindroom.chat"
-    relay = "https://api.mindroom.chat/oauth/google"
-    paths = _runtime_paths(
-        tmp_path,
-        {
-            constants.OWNER_MATRIX_USER_ID_ENV: "@alice:example.org",
-            "MINDROOM_PUBLIC_URL": origin,
-            "MINDROOM_PLATFORM_GOOGLE_OAUTH_URL": relay,
-            "MINDROOM_PLATFORM_SSO_SECRET": "test-sso-secret",
-            "CUSTOMER_ID": "12",
-        },
-    )
+    paths = _relay_paths(tmp_path)
     payload = _config_payload()
     payload["agents"]["general"]["tools"] = [tool, "google_calendar"]
     api_app = _make_test_app(paths, payload)
     api_app.include_router(credentials_router, dependencies=[Depends(auth.verify_user)])
 
     def metadata(request: Request) -> Response:
-        assert str(request.url) == f"{relay}/client"
+        assert str(request.url) == f"{_RELAY_URL}/client"
         return Response(200, json={"client_id": "relay-client", "allowed_providers": ["google_calendar"]})
 
-    transport = MockTransport(metadata)
-    monkeypatch.setattr(
-        "mindroom.oauth.google_platform_relay.httpx.AsyncClient",
-        lambda **kw: AsyncClient(transport=transport, **kw),
-    )
-    with TestClient(api_app, base_url=origin) as client:
+    _mock_relay_transport(monkeypatch, metadata)
+    with TestClient(api_app, base_url=_RELAY_ORIGIN) as client:
         login_with_api_key(client)
         authorize_calendar = "/api/oauth/google_calendar/authorize?agent_name=general"
         calendar = client.get(authorize_calendar, follow_redirects=False)
@@ -7718,10 +7728,10 @@ def test_custom_excluded_google_client_setup_does_not_replace_the_shared_relay(
         assert custom.status_code == 307, custom.text
         custom_params = parse_qs(urlparse(custom.headers["location"]).query)
         assert custom_params["client_id"] == ["custom-client"]
-        assert custom_params["redirect_uri"] == [f"{origin}/api/oauth/{provider_id}/callback"]
+        assert custom_params["redirect_uri"] == [f"{_RELAY_ORIGIN}/api/oauth/{provider_id}/callback"]
         calendar = client.get(authorize_calendar, follow_redirects=False)
 
     assert calendar.status_code == 307, calendar.text
     params = parse_qs(urlparse(calendar.headers["location"]).query)
     assert params["client_id"] == ["relay-client"]
-    assert params["redirect_uri"] == [f"{relay}/callback"]
+    assert params["redirect_uri"] == [f"{_RELAY_URL}/callback"]

@@ -387,7 +387,7 @@ class OAuthRuntimeEndpoints:
     # and connect, which hand out the callback, run it; a token refresh never needs the callback.
     register_moved_callback: Callable[[], Awaitable[None]] | None = field(default=None, compare=False, repr=False)
     prepare_authorization_state: Callable[[str], str] | None = field(default=None, compare=False, repr=False)
-    extra_auth_params_overrides: Mapping[str, str | None] | None = None
+    omitted_auth_params: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1092,11 +1092,8 @@ class OAuthProvider:
             token_endpoint_auth_method=self._runtime_token_endpoint_auth_method(endpoints),
         )
         auth_params = dict(self.extra_auth_params)
-        for key, value in (endpoints.extra_auth_params_overrides or {}).items():
-            if value is None:
-                auth_params.pop(key, None)
-            else:
-                auth_params[key] = value
+        for key in endpoints.omitted_auth_params:
+            auth_params.pop(key, None)
         if endpoints.prepare_authorization_state is not None:
             state = endpoints.prepare_authorization_state(state)
         if self.pkce_code_challenge_method is not None:

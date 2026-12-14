@@ -287,11 +287,15 @@ def test_register_agent_flow_until_revoked(tmp_path: Path, monkeypatch: pytest.M
         assert register_calls == [agent_username]
 
 
-@pytest.mark.parametrize("allowed", [None, "", "google_calendar, google_docs"])
+@pytest.mark.parametrize(
+    ("allowed", "expected_allowed"),
+    [(None, None), ("", []), ("google_calendar, google_docs", ["google_calendar", "google_docs"])],
+)
 def test_paired_client_fetches_google_oauth_client(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     allowed: str | None,
+    expected_allowed: list[str] | None,
 ) -> None:
     """Only a paired runtime receives the client; the allowlist is optional, not default-empty."""
     _patch_openid_auth(monkeypatch)
@@ -303,7 +307,7 @@ def test_paired_client_fetches_google_oauth_client(
         monkeypatch.delenv("MINDROOM_GOOGLE_OAUTH_ALLOWED_PROVIDERS", raising=False)
     else:
         monkeypatch.setenv("MINDROOM_GOOGLE_OAUTH_ALLOWED_PROVIDERS", allowed)
-    app = provisioning.create_app(provisioning._load_service_config_from_env())
+    app = provisioning.create_app()
 
     with TestClient(app) as client:
         complete = _pair_local_client(client)
@@ -323,8 +327,8 @@ def test_paired_client_fetches_google_oauth_client(
         "client_id": "google-client-id",
         "client_secret": "google-client-secret",
     }
-    if allowed is not None:
-        expected["allowed_providers"] = [part.strip() for part in allowed.split(",") if part.strip()]
+    if expected_allowed is not None:
+        expected["allowed_providers"] = expected_allowed
     assert response.json() == expected
 
 

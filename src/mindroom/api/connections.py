@@ -598,7 +598,8 @@ async def _consent_group_members(
         view = oauth.personal_connection_view(status, can_manage=True)
         if not view.can_connect or view.connected or view.reset_required:
             continue
-        endpoints = await provider.runtime_endpoints(runtime_paths)
+        with oauth.authorization_start_errors(provider):
+            endpoints = await provider.runtime_endpoints(runtime_paths)
         resolution = await asyncio.to_thread(provider.client_config_resolution, runtime_paths)
         if resolution is None:
             continue

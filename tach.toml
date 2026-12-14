@@ -2528,7 +2528,7 @@ visibility = ["mindroom.oauth.google"]
 
 [[interfaces]]
 from = ["mindroom.oauth.google_platform_relay"]
-expose = ["GOOGLE_SHARED_OAUTH_CLIENT_SERVICE", "PLATFORM_RELAY_MARKER", "PlatformGoogleOAuthRelay"]
+expose = ["PLATFORM_RELAY_MARKER", "PlatformGoogleOAuthRelay"]
 
 [[modules]]
 path = "mindroom.oauth.google_platform_relay_state"

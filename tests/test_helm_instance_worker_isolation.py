@@ -4315,9 +4315,31 @@ def test_google_oauth_web_secret_is_only_mounted_by_platform_backend(create_secr
         assert ("/etc/secrets/google_oauth_client_secret" in str(deployment)) is (name == "platform-backend")
         assert "fixture-secret" not in str(deployment)
     assert ("fixture-secret" in str(chart)) is create_secret
-    ingress = next(doc for doc in chart if doc["metadata"]["name"] == "platform-google-oauth-callback")
-    assert ingress["metadata"]["annotations"]["nginx.ingress.kubernetes.io/enable-access-log"] == "false"
-    assert ingress["spec"]["rules"][0]["http"]["paths"][0]["path"] == "/oauth/google/callback"
+
+
+@pytest.mark.parametrize("hsts_enabled", [True, False])
+def test_google_oauth_callback_ingress_preserves_nginx_annotations(hsts_enabled: bool) -> None:
+    """Only access logging differs for the Google callback location on the API host."""
+    chart = _render_chart(
+        Path("cluster/k8s/platform"),
+        "ingress.proxyReadTimeout=67",
+        "ingress.proxySendTimeout=73",
+        f"ingress.enableConfigurationSnippet={str(hsts_enabled).lower()}",
+    )
+    ingress = _resource(chart, "Ingress", "platform-ingress")
+    callback = _resource(chart, "Ingress", "platform-google-oauth-callback")
+    prefix = "nginx.ingress.kubernetes.io/"
+    shared = {key: value for key, value in ingress["metadata"]["annotations"].items() if key.startswith(prefix)}
+    assert callback["metadata"]["annotations"] == {**shared, f"{prefix}enable-access-log": "false"}
+    assert shared[f"{prefix}proxy-buffer-size"] == "16k"
+    assert shared[f"{prefix}proxy-buffers-number"] == "8"
+    assert shared[f"{prefix}proxy-read-timeout"] == "67"
+    assert shared[f"{prefix}proxy-send-timeout"] == "73"
+    assert shared[f"{prefix}ssl-protocols"] == "TLSv1.2 TLSv1.3"
+    assert shared[f"{prefix}ssl-ciphers"]
+    assert (f"{prefix}configuration-snippet" in shared) is hsts_enabled
+    path = callback["spec"]["rules"][0]["http"]["paths"][0]
+    assert (path["path"], path["pathType"]) == ("/oauth/google/callback", "Exact")
 
 
 def test_hosted_instance_uses_platform_api_for_google_oauth() -> None:
@@ -4327,7 +4349,7 @@ def test_hosted_instance_uses_platform_api_for_google_oauth() -> None:
         doc for doc in chart if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "mindroom-demo"
     )
     mindroom = _container(deployment, "mindroom")
-    names = {entry["name"]: entry for entry in mindroom["env"]}
+    names = _env_by_name(mindroom)
     assert names["MINDROOM_PLATFORM_GOOGLE_OAUTH_URL"]["value"] == "https://api.platform.example.org/oauth/google"
     assert names["MINDROOM_PLATFORM_SSO_SECRET"]["valueFrom"]["secretKeyRef"]["key"] == "platform_sso_secret"
     assert "google_oauth_client_secret" not in str(chart)
@@ -4345,6 +4367,15 @@ def test_platform_rejects_google_client_id_without_managed_secret() -> None:
     )
     deployment = _resource(external, "Deployment", "platform-backend")
     assert "GOOGLE_OAUTH_CLIENT_SECRET_FILE" in _env_by_name(_container(deployment, "app"))
+
+
+def test_platform_omits_google_secret_for_blank_client_id() -> None:
+    """A whitespace-only ID leaves the integration unconfigured and does not require a secret."""
+    chart = _render_chart(Path("cluster/k8s/platform"), set_string_args=("googleOAuth.clientId=   ",))
+    secret = _resource(chart, "Secret", "platform-secrets")
+    assert "google_oauth_client_secret" not in secret["stringData"]
+    deployment = _resource(chart, "Deployment", "platform-backend")
+    assert "GOOGLE_OAUTH_CLIENT_SECRET_FILE" not in _env_by_name(_container(deployment, "app"))
 
 
 def test_platform_google_client_and_allowlist_roll_backend_pods() -> None:

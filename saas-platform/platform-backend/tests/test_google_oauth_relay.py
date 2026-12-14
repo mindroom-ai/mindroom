@@ -2,6 +2,7 @@
 
 import base64
 import hmac
+import logging
 import time
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlsplit
@@ -99,6 +100,15 @@ def _token(client, value, *, iid="12", field="code", **overrides):
     return client.post(f"{_PATH}/token", data=form)
 
 
+@pytest.mark.parametrize("path", [f"{_PATH}/callback?code=raw-code", f"{_PATH}/client", "/health"])
+def test_access_logger_filters_relay_paths(path):
+    logger = logging.getLogger("uvicorn.access")
+    record = logger.makeRecord(
+        logger.name, logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d', ("127.0.0.1", "GET", path, "1.1", 200), None
+    )
+    assert bool(logger.filter(record)) is (path == "/health")
+
+
 def test_client_metadata_never_returns_a_secret(relay, monkeypatch):
     client, route = relay
     headers = {"Authorization": f"Bearer {_secret('12')}"}
@@ -165,6 +175,33 @@ def test_callback_seals_code_or_forwards_error(relay, google_error):
     else:
         assert params["code"][0].startswith("mr1c.")
         assert "google-code" not in response.headers["location"]
+
+
+def test_callback_uses_platform_domain_when_instance_base_domain_is_empty(relay, monkeypatch):
+    client, route = relay
+    monkeypatch.setattr(route, "INSTANCE_BASE_DOMAIN", "")
+
+    response = client.get(f"{_PATH}/callback", params={"state": _state(), "error": "access_denied"})
+
+    assert response.status_code == 302
+    assert response.headers["location"] == (
+        "https://12.example.test/api/oauth/google_calendar/callback?state=tenant-state&error=access_denied"
+    )
+
+
+@pytest.mark.parametrize(("skew", "status"), [(5, 302), (60, 400)])
+def test_callback_bounds_forward_clock_skew(relay, monkeypatch, skew, status):
+    client, route = relay
+    now = int(time.time())
+    monkeypatch.setattr(route.time, "time", lambda: now)
+    state = _state(iat=now + skew, exp=now + skew + 300)
+
+    response = client.get(f"{_PATH}/callback", params={"state": state, "error": "access_denied"})
+
+    assert response.status_code == status
+    if status == 400:
+        assert response.json()["detail"] == "Invalid relay state"
+        assert "location" not in response.headers
 
 
 def test_exchange_and_refresh_round_trip_without_audit_writes(relay, google, monkeypatch):

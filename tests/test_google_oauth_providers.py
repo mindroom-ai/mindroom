@@ -689,6 +689,10 @@ def test_google_oauth_provider_preserves_custom_client_without_provisioning_fetc
     assert resolution.custom is True
     assert resolution.service == service
     assert requests == []
+    if service == "google_oauth_client":
+        bootstrapper = google_oauth_provider("google_drive").runtime_bootstrapper
+        assert isinstance(bootstrapper, OAuthRuntimeBootstrapper)
+        assert bootstrapper.can_attempt_client_setup(runtime_paths, True) is False
 
 
 def test_google_oauth_provider_keeps_cached_client_after_unpairing(tmp_path: Path) -> None:
@@ -1131,6 +1135,29 @@ async def test_relay_bootstrap_caches_no_secrets_and_signs_browser_state(
 
 
 @pytest.mark.asyncio
+async def test_relay_bootstrap_uses_direct_endpoints_for_a_concurrently_saved_custom_client(
+    platform_google_client: tuple[RuntimePaths, list[httpx.Request]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shared client saved after the initial resolution must not be sent through the relay."""
+    paths, requests = platform_google_client
+    manager = get_runtime_credentials_manager(paths)
+    load = manager.load_credentials
+
+    def load_during_client_setup(service: str) -> dict[str, Any] | None:
+        cached = load(service)
+        if service == "google_oauth_client" and cached is None:
+            manager.save_credentials(service, {"client_id": "custom-client", "client_secret": "custom-secret"})
+        return cached
+
+    monkeypatch.setattr(manager, "load_credentials", load_during_client_setup)
+    endpoints = await google_oauth_provider("google_calendar").runtime_endpoints(paths)
+
+    assert endpoints.token_url == GOOGLE_TOKEN_URL
+    assert requests == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("key", "value"),
     [
@@ -1364,22 +1391,36 @@ async def test_relay_binds_exchange_and_both_refresh_paths(
     assert len(requests) == 2
 
 
-def test_local_provisioned_client_keeps_optional_provider_allowlist(tmp_path: Path) -> None:
-    """Unlike a custom app, a paired desktop client serves only the providers its operator allows."""
-    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+@pytest.mark.parametrize(
+    ("allowed", "calendar_allowed", "drive_allowed"),
+    [(["google_calendar"], True, False), ([], False, False), (None, True, True)],
+    ids=["restricted", "empty", "omitted"],
+)
+def test_local_provisioned_client_keeps_optional_provider_allowlist(
+    tmp_path: Path,
+    allowed: list[str] | None,
+    calendar_allowed: bool,
+    drive_allowed: bool,
+) -> None:
+    """A fresh paired desktop client and its setup eligibility honor the same optional allowlist."""
+    paths = _paired_runtime_paths(tmp_path)
     manager = get_runtime_credentials_manager(paths)
-    desktop = {
-        "client_id": "desktop",
-        "client_secret": PROVISIONED_CLIENT_SECRET,
-        RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY: True,
-    }
-    calendar = google_oauth_provider("google_calendar")
-    drive = google_oauth_provider("google_drive")
-    manager.save_credentials("google_oauth_client", {**desktop, "allowed_providers": ["google_calendar"]})
-    assert calendar.client_config_resolution(paths) is not None
-    assert drive.client_config_resolution(paths) is None
-    manager.save_credentials("google_oauth_client", desktop)
-    assert drive.client_config_resolution(paths) is not None
+    manager.save_credentials(
+        "google_oauth_client",
+        {
+            "client_id": "desktop",
+            "client_secret": PROVISIONED_CLIENT_SECRET,
+            RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY: True,
+            _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY: time.time(),
+            **({"allowed_providers": allowed} if allowed is not None else {}),
+        },
+    )
+    for provider_id, eligible in (("google_calendar", calendar_allowed), ("google_drive", drive_allowed)):
+        provider = google_oauth_provider(provider_id)
+        bootstrapper = provider.runtime_bootstrapper
+        assert isinstance(bootstrapper, OAuthRuntimeBootstrapper)
+        assert (provider.client_config_resolution(paths) is not None) is eligible
+        assert bootstrapper.can_attempt_client_setup(paths, True) is eligible
 
 
 def test_gmail_grants_without_the_filter_scope_stay_usable() -> None:

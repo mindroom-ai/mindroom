@@ -18,6 +18,7 @@ metadata:
 {{ $autoscalingEnabled := has $autoscalingEnabledValue (list "1" "true" "yes" "on") }}
 {{ $trustedUpstreamAuth := $prov.trustedUpstreamAuth | default (dict) }}
 {{ $googleOAuth := .Values.googleOAuth | default (dict) }}
+{{ $googleOAuthClientId := $googleOAuth.clientId | default "" | trim }}
 {{ $matrixOidc := .Values.matrixOidc | default (dict) }}
 {{ $platformSecrets := .Values.platformSecrets | default (dict) }}
 {{ $platformSecretsName := $platformSecrets.name | default "platform-secrets" }}
@@ -45,7 +46,7 @@ metadata:
 {{ end }}
 {{ $matrixOidcEnabledValue := lower (toString ($matrixOidc.enabled | default false)) }}
 {{ $matrixOidcEnabled := has $matrixOidcEnabledValue (list "1" "true" "yes" "on") }}
-{{ if and $platformSecretsCreate ($googleOAuth.clientId | default "" | trim) (not ($googleOAuth.clientSecret | default "" | trim)) }}
+{{ if and $platformSecretsCreate $googleOAuthClientId (not ($googleOAuth.clientSecret | default "" | trim)) }}
 {{ fail "googleOAuth.clientSecret is required when googleOAuth.clientId is set" }}
 {{ end }}
 {{ if and $platformSecretsCreate $matrixOidcEnabled (not ($matrixOidc.clientSecret | default "")) }}
@@ -74,7 +75,7 @@ stringData:
   stripe_webhook_secret: {{ .Values.stripe.webhookSecret | default "" | quote }}
   provisioner_api_key: {{ .Values.provisioner.apiKey | default "" | quote }}
   instance_credentials_encryption_secret: {{ .Values.provisioner.instanceCredentialsEncryptionSecret | default "" | quote }}
-{{ if $googleOAuth.clientId }}
+{{ if $googleOAuthClientId }}
   google_oauth_client_secret: {{ $googleOAuth.clientSecret | default "" | quote }}
 {{ end }}
   matrix_oidc_client_secret: {{ $matrixOidc.clientSecret | default "" | quote }}
@@ -211,7 +212,7 @@ spec:
           value: "/etc/secrets/provisioner_api_key"
         - name: INSTANCE_CREDENTIALS_ENCRYPTION_SECRET_FILE
           value: "/etc/secrets/instance_credentials_encryption_secret"
-        {{- if $googleOAuth.clientId }}
+        {{- if $googleOAuthClientId }}
         - name: GOOGLE_OAUTH_CLIENT_SECRET_FILE
           value: "/etc/secrets/google_oauth_client_secret"
         {{- end }}
