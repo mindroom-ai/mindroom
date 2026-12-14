@@ -372,11 +372,21 @@ async def _admit_answer_candidate(
     sender: str,
     body: str,
     kind: EventKind,
+    timestamp: int = 2_000,
 ) -> None:
     content = {"body": body, "msgtype": "m.text"}
     await principal.admit(
-        InboundEvent(event_id, ROOM, THREAD, kind, EventClass.ACTIONABLE, sender, 2_000, {"content": content}),
-        ProjectedEvent(event_id, ROOM, THREAD, sender, 2_000, content, replaces_event_id=None, redacts_event_id=None)
+        InboundEvent(event_id, ROOM, THREAD, kind, EventClass.ACTIONABLE, sender, timestamp, {"content": content}),
+        ProjectedEvent(
+            event_id,
+            ROOM,
+            THREAD,
+            sender,
+            timestamp,
+            content,
+            replaces_event_id=None,
+            redacts_event_id=None,
+        )
         if kind is EventKind.MESSAGE
         else None,
     )
@@ -406,6 +416,8 @@ def _classify_answer(sender: str, source: Mapping[str, object]) -> IngressFacts:
     [
         ("answered", ""),
         ("routed", ""),
+        ("routed-older-original", ""),
+        ("routed-equal-original", ""),
         ("unverified-route", "DELETE FROM reply_span_sources WHERE role = 'discovery'"),
         ("redacted-discovery", "INSERT INTO event_redactions VALUES ('general', '!room:example.org', '$original')"),
         ("ignored", ""),
@@ -446,7 +458,7 @@ async def test_answered_thread_turn_supersession(journal_store: EventJournalStor
     """An ACK alone isn't enough: require successful delivery of the same requester's newer prompt."""
     turns = journal_store.turn_records("general")
     principal = journal_store.principal("general@alice")
-    routed = case in {"routed", "unverified-route", "redacted-discovery"}
+    routed = case.startswith("routed") or case in {"unverified-route", "redacted-discovery"}
     automated = case in {SCHEDULED_SOURCE_KIND, EXTERNAL_TRIGGER_SOURCE_KIND, HOOK_DISPATCH_SOURCE_KIND}
     managed = routed or automated or case == "voice-echo"
     body = {"goal-text": "/goal resume", "command-text": "!help"}.get(case, "newer prompt")
@@ -458,7 +470,14 @@ async def test_answered_thread_turn_supersession(journal_store: EventJournalStor
         kind=EventKind.ROUTE if routed else EventKind.MESSAGE,
     )
     if routed:
-        await _admit_answer_candidate(principal, event_id="$original", sender=ALICE, body=body, kind=EventKind.MESSAGE)
+        await _admit_answer_candidate(
+            principal,
+            event_id="$original",
+            sender=ALICE,
+            body=body,
+            kind=EventKind.MESSAGE,
+            timestamp={"routed-older-original": 900, "routed-equal-original": 1_000}.get(case, 1_500),
+        )
     if case == "ignored":
         await turns.write(turn_rows.record_turn, TurnRecord.create([NEWER], requester_id=ALICE), room_id=ROOM)
         await principal.settle(NEWER)

@@ -53,6 +53,7 @@ from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
+from mindroom.config.participation import ParticipationConfig
 from mindroom.conversation_resolver import ConversationResolver, MessageContext
 from mindroom.delivery_gateway import (
     DeliveryGateway,
@@ -1383,6 +1384,29 @@ async def test_refused_locked_supersession_falls_through_to_reply(tmp_path: Path
         assert reply is not None
         assert reply.state is ReplyState.COMPLETED
     assert supersede.await_count == (0 if refusal == "no_callback" else 1)
+
+
+@pytest.mark.asyncio
+async def test_locked_supersession_error_does_not_decline_an_adaptive_turn(tmp_path: Path) -> None:
+    """A settlement failure must leave the still-unclaimed source available for replay."""
+    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    store = runner.deps.replies.store
+    error = RuntimeError("settlement failed")
+    request = replace(
+        _plain_request(_target(thread_id="$thread")),
+        participation=ParticipationConfig(),
+        try_supersede_before_claim=AsyncMock(side_effect=error),
+    )
+    source = request.sources.pending_event_ids[0]
+    await _admit_approval_source(store, event_id=source)
+
+    with pytest.raises(RuntimeError, match="settlement failed") as raised:
+        await runner.generate_response(request)
+
+    assert raised.value is error
+    assert await store.is_pending(source)
+    assert await store.replies.for_sources(request.sources.logical_source_event_ids) is None
+    runner.locked.client().room_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio

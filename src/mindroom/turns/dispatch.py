@@ -357,6 +357,21 @@ def _may_be_superseded_static(prepared: _PreparedTextDispatch) -> bool:
     )
 
 
+def _may_be_superseded_by_answered_turn(prepared: _PreparedTextDispatch) -> bool:
+    turn = prepared.turn
+    target = prepared.dispatch.target
+    # A batch's reply thread need not contain every source (e.g. a separate top-level upload).
+    if target.resolved_thread_id is None or (
+        prepared.handled_turn.is_coalesced
+        and (not turn.all_sources_in_coalescing_thread or turn.coalescing_key.thread_id != target.resolved_thread_id)
+    ):
+        return False
+    # A route can carry several authored prompts. Only a single verified original has a revision we can compare.
+    if turn.facts.discovery_event_ids and not (turn.facts.human_route and len(turn.facts.routed_event_ids) == 1):
+        return False
+    return _may_be_superseded_static(prepared)
+
+
 def _attachment_parts(prepared: _PreparedTextDispatch) -> tuple[list[str], list[str], dict[str, Any]]:
     turn = prepared.turn
     payload_metadata = turn.payload
@@ -850,7 +865,7 @@ class TurnDispatcher:
                 may_be_superseded_by_newer_requester_turn=may_be_superseded_by_pending,
             )
         if not newer_turn_found:
-            return may_be_superseded and await self._try_supersede_before_claim(prepared)
+            return _may_be_superseded_by_answered_turn(prepared) and await self._try_supersede_before_claim(prepared)
         if not await visible_responses.settle_superseded_turn(prepared.handled_turn):
             return False
         self.deps.logger.info(
@@ -863,20 +878,26 @@ class TurnDispatcher:
     async def _try_supersede_before_claim(self, prepared: _PreparedTextDispatch) -> bool:
         """Settle a replay a newer answered turn made stale, unless its own reply still needs it."""
         target = prepared.dispatch.target
+        record = prepared.handled_turn
+        route = prepared.turn.facts.routed_event_id
         if not await has_newer_answered_thread_turn(
             agent_name=self.deps.agent_name,
             room_id=target.room_id,
             thread_id=target.resolved_thread_id,
             event=prepared.turn.event,
             run_identity=prepared.turn.facts.run_identity,
-            exclude_event_ids=(*prepared.handled_turn.source_event_ids, *prepared.handled_turn.discovery_event_ids),
+            exclude_event_ids=record.indexed_event_ids,
             pending_turns=self.deps.pending_turns,
             classify=partial(self.deps.ingress.classify_source, room_id=target.room_id),
             has_command_claim=partial(self.deps.turn_policy.has_command_claim, target.room_id),
             logger=self.deps.logger,
+            routed_event_id=route,
+            routed_revision=(record.source_event_revisions or {}).get(record.prompt_source_event_id(route))
+            if route is not None
+            else None,
         ):
             return False
-        return await self.deps.visible_responses.settle_superseded_turn(prepared.handled_turn)
+        return await self.deps.visible_responses.settle_superseded_turn(record)
 
     async def _apply_turn_plan(
         self,
@@ -1001,7 +1022,7 @@ class TurnDispatcher:
                 on_lifecycle_lock_acquired=response_started.set,
                 on_participation_approved=publish_voice if response_action.participation is not None else None,
                 try_supersede_before_claim=partial(self._try_supersede_before_claim, pending)
-                if _may_be_superseded_static(pending)
+                if _may_be_superseded_by_answered_turn(pending)
                 else None,
                 human_route=turn.facts.human_route,
                 mention_names=turn.facts.mention_names,

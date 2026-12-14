@@ -436,7 +436,10 @@ def answered_thread_turn_sources_after(
     excluded = f"AND event.event_id NOT IN ({', '.join('?' for _ in exclude_event_ids)})" if exclude_event_ids else ""
     rows = transaction.fetchall(
         f"""
-        SELECT event.event_id, event.origin_server_ts, turn.requester_id, source.sender, source.speaker,
+        SELECT event.event_id,
+               CASE WHEN source.discovery_event_id IS NULL THEN event.origin_server_ts ELSE visible.created_ts END
+                 AS authored_ts,
+               turn.requester_id, source.sender, source.speaker,
                source.discovery_event_id, source.prepared_voice_json, visible.content_json AS visible_content_json,
                visible.sender AS visible_sender, visible.event_type AS visible_event_type,
                delivery.membership_epoch, delivery.result_json
@@ -451,7 +454,7 @@ def answered_thread_turn_sources_after(
         JOIN reply_span_sources AS logical ON logical.principal_id = span.principal_id
           AND logical.span_id = span.span_id AND logical.role = 'logical'
         JOIN journal_events AS event ON event.principal_id = logical.principal_id AND event.event_id = logical.event_id
-          AND event.room_id = reply.room_id AND event.kind IN ({kind_slots}) AND event.origin_server_ts > ? {excluded}
+          AND event.room_id = reply.room_id AND event.kind IN ({kind_slots}) {excluded}
         JOIN turn_sources AS source ON source.agent_name = reply.entity_name AND source.event_id = event.event_id
           AND source.disposition IS NULL
         JOIN turns AS turn ON turn.agent_name = source.agent_name AND turn.turn_key = source.turn_key
@@ -461,6 +464,8 @@ def answered_thread_turn_sources_after(
           AND visible.logical_event_id = COALESCE(source.discovery_event_id, event.event_id)
         WHERE reply.principal_id = ? AND reply.entity_name = ? AND reply.room_id = ?
           AND reply.state = 'completed' AND reply.thread_id IS NOT NULL AND reply.thread_id = ?
+          -- A steward can route an old message after a later one was written. Compare authored timestamps.
+          AND (CASE WHEN source.discovery_event_id IS NULL THEN event.origin_server_ts ELSE visible.created_ts END) > ?
           AND NOT EXISTS (
               SELECT 1 FROM event_redactions AS redaction
               WHERE redaction.agent_name = source.agent_name AND redaction.room_id = event.room_id
@@ -474,14 +479,14 @@ def answered_thread_turn_sources_after(
                     AND discovery.role = 'discovery' AND discovery.event_id = source.discovery_event_id
               ))
           )
-        ORDER BY event.origin_server_ts DESC, event.receipt_order DESC
+        ORDER BY authored_ts DESC, event.receipt_order DESC
         """,  # noqa: S608 - only generated placeholders
-        (*kinds, after_origin_server_ts, *exclude_event_ids, epoch, principal_id, agent_name, room_id, thread_id),
+        (*kinds, *exclude_event_ids, epoch, principal_id, agent_name, room_id, thread_id, after_origin_server_ts),
     )
     return tuple(
         AnsweredThreadTurnSource(
             event_id=row["event_id"],
-            origin_server_ts=row["origin_server_ts"],
+            origin_server_ts=row["authored_ts"],
             requester_id=row["requester_id"],
             sender=row["sender"],
             speaker=row["speaker"],

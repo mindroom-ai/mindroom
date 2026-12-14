@@ -426,6 +426,7 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
 
     events = [_message(event_id=event_id, body=f"prompt {event_id}") for event_id in source_ids]
     for event in events:
+        event.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$thread"}
         await admit_dispatch_event(
             dispatcher,
             room,
@@ -545,6 +546,7 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
         )
         await asyncio.wait_for(waiting.wait(), timeout=5)
         newer = _message(event_id="$newer", body="Newer question")
+        newer.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$thread"}
         newer.server_timestamp = newer.source["origin_server_ts"] = 2000
         await admit_dispatch_event(dispatcher, room, newer, EventKind.MESSAGE, EventClass.ACTIONABLE)
         await answer_journal_source(

@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.models import JournalEvent
     from mindroom.event_journal.views import PendingTurnView
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.turn_record import SourceEventRevision
     from mindroom.turns.facts import IngressFacts, RunIdentity
 
 __all__ = [
@@ -41,6 +42,33 @@ type _CommandClaimLookup = Callable[[str], Awaitable[bool]]
 type _ForAnotherParticipant = Callable[[str, Mapping[str, object], IngressFacts], Awaitable[bool]]
 
 
+def _is_requester_prompt(
+    facts: IngressFacts,
+    content: Mapping[str, object],
+    run_identity: RunIdentity,
+    *,
+    prepared_voice_json: str | None = None,
+) -> bool:
+    if (
+        not isinstance(body := content.get("body"), str)
+        or facts.run_identity != run_identity
+        or not facts.origin.may_be_superseded_by_newer_requester_turn
+        or not (facts.physical_sender_is_human or facts.trusted_user_relay)
+        or facts.automation_origin is not None
+        or facts.contact_refused
+        or is_voice_echo(facts, content)
+    ):
+        return False
+
+    if prepared_voice_json is not None:
+        voice = PreparedVoiceSource._from_raw(json.loads(prepared_voice_json))
+        if voice is None:
+            return False
+        body, content = voice.body, voice.to_content()
+    text = body_without_tool_markers(body, content)
+    return command_for(facts, text) is None and source_disposition_for(facts, text) is None
+
+
 def _is_answered_requester_prompt(
     candidate: AnsweredThreadTurnSource,
     run_identity: RunIdentity,
@@ -53,27 +81,37 @@ def _is_answered_requester_prompt(
     ):
         return False
     content = json.loads(candidate.visible_content_json)
-    if not isinstance(content, dict) or not isinstance(body := content.get("body"), str):
-        return False
-    source = {"content": content, "type": candidate.visible_event_type}
-    facts = classify(candidate.visible_sender, source)
-    if (
-        facts.run_identity != run_identity
-        or not facts.origin.may_be_superseded_by_newer_requester_turn
-        or not (facts.physical_sender_is_human or facts.trusted_user_relay)
-        or facts.automation_origin is not None
-        or facts.contact_refused
-        or is_voice_echo(facts, content)
-    ):
-        return False
+    return isinstance(content, dict) and _is_requester_prompt(
+        classify(candidate.visible_sender, {"content": content, "type": candidate.visible_event_type}),
+        content,
+        run_identity,
+        prepared_voice_json=candidate.prepared_voice_json,
+    )
 
-    if candidate.prepared_voice_json is not None:
-        voice = PreparedVoiceSource._from_raw(json.loads(candidate.prepared_voice_json))
-        if voice is None:
-            return False
-        body, content = voice.body, voice.to_content()
-    text = body_without_tool_markers(body, content)
-    return command_for(facts, text) is None and source_disposition_for(facts, text) is None
+
+async def _routed_prompt_timestamp(
+    pending_turns: PendingTurnView,
+    *,
+    room_id: str,
+    event_id: str,
+    selected_revision: SourceEventRevision | None,
+    run_identity: RunIdentity,
+    classify: _Classify,
+) -> int | None:
+    # A replay's hidden route is not the authored prompt. If its revision no longer matches,
+    # leave the turn to the locked route refresh, which may discover an authored goal change.
+    original = await pending_turns.read_retained_message(room_id=room_id, event_id=event_id)
+    if original is None:
+        return None
+    selected = selected_revision or (original.created_ts, event_id)
+    if selected != (original.revision_ts, original.revision_event_id):
+        return None
+    facts = classify(original.sender, {"content": original.content, "type": original.event_type})
+    return (
+        original.created_ts
+        if facts.physical_sender_is_human and _is_requester_prompt(facts, original.content, run_identity)
+        else None
+    )
 
 
 async def has_newer_answered_thread_turn(
@@ -88,17 +126,32 @@ async def has_newer_answered_thread_turn(
     classify: _Classify,
     has_command_claim: _CommandClaimLookup,
     logger: structlog.stdlib.BoundLogger,
+    routed_event_id: str | None = None,
+    routed_revision: SourceEventRevision | None = None,
 ) -> bool:
     """Find a newer requester prompt this agent durably answered, using only local evidence."""
-    if thread_id is None or pending_turns is None or event.server_timestamp is None:
+    if thread_id is None or pending_turns is None:
         return False
     excluded = tuple(dict.fromkeys((event.event_id, *exclude_event_ids)))
     try:
+        event_ts = event.server_timestamp
+        if routed_event_id is not None:
+            event_ts = await _routed_prompt_timestamp(
+                pending_turns,
+                room_id=room_id,
+                event_id=routed_event_id,
+                selected_revision=routed_revision,
+                run_identity=run_identity,
+                classify=classify,
+            )
+        if event_ts is None:
+            logger.debug("No authored timestamp proof for replay", event_id=event.event_id)
+            return False
         candidates = await pending_turns.answered_thread_turn_sources_after(
             agent_name=agent_name,
             room_id=room_id,
             thread_id=thread_id,
-            after_origin_server_ts=int(event.server_timestamp),
+            after_origin_server_ts=int(event_ts),
             exclude_event_ids=excluded,
         )
         for candidate in candidates:

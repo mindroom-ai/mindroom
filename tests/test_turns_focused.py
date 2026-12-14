@@ -1450,7 +1450,10 @@ async def _serve_newer_requester_message(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["root", "degraded", "history", "voice", "goal", "mixed_sources", "refused"])
+@pytest.mark.parametrize(
+    "case",
+    ["root", "degraded", "history", "voice", "goal", "mixed_sources", "refused", "upload-caption", "promoted"],
+)
 async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
     config: Config,
     tmp_path: Path,
@@ -1461,7 +1464,7 @@ async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
     room = _room_with_members(config, "general")
     if case == "degraded":
         _serve_degraded_history(harness)
-    source_thread = _THREAD_ROOT if case in {"degraded", "history"} else None
+    source_thread = _THREAD_ROOT if case in {"degraded", "history", "promoted"} else None
     older = _text_event("/goal resume" if case == "goal" else "older question", thread_id=source_thread)
     thread = source_thread or older.event_id
     newer = _text_event("newer question", event_id="$answered:localhost", thread_id=thread, origin_server_ts=2_000_000)
@@ -1477,15 +1480,27 @@ async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
         thread_id=thread,
         requester_id=_SENDER,
     )
-    event = make_pending_event(
-        older,
-        room,
-        source_kind=MESSAGE_SOURCE_KIND,
-        facts=harness.ingress.deps.ingress.classify(older, room_id=_ROOM_ID),
-    )
+    incoming: list[nio.RoomMessageText | nio.RoomMessageImage] = [older]
+    if case in {"upload-caption", "promoted"}:
+        # Promotion moves the entire room burst, not just the upload the caption made into its root.
+        upstream = ("$upload:localhost", _THREAD_ROOT) if case == "promoted" else ("$upload:localhost",)
+        for order, event_id in enumerate(upstream):
+            image = _thread_upload_event("m.image", event_id=event_id, origin_server_ts=999_998 + order)
+            assert isinstance(image, nio.RoomMessageImage)
+            del image.source["content"]["m.relates_to"]
+            incoming.insert(order, image)
+    events = [
+        make_pending_event(
+            event,
+            room,
+            source_kind=MESSAGE_SOURCE_KIND,
+            facts=harness.ingress.deps.ingress.classify(event, room_id=_ROOM_ID),
+        )
+        for event in incoming
+    ]
     turn = build_prepared_turn(
         CoalescingKey(_ROOM_ID, source_thread, RequesterCoalescingOwner(_SENDER)),
-        [event],
+        events,
         queues_other_run=lambda _identity: True,
     )
     if case == "voice":
@@ -1504,6 +1519,12 @@ async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
     dropped = case in {"root", "degraded", "history"}
     assert await harness.dispatcher._blocked_before_plan(prepared) is dropped
     assert harness.ignored_dispatch_sources == ([(older.event_id,)] if dropped else [])
+    if case in {"upload-caption", "promoted"}:
+        assert await harness.dispatcher.dispatch_turn(turn)
+        await harness.runner.settle_inbox_responses()
+        [request] = harness.runner.requests
+        assert request.sources.logical_source_event_ids == tuple(event.event_id for event in incoming)
+        assert request.try_supersede_before_claim is None
 
 
 @pytest.mark.asyncio
@@ -9723,6 +9744,57 @@ async def test_a_route_is_answered_with_the_text_it_carries_whatever_the_person_
     # Which edit that text is reaches the step that reads the thread, where a newer one may stand in for it.
     assert request.payload_preparation.routed_revision == [1_000_001, "$correction:localhost"]
     harness.runtime.client.room_get_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["unchanged", "missing", "/goal write a plan", "/goal resume"])
+async def test_answered_turn_supersession_requires_the_current_authored_route_revision(
+    tmp_path: Path,
+    change: str,
+) -> None:
+    """Neither replay check may settle a stale route before locked refresh can see a goal edit."""
+    config = _two_agent_config(tmp_path)
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general", "research")
+    original = _text_event("earlier question", event_id="$question:localhost", thread_id=_THREAD_ROOT)
+    route = _route_message(config, steward="research", thread_id=_THREAD_ROOT, body=original.body)
+    # Even a later-authored question can be sent before the steward's route reaches the responder.
+    newer = _text_event(
+        "later question",
+        event_id="$answered:localhost",
+        thread_id=_THREAD_ROOT,
+        origin_server_ts=route.server_timestamp if change == "unchanged" else 2_000_000,
+    )
+    incoming = [newer] if change == "missing" else [original, newer]
+    if change.startswith("/goal"):
+        edit = _text_event(f"* {change}", event_id="$edit:localhost", origin_server_ts=2_000_001)
+        edit.source["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": original.event_id}
+        edit.source["content"]["m.new_content"] = {"body": change, "msgtype": "m.text"}
+        incoming.append(edit)
+    for event in incoming:
+        await harness.journal_principal.admit(
+            _inbound_event(_ROOM_ID, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
+            _projected_event(_ROOM_ID, event, EventKind.MESSAGE, self_sender=room.own_user_id),
+        )
+    await answer_journal_source(
+        harness.journal_principal,
+        harness.journal_store.turn_records("general"),
+        event_id=newer.event_id,
+        room_id=_ROOM_ID,
+        thread_id=_THREAD_ROOT,
+        requester_id=_SENDER,
+    )
+
+    await harness.deliver(room, route)
+
+    if change == "unchanged":
+        assert not harness.runner.requests
+        assert harness.ignored_dispatch_sources == [(route.event_id,)]
+    else:
+        [request] = harness.runner.requests
+        assert request.try_supersede_before_claim is not None
+        assert await request.try_supersede_before_claim() is False
+        assert not harness.ignored_dispatch_sources
 
 
 async def _route_with_file(sent: dict[str, Any]) -> tuple[dict[str, Any], bytes]:

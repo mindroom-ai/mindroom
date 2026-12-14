@@ -152,6 +152,8 @@ class PreparedTurn:
     handled_turn: TurnRecord
     # The gate's batching scope; a key without a thread is a room-level conversation.
     coalescing_key: CoalescingKey
+    # A media burst can be promoted to its upload's thread while still carrying other room-level sources.
+    all_sources_in_coalescing_thread: bool
     # Whether any of the batch's events queued behind its conversation's running response.
     active_follow_up: bool
     # Whether the mid-turn judge said that response cannot wait for one of the batch's events.
@@ -560,6 +562,12 @@ def build_prepared_turn(
             requester_id=facts.run_requester_id,
         ),
         coalescing_key=key,
+        all_sources_in_coalescing_thread=key.thread_id is not None
+        and all(
+            pending.event.event_id == key.thread_id
+            or EventInfo.from_event(pending.event.source).thread_id == key.thread_id
+            for pending in ordered_pending_events
+        ),
         active_follow_up=active_follow_up,
         stopped_reply=any(event.notice.stopped_reply for event in ordered_pending_events if event.notice is not None),
         payload=_batch_payload_metadata(ordered_pending_events),

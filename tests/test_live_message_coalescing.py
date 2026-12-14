@@ -127,6 +127,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.event_journal.matrix_delivery_rows import AnsweredThreadTurnSource
+    from mindroom.event_journal.models import VisibleMessage
     from mindroom.response_turn import ResponseTurnContext
 
 
@@ -289,11 +291,35 @@ class _RecordingPendingTurns:
         """Answer from the journal; only the degraded read's bounds are recorded."""
         return await self.store.pending_among(event_ids)
 
+    async def read_retained_message(self, *, room_id: str, event_id: str) -> VisibleMessage | None:
+        """Read a routed prompt without counting it as a pending query."""
+        return await self.store.read_retained_message(room_id=room_id, event_id=event_id)
+
+    async def answered_thread_turn_sources_after(
+        self,
+        *,
+        agent_name: str,
+        room_id: str,
+        thread_id: str,
+        after_origin_server_ts: int,
+        exclude_event_ids: tuple[str, ...],
+    ) -> tuple[AnsweredThreadTurnSource, ...]:
+        """Forward answered-turn queries without counting them as pending queries."""
+        return await self.store.answered_thread_turn_sources_after(
+            agent_name=agent_name,
+            room_id=room_id,
+            thread_id=thread_id,
+            after_origin_server_ts=after_origin_server_ts,
+            exclude_event_ids=exclude_event_ids,
+        )
+
 
 def _journal_owing_every_event() -> PendingTurnView:
     """Return a journal read that still owes work for every event it is asked about."""
     pending_turns = MagicMock(spec=PendingTurnView)
     pending_turns.pending_among = AsyncMock(side_effect=frozenset)
+    pending_turns.answered_thread_turn_sources_after = AsyncMock(return_value=())
+    pending_turns.read_retained_message = AsyncMock(return_value=None)
     return pending_turns
 
 

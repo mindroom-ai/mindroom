@@ -400,6 +400,14 @@ class _PostLockRequestPreparationError(RuntimeError):
         super().__init__(message)
 
 
+class _ReplaySupersessionError(RuntimeError):
+    """Keep a failure to settle a replay distinct from a failure to prepare an adaptive turn."""
+
+    def __init__(self, original: Exception) -> None:
+        super().__init__("Failed to settle superseded replay")
+        self.original = original
+
+
 def _raise_if_process_shutdown() -> None:
     """Restore process cancellation when generation code consumed it."""
     if current_task_is_process_shutdown():
@@ -751,6 +759,9 @@ class ResponseRunner:
         target = request.response_envelope.target
         try:
             fate = await self._run_owned_or_locked_response(request, locked_operation=locked_operation)
+        except _ReplaySupersessionError as error:
+            # No span was claimed. Preserve the original failure so the source is left for replay.
+            raise error.original from error.original.__cause__
         except BaseException as error:
             handle = current_span()
             # A process stop leaves the span live for the next bot to take over.
@@ -1472,8 +1483,12 @@ class ResponseRunner:
         if not isinstance(prepared, ResponseRequest):
             assert not isinstance(prepared, _TerminalClaimedSource)
             return prepared
-        if prepared.try_supersede_before_claim is not None and await prepared.try_supersede_before_claim():
-            return Owned()
+        if prepared.try_supersede_before_claim is not None:
+            try:
+                if await prepared.try_supersede_before_claim():
+                    return Owned()
+            except Exception as error:
+                raise _ReplaySupersessionError(error) from error
         claimed = await self._claim_reply_span(prepared, history_scope=history_scope)
         if not isinstance(claimed, ResponseRequest):
             return claimed
@@ -1930,7 +1945,12 @@ class ResponseRunner:
                     activate_run=activate_run,
                     fixed_reply=fixed_reply,
                 )
-            except (ReplyMembershipPendingError, RevisionSnapshotChangedError, ResponseAdmissionRefusedError):
+            except (
+                ReplyMembershipPendingError,
+                RevisionSnapshotChangedError,
+                ResponseAdmissionRefusedError,
+                _ReplaySupersessionError,
+            ):
                 raise
             except Exception as error:
                 if (

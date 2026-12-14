@@ -54,6 +54,7 @@ if TYPE_CHECKING:
         RoomPage,
         SemanticConsumer,
         UnreadableMatrixDelivery,
+        VisibleMessage,
     )
     from .projection import ProjectedEvent
     from .replies import AppliedTransition, Decide, PreparedReplyRow, ReplyRowEnqueue, ReplyRowRequest
@@ -216,6 +217,10 @@ class PendingTurnView(PrincipalRows):
         if not event_ids:
             return frozenset()
         return await self._read(journal.pending_among, tuple(event_ids))
+
+    async def read_retained_message(self, *, room_id: str, event_id: str) -> VisibleMessage | None:
+        """Read the latest retained revision of a routed prompt, without any Matrix reads."""
+        return await self._read(reads.read_retained_message, room_id=room_id, event_id=event_id)
 
     async def answered_thread_turn_sources_after(
         self,

@@ -17,7 +17,7 @@ from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.events import tool_markers_in_text
 
 from .identity import agent_of_principal, decode_thread_id, encode_thread_id
-from .membership_state import claim_membership_epoch, projection_generation
+from .membership_state import claim_membership_epoch, current_active_membership_epoch, projection_generation
 from .models import (
     ConversationCursor,
     ConversationPage,
@@ -26,7 +26,7 @@ from .models import (
     RoomPage,
     VisibleMessage,
 )
-from .projection import decode_content
+from .projection import decode_content, is_redacted
 
 if TYPE_CHECKING:
     from .backend import Row, Transaction
@@ -45,6 +45,7 @@ __all__ = [
     "mark_conversation_hydrated",
     "publish_conversation_hydration",
     "read_conversation",
+    "read_retained_message",
     "read_room_after",
     "revoke_room_hydration",
     "room_thread_activity",
@@ -153,6 +154,28 @@ def visible_ai_run_id(
     metadata = None if row is None else decode_content(row["content_json"]).get(AI_RUN_METADATA_KEY)
     run_id = metadata.get("run_id") if isinstance(metadata, dict) else None
     return run_id if isinstance(run_id, str) and run_id else None
+
+
+def read_retained_message(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    room_id: str,
+    event_id: str,
+) -> VisibleMessage | None:
+    """Read one active, locally retained message without hydrating or refetching it."""
+    epoch = current_active_membership_epoch(transaction, principal_id, room_id)
+    if epoch is None or is_redacted(transaction, principal_id, room_id, event_id):
+        return None
+    row = transaction.fetchone(
+        f"""
+        SELECT {_PAGE_COLUMNS} FROM visible_messages
+        WHERE principal_id = ? AND room_id = ? AND logical_event_id = ?
+          AND membership_epoch = ? AND content_json IS NOT NULL
+        """,  # noqa: S608 - constant column list
+        (principal_id, room_id, event_id, epoch),
+    )
+    return None if row is None else _visible_message(row)
 
 
 def read_conversation(
