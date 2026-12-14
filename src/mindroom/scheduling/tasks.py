@@ -612,9 +612,11 @@ def _decode_task_event(
     if event_type == SCHEDULED_SLOT_EVENT_TYPE and (
         record is None
         or record.workflow.room_id != room_id
-        or not record.owner_id
+        or not (record.owner_id or "").strip()
         or record.status != content.get("status")
-        or not (record.revision if record.status == "pending" else record.status in SETTLED_SCHEDULE_STATUSES)
+        or not (
+            (record.revision or "").strip() if record.status == "pending" else record.status in SETTLED_SCHEDULE_STATUSES
+        )
         or has_redaction_marker(event)
     ):
         return None

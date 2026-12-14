@@ -177,7 +177,10 @@ async def test_schedule_does_not_claim_an_unreadable_address(
     assert events == {}
 
 
-@pytest.mark.parametrize("bad_field", [None, "sender", "state_key", "owner", "status", "revision", "workflow"])
+@pytest.mark.parametrize(
+    "bad_field",
+    [None, "sender", "state_key", "owner", "status", "revision", "workflow", "blank_owner", "blank_revision"],
+)
 def test_slot_fixture_requires_explicit_trusted_identity(tmp_path: Path, bad_field: str | None) -> None:
     """Snapshots only read the current explicitly identified, managed occupant of the slot."""
     event = json.loads((Path(__file__).parent / "fixtures/schedule-slot.json").read_text())
@@ -187,6 +190,8 @@ def test_slot_fixture_requires_explicit_trusted_identity(tmp_path: Path, bad_fie
     elif bad_field == "workflow":
         workflow = json.loads(event["content"]["workflow"])
         event["content"]["workflow"] = json.dumps({**workflow, "room_id": "!elsewhere:example.org"})
+    elif bad_field is not None and bad_field.startswith("blank_"):
+        event["content"][bad_field.removeprefix("blank_")] = " \t\n"
     elif bad_field is not None:
         del event["content"][bad_field]
     room_id = event["room_id"]

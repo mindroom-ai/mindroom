@@ -983,7 +983,8 @@ async def test_a_task_whose_run_raises_reports_why_it_failed(
         _RecurringCheckpoint("workflow", datetime.now(UTC) - timedelta(seconds=1)),
     )
 
-    record = _record("task_failing", workflow)
+    task_id = "s1_aaaaaaaaaaaaaaa-_123456789012345_"
+    record = _record(task_id, workflow)
     run_task = run_once_task if schedule == "once" else run_cron_task
     with (
         patch("mindroom.scheduling.runtime.get_scheduled_task", return_value=record),
@@ -993,7 +994,7 @@ async def test_a_task_whose_run_raises_reports_why_it_failed(
     ):
         await run_task(
             client,
-            "task_failing",
+            task_id,
             workflow,
             Config(),
             schedule_runtime_paths(tmp_path),
@@ -1001,7 +1002,7 @@ async def test_a_task_whose_run_raises_reports_why_it_failed(
         )
 
     failure_notice.assert_awaited_once()
-    assert failure_notice.await_args.args[2].endswith(f"\nTask ID: task_failing\nError: {text}")
+    assert failure_notice.await_args.args[2].endswith(f"\nTask ID: `{task_id}`\nError: {text}")
     if schedule == "once":
         assert client.room_put_state.await_args.kwargs["content"]["status"] == "failed"
 
