@@ -2534,15 +2534,15 @@ def _run_command(
     return stdout
 
 
-def _hard_kill_mindroom_process(process: subprocess.Popen[str]) -> None:
+def _hard_kill_mindroom_process(process: subprocess.Popen[str], *, timeout: float = 10) -> None:
     """Require proof that SIGKILL reached the managed process group."""
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError as exc:
-        return_code = process.wait(timeout=10)
+        return_code = process.wait(timeout=timeout)
         msg = f"MindRoom exited before managed SIGKILL delivery with status {return_code}"
         raise RuntimeError(msg) from exc
-    return_code = process.wait(timeout=10)
+    return_code = process.wait(timeout=timeout)
     if return_code != -int(signal.SIGKILL):
         msg = f"MindRoom hard kill exited with status {return_code}"
         raise RuntimeError(msg)
@@ -3326,8 +3326,7 @@ class ManagedTuwunelStack:
         if process.poll() is not None:
             msg = "MindRoom exited before the hard-restart boundary"
             raise RuntimeError(msg)
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait(timeout=timeout)
+        _hard_kill_mindroom_process(process, timeout=timeout)
         self._mindroom_process = None
 
     def restart_mindroom_for_recovery(self, *, timeout: float) -> None:

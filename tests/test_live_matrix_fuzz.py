@@ -3347,15 +3347,20 @@ async def test_fuzz_interruption_requires_held_request_and_exact_pending_source(
             stack.close()
 
 
-def test_crash_kills_the_runtime_without_giving_it_a_chance_to_drain(
+@pytest.mark.parametrize(
+    ("return_code", "reaches_boot"),
+    [
+        pytest.param(-9, True, id="direct-sigkill"),
+        pytest.param(0, False, id="clean-exit"),
+        pytest.param(137, False, id="wrapper-sigkill"),
+    ],
+)
+def test_crash_requires_sigkill_exit_before_boot(
     monkeypatch: pytest.MonkeyPatch,
+    return_code: int,
+    reaches_boot: bool,
 ) -> None:
-    """A crash must not be a restart with extra steps.
-
-    SIGINT lets MindRoom finish the turn it was running, which tests the drain
-    and leaves the journal nothing to recover. Only a signal it cannot answer
-    puts committed, unfinished work in front of durable recovery.
-    """
+    """Only a proven managed SIGKILL, not a drain or other exit, qualifies as a crash."""
 
     class Process:
         pid = 10
@@ -3367,7 +3372,7 @@ def test_crash_kills_the_runtime_without_giving_it_a_chance_to_drain(
         @staticmethod
         def wait(*, timeout: float) -> int:
             assert timeout == 7
-            return -9
+            return return_code
 
     stack = ManagedTuwunelStack()
     signals: list[tuple[int, int]] = []
@@ -3379,12 +3384,17 @@ def test_crash_kills_the_runtime_without_giving_it_a_chance_to_drain(
         monkeypatch.setattr(stack, "_start_mindroom", lambda: started.append(1))
         monkeypatch.setattr(stack, "stop_mindroom", lambda **_kwargs: bool(orderly_stops.append(1)))
 
-        stack.crash_mindroom(timeout=7)
+        if reaches_boot:
+            stack.crash_mindroom(timeout=7)
+            assert started == [1]
+            assert stack._mindroom_process is None
+        else:
+            with pytest.raises(RuntimeError, match=f"hard kill exited with status {return_code}"):
+                stack.crash_mindroom(timeout=7)
+            assert started == []
 
         assert signals == [(10, signal.SIGKILL)]
-        assert started == [1]
         assert orderly_stops == []
-        assert stack._mindroom_process is None
     finally:
         stack._mindroom_process = None
         stack.close()
