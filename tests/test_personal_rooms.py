@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import threading
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
+from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -2112,6 +2114,63 @@ async def test_membership_publication_wakes_only_grant_blocked_onboarding(  # no
     await drain()
     assert server.membership(personal, alice) == "invite"
     assert server.create_count == (1 if live else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False], ids=["topic-only", "disabled"])
+async def test_room_reload_during_grant_wakeup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+) -> None:
+    """A reload interrupts a publication-triggered pass without dropping a still-enabled re-invite."""
+    alice, lobby = "@alice:localhost", "!lobby:localhost"
+    server = MatrixServer()
+    router, target = bots(tmp_path, server, monkeypatch)
+    runtime = router.orchestrator
+    runtime.config.agents["helper"].access = ResponderAccessConfig(members_of_rooms=["lobby"])
+    monkeypatch.setattr(server, "joined_rooms", AsyncMock(return_value=nio.JoinedRoomsResponse([lobby])), raising=False)
+    sync = runtime.agent_reply_membership_sync
+    observer = target.matrix_id.full_id
+    sync.observer_loop_started(runtime.config, observer)
+    sync.observer_frame_settled(observer)
+    assert await runtime.refresh_agent_reply_memberships() == "published"
+    personal = await target.personal_rooms.ensure(alice, lobby, server)
+    assert personal is not None
+    server.set_member(personal, alice, "leave")
+
+    sync.observer_loop_started(runtime.config, observer)  # The old grant cannot authorize the re-invite.
+    sync.observer_frame_settled(observer)
+    await _dispatch_member(router, nio.MatrixRoom(lobby, router.agent_user.user_id), _room_member_event())
+    assert server.membership(personal, alice) == "leave"
+
+    lifecycle = router._personal_room_lifecycle
+    read_intent = lifecycle._recorded_intent
+    reading, release = threading.Event(), threading.Event()
+
+    def pause_read(settings: PersonalRoomsConfig) -> tuple[set[tuple[str, str]], bool]:
+        reading.set()
+        assert release.wait(timeout=SETTLE_TIMEOUT_SECONDS)
+        return read_intent(settings)
+
+    monkeypatch.setattr(lifecycle, "_recorded_intent", pause_read)
+    try:
+        assert await runtime.refresh_agent_reply_memberships() == "published"
+        assert await asyncio.to_thread(reading.wait, SETTLE_TIMEOUT_SECONDS)
+        config = runtime.config.model_copy(deep=True)
+        config.rooms["lobby"].description = "Updated lobby topic"
+        if not enabled:
+            config.personal_rooms = None
+        runtime.config = config
+        router.apply_published_config()
+        target.apply_published_config()
+        assert await runtime.refresh_agent_reply_memberships() == "published"
+    finally:
+        release.set()
+        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=router._runtime_view)
+
+    assert server.membership(personal, alice) == ("invite" if enabled else "leave")
+    assert server.create_count == 1
 
 
 @pytest.mark.asyncio

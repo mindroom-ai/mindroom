@@ -165,7 +165,8 @@ class PersonalRoomLifecycle:
 
     def config_changed(self, *, reconcile: bool = False) -> None:
         """Invalidate old results and hand grant-blocked work to the current configuration."""
-        reconcile |= bool(self._pending_grants)
+        # A publication removes the callback as soon as it queues a wake, before a pass consumes it.
+        reconcile |= bool(self._pending_grants or self._membership_changed)
         self._config_revision += 1
         self._reconciled = False
         self._completed_candidates.clear()
