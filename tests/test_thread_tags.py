@@ -1574,11 +1574,14 @@ async def test_list_unresolved_standalone_alerts_uses_room_state_once(mode: str)
     """Thread-mode rooms synthesize alerts; room-mode rooms keep native roots and explicit tags only."""
     client = AsyncMock(access_token="test-token")  # noqa: S106
     room_id = "!room:localhost"
-    client.room_get_state.return_value = _thread_tags_room_state_response(
+    full_state = _thread_tags_room_state_response(
         {"type": ROOM_THREAD_MODE_EVENT_TYPE, "state_key": "", "content": {"mode": mode}},
         _thread_tag_state_event("$resolved", "resolved"),
         _thread_tag_state_event("$tagged", "blocked"),
     )
+
+    async def select(_client: nio.AsyncClient, room_id: str, event_types: tuple[str, ...]) -> nio.RoomGetStateResponse:
+        return nio.RoomGetStateResponse([event for event in full_state.events if event["type"] in event_types], room_id)
 
     def root(event_id: str, ts: int) -> dict[str, object]:
         return {
@@ -1599,12 +1602,15 @@ async def test_list_unresolved_standalone_alerts_uses_room_state_once(mode: str)
         return response_class.from_dict(wire, *response_data)
 
     client._send.side_effect = send
-    listing = await list_tagged_threads(client, room_id, include_untagged=True, exclude_tag="resolved")
+    read = AsyncMock(side_effect=select)
+    with patch.object(type(client), "room_get_filtered_state", read, create=True):
+        listing = await list_tagged_threads(client, room_id, include_untagged=True, exclude_tag="resolved")
 
     assert list(listing.tag_state) == (["$standalone"] if mode == "thread" else []) + ["$native", "$tagged"]
     assert not listing.truncated
     assert set(listing.tag_state["$tagged"].tags) == {"blocked"}
-    client.room_get_state.assert_awaited_once_with(room_id)
+    read.assert_awaited_once_with(client, room_id, (THREAD_TAGS_EVENT_TYPE, ROOM_THREAD_MODE_EVENT_TYPE))
+    client.room_get_state.assert_not_awaited()
     client.room_get_state_event.assert_not_awaited()
 
 

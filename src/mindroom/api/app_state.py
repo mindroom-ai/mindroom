@@ -138,6 +138,7 @@ class _MindroomAppState:
     # member's view of its history begins, None once that member is not joined.
     room_members: Callable[[str], Awaitable[Mapping[str, str | None]]] | None = None
     room_state: Callable[[str], Awaitable[RoomStateSnapshot]] | None = None
+    room_power_state: Callable[[str], Awaitable[RoomStateSnapshot]] | None = None
     room_direct: Callable[[str], Awaitable[bool]] | None = None
     room_history: Callable[[str, str], Awaitable[RoomHistory | None]] | None = None
     # The runtime's live bots, among which plugin routes pick a room's steward and poster.

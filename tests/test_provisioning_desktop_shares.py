@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import suppress
+from pathlib import Path
+from threading import Event, get_ident
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -16,7 +18,7 @@ from structlog.testing import capture_logs
 import scripts.local_mindroom_provisioning_service as provisioning
 from mindroom import requester_identity
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths, tracking_dir
 from mindroom.desktop import share_publication as shares
 from mindroom.matrix.state import matrix_state_for_runtime
 from tests.test_local_mindroom_provisioning_service import (
@@ -31,8 +33,6 @@ from tests.test_local_mindroom_provisioning_service import (
 )
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -72,7 +72,7 @@ def _config(paths: RuntimePaths, *, guests: list[str], desktop_pairing: str = "s
 
 @pytest.mark.parametrize("clear_failure", [404, 405, 503])
 @pytest.mark.asyncio
-async def test_publisher_reconciles_applied_config_and_ready_agent_identity(
+async def test_publisher_reconciles_applied_config_and_ready_agent_identity(  # noqa: PLR0915 - one lease lifecycle
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     clear_failure: int,
@@ -90,6 +90,20 @@ async def test_publisher_reconciles_applied_config_and_ready_agent_identity(
     tokens_minted = 0
     clear_results = iter((clear_failure, 204))
     real_client = httpx.AsyncClient
+    real_exists, real_unlink = Path.exists, Path.unlink
+    marker = tracking_dir(paths) / "desktop-pairing-shares.pending"
+    loop_thread = get_ident()
+    blocking_on_loop: set[str] = set()
+
+    def exists(path: Path, *, follow_symlinks: bool = True) -> bool:
+        if path == marker and get_ident() == loop_thread:
+            blocking_on_loop.add("pending marker exists")
+        return real_exists(path, follow_symlinks=follow_symlinks)
+
+    def unlink(path: Path, missing_ok: bool = False) -> None:
+        if path == marker and get_ident() == loop_thread:
+            blocking_on_loop.add("pending marker unlink")
+        real_unlink(path, missing_ok=missing_ok)
 
     def request(req: httpx.Request) -> httpx.Response:
         nonlocal tokens_minted
@@ -119,7 +133,14 @@ async def test_publisher_reconciles_applied_config_and_ready_agent_identity(
         bodies.put_nowait(body)
         return httpx.Response(204 if body["shares"] else next(clear_results, 204))
 
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(request), **kw))
+    def client(**kwargs: int) -> httpx.AsyncClient:
+        if get_ident() == loop_thread:
+            blocking_on_loop.add("HTTPX construction")
+        return real_client(transport=httpx.MockTransport(request), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    monkeypatch.setattr(Path, "exists", exists)
+    monkeypatch.setattr(Path, "unlink", unlink)
     monkeypatch.setattr(shares, "_REFRESH_SECONDS", 0.02)
     task = asyncio.create_task(
         shares.run_desktop_pairing_share_publication(
@@ -148,6 +169,7 @@ async def test_publisher_reconciles_applied_config_and_ready_agent_identity(
             assert await asyncio.wait_for(bodies.get(), timeout=2) == {"shares": []}
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(bodies.get(), timeout=0.05)
+        assert not blocking_on_loop
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):
@@ -181,9 +203,10 @@ async def test_publisher_ignores_unlinked_and_custom_installs(tmp_path: Path, ov
     )
 
 
+@pytest.mark.parametrize("supersede", ["client_setup", "minting"])
 @pytest.mark.asyncio
-async def test_publisher_drops_superseded_proof_before_sending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A removal applied during OpenID minting cannot publish the old recipient snapshot."""
+async def test_publisher_drops_stale_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, supersede: str) -> None:
+    """A removal during client setup skips proof; a removal during minting skips publication."""
     paths = _paths(tmp_path)
     applied = _config(paths, guests=[_GUEST])
     bot = SimpleNamespace(
@@ -191,14 +214,25 @@ async def test_publisher_drops_superseded_proof_before_sending(tmp_path: Path, m
         first_sync_complete=True,
         client=SimpleNamespace(user_id=_AGENT, access_token="example-matrix-token"),  # noqa: S106 - fixture
     )
-    changed, minting, mint_done, reevaluated = (asyncio.Event() for _ in range(4))
+    changed, removed, reevaluated = (asyncio.Event() for _ in range(3))
     requests: list[str] = []
     real_client = httpx.AsyncClient
+    loop = asyncio.get_running_loop()
+    loop_thread = get_ident()
+    removal_applied = Event()
+
+    def remove_shares() -> None:
+        nonlocal applied
+        applied = _config(paths, guests=[])
+        changed.set()
+        removed.set()
+        removal_applied.set()
 
     async def matrix(request: httpx.Request) -> httpx.Response:
         requests.append(request.method)
-        minting.set()
-        await mint_done.wait()
+        if supersede == "minting":
+            remove_shares()
+        await removed.wait()
         return httpx.Response(
             200,
             json={
@@ -210,11 +244,18 @@ async def test_publisher_drops_superseded_proof_before_sending(tmp_path: Path, m
         )
 
     def current_config() -> Config:
-        if mint_done.is_set():
+        if removed.is_set():
             reevaluated.set()
         return applied
 
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(matrix), **kw))
+    def client(**kwargs: int) -> httpx.AsyncClient:
+        if supersede == "client_setup":
+            loop.call_soon_threadsafe(remove_shares)
+            if get_ident() != loop_thread:
+                assert removal_applied.wait(timeout=2)
+        return real_client(transport=httpx.MockTransport(matrix), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
     task = asyncio.create_task(
         shares.run_desktop_pairing_share_publication(
             paths,
@@ -224,13 +265,8 @@ async def test_publisher_drops_superseded_proof_before_sending(tmp_path: Path, m
         ),
     )
     try:
-        async with asyncio.timeout(2):
-            await minting.wait()
-            applied = _config(paths, guests=[])
-            changed.set()
-            mint_done.set()
-            await reevaluated.wait()
-        assert requests == ["POST"]
+        await asyncio.wait_for(reevaluated.wait(), timeout=2)
+        assert requests == ([] if supersede == "client_setup" else ["POST"])
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):
@@ -347,4 +383,5 @@ async def test_publisher_projects_and_withdraws_plain_shares_at_the_service(
             {"agent_name": "lark", "user_id": "@mindroom_lark:mindroom.chat", "namespace": ""},
         ]
         assert await publish_until_put(_config(paths, guests=[])) == 204
+        assert not (tracking_dir(paths) / "desktop-pairing-shares.pending").exists()
         assert service.get(_CONNECTIONS_URL, headers=BOB_OPENID_HEADERS).json()["desktop_pairing_shares"] == []

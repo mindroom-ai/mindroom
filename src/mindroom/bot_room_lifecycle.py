@@ -41,6 +41,7 @@ from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.rooms import leave_non_dm_rooms
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
 from mindroom.thread_summary.notices import send_welcome_thread_summary
@@ -982,7 +983,7 @@ async def _listed_rooms(client: nio.AsyncClient, room_id: str) -> dict[str, str]
 
     A Space's rooms are its own, so a Space, like a room whose state cannot be read, returns None.
     """
-    response = await client.room_get_state(room_id)
+    response = await read_filtered_room_state(client, room_id, ("m.room.create", "m.space.child"))
     if not isinstance(response, nio.RoomGetStateResponse):
         return None
     listed: dict[str, str] = {}

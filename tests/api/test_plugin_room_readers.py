@@ -382,6 +382,31 @@ async def test_power_reads_levels_admins_and_creators() -> None:
 
 
 @pytest.mark.asyncio
+async def test_power_reader_narrows_state_but_plugin_source_reader_keeps_full_state() -> None:
+    """The power reader cannot limit the separate state read handed to registered sources."""
+    plug_event = {"type": "com.example.source", "state_key": "", "content": {"enabled": True}}
+    state = _state()
+    state.events.append(plug_event)
+    client = _client(state=state)
+
+    class FilteredClient(SimpleNamespace):
+        async def room_get_filtered_state(self, room_id: str, event_types: tuple[str, ...]) -> nio.RoomGetStateResponse:
+            assert event_types == ("m.room.create", "m.room.power_levels", "m.room.encryption")
+            return nio.RoomGetStateResponse([event for event in state.events if event["type"] in event_types], room_id)
+
+    app = _bound(FilteredClient(**vars(client)))
+    reader = await require_room_reader(_request(app), ROOM)
+    assert (await reader.power()).is_admin(ALICE)
+    client.room_get_state.assert_not_awaited()
+    source_reader = ensure_app_state(app).room_state
+    assert source_reader is not None
+    snapshot = await source_reader(ROOM)
+    assert snapshot.fetched_types is None
+    assert snapshot.events["com.example.source", ""] == {"enabled": True}
+    client.room_get_state.assert_awaited_once_with(ROOM)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("room_version", ["12", "org.matrix.hydra.11"])
 async def test_power_gives_version_12_creators_unlimited_power(room_version: str) -> None:
     """In a version 12 room the creator and each additional creator, never listed in `users`, hold unlimited power."""

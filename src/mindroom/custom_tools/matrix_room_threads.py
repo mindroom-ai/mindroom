@@ -26,6 +26,7 @@ from mindroom.matrix.client_visible_messages import (
     thread_root_body_preview,
     trusted_visible_sender_ids,
 )
+from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
 from mindroom.matrix.room_thread_pages import (
     MAX_FILTERED_THREADS_PAGES,
     RoomThreadsPageError,
@@ -38,7 +39,12 @@ from mindroom.matrix.room_thread_reads import (
     get_room_threads_listing,
     recent_thread_reply_sources,
 )
-from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
+from mindroom.matrix_content_keys import (
+    ROOM_THREAD_MODE_EVENT_TYPE,
+    SCHEDULED_TASK_EVENT_TYPE,
+    THREAD_SUMMARY_CONTENT_KEY,
+)
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_summary.state import current_thread_summary
 from mindroom.thread_tags import (
@@ -71,6 +77,14 @@ __all__ = ["list_all_rooms_threads", "list_room_threads"]
 logger = get_logger(__name__)
 _payload = partial(custom_tool_payload, "matrix_room", action="threads")
 
+_THREAD_LIST_STATE_TYPES = (*AUTHORIZATION_STATE_TYPES, ROOM_THREAD_MODE_EVENT_TYPE)
+_THREAD_WORKFLOW_STATE_TYPES = (
+    *_THREAD_LIST_STATE_TYPES,
+    "m.room.pinned_events",
+    THREAD_TAGS_EVENT_TYPE,
+    BACKGROUND_JOBS_EVENT_TYPE,
+    SCHEDULED_TASK_EVENT_TYPE,
+)
 _SHARED_EXTRA_THREADS_PAGES = 20
 # Each summary reads a whole thread; a few at once keep a full page fast.
 _SUMMARY_READ_CONCURRENCY = 6
@@ -198,13 +212,13 @@ async def _workflow_snapshot(
     state: nio.RoomGetStateResponse,
     identities: _Identities,
     window: RoomReadHistoryWindow,
+    *,
+    event_sources: EventSourceRegistry | None,
 ) -> _RoomWorkflow:
     """Read the room's classifier inputs once, before searching for matching visible roots."""
     now, bot_ids, requester_ids = identities
     paths = context.runtime_paths
     orchestrator = context.orchestrator
-    candidate = orchestrator.reactive_triggers.event_sources if orchestrator is not None else None
-    event_sources = candidate if isinstance(candidate, EventSourceRegistry) else None
     tally = await active_room_thread_trigger_counts(
         room_id,
         state,
@@ -419,9 +433,29 @@ async def _read_thread_page(
     if previous is not None and previous.window is not None:
         scan, window, standalone = previous.snapshot, previous.window, previous.include_standalone_roots
     else:
-        state = await fetch_room_thread_state(client, room_id, workflow=workflow, page_token=page_token)
+        event_sources = None
+        event_types: tuple[str, ...] | None = _THREAD_LIST_STATE_TYPES
+        if identities is not None:
+            event_types = _THREAD_WORKFLOW_STATE_TYPES
+            orchestrator = context.orchestrator
+            candidate = orchestrator.reactive_triggers.event_sources if orchestrator is not None else None
+            if isinstance(candidate, EventSourceRegistry) and candidate.all():
+                # Only consult registered sources when this read can supply arbitrary state to them.
+                event_sources = candidate
+                event_types = None
+        state = await fetch_room_thread_state(
+            client,
+            room_id,
+            workflow=workflow,
+            page_token=page_token,
+            event_types=event_types,
+        )
         window = await read_room_history_window(context, room_id, state_response=state)
-        scan = None if identities is None else await _workflow_snapshot(context, room_id, state, identities, window)
+        scan = (
+            None
+            if identities is None
+            else await _workflow_snapshot(context, room_id, state, identities, window, event_sources=event_sources)
+        )
         standalone = room_thread_mode_from_state_events(state.events) != "room"
         if workflow_filter is None and window.is_unrestricted:
             roots, next_token, has_more = await get_room_threads_listing(

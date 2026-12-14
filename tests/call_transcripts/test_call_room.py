@@ -12,13 +12,16 @@ from typing import TYPE_CHECKING, Any, cast
 import aiohttp
 import nio
 import pytest
+from aiohttp import web
 
 from mindroom.call_transcripts import call_room
 from mindroom.call_transcripts.call_room import CallRoom
 from mindroom.call_transcripts.service import CallTranscript, EndedRow, TranscriptMessage, _Turn
 from mindroom.constants import SKIP_MENTIONS_KEY
+from mindroom.matrix.server_features import STRICT_FILTERED_STATE_FEATURE
 from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
 from tests.test_journal_ingress import TestAdmittedWorkReachesItsCallback as _AdmittedWork
+from tests.test_matrix_room_state_read import authorization_state_client
 
 if TYPE_CHECKING:
     import io
@@ -290,6 +293,33 @@ async def test_heartbeats_together_share_one_read_of_the_rooms_state_for_five_se
     now[0] += 0.1
     await asyncio.gather(heartbeat(ANN), heartbeat(BOB))
     assert client.state_reads == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+@pytest.mark.parametrize("strict", [True, False])
+async def test_call_room_reuses_only_in_flight_strict_reads(*, strict: bool) -> None:
+    """Strict reads coalesce, but a departure is visible on the first read after completion."""
+    queries: list[str | None] = []
+    joined = True
+
+    async def versions(_request: web.Request) -> web.Response:
+        return web.json_response({"unstable_features": {STRICT_FILTERED_STATE_FEATURE: strict}})
+
+    async def state(request: web.Request) -> web.Response:
+        queries.append(request.query.get("io.mindroom.types"))
+        return web.json_response([_create("11"), _member(ANN, "join" if joined else "leave")])
+
+    async with authorization_state_client(versions, state) as client:
+        room = CallRoom(lambda _: True, lambda _: client, lambda _: client, lambda *_: None, monotonic=lambda: 0.0)
+        assert await asyncio.gather(room.is_member(ROOM, ANN), room.is_member(ROOM, ANN)) == [True, True]
+        assert len(queries) == 1
+        joined = False
+        assert await room.is_member(ROOM, ANN) is not strict
+
+    assert queries == (
+        ['["m.room.create","m.room.encryption","m.room.member","m.room.power_levels"]'] * 2 if strict else [None]
+    )
 
 
 @pytest.mark.asyncio

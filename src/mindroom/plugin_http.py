@@ -63,6 +63,7 @@ from mindroom.matrix.room_power import (
 from mindroom.matrix.room_reconciliation import room_state_snapshot_from_events
 from mindroom.matrix.room_thread_mode import reconcile_room_thread_mode
 from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY, is_member_notification
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.oauth.service import current_oauth_access_token, oauth_provider_service_account_configured
@@ -158,8 +159,8 @@ _SESSION_ENDED_CLOSE_CODE = 4401
 _NOT_A_MEMBER = "Not a member of this room."
 _MAX_NOTIFY_MENTIONS = 32
 _PLAINTEXT_POWER_FAILED = "Room encryption and power could not be verified; try again."
-_AUTH_STATE_TYPES = {"m.room.create", "m.room.power_levels"}
-_RELEVANT_STATE_TYPES = _AUTH_STATE_TYPES | {"m.room.encryption", "m.room.member"}
+_AUTH_STATE_TYPES = ("m.room.create", "m.room.power_levels")
+_RELEVANT_STATE_TYPES = (*_AUTH_STATE_TYPES, "m.room.encryption", "m.room.member")
 _KNOWN_ROOM_VERSIONS = {str(version) for version in range(1, 13)} | {"org.matrix.hydra.11"}
 
 
@@ -336,6 +337,7 @@ class RoomPower:
 
     @classmethod
     def _from_snapshot(cls, snapshot: RoomStateSnapshot) -> Self:
+        snapshot.require_fetched(*_AUTH_STATE_TYPES, "m.room.encryption")
         return cls(
             snapshot.events.get(("m.room.power_levels", ""), {}),
             snapshot.creators,
@@ -389,7 +391,7 @@ class _RoomStateDropReport(Protocol):
 
 async def _read_plaintext_power(room_id: str, client: nio.AsyncClient) -> RoomPower | None:
     reader_id = client.user_id
-    response = await client.room_get_state(room_id)
+    response = await read_filtered_room_state(client, room_id, _RELEVANT_STATE_TYPES)
     if (
         not isinstance(response, nio.RoomGetStateResponse)
         or response.room_id != room_id
@@ -479,7 +481,7 @@ class RoomReader:
     """The session's user, joined to the room."""
     members: Mapping[str, str | None]
     """Each joined user's display name in the room, None for one without; read by the check that proved membership."""
-    _room_state: Callable[[], Awaitable[RoomStateSnapshot]] = field(repr=False)
+    _room_power_state: Callable[[], Awaitable[RoomStateSnapshot]] = field(repr=False)
     _room_direct: Callable[[], Awaitable[bool]] = field(repr=False)
     _room_id: str = field(repr=False)
     _steward: Callable[[], AgentBot] = field(repr=False)
@@ -506,7 +508,7 @@ class RoomReader:
 
     async def power(self) -> RoomPower:
         """Read the room's power levels now, answering 503 when they cannot be read."""
-        return RoomPower._from_snapshot(await self._room_state())
+        return RoomPower._from_snapshot(await self._room_power_state())
 
     async def is_direct(self) -> bool:
         """Return whether MindRoom's agents treat the room as a direct message; a hint for display, never a grant.
@@ -683,7 +685,7 @@ async def _room_reader(connection: HTTPConnection, user: ClientUser, room_id: st
     return RoomReader(
         user,
         members,
-        partial(_bound(state.room_state), room_id),
+        partial(_bound(state.room_power_state), room_id),
         partial(_bound(state.room_direct), room_id),
         room_id,
         partial(_room_bot, connection.app, room_steward, room_id),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from collections import defaultdict
@@ -457,7 +458,7 @@ class DesktopTools(Toolkit):
             return _error_result(action, f"Unsupported {function_name} action: {action}.{hint}")
         context = get_tool_runtime_context()
         credential_scope = self._credential_scope(context)
-        configuration = self._current_configuration(credential_scope=credential_scope)
+        configuration = await asyncio.to_thread(self._current_configuration, credential_scope=credential_scope)
         if action == "list_computers" and configuration.status is not DesktopConfigurationStatus.INVALID:
             extras = bool(
                 computer is not None
@@ -603,7 +604,7 @@ class DesktopTools(Toolkit):
         """
         context = get_tool_runtime_context()
         credential_scope = self._credential_scope(context)
-        configuration = self._current_configuration(credential_scope=credential_scope)
+        configuration = await asyncio.to_thread(self._current_configuration, credential_scope=credential_scope)
         return await run_desktop_shell_command(
             args=args,
             tail=tail,

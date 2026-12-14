@@ -28,6 +28,7 @@ from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.conversation_reads import projected_visible_messages
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_state
 from mindroom.matrix.transport_progress import is_unfinished_reply
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.reactive_triggers.dispatch import (
     DispatchResult,
     RoomOwnerAccess,
@@ -130,6 +131,7 @@ def _is_rule_expired(rule: ReactiveTriggerRecord, now: float) -> bool:
 
 def _joined_members_from_snapshot(room_state: RoomStateSnapshot) -> frozenset[str]:
     """Extract currently joined Matrix user IDs from an authoritative room state snapshot."""
+    room_state.require_fetched("m.room.member")
     return frozenset(
         state_key
         for (event_type, state_key), content in room_state.events.items()
@@ -841,7 +843,7 @@ class ReactiveTriggerService:
         self._restored_rooms.discard(room_id)
         live_keys = self._live_during_restore[room_id] = set()
         try:
-            response = await client.room_get_state(room_id)
+            response = await read_filtered_room_state(client, room_id, ("m.room.member", THREAD_TAGS_EVENT_TYPE))
             if not isinstance(response, nio.RoomGetStateResponse):
                 logger.warning("reactive_triggers_room_state_unread", room_id=room_id, error=str(response))
                 self._retry_restore_later(room_id)
@@ -1001,7 +1003,7 @@ class ReactiveTriggerService:
         if cached is not None and now_mono - cached[1] < _ROOM_MEMBER_CACHE_TTL_SECONDS:
             return cached[0]
 
-        room_state = await read_room_state(client, room_id)
+        room_state = await read_room_state(client, room_id, event_types=("m.room.member",))
         if room_state is None:
             self._room_member_cache.pop(room_id, None)
             poll_failed_rooms.add(room_id)

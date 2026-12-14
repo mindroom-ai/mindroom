@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, get_args
 
 from mindroom.agent_cli_launchers import append_agent_cli_path
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import (
     RuntimePaths,
     shell_execution_runtime_env_values,
@@ -753,7 +754,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                         shell_path_prepend=self._shell_path_prepend,
                     )
                 else:
-                    subprocess_env = self._command_env(self._process_environ)
+                    subprocess_env = await run_blocking_until_complete(self._command_env, self._process_environ)
             except (OSError, LocalSandboxError) as exc:
                 result = _not_started(f"Error: {exc}")
                 return ToolOutputFileHandled(result) if request is not None else result
@@ -806,12 +807,13 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 )
             if not isinstance(justification, str) or not justification.strip():
                 return _not_started("Error: Provide a non-blank justification for unsandboxed execution.")
+            subprocess_env = await run_blocking_until_complete(self._command_env, self._process_environ)
             return await self._run_command(
                 args,
                 tail,
                 kill_after,
                 workdir,
-                self._command_env(self._process_environ),
+                subprocess_env,
                 local_policy=None,
                 named_worker=False,
                 mount_read_only=False,

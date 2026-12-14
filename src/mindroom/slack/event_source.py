@@ -73,6 +73,7 @@ def _watch_room_problem_from_state(
     """Return why a room may not receive or display its owner's private Slack messages, or None when allowed."""
     if room_state is None:
         return "room members could not be checked"
+    room_state.require_fetched("m.room.member", "m.room.history_visibility")
     owner_ids = equivalent_requester_ids(owner_id, config, runtime_paths)
     if not any(room_state.events.get(("m.room.member", uid), {}).get("membership") == "join" for uid in owner_ids):
         return "you are not in this room"

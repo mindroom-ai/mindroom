@@ -33,6 +33,7 @@ from mindroom.matrix.state_failures import (
     response_http_status,
     state_failure,
 )
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 
 if TYPE_CHECKING:
@@ -941,7 +942,7 @@ async def get_room_name(client: nio.AsyncClient, room_id: str) -> str:
     if isinstance(response, nio.RoomGetStateEventResponse) and response.content.get("name"):
         return str(response.content["name"])
 
-    response = await client.room_get_state(room_id)
+    response = await read_filtered_room_state(client, room_id, ("m.room.name", "m.room.member"))
     if not isinstance(response, nio.RoomGetStateResponse):
         return "Unnamed Room"
 

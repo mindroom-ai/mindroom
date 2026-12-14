@@ -19,7 +19,7 @@ from mindroom.constants import FORK_CONTENT_KEY
 from mindroom.custom_tools.matrix_api import MatrixApiTools, _MatrixSearchResponse
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
-from mindroom.custom_tools.room_read_history import read_room_history_window
+from mindroom.custom_tools.room_read_history import read_history_scoped_state_content, read_room_history_window
 from mindroom.custom_tools.thread_summary import ThreadSummaryTools
 from mindroom.custom_tools.thread_tags import ThreadTagsTools
 from mindroom.matrix.client_session import _RoomStateResponse
@@ -27,6 +27,7 @@ from mindroom.matrix.history_visibility import RoomHistoryState, read_event_time
 from mindroom.matrix.room_thread_pages import MAX_FILTERED_THREADS_PAGES
 from mindroom.matrix.server_features import STRICT_FILTERED_STATE_FEATURE
 from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.runtime_fixture_helpers import make_relation_lookup
@@ -213,6 +214,32 @@ async def test_strict_history_window_denies_a_snapshot_without_room_creation(
         window = await read_room_history_window(replace(ctx, client=client), ctx.room_id)
         assert not window.policy_loaded
         assert not await window.allows_timestamp(100)
+
+
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+@pytest.mark.parametrize("invalid_predecessor", [False, True])
+async def test_history_scoped_state_checks_upgrade_metadata_in_strict_snapshot(*, invalid_predecessor: bool) -> None:
+    """A combined state read still denies thread content when its history snapshot is invalid."""
+    ctx = _make_context()
+    create = {**_CREATE, "content": {"predecessor": []}} if invalid_predecessor else _CREATE
+    tag = {**_raw_event(event_id="$tag", origin_server_ts=1), **_thread_tag_state_event("$root", "resolved")}
+
+    async def versions(_request: web.Request) -> web.Response:
+        return web.json_response({"unstable_features": {STRICT_FILTERED_STATE_FEATURE: True}})
+
+    async def state(request: web.Request) -> web.Response:
+        assert json.loads(request.query["io.mindroom.types"]) == [*AUTHORIZATION_STATE_TYPES, THREAD_TAGS_EVENT_TYPE]
+        return web.json_response([create, tag])
+
+    async with authorization_state_client(versions, state) as client:
+        content = await read_history_scoped_state_content(
+            replace(ctx, client=client),
+            ctx.room_id,
+            THREAD_TAGS_EVENT_TYPE,
+            tag["state_key"],
+        )
+
+    assert content == (None if invalid_predecessor else tag["content"])
 
 
 @pytest.mark.parametrize(("visibility", "visible"), [("invited", ["$invited", "$joined"]), ("joined", ["$joined"])])

@@ -584,6 +584,7 @@ Matrix sync callback
 | `matrix/sync_continuity.py` | Durable pending join-fence persistence |
 | `matrix/journal_ingress.py` | Typed event classification and replay parsing using Nio provenance |
 | `matrix_content_keys.py` | Matrix wire keys and values for routing, scheduling, stream status, and rich message content |
+| `matrix_filtered_state.py` | Shared dispatch for exact-type Matrix room state reads independent of the Matrix runtime |
 | `matrix/message_content.py` | Canonical extraction and sidecar resolution for received Matrix messages and edits |
 | `matrix/message_builder.py` | Message content building helpers |
 | `matrix/polls.py` | Native Matrix poll wire formats, replacements, and vote tallying |

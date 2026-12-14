@@ -10,6 +10,7 @@ import shlex
 import shutil
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -58,7 +59,7 @@ from mindroom.tool_system.output_files import (
 )
 from mindroom.tool_system.progress import shown_progress, structured_tool_result, tool_progress_reporter
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
+from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment, shell_scratch_scope
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.tools.shell import (
@@ -808,6 +809,67 @@ def test_shell_disabled_registers_no_tools(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Env passthrough
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("escalate", [False, True], ids=["normal", "escalation"])
+@pytest.mark.parametrize("cancel", [False, True], ids=["complete", "cancel"])
+async def test_foreground_shell_scratch_preparation_off_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    escalate: bool,
+    cancel: bool,
+) -> None:
+    """Scratch creation leaves the loop free, preserves call context, and finishes before cancellation escapes."""
+    tool = shell_tools()(
+        base_dir=tmp_path,
+        runtime_paths=_make_runtime_paths(tmp_path),
+        allow_without_worker=True,
+        local_sandbox="read_only" if escalate else "off",
+    )
+    name = "run_unsandboxed_shell_command" if escalate else "run_shell_command"
+    kwargs = {"justification": "Test host execution"} if escalate else {}
+    scratch = tmp_path / "scratch"
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    entered: asyncio.Future[bool] = loop.create_future()
+    release = threading.Event()
+    mkdir = Path.mkdir
+
+    def paused_mkdir(path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False) -> None:
+        if path == scratch:
+            off_loop = threading.get_ident() != loop_thread
+            loop.call_soon_threadsafe(entered.set_result, off_loop)
+            # Fail directly on the old path rather than blocking the test driver.
+            if off_loop:
+                assert release.wait(timeout=10)
+        mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", paused_mkdir)
+    command = r'''printf '%s\n%s' "$TMPDIR" "$FOREGROUND_TEST_OVERLAY"'''
+    with (
+        shell_scratch_scope(scratch),
+        collected_tool_environment(ToolEnvironment(values={"FOREGROUND_TEST_OVERLAY": "synthetic"})),
+        patch.object(ManagedProcess, "spawn", wraps=ManagedProcess.spawn) as spawn,
+    ):
+        task = asyncio.create_task(tool.functions[name](command, kill_after=5, **kwargs))
+        try:
+            assert await asyncio.wait_for(asyncio.shield(entered), timeout=5), "scratch mkdir ran on the event loop"
+            if cancel:
+                task.cancel()
+                await asyncio.sleep(0)  # Deliver cancellation while mkdir is still blocked.
+                assert not task.done()
+            release.set()
+            if cancel:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                spawn.assert_not_called()
+            else:
+                assert await task == f"{scratch}\nsynthetic"
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+    assert scratch.stat().st_mode & 0o777 == 0o700
 
 
 def test_workspace_home_identity_env_builds_shell_identity_fragment(tmp_path: Path) -> None:

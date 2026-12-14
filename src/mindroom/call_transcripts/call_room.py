@@ -1,7 +1,7 @@
 """What MindRoom knows and does in a call's room: its members, who may post there, and the call's messages.
 
 The room is read through its steward's Matrix client and posted to through its poster's, both picked by the runtime.
-Each room's state is read once and reused for a few seconds, however many heartbeats ask about the room meanwhile.
+Concurrent heartbeats share in-flight state reads. Only full-state reads can be reused after completion.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.room_power import privileged_creators, send_power_level, user_power_level
 from mindroom.matrix_content_keys import CALL_CONTENT_KEY, CALL_TRANSCRIPT_CONTENT_KEY
+from mindroom.matrix_filtered_state import read_filtered_room_state
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -47,9 +48,10 @@ _MENTION_START = re.compile(r"(?<!\w)@")
 
 @dataclass(frozen=True, slots=True)
 class _RoomState:
-    """One full read of a room's state, each event by its type and state key."""
+    """One read of a call room's relevant state, indexed by event type and state key."""
 
     events: Mapping[tuple[str, str], dict[str, Any]]
+    strict_filtered: bool
 
     def content(self, event_type: str, state_key: str = "") -> Mapping[str, object] | None:
         """Return one state event's content, empty for an absent event and None for malformed content."""
@@ -79,8 +81,10 @@ class _StateRead:
         """Return whether it is still in flight, or read the state less than a few seconds ago."""
         if not self.result.done():
             return True
-        read = not self.result.cancelled() and self.result.exception() is None and self.result.result() is not None
-        return read and now - self.started_at < _STATE_REUSE_SECONDS
+        if self.result.cancelled() or self.result.exception() is not None:
+            return False
+        state = self.result.result()
+        return state is not None and not state.strict_filtered and now - self.started_at < _STATE_REUSE_SECONDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,8 +235,14 @@ class CallRoom:
         read = self._reads.get(room_id)
         if read is None:
             result = asyncio.ensure_future(_read_state(client, room_id))
-            result.add_done_callback(_retrieve_failure)
             read = self._reads[room_id] = _StateRead(now, result)
+
+            def forget_completed(_: asyncio.Future[_RoomState | None]) -> None:
+                # Also retrieve failures after the last waiter has gone away.
+                if not read.reusable(self.monotonic()) and self._reads.get(room_id) is read:
+                    del self._reads[room_id]
+
+            result.add_done_callback(forget_completed)
         await asyncio.wait([read.result])
         return read.result.result()
 
@@ -276,17 +286,15 @@ def _row_content(body: str, call: dict[str, object]) -> dict[str, Any]:
     return {"msgtype": "m.notice", "body": body, CALL_CONTENT_KEY: call, "m.mentions": {}, SKIP_MENTIONS_KEY: True}
 
 
-def _retrieve_failure(read: asyncio.Future[_RoomState | None]) -> None:
-    """Mark a finished read's failure as retrieved, so one that fails after everyone waiting went away logs no error."""
-    if not read.cancelled():
-        read.exception()
-
-
 async def _read_state(client: nio.AsyncClient, room_id: str) -> _RoomState | None:
-    """Read the room's whole state; None when it cannot be read, as when the homeserver does not answer in time."""
+    """Read call-related room state; return None if the homeserver does not answer in time or state is unreadable."""
     try:
         async with asyncio.timeout(_STATE_READ_TIMEOUT_SECONDS):
-            response = await client.room_get_state(room_id)
+            response = await read_filtered_room_state(
+                client,
+                room_id,
+                ("m.room.create", "m.room.encryption", "m.room.member", "m.room.power_levels"),
+            )
     except _MATRIX_ERRORS as error:
         logger.warning("call_transcript_room_state_unreadable", room_id=room_id, error=str(error))
         return None
@@ -299,6 +307,7 @@ async def _read_state(client: nio.AsyncClient, room_id: str) -> _RoomState | Non
             for event in response.events
             if isinstance(event_type := event.get("type"), str) and isinstance(state_key := event.get("state_key"), str)
         },
+        strict_filtered=getattr(response, "is_strict_filtered_state", False) is True,
     )
 
 
