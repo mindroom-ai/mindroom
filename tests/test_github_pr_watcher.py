@@ -1272,6 +1272,43 @@ async def test_ci_passing_waits_for_mergeability(  # noqa: PLR0915 - exercise th
 
 
 @pytest.mark.asyncio
+async def test_mergeability_clear_resets_suite_backoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pending check suite starts its own backoff when unknown mergeability clears."""
+    repo, tid = "ext/repo", "mergeability-suite-backoff"
+    pr_path = f"/repos/{repo}/pulls/5"
+    commit = f"/repos/{repo}/commits/sha1"
+    fake = _FakeGitHub()
+    fake.seed_open(repo, 5)
+    fake.set_json(pr_path, _pr(repo, 5) | {"mergeable": None, "mergeable_state": "unknown"})
+    fake.set_json(f"{commit}/check-runs?per_page=100&page=1", {"check_runs": [_chk(1, "unit", "success", suite=10)]})
+    src = _gh_source([repo], allowed_events=["pull_request", "check_run"])
+    cfg, paths = _config(tmp_path, event_sources={"gh": src}, github_pr_polling_enabled=False)
+    store = ReactiveTriggerStore(paths)
+    async with _patch_github(monkeypatch, fake) as http:
+        with tool_runtime_context(_tool_ctx(cfg, paths)):
+            watch = await _watch(TriggersTools(), repo=repo, number=5, events=["ci"], trigger_id=tid)
+        assert (watch["status"], watch["delivery_mode"]) == ("ok", "webhook"), watch
+        poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
+        seed = _cp(store, tid)
+        assert seed.state["ci_suite_gate_attempts"] == 1
+        now = seed.updated_at + 60
+        assert await poller.poll_due_once(now=now) == 0
+        gated = _cp(store, tid)
+        assert gated.state["pr_mergeability"] == "unknown"
+        assert gated.state["ci_suite_gate_attempts"] == 2
+        assert gated.next_poll_at == now + 120
+
+        now += 120
+        fake.set_json(pr_path, _pr(repo, 5) | {"mergeable": True})
+        fake.set_json(f"{commit}/check-suites?per_page=100&page=1", {"check_suites": [_suite(20, "in_progress", 0)]})
+        assert await poller.poll_due_once(now=now) == 0
+        pending = _cp(store, tid)
+        assert pending.state["pr_mergeability"] == "clear"
+        assert pending.state["ci_suite_gate_attempts"] == 1
+        assert pending.next_poll_at == pending.state["ci_suite_gate_poll_at"] == now + 60
+
+
+@pytest.mark.asyncio
 async def test_transient_unknown_keeps_passing_ci_baseline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An unchanged head becoming unknown and then clear cannot re-notify a passing baseline."""
     repo, tid = "ext/repo", "passing-ci"
