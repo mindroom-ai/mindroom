@@ -24,6 +24,10 @@ For platform operators:
 4. Limit `googleOAuth.allowedProviders` to providers approved for the shared app. The defaults are Calendar, Docs, Sheets, and Tasks. These are the free-to-verify path (sensitive scopes may still need review, but this path omits restricted Gmail and Drive scopes). Google Cloud is also excluded by default.
 5. Submit the branding and required scope justifications with an end-to-end demo. The hosted homepage's [privacy link](https://app.mindroom.chat/privacy) includes the Google Limited Use disclosure. Verify test-user consent and **Connect all** before enabling access for general users.
 
+Changing the Helm-managed Web client secret rolls the backend automatically on `helm upgrade`.
+For an externally managed Secret, update it and then run `kubectl -n mindroom-production rollout restart deployment/platform-backend`, substituting your environment's namespace.
+Wait for the backend rollout to finish before disabling the old secret in Google.
+
 Use a separate **Desktop app** OAuth client in the same Google Cloud project for paired local installs; never give the local provisioning service the SaaS Web client's secret.
 Set `MINDROOM_GOOGLE_OAUTH_ALLOWED_PROVIDERS` in that service to a comma-separated list (or `googleOAuthAllowedProviders` in its NixOS module) to restrict the desktop client to the same providers.
 When unset, the desktop client offers all Google providers.

@@ -182,6 +182,9 @@ spec:
     metadata:
       annotations:
         checksum/platform-config: {{ $platformConfigData | sha256sum | quote }}
+        {{- if and $platformSecretsCreate $googleOAuthClientId }}
+        checksum/google-oauth-client: {{ $googleOAuth.clientSecret | sha256sum | quote }}
+        {{- end }}
       labels:
         app: platform-backend
         environment: {{ .Values.environment }}

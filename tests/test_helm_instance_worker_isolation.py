@@ -4378,16 +4378,20 @@ def test_platform_omits_google_secret_for_blank_client_id() -> None:
     assert "GOOGLE_OAUTH_CLIENT_SECRET_FILE" not in _env_by_name(_container(deployment, "app"))
 
 
-def test_platform_google_client_and_allowlist_roll_backend_pods() -> None:
-    """ConfigMap environment values are only read at process start, so a Helm change must roll the pod."""
+def test_platform_google_oauth_settings_roll_backend_pods() -> None:
+    """Helm rolls the backend for Google OAuth settings it manages, including a secret-only rotation."""
     args = ("googleOAuth.clientSecret=fixture-secret", "googleOAuth.clientId=fixture-client")
 
-    def checksum(*overrides: str) -> str:
+    def pod_template(*overrides: str) -> dict[str, Any]:
         manifests = _render_chart(Path("cluster/k8s/platform"), *args, *overrides)
         deployment = _resource(manifests, "Deployment", "platform-backend")
-        return deployment["spec"]["template"]["metadata"]["annotations"]["checksum/platform-config"]
+        return deployment["spec"]["template"]
 
-    original = checksum()
-    assert original == checksum()
-    assert original != checksum("googleOAuth.clientId=other-client")
-    assert original != checksum("googleOAuth.allowedProviders[0]=google_tasks")
+    original = pod_template()
+    assert original == pod_template()
+    assert original != pod_template("googleOAuth.clientId=other-client")
+    assert original != pod_template("googleOAuth.allowedProviders[0]=google_tasks")
+    rotated = "googleOAuth.clientSecret=rotated-fixture"
+    assert original != pod_template(rotated)
+    external_mode = "platformSecrets.create=false"
+    assert pod_template(external_mode) == pod_template(external_mode, rotated)
