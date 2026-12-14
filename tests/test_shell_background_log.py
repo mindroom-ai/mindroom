@@ -28,6 +28,9 @@ if TYPE_CHECKING:
     from typing import BinaryIO
 
 
+_MINIMAL_ENV = {"PATH": os.environ.get("PATH", os.defpath)}
+
+
 @pytest_asyncio.fixture
 async def registry() -> AsyncIterator[ProcessRegistry]:
     """Clean up registered processes on the event loop even if an assertion fails."""
@@ -106,8 +109,8 @@ async def test_background_log_adoption_can_be_managed_during_sweep(
         registry.run_or_background(
             namespace="test",
             handle=handle,
-            argv=["/bin/cat"],
-            env={},
+            argv=["cat"],
+            env=_MINIMAL_ENV,
             cwd=None,
             stdin=reader,
             timeout=1,
@@ -179,8 +182,8 @@ async def test_background_log_does_not_block_readers_on_live_write(
         async with asyncio.timeout(8):
             result = await registry.spawn_background(
                 namespace="test",
-                argv=["/bin/cat"],
-                env={},
+                argv=["cat"],
+                env=_MINIMAL_ENV,
                 cwd=None,
                 stdin=reader,
                 background_log=BackgroundLogPolicy(log_dir=str(tmp_path / "logs"), max_bytes=11),
@@ -223,8 +226,8 @@ async def test_kill_all_signals_unlogged_sibling_before_flushing_log(
     policy = BackgroundLogPolicy(log_dir=str(tmp_path / "logs"))
     first = await registry.spawn_background(
         namespace="test",
-        argv=["/bin/sleep", "30"],
-        env={},
+        argv=["sleep", "30"],
+        env=_MINIMAL_ENV,
         cwd=None,
         background_log=policy,
     )
@@ -233,8 +236,8 @@ async def test_kill_all_signals_unlogged_sibling_before_flushing_log(
     with probe, stderr:
         second = await registry.spawn_background(
             namespace="test",
-            argv=["/bin/sleep", "30"],
-            env={},
+            argv=["sleep", "30"],
+            env=_MINIMAL_ENV,
             cwd=None,
             stderr=stderr.fileno(),
         )
@@ -278,11 +281,11 @@ async def test_kill_all_does_not_signal_detached_child_during_log_close(
         result = await registry.spawn_background(
             namespace="test",
             argv=[
-                "/bin/bash",
+                "bash",
                 "-c",
-                "read -r; nohup /bin/bash -c 'read -r -u 2 && echo alive >&2' </dev/null >/dev/null &",
+                "read -r; nohup bash -c 'read -r -u 2 && echo alive >&2' </dev/null >/dev/null &",
             ],
-            env={"PATH": os.defpath},
+            env=_MINIMAL_ENV,
             cwd=None,
             stdin=reader,
             stderr=stderr.fileno(),
@@ -328,8 +331,8 @@ async def test_receipt_wait_tails_final_output_even_after_process_exits_first(
     monkeypatch.setattr(background_log._LogFile, "write", paused_write)
     result = await registry.spawn_background(
         namespace="test",
-        argv=["/bin/cat"],
-        env={},
+        argv=["cat"],
+        env=_MINIMAL_ENV,
         cwd=None,
         stdin=reader,
         background_log=BackgroundLogPolicy(log_dir=str(tmp_path / "logs")),
@@ -347,9 +350,10 @@ async def test_receipt_wait_tails_final_output_even_after_process_exits_first(
             await pause.entered.wait()
             await record.process.wait()
             follow_up = await asyncio.create_subprocess_exec(
-                "/bin/bash",
+                "bash",
                 "-c",
                 "sleep() { echo waiting; read -r; }; " + wait,
+                env=_MINIMAL_ENV,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
             )
@@ -377,8 +381,8 @@ async def test_receipt_wait_returns_partial_tail_at_deadline(
     reader, writer = cat_input
     result = await registry.spawn_background(
         namespace="test",
-        argv=["/bin/cat"],
-        env={},
+        argv=["cat"],
+        env=_MINIMAL_ENV,
         cwd=None,
         stdin=reader,
         background_log=BackgroundLogPolicy(log_dir=str(tmp_path)),
@@ -392,8 +396,8 @@ async def test_receipt_wait_returns_partial_tail_at_deadline(
 
     wait = next(line.removeprefix("Wait: ") for line in result.message.splitlines() if line.startswith("Wait: "))
     follow_up = await run_foreground(
-        argv=["/bin/bash", "-c", "sleep() { SECONDS=$((SECONDS+110)); }; " + wait],
-        env={"PATH": os.defpath},
+        argv=["bash", "-c", "sleep() { SECONDS=$((SECONDS+110)); }; " + wait],
+        env=_MINIMAL_ENV,
         cwd=None,
         timeout=5.0,
     )
@@ -426,7 +430,7 @@ async def test_scoped_shell_probes_read_only_log_mount_off_loop(
     monkeypatch.setattr("mindroom.tools.shell.tempfile.gettempdir", lambda: str(tmp_path))
     monkeypatch.setattr("mindroom.shell.policy._DEFAULT_RUN_TIMEOUT_SECONDS", 0.1)
     async with shell_background_scope():
-        launch = asyncio.create_task(fn.entrypoint(["/bin/sleep", "30"]))
+        launch = asyncio.create_task(fn.entrypoint(["sleep", "30"]))
         try:
             async with asyncio.timeout(8):
                 await pause.entered.wait()
