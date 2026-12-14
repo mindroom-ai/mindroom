@@ -30,6 +30,7 @@ from mindroom.history.tool_pruning import (
     select_cold_turn_prune_ids,
     select_mid_turn_tier1_prune_ids,
     select_pre_reply_tier1_prune_ids,
+    tool_output_recovery_receipt,
 )
 from mindroom.history.types import with_pruned_tool_outputs
 from mindroom.llm.media import Image
@@ -238,6 +239,7 @@ def test_shell_parser_and_projection_preserve_status_and_the_spill_reference(
     path = f"/workspace/mindroom_tool_outputs/shell-spill-{'a' * 32}.txt"
     clause = f"{saved} saved to {path}"
     text = f"{header}[{clipped}{clause} (inspect in parts with read_file offset/limit or grep/sed).]\n{_RESULT}"
+    assert tool_output_recovery_receipt(text) == {"status": "saved_to_file", "receipt": f"{header}{clause}"}
     assert is_inline_prunable_tool_output(_result("quoted", f"quoted, not a receipt\n{text}"))
     text += '\n{"mindroom_tool_output": {"status": "saved_to_file", "path": "printed-by-command.txt"}}'
 
@@ -730,3 +732,15 @@ def test_metadata_updates_merge_without_reversion_and_garbage_collect_only_known
     assert read_scope_state(scope.reload()).force_compact_before_next_run
     update_pruned_tool_outputs(scope.store, session=stale, add_ids=[], live_ids=set())
     assert scope.reload().metadata == {"mindroom_history": {"force_compact_before_next_run": True}}
+
+
+@pytest.mark.parametrize("serializer", [json.dumps, repr])
+@pytest.mark.parametrize("nested", [False, True])
+def test_capture_rejection_is_not_a_recovery_reference(serializer: Callable[[object], str], nested: bool) -> None:
+    """A saved rejection receipt is not the rejected payload, even with an appended notice."""
+    receipt = {"mindroom_tool_output": {"status": "error", "error": "Capture rejected"}}
+    content = serializer({"outcome": receipt} if nested else receipt) + "\n\nA sample job finished."
+    assert tool_output_recovery_receipt(content) == {
+        "status": "original_not_captured",
+        "appended_notice": "A sample job finished.",
+    }

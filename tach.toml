@@ -5515,9 +5515,15 @@ visibility = [
     "mindroom.history.storage",
     "mindroom.execution_preparation",
     "mindroom.history.tool_output_lookup",
+    "mindroom.history.unread_tool_results",
     "mindroom.history.types",
     "mindroom.loop_hooks",
 ]
+
+[[modules]]
+path = "mindroom.history.unread_tool_results"
+depends_on = ["mindroom.history.tool_pruning", "mindroom.hooks.enrichment", "mindroom.llm"]
+visibility = ["mindroom.history.mid_turn_compaction"]
 
 [[modules]]
 path = "mindroom.history.request_messages"
@@ -17688,6 +17694,7 @@ depends_on = [
     "mindroom.run_telemetry",
     "mindroom.history.message_content",
     "mindroom.history.tool_pruning",
+    "mindroom.history.unread_tool_results",
     "mindroom.history.compaction",
     "mindroom.history.conversation_text",
     "mindroom.agent_loop",
@@ -17700,6 +17707,7 @@ depends_on = [
     "mindroom.history.runtime",
     "mindroom.history.storage",
     "mindroom.history.summarizer",
+    "mindroom.history.summary_call",
     "mindroom.history.summary_fork",
     "mindroom.history.summary_message",
     "mindroom.history.types",

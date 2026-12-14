@@ -181,6 +181,7 @@ def agent_loop_hooks(
     hooks = _loop_hooks(
         turn,
         model=build.spec.model,
+        allow_unread_tool_output_lookup=offered_tool_output_version(build.spec) == PRUNED_TOOL_OUTPUT_VERSION,
         scope=HistoryScope(kind="agent", scope_id=agent_name),
         history_settings=build.history_settings,
         deferred_tools=build.request_template.deferred_tools,
@@ -237,12 +238,14 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
     """
     jobs = built.leader_jobs
     # A rebuilt leader can resume without prepared history; its current surface bounds new marks too.
-    version = min(turn.pruned_tool_output_version, offered_tool_output_version(built.spec.leader))
+    offered_version = offered_tool_output_version(built.spec.leader)
+    version = min(turn.pruned_tool_output_version, offered_version)
     if version != turn.pruned_tool_output_version:
         turn = replace(turn, pruned_tool_output_version=version)
     return _loop_hooks(
         turn,
         model=built.spec.leader.model,
+        allow_unread_tool_output_lookup=offered_version == PRUNED_TOOL_OUTPUT_VERSION,
         scope=HistoryScope(kind="team", scope_id=built.spec.leader.id),
         history_settings=built.history_settings,
         deferred_tools=DeferredTools(),
@@ -298,6 +301,7 @@ def _loop_hooks(
     turn: HookTurn,
     *,
     model: ModelProvider,
+    allow_unread_tool_output_lookup: bool,
     scope: HistoryScope,
     history_settings: ResolvedHistorySettings,
     deferred_tools: DeferredTools,
@@ -372,6 +376,7 @@ def _loop_hooks(
             inputs=turn.history_inputs,
             allow_tool_output_pruning=turn.allow_tool_output_pruning,
             pruned_tool_output_version=turn.pruned_tool_output_version,
+            allow_unread_tool_output_lookup=allow_unread_tool_output_lookup,
             on_handoff_folded=clear_turn_start_job_notes,
             show_tool_limit=show_tool_limit,
             child_limits=_child_meter_limits,

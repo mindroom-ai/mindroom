@@ -708,7 +708,9 @@ async def test_approval_resume_after_mid_turn_compaction(
     [summary] = _summaries(resumed.messages)
     [paused_summary] = _summaries(paused_request.messages)
     assert summary.content == paused_summary.content
-    paused_contents = [str(message.content) for message in paused_request.messages]
+    assert any(message.ephemeral for message in paused_request.messages)
+    assert not any(message.ephemeral for message in resumed.messages)
+    paused_contents = [str(message.content) for message in paused_request.messages if not message.ephemeral]
     assert [str(message.content) for message in resumed.messages][: len(paused_contents)] == paused_contents
 
 

@@ -33,6 +33,7 @@ __all__ = [
     "select_pre_reply_tier1_prune_ids",
     "tier1_min_headroom",
     "tier1_pruning_avoids_compaction",
+    "tool_output_recovery_receipt",
 ]
 
 logger = get_logger(__name__)
@@ -127,9 +128,9 @@ def is_inline_prunable_tool_output(message: Message, *, folded: bool = False) ->
     return text is not None and _tool_output_source(text) == "inline"
 
 
-def _saved_output(text: str) -> tuple[str, int, dict[str, object]] | None:
+def _output_envelope(text: str, *, allow_literal: bool) -> dict[str, object] | None:
     text = text.lstrip()
-    if not text.startswith("{"):
+    if not text.startswith("{") or _SAVED_OUTPUT_KEY not in text:
         return None
     try:
         receipt = json.loads(text)
@@ -137,7 +138,7 @@ def _saved_output(text: str) -> tuple[str, int, dict[str, object]] | None:
         return None
     except ValueError:
         try:
-            receipt = literal_eval(text) if _looks_like_saved_output(text) else None
+            receipt = literal_eval(text) if allow_literal else None
         except (SyntaxError, ValueError, TypeError, RecursionError, MemoryError):
             return None
     if not isinstance(receipt, dict):
@@ -146,7 +147,12 @@ def _saved_output(text: str) -> tuple[str, int, dict[str, object]] | None:
     if _SAVED_OUTPUT_KEY not in receipt and isinstance(outcome, dict):
         receipt = outcome
     envelope = receipt.get(_SAVED_OUTPUT_KEY)
-    if isinstance(envelope, dict) and envelope.get("status") == "saved_to_file":
+    return envelope if isinstance(envelope, dict) else None
+
+
+def _saved_output(text: str) -> tuple[str, int, dict[str, object]] | None:
+    envelope = _output_envelope(text, allow_literal=_looks_like_saved_output(text))
+    if envelope is not None and envelope.get("status") == "saved_to_file":
         path, size = envelope.get("path"), envelope.get("bytes")
         if isinstance(path, str) and path.strip() and type(size) is int and size >= 0:
             return path, size, envelope
@@ -161,6 +167,26 @@ def _tool_output_source(
     if spill := _LEGACY_SPILL.match(text):
         return spill
     return "verbatim" if _AUTO_BACKGROUND.match(text) is not None or _looks_like_saved_output(text) else "inline"
+
+
+def tool_output_recovery_receipt(text: str) -> dict[str, object] | None:
+    """Describe a saved or rejected capture without mistaking a rejection receipt for the original payload."""
+    if saved := _saved_output(text):
+        _, _, envelope = saved
+        keys = ("status", "path", "bytes", "exit_code", "timed_out", "truncated_at_bytes", "notices", "handoff")
+        return {key: envelope[key] for key in keys if key in envelope}
+    if spill := _LEGACY_SPILL.match(text):
+        return {"status": "saved_to_file", "receipt": f"{spill['header']}{spill['saved_clause']}"}
+    # A plain job notice can follow an error receipt. Unlike the rejected payload, that notice does exist.
+    notice = ""
+    envelope = _output_envelope(text, allow_literal=True)
+    if envelope is None:
+        head, _, notice = text.lstrip().partition("\n\n")
+        envelope = _output_envelope(head, allow_literal=True) if notice else None
+    if envelope is not None and envelope.get("status") == "error" and isinstance(envelope.get("error"), str):
+        notes = {key: envelope[key] for key in ("notices", "handoff") if key in envelope}
+        return {"status": "original_not_captured", **notes, **({"appended_notice": notice} if notice else {})}
+    return None
 
 
 def _render_saved_output(path: str, size: int, envelope: dict[str, object]) -> str:

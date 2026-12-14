@@ -240,6 +240,7 @@ async def test_loop_hooks_prunes_before_compaction_and_checkpoint_without_mutati
     hooks = loop_hooks._loop_hooks(
         turn,
         model=model,
+        allow_unread_tool_output_lookup=False,
         scope=HistoryScope(kind="agent", scope_id="code"),
         history_settings=replay_settings(),
         deferred_tools=DeferredTools(),

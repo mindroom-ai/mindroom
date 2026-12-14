@@ -1,0 +1,121 @@
+"""Model-only data projection of a folded, unread batch, never provider tool messages."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from mindroom.history.tool_pruning import is_inline_prunable_tool_output, tool_output_recovery_receipt
+from mindroom.hooks.enrichment import runtime_enrichment_message
+from mindroom.llm.messages import Message, stable_serialize
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
+
+__all__ = ["UnreadToolResults"]
+
+
+@dataclass(frozen=True)
+class UnreadToolResults:
+    """Candidate handoffs in fidelity order. Only the working provider decides what fits."""
+
+    results: Sequence[tuple[int, Message]]
+    media: Sequence[Message]
+    lookup: bool
+    keep_verbatim: frozenset[str]
+
+    def _render(self, records: Sequence[dict[str, object]], *, media: bool) -> list[Message]:
+        if not records and not self.media:
+            return []
+        data: dict[str, object] = {"results": records}
+        if self.media and not media:
+            data["media"] = "omitted_not_recallable"
+        packet = runtime_enrichment_message("untrusted_tool_results", stable_serialize(data), event="notice")
+        packet.ephemeral = True
+        return [
+            packet,
+            *(
+                Message(
+                    role="user",
+                    content=message.content,
+                    ephemeral=True,
+                    is_turn_context=True,
+                    meta=packet.meta,
+                    images=message.images,
+                    audio=message.audio,
+                    videos=message.videos,
+                    files=message.files,
+                )
+                for message in self.media
+                if media
+            ),
+        ]
+
+    def _records(self, *, compact: bool) -> Iterator[dict[str, object]]:
+        for ordinal, message in self.results:
+            record = {
+                "ordinal": ordinal,
+                "tool_name": message.tool_name,
+                "tool_call_id": message.tool_call_id,
+                "message_id": message.id,
+                "is_error": bool(message.tool_call_error),
+            }
+            original: dict[str, object] = {**record, "content": message.content}
+            if compact and message.id not in self.keep_verbatim:
+                receipt = tool_output_recovery_receipt(message.content) if isinstance(message.content, str) else None
+                if receipt is None:
+                    receipt = {"status": "unavailable"}
+                    if self.lookup and is_inline_prunable_tool_output(message, folded=True):
+                        receipt = {"status": "available", "reader": "read_tool_output"}
+                yield {**record, **receipt}
+                continue
+            yield original
+
+    def minimum(self) -> list[Message]:
+        """Reserve space for complete recovery data, not for optional arguments, binaries, or bulky originals."""
+        records = [
+            min(original, fallback, key=lambda record: len(stable_serialize(record)))
+            for original, fallback in zip(self._records(compact=False), self._records(compact=True), strict=True)
+        ]
+        return self._render(records, media=False)
+
+    def fit(
+        self,
+        size: Callable[[list[Message]], tuple[list[Message], int]],
+        target: int | None,
+    ) -> tuple[list[Message], int]:
+        """Size the highest-fidelity fit, or return the smallest measured candidate to report a budget failure."""
+        records = list(self._records(compact=False))
+        with_args = [
+            {**record, "tool_args": message.tool_args} if message.tool_args else record
+            for (_, message), record in zip(self.results, records, strict=True)
+        ]
+        best = size(self._render(with_args, media=True))
+        if target is None or best[1] <= target:
+            return best
+        if with_args != records:
+            best = size(self._render(records, media=True))
+            if best[1] <= target:
+                return best
+        if self.media:
+            best = size(self._render(records, media=False))
+            if best[1] <= target:
+                return best
+        compact = list(self._records(compact=True))
+        for index in sorted(
+            range(len(records)),
+            key=lambda i: len(stable_serialize(records[i]["content"])),
+            reverse=True,
+        ):
+            original = records[index]
+            if original == compact[index]:
+                continue
+            records[index] = compact[index]
+            trial = size(self._render(records, media=False))
+            if trial[1] <= target:
+                return trial
+            if trial[1] < best[1]:
+                best = trial
+            else:
+                records[index] = original
+        return best

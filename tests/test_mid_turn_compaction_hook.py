@@ -148,7 +148,7 @@ async def test_a_text_fallback_on_a_native_route_stops_asking_the_provider_to_co
         assert second.native_compaction is None
         assert "context_management" not in second_body
         assert second_body["store"] is True
-        assert is_compaction_summary(second.messages[-1])
+        assert is_compaction_summary(second.messages[-2])
 
 
 @pytest.mark.asyncio
@@ -182,7 +182,12 @@ async def test_a_later_loop_of_the_run_sizes_and_falls_back_by_its_own_request_s
         )
 
     assert [request.native_compaction for request in model.requests] == [_NATIVE, None, _NATIVE, None]
-    assert [is_compaction_summary(request.messages[-1]) for request in model.requests] == [False, True, False, True]
+    assert [any(is_compaction_summary(message) for message in request.messages) for request in model.requests] == [
+        False,
+        True,
+        False,
+        True,
+    ]
 
 
 def _responses_body(request: ModelRequest) -> dict[str, object]:
@@ -610,6 +615,7 @@ def test_mid_turn_reload_preserves_unknown_reply_window(tmp_path: Path) -> None:
         turn_recorder=None,
         allow_tool_output_pruning=False,
         pruned_tool_output_version=0,
+        allow_unread_tool_output_lookup=False,
     )
     reloaded = config.model_copy(deep=True)
     reloaded.models["default"] = ModelConfig(provider="openai", id="smaller-reply", context_window=8_000)
@@ -1260,8 +1266,8 @@ async def test_a_responses_route_sizes_each_request_as_its_replay_sends_it(
     second = scripted.requests[1]
     if responses_route:
         assert len(summarizer.requests) == 1
-        assert is_compaction_summary(second.messages[-1])
-        assert "SUMMARY" in str(second.messages[-1].content)
+        assert is_compaction_summary(second.messages[-2])
+        assert "SUMMARY" in str(second.messages[-2].content)
     else:
         assert summarizer.requests == []
         assert not any(is_compaction_summary(message) for message in second.messages)
@@ -1343,8 +1349,12 @@ async def test_a_fold_without_a_bound_prompt_keeps_the_question_after_the_agents
 
     assert record.content == "done"
     folded = model.requests[1].messages
-    assert is_compaction_summary(folded[-1])
-    assert [message.content for message in folded if message.role == "user" and not is_compaction_summary(message)] == [
+    assert is_compaction_summary(folded[-2])
+    assert [
+        message.content
+        for message in folded
+        if message.role == "user" and not (is_compaction_summary(message) or message.ephemeral)
+    ] == [
         "Did it work?",
     ]
     (summary_request,) = summarizer.requests
