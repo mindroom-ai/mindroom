@@ -143,7 +143,7 @@ def _confirm_test_refresh(
 ) -> WarmFrameKey:
     frame = warm_frame_key(key[0], HistoryScope("agent", key[1]), key[2])
     run = RunRecord(run_id="run", status=RunStatus.completed, messages=[answer])
-    remember_answer_frame(frame, run.run_id, ModelRequest(messages=()), answer, owner)
+    remember_answer_frame(frame, run.run_id, ModelRequest(messages=()), answer, owner, ())
     complete_warm_answer(frame, run)
     lease = lookup_warm_lease(frame, answer)
     assert lease is not None

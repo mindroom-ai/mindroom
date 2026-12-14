@@ -401,8 +401,10 @@ def _loop_hooks(  # noqa: C901 - hook ordering is significant
 
     runtime = get_tool_runtime_context()
     owner = runtime.hooks.registry_state if runtime is not None else None
+    credential_version = model.capabilities.prompt_cache_credential_version
     keep_warm = (
         isinstance(owner, HookRegistryLifetime)
+        and credential_version is not None
         and model.capabilities.prompt_cache_prewarm
         and history_settings.replays_whole_history
         and resolve_prompt_cache_keep_warm(turn.config, scope.scope_id).enabled
@@ -419,10 +421,11 @@ def _loop_hooks(  # noqa: C901 - hook ordering is significant
         ):
             return  # An already-running turn can finish under an older prompt and tool configuration.
         assert isinstance(owner, HookRegistryLifetime)
+        assert credential_version is not None
         assert storage is not None
         assert storage.store is not None
         key = warm_frame_key(storage.store.identity_key, scope, storage.session.session_id)
-        remember_answer_frame(key, state.record.run_id, request, message, owner)
+        remember_answer_frame(key, state.record.run_id, request, message, owner, credential_version)
 
     return LoopHooks(
         on_run_start=carry_live_compaction_request,

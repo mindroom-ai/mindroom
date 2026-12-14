@@ -48,6 +48,10 @@ class ModelIdentity:
     endpoint: str | None = None
 
 
+# Non-secret dashboard file metadata in service precedence order; () denotes an absent file.
+type CacheCredentialVersion = tuple[tuple[int, ...], ...]
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Capabilities:
     """What a provider route supports, so policy code stops probing adapter classes.
@@ -81,6 +85,7 @@ class Capabilities:
     replay_reset_scope: str | None = None
     prompt_cache: PromptCachePolicy | None = FIXED_5M_PROMPT_CACHE
     prompt_cache_prewarm: bool = False
+    prompt_cache_credential_version: CacheCredentialVersion | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -672,6 +677,7 @@ def count_turn_usage(metrics: RunMetrics, turn: ModelTurn, default: ModelIdentit
 
 __all__ = [
     "STRUCTURED_OUTPUT_TOOL",
+    "CacheCredentialVersion",
     "Capabilities",
     "DeferredTools",
     "EntrypointSnapshot",

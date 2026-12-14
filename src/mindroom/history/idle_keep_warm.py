@@ -58,7 +58,11 @@ async def keep_warm_idle_scope(  # noqa: C901 - settle every dispatch before acc
 ) -> bool:
     """Reconstruct under the existing conversation lock, reserve at dispatch, and settle even paid misses."""
     caps = model.capabilities
-    if not caps.prompt_cache_prewarm or not supports_refresh(caps.prompt_cache):
+    if (
+        not caps.prompt_cache_prewarm
+        or caps.prompt_cache_credential_version != lease.credential_version
+        or not supports_refresh(caps.prompt_cache)
+    ):
         return False
     replay = await asyncio.to_thread(resolve_warm_replay, context, model, lease, runs, now=clock())
     if replay is None:

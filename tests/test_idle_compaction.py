@@ -42,6 +42,7 @@ from mindroom.config.models import (
     PromptCacheKeepWarmConfig,
 )
 from mindroom.config.participation import ParticipationConfig
+from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_signals import PausedReply
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
@@ -103,6 +104,7 @@ from mindroom.orchestration.idle_compaction_runtime import IdleCompactionService
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity, session_warm_key
+from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.pipeline import prompt_hold
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -162,6 +164,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from tests.providers.golden_support import SentRequest
 
 _ROOM = "!room:example.org"
 _THREAD = "$thread:example.org"
@@ -327,7 +330,7 @@ class _Environment:
             key = warm_frame_key(store.identity_key, scope, _SESSION)
             remember_fork_frame(key, request)
             if completed:
-                remember_answer_frame(key, run.run_id, request, reply, self.warm_owner)
+                remember_answer_frame(key, run.run_id, request, reply, self.warm_owner, ())
                 complete_warm_answer(key, run)
         return store
 
@@ -1847,7 +1850,11 @@ def _enable_keep_warm(
     case.config.defaults.prompt_cache_keep_warm = PromptCacheKeepWarmConfig(min_tokens=800, max_pings=2)
     case.config.models["default"].extra_kwargs = {"extended_cache_time": True}
     case.config.models["default"].pricing = ModelPricing(input=5, output=25, cache_write=8, cache_read=1)
-    case.model.capabilities = Capabilities(prompt_cache=EXTENDED_PROMPT_CACHE, prompt_cache_prewarm=True)
+    case.model.capabilities = Capabilities(
+        prompt_cache=EXTENDED_PROMPT_CACHE,
+        prompt_cache_prewarm=True,
+        prompt_cache_credential_version=(),
+    )
     model = pipeline_provider(case.model)
     install_model_providers(case.monkeypatch, {"default": model})
     if not compaction:
@@ -2091,7 +2098,7 @@ async def test_keep_warm_resolves_held_updates_before_slicing_the_answer(
     run.messages[-1].meta = completed.message.meta
     assert store.save_interrupted_record(session, run) == "written"
     key = warm_frame_key(store.identity_key, HistoryScope("agent", "agent"), _SESSION)
-    remember_answer_frame(key, run.run_id, changed, run.messages[-1], case.warm_owner)
+    remember_answer_frame(key, run.run_id, changed, run.messages[-1], case.warm_owner, ())
     complete_warm_answer(key, run)
     sent_prefix = case.model.requests[-1].messages
     assert len(sent_prefix) == 3  # held system, ordinary user message, appended system update
@@ -2493,7 +2500,11 @@ async def test_replaced_bot_cannot_spend_or_project_warmth(idle_compaction_env: 
     """Fleet replacement on the same config and empty registry fences both early and exact warmth."""
     case = idle_compaction_env
     case.config.defaults.compaction = None
-    case.model.capabilities = Capabilities(prompt_cache=EXTENDED_PROMPT_CACHE, prompt_cache_prewarm=True)
+    case.model.capabilities = Capabilities(
+        prompt_cache=EXTENDED_PROMPT_CACHE,
+        prompt_cache_prewarm=True,
+        prompt_cache_credential_version=(),
+    )
     orchestrator = _MultiAgentOrchestrator(case.paths, config=case.config)
     bot = _managed_bot(orchestrator, case)
     runtime = bot.tool_runtime_support.build_turn_context(
@@ -2552,7 +2563,11 @@ async def test_plugin_only_reload_fences_warm_answers(idle_compaction_env: _Envi
     """Plugin-only reload keeps the Config object but disowns answers using the old serving generation."""
     case = idle_compaction_env
     case.config.defaults.compaction = None
-    case.model.capabilities = Capabilities(prompt_cache=EXTENDED_PROMPT_CACHE, prompt_cache_prewarm=True)
+    case.model.capabilities = Capabilities(
+        prompt_cache=EXTENDED_PROMPT_CACHE,
+        prompt_cache_prewarm=True,
+        prompt_cache_credential_version=(),
+    )
     orchestrator = _MultiAgentOrchestrator(case.paths, config=case.config)
     orchestrator.running = True
 
@@ -2585,11 +2600,43 @@ async def test_plugin_only_reload_fences_warm_answers(idle_compaction_env: _Envi
     assert (lookup_warm_lease(key, saved) is not None) is (reload_at is None)
 
 
+@pytest.mark.parametrize("scope", ["defaults", "agents", "teams"])
+@pytest.mark.parametrize("change", ["idle-only", "non-idle-null"])
+def test_config_publication_preserves_only_idle_tuning(
+    idle_compaction_env: _Environment, scope: str, change: str,
+) -> None:
+    """Only idle fields may change without revoking completed leases, including authored nulls."""
+    case = idle_compaction_env
+    case.config.teams["team"] = TeamConfig(display_name="Team", role="Test", agents=["agent"])
+    store = _enable_keep_warm(case, compaction=True)
+    key = warm_frame_key(store.identity_key, HistoryScope("agent", "agent"), _SESSION)
+    saved = _stored(store).runs[-1].messages[-1]
+    assert lookup_warm_lease(key, saved) is not None
+    new = case.config.model_copy(deep=True)
+    if scope == "defaults":
+        assert new.defaults.compaction is not None
+        if change == "idle-only":
+            new.defaults.compaction.idle = None
+        else:
+            new.defaults.compaction.model = None
+    else:
+        entity = new.agents["agent"] if scope == "agents" else new.teams["team"]
+        entity.compaction = (
+            CompactionOverrideConfig(idle=IdleCompactionOverrideConfig(threshold_tokens=8000))
+            if change == "idle-only"
+            else CompactionOverrideConfig(idle=None, model=None)
+        )
+    case.service.on_config_published(case.config, new, plugins_changed=False)
+    assert (lookup_warm_lease(key, saved) is not None) is (change == "idle-only")
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", [None, "tools", "opt-out", "restart"])
+@pytest.mark.parametrize(
+    "change",
+    [None, "tools", "opt-out", "restart", "model:default", "anthropic", "ANTHROPIC_API_KEY"],
+)
 async def test_real_turn_keeps_its_claude_wire_prefix_for_the_next_turn(  # noqa: PLR0915 - three observed requests
     idle_compaction_env: _Environment,
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     change: str | None,
 ) -> None:
@@ -2607,15 +2654,27 @@ async def test_real_turn_keeps_its_claude_wire_prefix_for_the_next_turn(  # noqa
     def next_turn(_: object) -> httpx.Response:
         return sse_reply([{"type": "text", "text": "Next answer"}], usage={**read, "output_tokens": 4})
 
+    credentials = get_runtime_shared_credentials_manager(case.paths)
+    rotation = change if change in {"model:default", "anthropic", "ANTHROPIC_API_KEY"} else None
+    service = rotation or "ANTHROPIC_API_KEY"
+    credentials.save_credentials(service, {"api_key": "test-account-a"})
+
+    def first_turn(request: SentRequest) -> httpx.Response:
+        assert request.headers["x-api-key"] == "test-account-a"
+        if rotation:
+            # Rotate before the answer completes; capture must use the already-built provider's snapshot.
+            credentials.save_credentials(rotation, {"api_key": "test-account-b"})
+        return sse_reply(first_blocks, usage=first)
+
     wire = Wire(
-        sse_reply(first_blocks, usage=first),
+        first_turn,
         httpx.Response(200, json=claude_message([], usage=read)),
         next_turn,
     )
-    model = pipeline_provider(route_provider("anthropic", tmp_path, wire, extra_kwargs={"extended_cache_time": True}))
-    entry.id = model.identity.id
+    monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", wire.client.send)
+    monkeypatch.setattr(provider_registry, "build_model_provider", build_model_provider)
+    entry.id = "claude-sonnet-4-6"
     entry.context_window = 100_000
-    install_model_providers(monkeypatch, {"default": model})
     turn = make_turn_context("agent", session_id=_SESSION, room_id=_ROOM, thread_id=_THREAD, requester_id=_REQUESTER)
     bot = _managed_bot(_MultiAgentOrchestrator(case.paths, config=case.config), case)
     runtime = bot.tool_runtime_support.build_turn_context(

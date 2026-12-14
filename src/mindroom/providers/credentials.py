@@ -7,6 +7,7 @@ that has no key before any request fails.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from stat import S_ISREG
 from typing import TYPE_CHECKING, Any
 
 from mindroom.config.models import split_model_reference
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.provider import CacheCredentialVersion
 
 __all__ = [
     "api_key_env_reference",
@@ -35,6 +37,7 @@ __all__ = [
     "model_with_dashboard_key",
     "own_api_key",
     "process_env_custom_headers",
+    "prompt_cache_credential_version",
     "resolve_api_key_reference",
     "unset_api_key_variable",
     "uses_alternative_auth",
@@ -58,6 +61,30 @@ _AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
 _OPENAI_SDK_ROUTES = frozenset(
     {"openai", "openrouter", "deepseek", "groq", "cerebras", "zai", "llama_cpp", "kimi", "azure"},
 )
+
+
+def prompt_cache_credential_version(
+    model_name: str,
+    route: str,
+    runtime_paths: RuntimePaths,
+) -> CacheCredentialVersion | None:
+    """Sample only dashboard file metadata for routes that may support paid refresh."""
+    if route not in {"anthropic", "openrouter"}:
+        return None
+    manager = get_runtime_shared_credentials_manager(runtime_paths)
+    versions: list[tuple[int, ...]] = []
+    for service in (f"model:{split_model_reference(model_name)[0]}", route, PROVIDER_ENV_KEYS[route]):
+        try:
+            info = manager.get_credentials_path(service).lstat()
+        except FileNotFoundError:
+            versions.append(())
+        except OSError:
+            return None
+        else:
+            if not S_ISREG(info.st_mode):
+                return None
+            versions.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(versions)
 
 
 def dashboard_api_key(model_name: str, runtime_paths: RuntimePaths) -> str | None:

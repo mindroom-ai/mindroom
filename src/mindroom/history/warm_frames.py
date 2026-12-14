@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import HistoryScope
     from mindroom.hooks.registry import HookRegistryLifetime
     from mindroom.llm.messages import Message
+    from mindroom.llm.provider import CacheCredentialVersion
     from mindroom.llm.prompt_cache import SessionWarmKey
     from mindroom.llm.runs import AnyRunRecord
 
@@ -58,6 +59,7 @@ class WarmCacheLease:
     request_identity: str
     routing: str
     owner: ReferenceType[HookRegistryLifetime]
+    credential_version: CacheCredentialVersion
     completed: bool = False
     payer: str | None = None
     stopped: bool = False
@@ -153,6 +155,7 @@ def remember_answer_frame(
     request: ModelRequest,
     answer: Message,
     owner: HookRegistryLifetime,
+    credential_version: CacheCredentialVersion,
 ) -> None:
     """Capture the actual accepted request, without granting spend before the completed row is written."""
     stamp, route = answer.meta.request_identity, answer.meta.cache_routing
@@ -173,7 +176,8 @@ def remember_answer_frame(
         or not (is_v2_stamp(stamp) and is_v2_stamp(route))
     ):
         return
-    remember_fork_frame(key, request, lease=WarmCacheLease(key, run_id, answer.id, stamp, route, ref(owner)))
+    lease = WarmCacheLease(key, run_id, answer.id, stamp, route, ref(owner), credential_version)
+    remember_fork_frame(key, request, lease=lease)
 
 
 def complete_warm_answer(key: WarmFrameKey, record: AnyRunRecord) -> None:

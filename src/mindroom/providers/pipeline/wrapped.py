@@ -78,6 +78,7 @@ class WrappedProvider:
     inner: ModelProvider
     stage: _Stage
     projection: RequestProjection | None = None
+    capabilities_override: Capabilities | None = None
 
     @property
     def identity(self) -> ModelIdentity:
@@ -87,7 +88,7 @@ class WrappedProvider:
     @property
     def capabilities(self) -> Capabilities:
         """The wrapped provider's capabilities."""
-        return self.inner.capabilities
+        return self.capabilities_override or self.inner.capabilities
 
     @property
     def native_history_route(self) -> NativeHistoryRoute | None:

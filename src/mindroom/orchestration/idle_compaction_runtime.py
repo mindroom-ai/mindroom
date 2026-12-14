@@ -14,7 +14,7 @@ from uuid import uuid4
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
 from mindroom.budgets.pricing import model_prices
-from mindroom.config.models import resolve_prompt_cache_keep_warm
+from mindroom.config.models import CompactionOverrideConfig, resolve_prompt_cache_keep_warm
 from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import (
     compact_idle_scope,
@@ -49,7 +49,9 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
+    from mindroom.config.agent import AgentConfig, TeamConfig
     from mindroom.config.main import Config
+    from mindroom.config.models import DefaultsConfig
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import HistoryPreparationInputs, ResolvedHistorySettings
@@ -114,20 +116,21 @@ def _execution_identity_key(config: Config, entity: str, requester_id: str | Non
 
 def _without_idle_tuning(config: Config) -> dict[str, object]:
     """Compare live config objects, ignoring spend/deadline knobs, not prompt, tool, or credential changes."""
-    defaults = config.defaults
-    compaction = defaults.compaction
+
+    def normalized(scope: DefaultsConfig | AgentConfig | TeamConfig) -> tuple[object, dict[str, object] | None]:
+        compaction = scope.compaction
+        authored = (
+            compaction.model_dump(exclude={"idle"}, exclude_unset=isinstance(compaction, CompactionOverrideConfig))
+            if compaction is not None
+            else None
+        )
+        return scope.model_copy(update={"compaction": None, "prompt_cache_keep_warm": None}), authored or None
+
     return {
         **vars(config),
-        "defaults": defaults.model_copy(
-            update={
-                "prompt_cache_keep_warm": None,
-                "compaction": compaction.model_copy(update={"idle": None}) if compaction is not None else None,
-            },
-        ),
-        "agents": {
-            key: agent.model_copy(update={"prompt_cache_keep_warm": None}) for key, agent in config.agents.items()
-        },
-        "teams": {key: team.model_copy(update={"prompt_cache_keep_warm": None}) for key, team in config.teams.items()},
+        "defaults": normalized(config.defaults),
+        "agents": {key: normalized(agent) for key, agent in config.agents.items()},
+        "teams": {key: normalized(team) for key, team in config.teams.items()},
         "models": {key: model.model_copy(update={"pricing": None}) for key, model in config.models.items()},
     }
 
