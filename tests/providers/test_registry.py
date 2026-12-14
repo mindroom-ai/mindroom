@@ -1760,15 +1760,16 @@ async def test_named_codex_borrows_and_attributes_the_slot_actually_dispatched(
         for slot in ("work", "personal")
     }
     models["work"].fallbacks = ["personal", "api"]
-    config = Config(models=models | {"api": api})
+    config = Config(models=models | {"api": api}, debug=DebugConfig(log_llm_requests=True))
     chatgpt = load_golden(FIXTURE_ROOT / "codex" / "plain_turn.json")
     response = chatgpt["response_raw"]
     identity = build_requester_execution_identity(agent_name="agent", runtime_paths=runtime_paths, requester_id=user)
     attempts: list[ProviderCall] = []
     request = ModelRequest(messages=[_user()], provider_call_sink=ProviderCallSink(record=attempts.append))
     token = unsigned_jwt({"exp": 4102444800, "sub": "personal-login"})
+    home = user_codex_home(runtime_paths.storage_root, user, "personal")
     write_codex_auth(
-        user_codex_home(runtime_paths.storage_root, user, "personal"),
+        home,
         {"auth_mode": "chatgpt", "tokens": {"access_token": token}},
     )
     wire.replies.extend([lambda _: encoded_response(response), lambda _: encoded_response(response)])
@@ -1780,6 +1781,10 @@ async def test_named_codex_borrows_and_attributes_the_slot_actually_dispatched(
     assert [sent.headers["authorization"] for sent in wire.requests] == [f"Bearer {token}", "Bearer sk-approved"]
     assert [call.codex_usage_scope for call in attempts] == [user_codex_usage_scope(user, "personal"), None]
     assert all(call.tokens is not None for call in attempts)
+    (log_file,) = (runtime_paths.storage_root / "logs" / "llm_requests").glob("llm-requests-*.jsonl")
+    logged = log_file.read_text(encoding="utf-8")
+    assert str(home) not in logged
+    assert '"codex_home"' not in logged
 
 
 @pytest.mark.parametrize("slug", ["default", "shared", "../work", "UPPER", "", None, 5, "a" * 33])
@@ -1795,12 +1800,9 @@ def test_named_codex_rejects_invalid_slot(slug: object) -> None:
         ("codex", "shared", None, {}, "requires Codex"),
         ("codex", "user", "https://example.test", {}, "host or API key"),
         ("codex", "user", None, {"api_key": "fixture-key"}, "host or API key"),
-        ("codex", "user", None, {"codex_home": "~/.codex"}, "cannot be combined with codex_home"),
-        ("codex", "user", None, {"client_params": {"base_url": "https://example.test"}}, "official Codex endpoint"),
     ],
 )
-def test_named_codex_rejects_incompatible_auth(
-    runtime_paths: RuntimePaths,
+def test_named_codex_schema_rejects_incompatible_auth(
     provider: str,
     scope: str,
     host: str | None,
@@ -1808,10 +1810,22 @@ def test_named_codex_rejects_incompatible_auth(
     detail: str,
 ) -> None:
     fields = {"auth_scope": scope, "connection": "work", **extra}
-    if provider != "codex" or scope != "user" or host is not None or "api_key" in extra:
-        with pytest.raises(ValidationError, match=detail):
-            ModelConfig(provider=provider, id="same", host=host, extra_kwargs=fields)
-    else:
-        model = ModelConfig(provider=provider, id="same", extra_kwargs=fields)
-        with pytest.raises(ValueError, match=detail):
-            check_extra_kwargs(model, runtime_paths)
+    with pytest.raises(ValidationError, match=detail):
+        ModelConfig(provider=provider, id="same", host=host, extra_kwargs=fields)
+
+
+@pytest.mark.parametrize(
+    ("extra", "detail"),
+    [
+        ({"codex_home": "~/.codex"}, "cannot be combined with codex_home"),
+        ({"client_params": {"base_url": "https://example.test"}}, "official Codex endpoint"),
+    ],
+)
+def test_named_codex_runtime_rejects_incompatible_auth(
+    runtime_paths: RuntimePaths,
+    extra: dict[str, object],
+    detail: str,
+) -> None:
+    model = ModelConfig(provider="codex", id="same", extra_kwargs={"auth_scope": "user", "connection": "work", **extra})
+    with pytest.raises(ValueError, match=detail):
+        check_extra_kwargs(model, runtime_paths)

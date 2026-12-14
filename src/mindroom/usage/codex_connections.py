@@ -18,13 +18,13 @@ from mindroom.usage.evidence import attempt_evidence
 from mindroom.usage.limit_store import PassiveWindow, format_utc_iso, get_passive_windows, normalize_codex_scope_key
 from mindroom.usage.stats_storage import (
     UsageSessionRow,
-    UsageStorageSource,
+    UsageStorageDiagnostic,
     discover_requester_usage_sources,
     iter_usage_storage_rows,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -41,6 +41,7 @@ class CodexConnectionUsage:
     reported_tokens_7d: int | None
     windows: tuple[PassiveWindow, ...]
     limits_observed_at: str | None
+    incomplete: bool
 
 
 def _codex_calls(
@@ -50,20 +51,28 @@ def _codex_calls(
     scopes: set[str],
     since: float,
     until: float,
-) -> Iterator[ProviderCall]:
+) -> tuple[list[ProviderCall], bool]:
+    calls: list[ProviderCall] = []
+    incomplete = False
     for source in discover_requester_usage_sources(requester_id=user_id, config=config, runtime_paths=paths):
-        if not isinstance(source, UsageStorageSource):
+        if isinstance(source, UsageStorageDiagnostic):
+            incomplete |= source.status != "absent"
             continue
         for row in iter_usage_storage_rows(source, since=since):
-            if isinstance(row, UsageSessionRow):
-                yield from (
+            if not isinstance(row, UsageSessionRow):
+                incomplete |= row.status != "absent"
+                continue
+            incomplete |= not row.runs_available
+            for run in row.runs:
+                incomplete |= not run.provider_calls_complete
+                calls.extend(
                     call
-                    for run in row.runs
                     for call in run.provider_calls or ()
                     if call.provider == ROUTE_PROVIDERS["codex"]
                     and call.codex_usage_scope in scopes
                     and since <= call.started_at <= until
                 )
+    return calls, incomplete
 
 
 def _limits(
@@ -102,11 +111,12 @@ def read_codex_connection_usage(
     now = datetime.now(UTC)
     since = (now - timedelta(days=7)).timestamp()
     tokens: dict[str, int] = {}
-    for attempt in attempt_evidence(_codex_calls(config, paths, user_id, set(by_scope), since, now.timestamp())):
+    calls, incomplete = _codex_calls(config, paths, user_id, set(by_scope), since, now.timestamp())
+    for attempt in attempt_evidence(calls):
         scope, counts = attempt.call.codex_usage_scope, attempt.call.tokens
         if scope is not None and counts is not None:
             tokens[scope] = tokens.get(scope, 0) + (counts.total_tokens or counts.input_tokens + counts.output_tokens)
     return [
-        CodexConnectionUsage(slot, tokens.get(scope), *_limits(paths, user_id, slot, now))
+        CodexConnectionUsage(slot, tokens.get(scope), *_limits(paths, user_id, slot, now), incomplete=incomplete)
         for scope, slot in by_scope.items()
     ]

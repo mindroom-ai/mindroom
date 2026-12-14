@@ -214,7 +214,8 @@ Setting both `api_key` and `extra_kwargs.api_key` is a validation error, and a b
 A model key written as `${NAME}`, such as `api_key: ${OPENROUTER_TEAM_API_KEY}`, is read from that environment variable (or `NAME_FILE`), so two models of one provider can use different accounts while the keys stay out of `config.yaml`; the whole value must be the reference.
 When the variable is unset and that key is the one the model uses, `mindroom config validate` and `mindroom doctor` name it and replies fail with an error naming it; a key saved in the dashboard that overrides it prevents both.
 A model that authenticates another way (`auth_token` for `anthropic`, `azure_ad_token` or `azure_ad_token_provider` for `azure`, or Vertex AI for `google` and `gemini`) never receives the shared key.
-`codex`, `kimi`, `claude_code`, `bedrock_claude`, `vertexai_claude`, and `synthetic` models authenticate without an API key and ignore a configured one.
+Unnamed `codex` models and `kimi`, `claude_code`, `bedrock_claude`, `vertexai_claude`, and `synthetic` models authenticate without an API key and ignore a configured one.
+[Named Codex connections](#separate-work-and-personal-codex-sign-ins) reject a configured API key.
 
 Shared API keys are read from these variables:
 
@@ -348,42 +349,6 @@ A saved dashboard login blocks host fallback even if it needs to be reconnected;
 Models pointing at a custom Codex endpoint never use the dashboard login.
 Model access and usage limits depend on the logged-in ChatGPT account, so check the [current Codex model catalog](https://developers.openai.com/codex/models).
 
-### Separate work and personal Codex sign-ins
-
-With `auth_scope: user`, set `extra_kwargs.connection` to a stable name of 1–32 lowercase letters, digits, or hyphens, starting with a letter or digit; `default` and `shared` are reserved.
-Omitting it uses your existing unnamed sign-in; named connections use only OpenAI's official Codex endpoint, without a custom home, host, or API key.
-Models with the same connection name share a sign-in for each person, even when their upstream IDs differ.
-
-```yaml
-models:
-  default:
-    provider: codex
-    id: gpt-6.2-sol
-    display_name: Sol (Work)
-    extra_kwargs: {auth_scope: user, connection: work}
-    fallbacks: [approved_api]
-  personal_sol:
-    provider: codex
-    id: gpt-6.2-sol
-    display_name: Sol (Personal)
-    extra_kwargs: {auth_scope: user, connection: personal}
-  approved_api:
-    provider: openai
-    id: gpt-6.2-sol
-```
-
-Connect both accounts in [Connections](https://docs.mindroom.chat/connections-portal/#model-accounts), then select the work or personal model through your usual agent, room, or thread model setting.
-The work model can use `approved_api` only when configured as shown and allowed by [AI policy](https://docs.mindroom.chat/ai-policy/) and [budgets](https://docs.mindroom.chat/budgets/); that sends the conversation to the API and can incur charges.
-The personal model has no fallback in this example.
-Automatic fallback can use aliases on the selected named Codex connection, but cannot switch Codex connections or enter a named connection from an API model, even through another fallback model.
-A dedicated [compaction model](https://docs.mindroom.chat/configuration/history/#agent-compaction-settings) also will not reuse the active turn's Codex connection if it belongs to a different slot.
-That also skips warm idle compaction when it would use a different connection.
-For a named Codex summary model, list any approved API fallback in its fallback chain rather than relying on the active turn's model.
-`budgets.fallback_model` cannot target a named connection.
-When a named connection has a priced model, including a price inherited from an alias with the same provider and upstream model ID, keep the budget fallback and its chain off Codex.
-Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
-Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
-
 | Model | Model ID | Best fit |
 |-------|----------|----------|
 | GPT-6.2 Sol | `gpt-6.2-sol` | Near-Astra reasoning for long-running work; the starter default |
@@ -431,6 +396,42 @@ Codex models ask for a reasoning summary (`auto`, as the Codex CLI does) unless 
 Codex clients also offer Ultra for Sol, Astra, and Terra, but Ultra's Codex-managed subagents are not available through MindRoom.
 The provider supports text and image input with text output; transcription, text-to-speech, and realtime speech are not supported.
 The adapter depends on the Codex CLI login format and backend, so a Codex CLI update can require a MindRoom update; use `provider: openai` for the public API contract and API billing.
+
+### Separate work and personal Codex sign-ins
+
+With `auth_scope: user`, set `extra_kwargs.connection` to a stable name of 1–32 lowercase letters, digits, or hyphens, starting with a letter or digit; `default` and `shared` are reserved.
+Omitting it uses your existing unnamed sign-in; named connections use only OpenAI's official Codex endpoint, without a custom home, host, or API key.
+Models with the same connection name share a sign-in for each person, even when their upstream IDs differ.
+
+```yaml
+models:
+  default:
+    provider: codex
+    id: gpt-6.2-sol
+    display_name: Sol (Work)
+    extra_kwargs: {auth_scope: user, connection: work}
+    fallbacks: [approved_api]
+  personal_sol:
+    provider: codex
+    id: gpt-6.2-sol
+    display_name: Sol (Personal)
+    extra_kwargs: {auth_scope: user, connection: personal}
+  approved_api:
+    provider: openai
+    id: gpt-6.2-sol
+```
+
+Connect both accounts in [Connections](https://docs.mindroom.chat/connections-portal/#model-accounts), then select the work or personal model through your usual agent, room, or thread model setting.
+The work model can use `approved_api` only when configured as shown and allowed by [AI policy](https://docs.mindroom.chat/ai-policy/) and [budgets](https://docs.mindroom.chat/budgets/); that sends the conversation to the API and can incur charges.
+The personal model has no fallback in this example.
+Automatic fallback can use aliases on the selected named Codex connection, but cannot switch Codex connections or enter a named connection from an API model, even through another fallback model.
+A dedicated [compaction model](https://docs.mindroom.chat/configuration/history/#agent-compaction-settings) also will not reuse the active turn's Codex connection if it belongs to a different slot.
+That also skips warm idle compaction when it would use a different connection.
+For a named Codex summary model, list any approved API fallback in its fallback chain rather than relying on the active turn's model.
+`budgets.fallback_model` cannot target a named connection.
+When a named connection has a priced model, including a price inherited from an alias with the same provider and upstream model ID, keep the budget fallback and its chain off Codex.
+Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
+Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
 
 ## Kimi Models with Kimi Code Login
 

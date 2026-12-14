@@ -63,6 +63,7 @@ from tests.history_helpers import (
     _completed_run,
     _make_config,
     _session,
+    codex_history_model,
     record_native_checkpoint,
 )
 from tests.providers.openai_family_support import responses_adapter
@@ -374,7 +375,9 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         _paths: RuntimePaths,
         *,
         execution_identity: ToolExecutionIdentity | None,
+        codex_requester_id: str | None,
     ) -> ModelProvider:
+        assert codex_requester_id is None
         assert execution_identity is None
         built.append(model_config.id)
         return primary if model_config.id.endswith("primary") else backup
@@ -541,13 +544,6 @@ async def test_mid_turn_reloaded_implicit_summary_cannot_change_connections(
     expected: str | None,
 ) -> None:
     """A hot reload can replace the summary config but cannot change the retained reply's implicit slot."""
-
-    def codex(slot: str | None) -> ModelConfig:
-        route = {"auth_scope": "user"}
-        if slot is not None:
-            route["connection"] = slot
-        return ModelConfig(provider="codex", id="same-upstream", context_window=48_000, extra_kwargs=route)
-
     config, paths = _make_config(
         tmp_path,
         defaults_compaction=CompactionConfig(
@@ -555,10 +551,10 @@ async def test_mid_turn_reloaded_implicit_summary_cannot_change_connections(
             reserve_tokens=500,
             replay_window_tokens=8_000,
         ),
-        models={"default": codex(pinned), "summary": codex("work")},
+        models={"default": codex_history_model(pinned), "summary": codex_history_model("work")},
     )
     reloaded = config.model_copy(deep=True)
-    reloaded.models["default"] = codex(live)
+    reloaded.models["default"] = codex_history_model(live)
     current = config
 
     def reload_config() -> str:

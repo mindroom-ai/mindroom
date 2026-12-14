@@ -152,6 +152,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
     runtime_paths: RuntimePaths,
     *,
     execution_identity: ToolExecutionIdentity | None,
+    codex_requester_id: str | None,
 ) -> ModelProvider:
     """Return the bare adapter of the family that serves ``model_config.provider``."""
     provider = provider_route(model_config.provider)
@@ -160,9 +161,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
             codex_default_instructions=config.get_prompt("CODEX_DEFAULT_INSTRUCTIONS"),
-            codex_requester_id=_codex_owner(config, runtime_paths, execution_identity)
-            if is_user_scoped_codex_model(model_config)
-            else None,
+            codex_requester_id=codex_requester_id,
         )
         return build_openai_provider(model_config, runtime)
     if provider in _CLAUDE_PROVIDERS:
@@ -527,7 +526,6 @@ def _fallback_chain(
                 reference,
                 candidate.context_window,
                 build,
-                connection=candidate.codex_connection,
                 cooldown_key=_cooldown_key(
                     config,
                     reference,
@@ -555,7 +553,16 @@ def _build_single_provider(
         if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
             raise denial
     model_config = configured_model(config, runtime_paths, model_name)
-    adapter = _build_adapter(model_config, config, runtime_paths, execution_identity=execution_identity)
+    codex_owner = (
+        _codex_owner(config, runtime_paths, execution_identity) if is_user_scoped_codex_model(model_config) else None
+    )
+    adapter = _build_adapter(
+        model_config,
+        config,
+        runtime_paths,
+        execution_identity=execution_identity,
+        codex_requester_id=codex_owner,
+    )
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
     if variable := api_key_env_reference(model_config):
         adapter = WrappedProvider(adapter, partial(_unset_key_stage, variable=variable))
@@ -565,9 +572,6 @@ def _build_single_provider(
         provider=model_config.provider,
         configured_id=model_config.id,
         effective_id=adapter.identity.id,
-    )
-    codex_owner = (
-        _codex_owner(config, runtime_paths, execution_identity) if is_user_scoped_codex_model(model_config) else None
     )
     request_log = RequestLog(
         model_name=model_name,

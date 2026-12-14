@@ -19,6 +19,7 @@ from mindroom.providers.openai.codex_auth import (
     CODEX_AUTH_ISSUER,
     CODEX_CLIENT_ID,
     SHARED_CODEX_COOLDOWN_SCOPE,
+    USER_CODEX_CONNECTIONS_DIR,
     CodexAuthError,
     codex_login_status,
     codex_oauth_json,
@@ -77,7 +78,11 @@ def _owner(runtime_paths: RuntimePaths, user_id: str | None = None, connection: 
 
 def _stored_connections(default_home: Path) -> set[str]:
     try:
-        return {path.name for path in (default_home / "connections").iterdir() if valid_codex_connection(path.name)}
+        return {
+            path.name
+            for path in (default_home / USER_CODEX_CONNECTIONS_DIR).iterdir()
+            if valid_codex_connection(path.name)
+        }
     except FileNotFoundError:
         return set()
     except OSError as error:

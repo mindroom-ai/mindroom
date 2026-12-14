@@ -95,6 +95,7 @@ from tests.history_helpers import (
     _reported,
     _runtime_paths,
     _summarizer,
+    codex_history_model,
     compact_runs,
     folded_run_ids,
     replay_settings,
@@ -1233,22 +1234,16 @@ def test_summary_dispatch_respects_named_connection_on_retained_and_warm_routes(
     can_fork: bool,
     fallbacks: list[str],
 ) -> None:
-    def model(slot: str) -> ModelConfig:
-        return ModelConfig(
-            provider="codex",
-            id="same-upstream",
-            context_window=48_000,
-            extra_kwargs={"auth_scope": "user", "connection": slot},
-        )
-
     config, paths = _make_config(tmp_path)
-    config.models["summary"] = model("work")
+    config.models["summary"] = codex_history_model("work")
     config.models["default"] = (
-        ModelConfig(provider="openai", id="test-api", context_window=48_000) if live_slot == "api" else model(live_slot)
+        ModelConfig(provider="openai", id="test-api", context_window=48_000)
+        if live_slot == "api"
+        else codex_history_model(live_slot)
     )
     config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=500)
     active_config = config.model_copy(deep=True)
-    active_config.models["default"] = model(pinned_slot)
+    active_config.models["default"] = codex_history_model(pinned_slot)
     inputs = resolve_history_preparation_inputs(
         config=config,
         history_settings=config.resolve_scope("test_agent").history_settings,
@@ -1558,7 +1553,9 @@ def test_authored_fallback_reuses_only_the_same_bound_alias(
         _paths: RuntimePaths,
         *,
         execution_identity: ToolExecutionIdentity | None,
+        codex_requester_id: str | None,
     ) -> ModelProvider:
+        assert codex_requester_id is None
         assert execution_identity is identity
         builds.append(model.api_key)
         return summary_model(provider=model.provider, model_id=model.id)

@@ -36,6 +36,7 @@ __all__ = [
     "CODEX_BASE_URL",
     "CODEX_CLIENT_ID",
     "SHARED_CODEX_COOLDOWN_SCOPE",
+    "USER_CODEX_CONNECTIONS_DIR",
     "BorrowedCodexLogin",
     "CodexAuthError",
     "CodexLoginStatus",
@@ -114,10 +115,13 @@ def user_codex_cooldown_scope(user_id: str | None, connection: str | None = None
     return f":user:{user}" if connection is None else f":user:{user}:connection:{connection}"
 
 
+USER_CODEX_CONNECTIONS_DIR = "connections"
+
+
 def user_codex_home(storage_root: Path, user_id: str, connection: str | None = None) -> Path:
     """Locate the user's Codex login in primary-only storage."""
     home = storage_root / _MANAGED_CODEX_DIR / _user_codex_scope_key(user_id)
-    return home if connection is None else home / "connections" / connection
+    return home if connection is None else home / USER_CODEX_CONNECTIONS_DIR / connection
 
 
 def shared_codex_home(storage_root: Path) -> Path:

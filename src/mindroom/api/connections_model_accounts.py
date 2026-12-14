@@ -34,6 +34,8 @@ __all__ = [
     "router",
 ]
 
+_CODEX_DISPLAY_NAME = "Codex (ChatGPT)"
+
 router = APIRouter(prefix="/api/connections/model-accounts", tags=["connections"])
 
 
@@ -41,7 +43,7 @@ class ModelAccountEntry(BaseModel):
     """Configured models using this account and the owner's read-only login status."""
 
     provider: Literal["codex"] = "codex"
-    display_name: str = "Codex (ChatGPT)"
+    display_name: str = _CODEX_DISPLAY_NAME
     models: list[str]
     connected: bool
     has_credentials: bool
@@ -107,7 +109,7 @@ async def model_accounts(owner: _CurrentOwner) -> ModelAccountsResponse:
             entries.append(
                 ModelAccountEntry(
                     models=models.get(connection, []),
-                    display_name="Codex (ChatGPT)" if connection is None else f"Codex (ChatGPT) · {connection}",
+                    display_name=_CODEX_DISPLAY_NAME if connection is None else f"{_CODEX_DISPLAY_NAME} · {connection}",
                     connected=status.signed_in,
                     has_credentials=status.has_credentials,
                     plan_type=status.plan_type,

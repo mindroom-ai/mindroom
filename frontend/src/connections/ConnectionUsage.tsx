@@ -17,13 +17,17 @@ export function ConnectionUsage({
   usage: ModelAccountUsage;
   connected: boolean;
 }) {
-  const { reported_tokens_7d: tokens, limits_observed_at: observed } = usage;
+  const {
+    reported_tokens_7d: tokens,
+    limits_observed_at: observed,
+    incomplete,
+  } = usage;
   const [now, setNow] = useState(Date.now);
   const windows = usage.windows.filter(
-    ({ resets_at }) => Date.parse(resets_at ?? "") > now,
+    ({ resets_at }) => Date.parse(resets_at) > now,
   );
   const nextReset = Math.min(
-    ...windows.map(({ resets_at }) => Date.parse(resets_at ?? "")),
+    ...windows.map(({ resets_at }) => Date.parse(resets_at)),
   );
   useEffect(() => {
     if (!connected || !observed || !Number.isFinite(nextReset)) return;
@@ -37,7 +41,11 @@ export function ConnectionUsage({
       <p className="text-muted-foreground">
         MindRoom usage · last 7 days:{" "}
         {tokens === null ? (
-          "No attributed token reports"
+          incomplete ? (
+            "Unavailable"
+          ) : (
+            "No attributed token reports"
+          )
         ) : (
           <strong className="font-medium text-foreground">
             {tokens.toLocaleString()} tokens
@@ -47,6 +55,11 @@ export function ConnectionUsage({
       <p className="text-xs text-muted-foreground">
         From configured agents and other visible sessions.
       </p>
+      {incomplete && (
+        <p className="text-xs text-muted-foreground">
+          Some usage reports could not be read.
+        </p>
+      )}
       {connected && observed && windows.length > 0 && (
         <div className="space-y-1 rounded-md bg-muted/50 px-3 py-2">
           <p className="font-medium">
@@ -60,16 +73,11 @@ export function ConnectionUsage({
               {window.label}:{" "}
               <strong className="font-semibold text-foreground">
                 {usedPercent.format(window.used_percent / 100)} used
-              </strong>
-              {window.resets_at && (
-                <>
-                  {" "}
-                  · Resets{" "}
-                  <time dateTime={window.resets_at}>
-                    {allowanceTime.format(new Date(window.resets_at))}
-                  </time>
-                </>
-              )}
+              </strong>{" "}
+              · Resets{" "}
+              <time dateTime={window.resets_at}>
+                {allowanceTime.format(new Date(window.resets_at))}
+              </time>
             </p>
           ))}
         </div>

@@ -71,6 +71,7 @@ from tests.history_helpers import (
     _make_config,
     _runtime_paths,
     _session,
+    codex_history_model,
     folded_run_ids,
     replay_settings,
 )
@@ -787,26 +788,16 @@ def test_compaction_fallbacks_keep_the_summary_connection(
     *,
     add_active: bool,
 ) -> None:
-    def codex(slot: str | None, *fallbacks: str) -> ModelConfig:
-        extra = {"auth_scope": "user"} if slot is None else {"auth_scope": "user", "connection": slot}
-        return ModelConfig(
-            provider="codex",
-            id="same-upstream",
-            context_window=48_000,
-            extra_kwargs=extra,
-            fallbacks=list(fallbacks),
-        )
-
     def active_model(slot: str | None) -> ModelConfig:
         if slot == "api":
             return ModelConfig(provider="openai", id="test-api", context_window=48_000)
-        return codex(slot)
+        return codex_history_model(slot)
 
     config = _fallback_inheritance_config(tmp_path, override=CompactionOverrideConfig(enabled=True))
-    config.models["summary-model"] = codex(summary_slot, "fallback-model")
+    config.models["summary-model"] = codex_history_model(summary_slot, "fallback-model")
     config.models["fallback-model"].fallbacks = ["other-account", "summary-alias"]
-    config.models["other-account"] = codex("personal")
-    config.models["summary-alias"] = codex(summary_slot)
+    config.models["other-account"] = codex_history_model("personal")
+    config.models["summary-alias"] = codex_history_model(summary_slot)
     config.models["default"] = active_model(live_slot)
     active_config = config.model_copy(deep=True)
     active_config.models["default"] = active_model(pinned_slot)

@@ -272,7 +272,7 @@ class ResponsesSettings(_WireSettings):
     timeout: float | None = None
     # Codex CLI login.
     auth_scope: CodexAuthScope = "shared"
-    codex_home: str | None = None
+    codex_home: str | None = field(default=None, metadata=SECRET)
     connection: str | None = field(default=None, metadata=SECRET)
     prompt_cache_key: str | None = None
     session_id: str | None = None

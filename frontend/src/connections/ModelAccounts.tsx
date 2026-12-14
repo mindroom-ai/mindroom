@@ -66,22 +66,36 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
   const sectionId = shared ? "shared-model-connections" : "model-accounts";
   const send = shared ? requestDashboard : requestConnection;
   const [accounts, setAccounts] = useState<Account[]>([]);
-  const [usage, setUsage] = useState<ModelAccountUsage[]>([]);
+  const [usage, setUsage] = useState<
+    ModelAccountUsage[] | "loading" | "error" | null
+  >(null);
+  const usageRequest = useRef<AbortController | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
-  const [usageRevision, setUsageRevision] = useState(0);
   const visible = accounts.length > 0;
   const named = accounts.some((account) => account.connection);
-  const refreshUsage = useCallback((connection?: string) => {
-    setUsage((current) =>
-      current.map((row) =>
-        row.connection === (connection ?? null)
-          ? { ...row, windows: [], limits_observed_at: null }
-          : row,
-      ),
-    );
-    setUsageRevision((value) => value + 1);
+  const canShowUsage =
+    !shared && accounts.some((account) => account.models.length > 0);
+  const clearUsage = useCallback(() => {
+    usageRequest.current?.abort();
+    setUsage(null);
   }, []);
+
+  async function showUsage() {
+    const controller = new AbortController();
+    usageRequest.current = controller;
+    setUsage("loading");
+    try {
+      const result = await requestConnection<ModelAccountUsage[]>(
+        `${path}/codex/usage`,
+        controller.signal,
+      );
+      if (!controller.signal.aborted) setUsage(result);
+    } catch {
+      if (!controller.signal.aborted) setUsage("error");
+    }
+  }
+
   const updateAccount = useCallback<UpdateAccount>((connection, update) => {
     setAccounts((current) =>
       current.flatMap((account) => {
@@ -107,23 +121,7 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
     return () => controller.abort();
   }, [path, retry, send]);
 
-  useEffect(() => {
-    if (shared || !visible) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    void requestConnection<ModelAccountUsage[]>(
-      `${path}/codex/usage`,
-      signal,
-    ).then(
-      (response) => {
-        if (!signal.aborted) setUsage(response);
-      },
-      () => {
-        if (!signal.aborted) setUsage([]);
-      },
-    );
-    return () => controller.abort();
-  }, [path, shared, usageRevision, visible]);
+  useEffect(() => () => usageRequest.current?.abort(), []);
 
   useEffect(() => {
     if (visible && window.location.hash === `#${sectionId}`)
@@ -154,12 +152,29 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
       className="space-y-4"
       aria-labelledby={`${sectionId}-heading`}
     >
-      <h2
-        id={`${sectionId}-heading`}
-        className="text-lg font-semibold tracking-tight"
-      >
-        {shared ? "Shared Model Connections" : "Model accounts"}
-      </h2>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2
+          id={`${sectionId}-heading`}
+          className="text-lg font-semibold tracking-tight"
+        >
+          {shared ? "Shared Model Connections" : "Model accounts"}
+        </h2>
+        {canShowUsage && !Array.isArray(usage) && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={usage === "loading"}
+            onClick={() => void showUsage()}
+          >
+            {usage === "loading" ? "Loading usage…" : "Show usage"}
+          </Button>
+        )}
+      </div>
+      {canShowUsage && usage === "error" && (
+        <p role="alert" className="text-sm text-muted-foreground">
+          Could not load usage.
+        </p>
+      )}
       {shared && (
         <Alert>
           <AlertDescription>
@@ -179,11 +194,16 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
           path={path}
           shared={shared}
           send={send}
-          usage={usage.find(
-            (reading) => reading.connection === (account.connection ?? null),
-          )}
+          usage={
+            account.models.length > 0 && Array.isArray(usage)
+              ? usage.find(
+                  (reading) =>
+                    reading.connection === (account.connection ?? null),
+                )
+              : undefined
+          }
           updateAccount={updateAccount}
-          onRefreshUsage={refreshUsage}
+          onInvalidateUsage={clearUsage}
         />
       ))}
     </section>
@@ -198,7 +218,7 @@ function ModelAccountRow({
   send,
   usage,
   updateAccount,
-  onRefreshUsage,
+  onInvalidateUsage,
 }: {
   account: Account;
   named: boolean;
@@ -207,7 +227,7 @@ function ModelAccountRow({
   send: typeof requestConnection;
   usage?: ModelAccountUsage;
   updateAccount: UpdateAccount;
-  onRefreshUsage: (connection?: string) => void;
+  onInvalidateUsage: () => void;
 }) {
   const { connection } = account;
   const headingId = useId();
@@ -257,6 +277,7 @@ function ModelAccountRow({
             plan_type: null,
           }),
         }));
+        if (!shared) onInvalidateUsage();
         setRefresh(true);
       }
     } catch (cause) {
@@ -288,8 +309,8 @@ function ModelAccountRow({
         const next = accounts.find((row) => row.connection === connection);
         // A whole-list response can be stale for a sibling with a concurrent action. Only update this row.
         updateAccount(connection, () => next ?? null);
-        if (pending && next && next.challenge?.status !== "pending" && !shared)
-          onRefreshUsage(connection);
+        if (pending && next?.challenge?.status !== "pending" && !shared)
+          onInvalidateUsage();
       } catch (cause) {
         if (!signal.aborted)
           setError({
@@ -312,7 +333,7 @@ function ModelAccountRow({
   }, [
     busy,
     connection,
-    onRefreshUsage,
+    onInvalidateUsage,
     path,
     pending,
     refresh,

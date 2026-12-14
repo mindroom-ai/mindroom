@@ -306,7 +306,9 @@ async def test_mid_turn_gate_judges_new_queues_with_reloaded_config(
         _paths: RuntimePaths,
         *,
         execution_identity: ToolExecutionIdentity | None,
+        codex_requester_id: str | None,
     ) -> ScriptedModel:
+        assert codex_requester_id is None
         assert execution_identity is None
         return providers[model_config.id]
 

@@ -293,7 +293,6 @@ def _resolve_compaction_fallbacks(
     *,
     allow_active_connection: bool,
 ) -> tuple[CompactionFallbackCandidate, ...]:
-
     pinned = active_config.models.get(active)
     refs = config.fallback_references(primary) if primary in config.models else []
     active_reference = active_config.effective_model_reference(active)
@@ -315,7 +314,7 @@ def _resolve_compaction_fallbacks(
         break
     else:
         if allow_active_connection:
-            # A named summary needs an authored API fallback, just as it cannot implicitly switch Codex slots.
+            # Only the same connection may use the retained active route as an implicit last resort.
             refs.append(active)
     candidates = []
     for name in refs:

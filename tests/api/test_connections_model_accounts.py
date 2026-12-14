@@ -822,6 +822,61 @@ async def test_connection_listing_failure_keeps_default_configured_and_pending_r
 
 
 @pytest.mark.asyncio
+async def test_model_usage_marks_unreadable_sources_without_disclosing_them(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+) -> None:
+    paths, headers = portal
+    publish_api_payload(
+        main.app,
+        {
+            "models": {"default": _CODEX, "work": _named("work")},
+            "agents": {name: {"display_name": name, "model": "work"} for name in ("ok", "broken")},
+        },
+    )
+    now = time.time()
+    root = agent_session_namespace(paths) / "agents"
+    persist_runs(
+        create_agent_state_storage("ok", root / "ok"),
+        ConversationSession(kind="agent", session_id="usage", owner_id="ok"),
+        RunRecord(
+            run_id="reported",
+            status=RunStatus.completed,
+            provider_calls=(
+                ProviderCall(
+                    provider_attempt_id="attempt",
+                    provider="OpenAI Codex",
+                    model_id="gpt-6.2-sol",
+                    started_at=now,
+                    duration_ms=1,
+                    outcome="completed",
+                    tokens=TokenCounts(total_tokens=8),
+                    codex_usage_scope=user_codex_usage_scope(_ALICE, "work"),
+                ),
+            ),
+        ),
+    )
+    broken = root / "broken" / "sessions" / "broken.db"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+        endpoint = f"{_PATH}/codex/usage"
+        absent = await client.get(endpoint, headers=headers["alice"])
+        assert absent.status_code == 200
+        assert not any(row["incomplete"] for row in absent.json())
+
+        broken.parent.mkdir(parents=True)
+        broken.write_bytes(b"this is not a SQLite database")
+        partial = await client.get(endpoint, headers=headers["alice"])
+        assert partial.status_code == 200
+        assert str(broken) not in partial.text
+        assert "broken" not in partial.text
+        assert {row["connection"]: (row["reported_tokens_7d"], row["incomplete"]) for row in partial.json()} == {
+            None: (None, True),
+            "work": (8, True),
+        }
+        override = await client.post(f"{_PATH}/codex/disconnect?connection=work", headers=headers["alice"])
+        assert override.status_code == 400
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("secondary_reset", [None, -300], ids=["no-reset", "expired-reset"])
 async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
     portal: tuple[RuntimePaths, dict[str, dict[str, str]]],

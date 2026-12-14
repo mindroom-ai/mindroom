@@ -66,13 +66,12 @@ _UNAVAILABLE_COOLDOWN_SECONDS = 120.0
 
 @dataclass(frozen=True, slots=True)
 class ChainModel:
-    """One fallback model: its configured reference, context window, provider builder, and cooldown key."""
+    """A model eligible on the selected route, built lazily with a per-account cooldown key."""
 
     name: str
     context_window: int | None
     build: Callable[[], ModelProvider]
     cooldown_key: str
-    connection: str | None = None
 
 
 def _follows_fallback(messages: Sequence[Message]) -> bool:
@@ -291,13 +290,13 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 yield event
         return
 
-    primary = ChainModel(model_name, None, lambda: inner, cooldown_key, connection)
+    primary = ChainModel(model_name, None, lambda: inner, cooldown_key)
     pinned = request.overrides.warm_cache_only or request.compact_on_demand
     members = [primary] if pinned else _in_turn(primary, chain, request.refused_routes)
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
     seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
     failure: tuple[str, ProviderError] | None = None
-    login_required_provider = login_required_connection = None
+    login_required_provider = None
     excluded_by_size = False
     saw_reasoning = False
     for member in members:
@@ -318,7 +317,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             model_name=member.name,
             capabilities=provider.capabilities,
             login_required_provider=login_required_provider if is_fallback else None,
-            login_required_connection=login_required_connection if is_fallback else None,
+            login_required_connection=connection if is_fallback and login_required_provider is not None else None,
         )
         selection: tuple[StreamEvent, ...] = (ReasoningReset(), selected) if saw_reasoning else (selected,)
         committed_output = committed_tool = False
@@ -389,7 +388,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 and isinstance(error, AuthenticationFailed)
                 and error.code == PROVIDER_LOGIN_REQUIRED
             ):
-                login_required_provider, login_required_connection = error.provider, member.connection
+                login_required_provider = error.provider
         else:
             _clear_cooldown(member.cooldown_key, seen[member.cooldown_key])
             if not pinned and request.refused_routes is not None:

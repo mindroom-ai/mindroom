@@ -126,11 +126,12 @@ export interface ModelAccount {
 export interface ModelAccountUsage {
   connection: string | null;
   reported_tokens_7d: number | null;
+  incomplete: boolean;
   windows: {
     id: string;
     label: string;
     used_percent: number;
-    resets_at: string | null;
+    resets_at: string;
   }[];
   limits_observed_at: string | null;
 }

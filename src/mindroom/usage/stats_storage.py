@@ -325,16 +325,10 @@ def _discover_usage_sources(
 
         try:
             backend = get_postgres_backend(settings, initialize=False)
-            return (
-                ()
-                if backend is None
-                else tuple(
-                    sorted(
-                        _postgres_sources(backend, root, config, include_private=include_private),
-                        key=lambda item: item.path_label,
-                    ),
-                )
-            )
+            if backend is None:
+                return ()
+            postgres_sources = _postgres_sources(backend, root, config, include_private=include_private)
+            return tuple(sorted(postgres_sources, key=lambda item: item.path_label))
         except (Error, OSError):
             return (_discovery_unavailable("admin"),)
     namespace = agent_session_namespace(runtime_paths).relative_to(root)
