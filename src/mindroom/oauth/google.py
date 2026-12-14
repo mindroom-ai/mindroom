@@ -233,6 +233,17 @@ def _can_attempt_client_setup(provider_id: str, runtime_paths: RuntimePaths, on_
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _GoogleClientSetupCheck:
+    """Bind the offline setup check by value so rebuilt providers compare equal."""
+
+    provider_id: str
+
+    def __call__(self, runtime_paths: RuntimePaths, on_loopback: bool) -> bool:
+        """Check whether client setup is available for this provider."""
+        return _can_attempt_client_setup(self.provider_id, runtime_paths, on_loopback)
+
+
 def _desktop_client_metadata(payload: object) -> dict[str, Any] | None:
     """Validate paired desktop metadata without treating a relay cache as a direct Google client."""
     if not isinstance(payload, Mapping) or payload.get(PLATFORM_RELAY_MARKER) is True:
@@ -293,6 +304,14 @@ async def _google_runtime_bootstrapper(
         credentials[_GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY] = time.time()
         await run_blocking_until_complete(manager.save_credentials, _GOOGLE_SHARED_OAUTH_CLIENT_SERVICE, credentials)
     return endpoints
+
+
+async def _google_runtime_bootstrapper_for_refresh(
+    provider: OAuthProvider,
+    runtime_paths: RuntimePaths,
+) -> OAuthRuntimeEndpoints:
+    """Resolve endpoints for refresh without provisioning a new client."""
+    return await _google_runtime_bootstrapper(provider, runtime_paths, for_refresh=True)
 
 
 async def _fetch_paired_desktop_client(runtime_paths: RuntimePaths) -> dict[str, Any] | None:
@@ -441,8 +460,8 @@ def google_oauth_provider(provider_id: str) -> OAuthProvider:
         pkce_code_challenge_method="S256",
         runtime_bootstrapper=OAuthRuntimeBootstrapper(
             _google_runtime_bootstrapper,
-            partial(_can_attempt_client_setup, provider_id),
-            resolve_for_refresh=partial(_google_runtime_bootstrapper, for_refresh=True),
+            _GoogleClientSetupCheck(provider_id),
+            resolve_for_refresh=_google_runtime_bootstrapper_for_refresh,
         ),
         status_capabilities=spec.status_capabilities,
         optional_scopes=dict(spec.optional_service_scopes),

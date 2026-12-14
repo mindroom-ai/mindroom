@@ -207,6 +207,17 @@ def test_each_google_provider_declares_its_service_on_the_shared_google_contract
     assert provider.token_parser is _google_token_parser
 
 
+@pytest.mark.parametrize("provider_id", [provider.id for provider in google_oauth_providers()])
+def test_google_provider_definitions_compare_equal(provider_id: str) -> None:
+    """Rebuilding a provider preserves its value, including its bootstrap callbacks."""
+    provider = google_oauth_provider(provider_id)
+    rebuilt = google_oauth_provider(provider_id)
+
+    assert isinstance(provider.runtime_bootstrapper, OAuthRuntimeBootstrapper)
+    assert provider.runtime_bootstrapper == rebuilt.runtime_bootstrapper
+    assert provider == rebuilt
+
+
 def test_builtin_google_workspace_providers_join_the_google_consent_group() -> None:
     """Providers whose scopes are unverified on the provisioned client keep their own sign-ins."""
     groups = {p.id: p.consent_group for p in google_oauth_providers()}
