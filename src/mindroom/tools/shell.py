@@ -638,7 +638,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             return None
 
         def _background_log_policy(self, log_root: Path | None) -> BackgroundLogPolicy:
-            if log_root is None:
+            if log_root is None or not _shell_log_dirs_writable(log_root):
                 temp_root = (
                     self._process_environ.get("TMPDIR") if self._process_environ else None
                 ) or tempfile.gettempdir()
@@ -662,10 +662,9 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             *,
             bg_scope: ShellBackgroundScope | None,
             kill_after: int | None,
-            log_root: Path | None,
+            background_log: BackgroundLogPolicy | None,
             local_policy: LocalSandboxPolicy | None,
         ) -> Callable[..., Awaitable[ShellRunResult]]:
-            background_log = self._background_log_policy(log_root) if bg_scope is not None else None
             if local_policy is not None:
                 return functools.partial(run_foreground, stdin=subprocess.DEVNULL, sandbox=local_policy)
             if self._supervisor_socket is not None:
@@ -859,7 +858,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             read_only = (
                 (local_policy is not None and local_policy.mode == "read_only")
                 or mount_read_only
-                or (log_root is not None and not _shell_directory_writable(log_root))
+                or (log_root is not None and not await asyncio.to_thread(_shell_directory_writable, log_root))
             )
             output_destination, spill_policy = _shell_output_policies(
                 allow_spill=not read_only,
@@ -868,15 +867,18 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             scope = None if inline_only or local_policy is not None else current_shell_background_scope()
             wait_limit = default_run_timeout_seconds()
             bg_scope = scope if scope is not None and (kill_after is None or kill_after > wait_limit) else None
-            if read_only or (bg_scope is not None and log_root is not None and not _shell_log_dirs_writable(log_root)):
-                log_root = None
+            background_log = (
+                await asyncio.to_thread(self._background_log_policy, None if read_only else log_root)
+                if bg_scope is not None
+                else None
+            )
             runner = (
                 functools.partial(run_foreground, stdin=subprocess.DEVNULL, kill_group_after_exit=True)
                 if inline_only
                 else self._command_runner(
                     bg_scope=bg_scope,
                     kill_after=kill_after,
-                    log_root=log_root,
+                    background_log=background_log,
                     local_policy=local_policy,
                 )
             )

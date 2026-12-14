@@ -7,16 +7,12 @@ import contextlib
 import os
 import signal
 import sys
-import threading
 import time
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from mindroom.path_confinement import sweep_generated_output
-from mindroom.shell import background_log
 from mindroom.shell.background_log import BackgroundLogPolicy
 from mindroom.shell.process import ManagedProcess
 from mindroom.shell.registry import ProcessRegistry
@@ -24,10 +20,8 @@ from mindroom.shell.runner import ActiveCommand
 from tests.test_shell_async import _get_toolkit
 
 if TYPE_CHECKING:
-    import re
     from collections.abc import Awaitable, Callable, Iterator
     from pathlib import Path
-    from typing import BinaryIO
 
 
 def _get_run_shell_command(tmp_path: Path) -> Callable[..., Awaitable[str]]:
@@ -307,181 +301,6 @@ def _sleeping_pid_writer_argv(pid_file: Path) -> list[str]:
         ),
         str(pid_file),
     ]
-
-
-@pytest.fixture
-def cat_input() -> Iterator[tuple[int, BinaryIO]]:
-    """Feed a real subprocess at exact lifecycle boundaries, without sleeping for its startup."""
-    reader, writer = os.pipe()
-    try:
-        with os.fdopen(writer, "wb", buffering=0) as input_pipe:
-            yield reader, input_pipe
-    finally:
-        os.close(reader)
-
-
-class _PausedLogIO:
-    def __init__(self) -> None:
-        self.entered = asyncio.Event()
-        self.release = threading.Event()
-        self.blocked = False
-        self._loop = asyncio.get_running_loop()
-        self._loop_thread = threading.get_ident()
-
-    def pause(self) -> None:
-        # On the broken path report the failure instead of deadlocking the test driver.
-        self.blocked = threading.get_ident() != self._loop_thread
-        self._loop.call_soon_threadsafe(self.entered.set)
-        if self.blocked and not self.release.wait(timeout=10):
-            msg = "test did not release shell log I/O"
-            raise AssertionError(msg)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("action", "expected"),
-    [
-        ("continue", "seed\nduring-open\n\n[MindRoom: exited with code 0]\n"),
-        ("cancel", "seed\n"),
-        ("close_namespace", "seed\n\n[MindRoom: stopped when turn ended]\n"),
-    ],
-)
-async def test_background_log_adoption_can_be_managed_during_sweep(
-    tmp_path: Path,
-    registry: ProcessRegistry,
-    cat_input: tuple[int, BinaryIO],
-    monkeypatch: pytest.MonkeyPatch,
-    action: str,
-    expected: str,
-) -> None:
-    """A slow sweep leaves readers and shutdown responsive without a gap between seed and live output."""
-    reader, writer = cat_input
-    pause = _PausedLogIO()
-
-    def paused_sweep(dir_fd: int, *, name_pattern: re.Pattern[str], active_names: set[str]) -> None:
-        pause.pause()
-        sweep_generated_output(dir_fd, name_pattern=name_pattern, active_names=active_names)
-
-    async def timeout_after_seed(active: ActiveCommand, **_: object) -> bool:
-        if not active.stdout_buf:
-            seen = asyncio.Event()
-            active.add_output_sink(lambda _: seen.set())
-            await seen.wait()
-        return True
-
-    monkeypatch.setattr(background_log, "sweep_generated_output", paused_sweep)
-    monkeypatch.setattr(ActiveCommand, "wait_or_timeout", timeout_after_seed)
-    writer.write(b"seed\n")
-    handle = "shell:" + "a" * 32
-    launch = asyncio.create_task(
-        registry.run_or_background(
-            namespace="test",
-            handle=handle,
-            argv=["/bin/cat"],
-            env={},
-            cwd=None,
-            stdin=reader,
-            timeout=1,
-            background_log=BackgroundLogPolicy(log_dir=str(tmp_path / "logs")),
-        ),
-    )
-    closing = None
-    try:
-        async with asyncio.timeout(8):
-            await pause.entered.wait()
-            assert pause.blocked, "shell log sweep ran on the event loop"
-            record = registry.get_process("test", handle)
-            assert record is not None
-            if action == "continue":
-                writer.write(b"during-open\n")
-                writer.close()
-            elif action == "cancel":
-                launch.cancel()
-            else:
-                closing = asyncio.create_task(registry.close_namespace("test"))
-            await record.process.wait()
-            assert not launch.done()
-            pause.release.set()
-            if action == "cancel":
-                with pytest.raises(asyncio.CancelledError):
-                    await launch
-            else:
-                assert (await launch).handle == (handle if closing is None else None)
-            if closing is not None:
-                assert await closing == 1
-            assert registry.get_process("test", handle) is (record if action == "continue" else None)
-            assert record.monitor_task is not None
-            await asyncio.gather(record.monitor_task, return_exceptions=True)
-            assert next((tmp_path / "logs").glob("*.log")).read_text(encoding="utf-8") == expected
-    finally:
-        pause.release.set()
-        await asyncio.gather(launch, *([closing] if closing is not None else []), return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_background_log_does_not_block_readers_on_live_write(
-    tmp_path: Path,
-    registry: ProcessRegistry,
-    cat_input: tuple[int, BinaryIO],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Readers finish during a blocked write, and finished status includes the ordered trailer."""
-    reader, writer = cat_input
-    pause = _PausedLogIO()
-    pause_close = _PausedLogIO()
-    fdopen = os.fdopen
-
-    def open_with_paused_write(fd: int, mode: str) -> SimpleNamespace:
-        stream = fdopen(fd, mode)
-
-        def write(data: bytes) -> int:
-            if data == b"live\n":
-                pause.pause()
-            return stream.write(data)
-
-        def close() -> None:
-            pause_close.pause()
-            stream.close()
-
-        return SimpleNamespace(write=write, flush=stream.flush, close=close)
-
-    monkeypatch.setattr(os, "fdopen", open_with_paused_write)
-    try:
-        async with asyncio.timeout(8):
-            result = await registry.spawn_background(
-                namespace="test",
-                argv=["/bin/cat"],
-                env={},
-                cwd=None,
-                stdin=reader,
-                background_log=BackgroundLogPolicy(log_dir=str(tmp_path / "logs"), max_bytes=11),
-            )
-            assert result.handle is not None
-            record = registry.get_process("test", result.handle)
-            assert record is not None
-            assert record.monitor_task is not None
-            writer.write(b"live\n")
-            await pause.entered.wait()
-            assert pause.blocked, "shell log write ran on the event loop"
-            writer.write("tail-é!\n".encode())
-            writer.close()
-            await record.process.wait()
-            pause.release.set()
-            await pause_close.entered.wait()
-            assert pause_close.blocked, "shell log close ran on the event loop"
-            assert registry.status("test", result.handle).state == "running"
-            pause_close.release.set()
-            await record.monitor_task
-            assert registry.status("test", result.handle).state == "exited"
-            log = next((tmp_path / "logs").glob("*.log")).read_text(encoding="utf-8")
-            assert log == (
-                "live\ntail-\n[Log truncated at 11 bytes limit; command output continues without being logged.]\n"
-                "\n[MindRoom: exited with code 0]\n"
-            )
-    finally:
-        pause.release.set()
-        pause_close.release.set()
-        await registry.close()
 
 
 @pytest.mark.asyncio

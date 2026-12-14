@@ -68,6 +68,7 @@ class BackgroundProcess:
     log_file: BackgroundLogWriter | None = field(default=None, repr=False)
     stop_reason: StopReason | None = field(default=None, repr=False)
     monitor_task: asyncio.Task[None] | None = field(default=None, repr=False)
+    _process_cleaned_up: bool = field(default=False, init=False, repr=False)
 
     @property
     def process(self) -> asyncio.subprocess.Process:
@@ -89,7 +90,7 @@ class BackgroundProcess:
 
     def signal(self, *, force: bool = False) -> bool:
         """Send SIGTERM, or SIGKILL with *force*, to this command's processes; report whether delivered."""
-        if not self.managed.signal(signal.SIGKILL if force else signal.SIGTERM):
+        if self._process_cleaned_up or not self.managed.signal(signal.SIGKILL if force else signal.SIGTERM):
             return False
         if (active_spool := self._active_spool) is not None:
             active_spool.incomplete = True
@@ -140,17 +141,16 @@ def _adopted_message(
 def _stop_record(record: BackgroundProcess, *, stop_reason: StopReason | None = None) -> None:
     if record.output_capture is not None:
         record.output_capture.spool.close()
-    was_running = not record.finished
-    if was_running:
+    needs_stop = not record.finished and not record._process_cleaned_up
+    if needs_stop:
         record.stop_reason = record.stop_reason or stop_reason
         record.managed.kill_tree()
-    record._seal_log(with_trailer=stop_reason is not None and was_running)
+    record._seal_log(with_trailer=stop_reason is not None and needs_stop)
     if record.monitor_task is not None:
         record.monitor_task.cancel()
 
 
-def _kill_record(record: BackgroundProcess, *, stop_reason: StopReason) -> None:
-    _stop_record(record, stop_reason=stop_reason)
+def _finish_stop_sync(record: BackgroundProcess) -> None:
     if record.log_file is not None:
         record.log_file.finish()
     record._mark_finished()
@@ -335,7 +335,8 @@ class ProcessRegistry:
     def discard(self, handle: str) -> None:
         """Kill and drop one background record whose handle is undeliverable or no longer needed."""
         if (record := self._records.pop(handle, None)) is not None:
-            _kill_record(record, stop_reason="stopped")
+            _stop_record(record, stop_reason="stopped")
+            _finish_stop_sync(record)
 
     async def close_namespace(self, namespace: str) -> int:
         """Stop and remove all processes currently registered in *namespace*."""
@@ -359,7 +360,10 @@ class ProcessRegistry:
     def kill_all(self) -> None:
         """Synchronously force-kill every unfinished process tree in this registry and clear it."""
         for record in self._records.values():
-            _kill_record(record, stop_reason="stopped")
+            _stop_record(record, stop_reason="stopped")
+        # A stuck log must not delay signalling another command.
+        for record in self._records.values():
+            _finish_stop_sync(record)
         self._records.clear()
 
     def _reserve_handle(self, handle: str | None) -> ShellRunResult | None:
@@ -562,6 +566,8 @@ class ProcessRegistry:
                 drain_timeout = 2.0 if should_kill else POST_EXIT_READER_GRACE_SECONDS
                 await asyncio.wait([stdout_reader, stderr_reader], timeout=drain_timeout)
                 await cancel_pending_tasks(stdout_reader, stderr_reader)
+                # Nothing should signal this tree again while it waits for its log to close.
+                record._process_cleaned_up = True
                 if (live := self._records.get(handle)) is not None:
                     if (spool := live._active_spool) is not None and not spool.closed:
                         spool.incomplete |= stdout_reader.cancelled() or stderr_reader.cancelled()

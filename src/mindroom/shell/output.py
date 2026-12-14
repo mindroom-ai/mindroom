@@ -402,6 +402,7 @@ def format_auto_background_message(
         with contextlib.suppress(ValueError):
             shown = str(log_path.relative_to(Path(display_root)))
     display_path = shlex.quote(shown)
+    absolute_path = shlex.quote(str(log_path.absolute()))
     lifetime_line = (
         f"It will be stopped after {max_runtime_seconds:g}s total, or automatically when this turn ends."
         if max_runtime_seconds is not None
@@ -410,8 +411,11 @@ def format_auto_background_message(
     lines = [
         f"Still running after {timeout:g}s; moved to the background (PID {pid}).",
         f"Log: {display_path} (receives ongoing stdout+stderr and ends with the exit status).",
-        f"Wait: end=$((SECONDS+110)); while ((SECONDS<end)) && kill -0 {pid} 2>/dev/null; do sleep 2; done "
-        f"&& tail -n 200 -- {shlex.quote(str(log_path.absolute()))}",
+        # The log worker appends the final [MindRoom: ...] line after flushing accepted output.
+        f"Wait: (end=$((SECONDS+110)); until ! kill -0 {pid} 2>/dev/null "
+        f"&& [[ $(tail -n 1 -- {absolute_path} 2>/dev/null) == '[MindRoom: '*']' ]]; do "
+        "((SECONDS<end)) || { echo 'Timed out waiting for the background log.' >&2; exit 1; }; sleep 2; done) "
+        f"&& tail -n 200 -- {absolute_path}",
         f"Stop: kill -- -{pid}",
         lifetime_line,
     ]
