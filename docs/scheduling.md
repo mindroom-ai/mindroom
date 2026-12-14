@@ -101,6 +101,7 @@ Set a positive integer `history_limit` to cap each run to recent messages, and p
 
 Schedules are visible by default.
 Pass `silent=True` to `scheduler(action="create", ...)` (or `action="edit"`) when the trigger and routine no-report results should stay out of the room timeline.
+For a visible wake sent directly to an agent or team, a successful response consisting solely of `NO_REPLY` (any case) still leaves a collapsed audit instead of a reply; reports arrive whole rather than streaming.
 
 ```python
 scheduler(

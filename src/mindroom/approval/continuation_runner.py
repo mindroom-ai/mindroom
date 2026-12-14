@@ -981,7 +981,7 @@ class ApprovalContinuationRunner:
             provisional_ai_run = streaming_ai_run_content(model)
             if (handle := current_span()) is not None:
                 handle.set_reply_model(model)
-        # Streaming requesters watch the resumed work in the reply it continues, unless the turn is quiet.
+        # Streaming requesters watch the resumed work in the reply it continues, unless delivery is collected.
         # Progress closes before any terminal edit, which stays owned below.
         progress_scope: AbstractAsyncContextManager[ProgressStream | None] = (
             self.deps.delivery_gateway.stream_progress(
@@ -993,7 +993,7 @@ class ApprovalContinuationRunner:
                 visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(target),
                 pending_mid_turn_callback=self.lifecycle_coordinator.pending_mid_turn_callback(target),
             )
-            if not request.quiet
+            if not request.collect_reply
             and await should_use_streaming(
                 self.locked.client(),
                 claimed.room_id,
@@ -1986,7 +1986,7 @@ class ApprovalContinuationRunner:
             model_name=current.runtime_model_name,
             error_info=failure.error_info if failure.kind is ApprovalFailureKind.ERROR else None,
             turn_restrictions=current.origin.restrictions,
-            silent_schedule=current.silent_schedule,
+            silent_schedule=current.silent_schedule if current.origin.silent else None,
         )
         # The reply's records show the note; the finish ends the reply.
         return written and await self.deps.replies.finish_approval(current.approval_id)

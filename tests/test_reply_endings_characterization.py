@@ -42,12 +42,21 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import (
+    AUTOMATION_ORIGIN_KEY,
+    ORIGINAL_SENDER_KEY,
+    PER_FIRE_THREAD_ROOT_KEY,
+    SOURCE_KIND_KEY,
+    TURN_RESTRICTIONS_KEY,
+)
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
+    HOOK_DISPATCH_SOURCE_KIND,
     REACTIVE_TRIGGER_SOURCE_KIND,
+    SCHEDULED_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
 )
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.approval_calls import CallKey
@@ -1379,6 +1388,189 @@ async def test_silent_trigger_wake_dispatches_and_settles_in_matrix(
         assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == expected
         assert SILENT_SCHEDULE_CLEARTEXT_KEY not in content
     assert "m.relates_to" not in content
+
+
+@pytest.mark.parametrize(
+    ("source_kind", "id_metadata", "task_id", "thread_id", "show_tool_calls"),
+    [
+        (SCHEDULED_SOURCE_KIND, {"io.mindroom.scheduled_task_id": "poll"}, "poll", _SOURCE, True),
+        (SCHEDULED_SOURCE_KIND, {}, _SOURCE, _SOURCE, False),
+        (REACTIVE_TRIGGER_SOURCE_KIND, {"io.mindroom.reactive_trigger.id": "reactive"}, "reactive", "$thread", False),
+        (EXTERNAL_TRIGGER_SOURCE_KIND, {"io.mindroom.external_trigger.id": "callback"}, "callback", None, False),
+    ],
+)
+async def test_visible_automation_no_reply_audits_without_showing_a_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_kind: str,
+    id_metadata: dict[str, str],
+    task_id: str,
+    thread_id: str | None,
+    show_tool_calls: bool,
+) -> None:
+    """A visible, addressed wake does real work but emits only one audit for a standalone marker."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        seed_source=False,
+        show_tool_calls=show_tool_calls,
+        tools=["calculator"],
+        scripts={
+            "default": [
+                calls(tool_call("calculate", "check", action="multiply", a=6, b=7)),
+                answer("  no_REpLy  ", usage(42, 3)),
+            ],
+        },
+    )
+    if thread_id is None:
+        turn.bot.config.agents["general"].thread_mode = "room"
+    sender = turn.bot.matrix_id.full_id
+    content: dict[str, object] = {
+        "body": "Check disk usage",
+        "msgtype": "m.text",
+        "m.mentions": {"user_ids": [sender]},
+        ORIGINAL_SENDER_KEY: _REQUESTER,
+        SOURCE_KIND_KEY: source_kind,
+        **id_metadata,
+    }
+    if thread_id == _SOURCE:
+        content[PER_FIRE_THREAD_ROOT_KEY] = True
+    elif thread_id is not None:
+        content["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread_id}
+    await _dispatch_room_message(turn, _SOURCE, 2, content, sender=sender)
+    await drain_coalescing(turn.bot)
+
+    assert not turn.homeserver.bodies
+    [audit] = turn.homeserver.audits.values()
+    assert len(turn.homeserver.audit_attempts) == 1
+    assert audit[SOURCE_KIND_KEY] == source_kind
+    assert audit[SILENT_SCHEDULE_CLEARTEXT_KEY] is audit[SUPPRESS_PUSH_KEY] is True
+    run = audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]
+    assert (run["outcome"], run["task_id"], run["trigger_event_id"], run.get("thread_id")) == (
+        "no_report",
+        task_id,
+        _SOURCE,
+        thread_id,
+    )
+    relation = {"rel_type": "m.reference", "event_id": thread_id} if thread_id else None
+    assert audit.get("m.relates_to") == relation
+    assert 0 < run["started_at_ms"] <= run["ended_at_ms"]
+    assert audit[AI_RUN_METADATA_KEY]["status"] == "completed"
+    assert audit[AI_RUN_METADATA_KEY]["usage"]["total_tokens"] == 45
+    [call] = _trace_events(audit)
+    assert call["tool_call_id"] == "check"
+    assert "42" in call["result_preview"]
+    assert (await turn.reply()).event_id is None
+    assert not await turn.pending()
+    assert turn.bot.client.room_typing.await_args_list
+    turn.bot.client.room_redact.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["report", "empty", "error", "preparation-error", "hook-veto", "hook-wake", "relay", "untrusted"],
+)
+async def test_visible_automation_no_reply_excludes_reports_and_non_automation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """Hold only eligible automation reports; still deliver errors, and keep ordinary marker text visible."""
+    text = {"report": "Disk full.\n\nNO_REPLY", "empty": "After retry."}.get(scenario, "NO_REPLY")
+    scripts = {"error": [[Await(_explode)]], "empty": [answer(""), answer(text)]}
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        seed_source=False,
+        scripts={"default": scripts.get(scenario, [answer(text)])},
+    )
+    if scenario == "preparation-error":
+        monkeypatch.setattr(
+            turn.runner,
+            "_prepare_request_after_lock",
+            AsyncMock(side_effect=RuntimeError("model exploded")),
+        )
+    turn.hooks.suppress = scenario == "hook-veto"
+    sender = turn.bot.matrix_id.full_id
+    content = {
+        "body": "Check disk usage",
+        "msgtype": "m.text",
+        "m.mentions": {"user_ids": [sender]},
+        ORIGINAL_SENDER_KEY: _REQUESTER,
+        SOURCE_KIND_KEY: {
+            "hook-wake": HOOK_DISPATCH_SOURCE_KIND,
+            "relay": TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+        }.get(scenario, EXTERNAL_TRIGGER_SOURCE_KIND),
+    }
+    if scenario == "relay":
+        content[AUTOMATION_ORIGIN_KEY] = EXTERNAL_TRIGGER_SOURCE_KIND
+    await _dispatch_room_message(turn, _SOURCE, 2, content, sender=_REQUESTER if scenario == "untrusted" else sender)
+    await drain_coalescing(turn.bot)
+
+    assert not turn.homeserver.audits
+    if scenario == "hook-veto":
+        assert not turn.homeserver.bodies
+    elif scenario in {"report", "empty", "error", "preparation-error"}:
+        assert turn.homeserver.bodies == [_MODEL_ERROR if scenario.endswith("error") else text]
+        [report] = turn.homeserver.writes
+        assert SILENT_SCHEDULE_RUN_CONTENT_KEY not in report
+        assert SILENT_SCHEDULE_CLEARTEXT_KEY not in report
+    else:
+        assert turn.homeserver.statuses[0] == "pending"
+        assert "streaming" in turn.homeserver.statuses
+        assert turn.homeserver.bodies[-1] == "NO_REPLY"
+    assert not await turn.pending()
+
+
+@pytest.mark.usefixtures("echo_tool")
+async def test_visible_automation_no_reply_completes_its_approval_in_place(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the approval and its completing edit are visible, with no marker, redaction, or second audit."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        seed_source=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [calls(tool_call("echo", "approve", text="sample")), answer("NO_REPLY")]},
+    )
+    _require_echo_approval(turn)
+    sender = turn.bot.matrix_id.full_id
+    try:
+        with patch("mindroom.approval.response.evaluate_tool_approval", AsyncMock(return_value=(False, 60.0))):
+            await _dispatch_room_message(
+                turn,
+                _SOURCE,
+                2,
+                {
+                    "body": "Check disk usage",
+                    "msgtype": "m.text",
+                    "m.mentions": {"user_ids": [sender]},
+                    ORIGINAL_SENDER_KEY: _REQUESTER,
+                    SOURCE_KIND_KEY: EXTERNAL_TRIGGER_SOURCE_KIND,
+                },
+                sender=sender,
+            )
+            await drain_coalescing(turn.bot)
+        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+    finally:
+        await shutdown_approval_runtime()
+
+    assert turn.homeserver.statuses == ["pending", "completed"]
+    assert all("NO_REPLY" not in body for body in turn.homeserver.bodies)
+    _, final = turn.homeserver.writes
+    reply = await turn.reply()
+    assert final["m.relates_to"]["event_id"] == reply.event_id
+    assert reply.state is rl.ReplyState.COMPLETED
+    assert SILENT_SCHEDULE_RUN_CONTENT_KEY not in visible_content_from_content(final)
+    assert not turn.homeserver.audits
+    assert not await turn.pending()
+    # The Stop button can be removed, but neither the waiting message nor its source may be redacted.
+    assert {reply.event_id, _SOURCE}.isdisjoint(call.args[1] for call in turn.bot.client.room_redact.await_args_list)
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "lost-ack", "shutdown", "replaced-device"])

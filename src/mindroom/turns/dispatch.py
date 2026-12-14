@@ -29,6 +29,9 @@ from mindroom.dispatch_replay_guard import (
     has_newer_unresponded_journal_thread_event,
 )
 from mindroom.dispatch_source import (
+    EXTERNAL_TRIGGER_SOURCE_KIND,
+    REACTIVE_TRIGGER_SOURCE_KIND,
+    SCHEDULED_SOURCE_KIND,
     ScheduledHistoryBudget,
     scheduled_history_limit_from_content,
 )
@@ -43,6 +46,8 @@ from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_forks import fork_parent_thread_id, fork_reference
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix_content_keys import (
+    EXTERNAL_TRIGGER_ID_KEY,
+    REACTIVE_TRIGGER_ID_KEY,
     ROUTE_EVENT_TYPE,
     ROUTE_HAS_MEDIA_KEY,
     ROUTE_PROMPT_FILE_KEY,
@@ -54,6 +59,7 @@ from mindroom.matrix_content_keys import (
     ROUTE_VOICE_TRANSCRIPTS_KEY,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
+    SCHEDULED_TASK_ID_KEY,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
 )
 from mindroom.reply_turn.request import ResponseRequest
@@ -85,7 +91,7 @@ from mindroom.timing import (
     get_dispatch_pipeline_timing,
 )
 from mindroom.timing import timing_scope as timing_scope_context
-from mindroom.turn_origin import TurnIntent
+from mindroom.turn_origin import TurnIntent, TurnTrust
 from mindroom.turn_policy import PreparedDispatch, ResponseAction
 from mindroom.turn_record import (
     FixedReply,
@@ -146,6 +152,11 @@ _PASSIVE_THREAD_SUMMARY_MAX_EVENT_AGE_MS = 3_600_000
 _SCHEDULED_RUN_INTENTS = frozenset({TurnIntent.SCHEDULED_FIRE, TurnIntent.ROUTER_HANDOFF, TurnIntent.ROUTER_NOTICE})
 # Hook dispatches come only from managed senders, such as automations choosing a model for their prompt.
 _PER_RUN_MODEL_INTENTS = _SCHEDULED_RUN_INTENTS | {TurnIntent.HOOK_DISPATCH}
+_VISIBLE_AUTOMATION_ID_KEYS = {
+    SCHEDULED_SOURCE_KIND: SCHEDULED_TASK_ID_KEY,
+    REACTIVE_TRIGGER_SOURCE_KIND: REACTIVE_TRIGGER_ID_KEY,
+    EXTERNAL_TRIGGER_SOURCE_KIND: EXTERNAL_TRIGGER_ID_KEY,
+}
 
 
 def _same_room_fork_parent_thread_id(
@@ -283,6 +294,47 @@ def _scheduled_history_budget_for_dispatch(
     if source_event_id is None:
         return None
     return ScheduledHistoryBudget(limit=history_limit, source_event_id=source_event_id)
+
+
+def _silent_run_source(
+    event: DispatchEvent,
+    dispatch: PreparedDispatch,
+    source_event_ids: tuple[str, ...],
+    route_ids: tuple[str, ...],
+) -> dict[str, str] | None:
+    """Attribute a silent wake or a single trusted direct wake eligible to report nothing."""
+    origin = dispatch.envelope.origin
+    content = event.source.get("content", {})
+    if origin.silent:
+        schedule = content.get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
+        if not isinstance(schedule, dict):
+            return None
+        task_id, description = schedule.get("task_id"), schedule.get("description")
+        if not isinstance(task_id, str) or not task_id.strip():
+            return None
+        source = {"task_id": task_id, "trigger_event_id": route_ids[-1] if route_ids else event.event_id}
+        if isinstance(description, str) and description:
+            source["description"] = description[:200]
+        thread_id = dispatch.target.source_thread_id
+    else:
+        id_key = _VISIBLE_AUTOMATION_ID_KEYS.get(origin.source_kind)
+        if (
+            id_key is None
+            or origin.trust is not TurnTrust.TRUSTED_INTERNAL
+            or origin.acts_for_requester
+            or route_ids
+            or source_event_ids != (event.event_id,)
+        ):
+            return None
+        task_id = content.get(id_key)
+        source = {
+            "task_id": task_id if isinstance(task_id, str) and task_id.strip() else event.event_id,
+            "trigger_event_id": event.event_id,
+        }
+        thread_id = dispatch.target.resolved_thread_id
+    if thread_id is not None:
+        source["thread_id"] = thread_id
+    return source
 
 
 @dataclass(frozen=True)
@@ -1405,20 +1457,6 @@ class TurnDispatcher:
                 )
             )
 
-            schedule = event.source.get("content", {}).get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
-            silent_schedule = None
-            if dispatch.envelope.origin.silent and isinstance(schedule, dict):
-                task_id, description = schedule.get("task_id"), schedule.get("description")
-                if isinstance(task_id, str) and task_id.strip():
-                    silent_schedule = {
-                        "task_id": task_id,
-                        "trigger_event_id": route_ids[-1] if route_ids else event.event_id,
-                    }
-                    if isinstance(description, str) and description:
-                        silent_schedule["description"] = description[:200]
-                    if dispatch.target.source_thread_id is not None:
-                        silent_schedule["thread_id"] = dispatch.target.source_thread_id
-
             response_request = ResponseRequest(
                 thread_history=dispatch.context.thread_history,
                 member_display_names=room_member_display_names(room),
@@ -1442,7 +1480,7 @@ class TurnDispatcher:
                 requires_model_history_refresh=dispatch.context.requires_model_history_refresh,
                 scheduled_history_budget=dispatch.scheduled_history_budget,
                 scheduled_model=dispatch.scheduled_model,
-                silent_schedule=silent_schedule,
+                silent_schedule=_silent_run_source(event, dispatch, handled_turn.source_event_ids, route_ids),
                 participation=action.participation,
                 on_participation_approved=on_participation_approved,
                 payload_preparation=payload_preparation,

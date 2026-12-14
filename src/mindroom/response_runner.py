@@ -888,7 +888,7 @@ class ResponseRunner:
             # replays them, or the resolution of the reply's earlier writes retries them.
             return Owned()
         slot.handle = handle
-        handle.silent_schedule = request.silent_schedule
+        handle.silent_schedule = request.silent_schedule if request.response_envelope.origin.silent else None
         if handle.span.kind in {rl.SpanKind.REPLAY, rl.SpanKind.REGENERATION}:
             # The retained answer can include inputs no longer present in the replayed source revision.
             envelope = request.response_envelope
@@ -1185,8 +1185,8 @@ class ResponseRunner:
         request: ResponseRequest,
         compactions: ReplyCompactions,
     ) -> ReplyCompactionLifecycle:
-        """Record idle compactions on replies, and report foreground compaction only on non-quiet turns."""
-        if request.quiet or request.participation is not None:
+        """Record idle compactions on replies, and report foreground compaction only on turns that publish progress."""
+        if request.collect_reply or request.participation is not None:
             return ReplyCompactionLifecycle(compactions, None)
         event_id, shows_placeholder = existing_event(request)
         reply_to_event_id = event_id if shows_placeholder else request.reply_to_event_id
@@ -2099,7 +2099,7 @@ class ResponseRunner:
             execution_identity=execution_identity,
             placeholder_message=(
                 None
-                if request.quiet or request.participation is not None
+                if request.collect_reply or request.participation is not None
                 else AGENT_PLACEHOLDER
                 if team is None
                 else TEAM_PLACEHOLDER
@@ -2155,6 +2155,8 @@ class ResponseRunner:
                     error,
                     retry_selection_history=request.selection_thread_id is not None,
                     show_on_reply=new_placeholder_event_id is not None
+                    # A visible automation holds speculative output, not preparation failures.
+                    or (request.silent_schedule is not None and not request.quiet and request.participation is None)
                     or (
                         handle is not None
                         and request.interactive_span_id == handle.span_id
@@ -2384,11 +2386,11 @@ class ResponseRunner:
     async def _generate_and_settle(self, turn: _LockedTurn) -> None:
         """Generate a prepared turn's reply, streamed or delivered whole, and settle its lifecycle once."""
         request = turn.request
-        # A quiet turn never streams. Otherwise a resumed reply streams below what its stopped attempt showed.
-        if turn.collect_only:
+        # Collected turns cannot show speculative text. Other resumed replies stream below their stopped attempts.
+        if turn.collect_only or request.collect_reply:
             use_streaming = False
-        elif request.quiet or _stopped_work() is not None:
-            use_streaming = not request.quiet
+        elif _stopped_work() is not None:
+            use_streaming = True
         else:
             streaming_decision = await self._run_cancellable_preparation(
                 request,
