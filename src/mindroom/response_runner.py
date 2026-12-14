@@ -2226,7 +2226,7 @@ class ResponseRunner:
         return team
 
     async def _settle_fixed_reply(self, request: ResponseRequest, reply: FixedReply, *, response_kind: str) -> None:
-        """Settle a claimed turn with one final delivery and no model preparation."""
+        """Deliver a terminal notice without recording it as a successful answer."""
         target = request.response_envelope.target
         lifecycle = self.locked.build_lifecycle(request, response_kind=response_kind)
         progress = TurnProgress()
@@ -2240,7 +2240,7 @@ class ResponseRunner:
                     identity=lifecycle.identity,
                     tool_trace=None,
                     extra_content=None,
-                    run_succeeded=True,
+                    run_succeeded=False,
                 ),
             )
             self._note_final_delivery_timing(request, delivery)
@@ -2251,7 +2251,7 @@ class ResponseRunner:
             lifecycle=lifecycle,
             progress=progress,
             response_function=deliver_fixed,
-            build_post_response_outcome=lambda _final_outcome: ResponseOutcome(),
+            build_post_response_outcome=lambda _final_outcome: ResponseOutcome(run_succeeded=False),
             post_response_deps=lambda: self.locked.post_response_deps(request),
         )
 

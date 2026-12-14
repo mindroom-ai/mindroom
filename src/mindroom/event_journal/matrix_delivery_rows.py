@@ -464,6 +464,8 @@ def answered_thread_turn_sources_after(
           AND visible.logical_event_id = COALESCE(source.discovery_event_id, event.event_id)
         WHERE reply.principal_id = ? AND reply.entity_name = ? AND reply.room_id = ?
           AND reply.state = 'completed' AND reply.thread_id IS NOT NULL AND reply.thread_id = ?
+          -- A batch can answer in a thread while carrying prompts authored outside it.
+          AND (visible.thread_id = reply.thread_id OR visible.logical_event_id = reply.thread_id)
           -- A steward can route an old message after a later one was written. Compare authored timestamps.
           AND (CASE WHEN source.discovery_event_id IS NULL THEN event.origin_server_ts ELSE visible.created_ts END) > ?
           AND NOT EXISTS (
@@ -472,7 +474,7 @@ def answered_thread_turn_sources_after(
                 AND redaction.event_id IN (event.event_id, source.discovery_event_id)
           )
           AND (
-              (source.discovery_event_id IS NULL AND (visible.sender IS NULL OR visible.sender = event.sender))
+              (source.discovery_event_id IS NULL AND visible.sender = event.sender)
               OR (event.kind = 'route' AND EXISTS (
                   SELECT 1 FROM reply_span_sources AS discovery
                   WHERE discovery.principal_id = span.principal_id AND discovery.span_id = span.span_id

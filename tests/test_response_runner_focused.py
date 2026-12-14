@@ -69,6 +69,7 @@ from mindroom.dispatch_source import (
 )
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.error_handling import _ReplyErrorInfo
+from mindroom.event_journal import turn_rows
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalDecisionMetadata
 from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
@@ -204,10 +205,11 @@ from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_model import TurnModel
 from mindroom.turn_origin import SenderKind, TurnIntent, classify_turn_origin
-from mindroom.turn_policy import PreparedDispatch
-from mindroom.turn_record import FixedReply, TurnRecord
+from mindroom.turn_policy import PreparedDispatch, ResponseAction
+from mindroom.turn_record import FixedReply, SourceEventMetadata, TurnRecord
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turn_store import SourcePreparation
+from mindroom.turns.dispatch import run_response_action
 from tests.access_schema_support import OBSERVER_USER_ID, refresh_memberships
 from tests.approval_card_helpers import resolve_card_event
 from tests.approval_continuation_helpers import (
@@ -1384,6 +1386,56 @@ async def test_refused_locked_supersession_falls_through_to_reply(tmp_path: Path
         assert reply is not None
         assert reply.state is ReplyState.COMPLETED
     assert supersede.await_count == (0 if refusal == "no_callback" else 1)
+
+
+@pytest.mark.asyncio
+async def test_delivered_policy_rejection_is_not_answered_turn_proof(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """Discharging a rejected turn with a notice must not let it supersede an older pending prompt."""
+    runner = unwrap_extracted_collaborator(_bot(tmp_path, journal_store=journal_store)._response_runner)
+    unique_room_send_responses(runner.locked.client())
+    store = runner.deps.replies.store
+    request = _plain_request(_target(thread_id="$thread", reply_to_event_id="$rejected"), source_event_id="$rejected")
+    await _admit_approval_source(store, event_id="$rejected")
+    await store.admit(
+        InboundEvent(
+            "$older",
+            request.room_id,
+            request.thread_id,
+            EventKind.MESSAGE,
+            EventClass.ACTIONABLE,
+            request.user_id,
+            0,
+            {"content": {"body": "older prompt", "msgtype": "m.text"}},
+        ),
+    )
+    record = TurnRecord.create(
+        ["$rejected"],
+        completed=False,
+        requester_id=request.user_id,
+        source_event_metadata={"$rejected": SourceEventMetadata(request.user_id)},
+        conversation_target=request.response_envelope.target,
+    )
+    await journal_store.turn_records("general").write(turn_rows.record_pending_turn, record, room_id=request.room_id)
+
+    action = ResponseAction(kind="reject", rejection_message="This team is unavailable.")
+    assert await run_response_action(runner, request, action) == Owned()
+
+    assert not await store.is_pending("$rejected")
+    assert (
+        await store.answered_thread_turn_sources_after(
+            agent_name="general",
+            room_id=request.room_id,
+            thread_id="$thread",
+            after_origin_server_ts=0,
+            exclude_event_ids=("$older",),
+        )
+        == ()
+    )
+    assert await store.acknowledged_response_outcomes(("$rejected",)) == {"$rejected": False}
+    assert await store.is_pending("$older")
 
 
 @pytest.mark.asyncio

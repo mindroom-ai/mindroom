@@ -373,21 +373,22 @@ async def _admit_answer_candidate(
     body: str,
     kind: EventKind,
     timestamp: int = 2_000,
+    thread_id: str | None = THREAD,
 ) -> None:
-    content = {"body": body, "msgtype": "m.text"}
+    content = {"body": body, "msgtype": "m.image" if kind is EventKind.MEDIA else "m.text"}
     await principal.admit(
-        InboundEvent(event_id, ROOM, THREAD, kind, EventClass.ACTIONABLE, sender, timestamp, {"content": content}),
+        InboundEvent(event_id, ROOM, thread_id, kind, EventClass.ACTIONABLE, sender, timestamp, {"content": content}),
         ProjectedEvent(
             event_id,
             ROOM,
-            THREAD,
+            thread_id,
             sender,
             timestamp,
             content,
             replaces_event_id=None,
             redacts_event_id=None,
         )
-        if kind is EventKind.MESSAGE
+        if kind in {EventKind.MESSAGE, EventKind.MEDIA}
         else None,
     )
 
@@ -415,7 +416,11 @@ def _classify_answer(sender: str, source: Mapping[str, object]) -> IngressFacts:
     ("case", "mutation"),
     [
         ("answered", ""),
+        ("thread-root", ""),
+        ("mixed-scope-batch", ""),
         ("routed", ""),
+        ("routed-thread-root", ""),
+        ("routed-outside-thread", ""),
         ("routed-older-original", ""),
         ("routed-equal-original", ""),
         ("unverified-route", "DELETE FROM reply_span_sources WHERE role = 'discovery'"),
@@ -462,21 +467,36 @@ async def test_answered_thread_turn_supersession(journal_store: EventJournalStor
     automated = case in {SCHEDULED_SOURCE_KIND, EXTERNAL_TRIGGER_SOURCE_KIND, HOOK_DISPATCH_SOURCE_KIND}
     managed = routed or automated or case == "voice-echo"
     body = {"goal-text": "/goal resume", "command-text": "!help"}.get(case, "newer prompt")
+    mixed = case == "mixed-scope-batch"
+    event_id = THREAD if case == "thread-root" else NEWER
+    discovery_id = THREAD if case == "routed-thread-root" else "$original"
     await _admit_answer_candidate(
         principal,
-        event_id=NEWER,
+        event_id=event_id,
         sender=MANAGED if managed else ALICE,
         body=body,
-        kind=EventKind.ROUTE if routed else EventKind.MESSAGE,
+        kind=EventKind.MEDIA if mixed else EventKind.ROUTE if routed else EventKind.MESSAGE,
+        thread_id=None if mixed or case == "thread-root" else THREAD,
     )
+    if mixed:
+        # The reply was posted in the thread of the older caption, not of this separate top-level upload.
+        await _admit_answer_candidate(
+            principal,
+            event_id="$caption",
+            sender=ALICE,
+            body="older caption",
+            kind=EventKind.MESSAGE,
+            timestamp=900,
+        )
     if routed:
         await _admit_answer_candidate(
             principal,
-            event_id="$original",
+            event_id=discovery_id,
             sender=ALICE,
             body=body,
             kind=EventKind.MESSAGE,
             timestamp={"routed-older-original": 900, "routed-equal-original": 1_000}.get(case, 1_500),
+            thread_id=None if case in {"routed-thread-root", "routed-outside-thread"} else THREAD,
         )
     if case == "ignored":
         await turns.write(turn_rows.record_turn, TurnRecord.create([NEWER], requester_id=ALICE), room_id=ROOM)
@@ -485,11 +505,12 @@ async def test_answered_thread_turn_supersession(journal_store: EventJournalStor
         await answer_journal_source(
             principal,
             turns,
-            event_id=NEWER,
+            event_id=event_id,
             room_id=ROOM,
             thread_id=THREAD,
             requester_id=ALICE,
-            discovery_event_id="$original" if routed else None,
+            discovery_event_id=discovery_id if routed else None,
+            other_event_ids=("$caption",) if mixed else (),
         )
     if automated or case == "voice-echo":
         content = {
@@ -503,7 +524,7 @@ async def test_answered_thread_turn_supersession(journal_store: EventJournalStor
         )
     if mutation:
         await turns.backend.write(lambda tx: tx.execute(mutation))
-    assert not await principal.is_pending(NEWER)
+    assert not await principal.is_pending(event_id)
     assert await has_newer_answered_thread_turn(
         agent_name="general",
         room_id=ROOM,
@@ -520,4 +541,4 @@ async def test_answered_thread_turn_supersession(journal_store: EventJournalStor
         classify=_classify_answer,
         has_command_claim=AsyncMock(return_value=case == "claimed-command"),
         logger=structlog.get_logger("test"),
-    ) is (case in {"answered", "routed"})
+    ) is (case in {"answered", "routed", "thread-root", "routed-thread-root"})

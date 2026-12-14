@@ -74,23 +74,31 @@ async def answer_journal_source(
     requester_id: str,
     generation: str = "answer-generation",
     discovery_event_id: str | None = None,
+    other_event_ids: tuple[str, ...] = (),
 ) -> None:
-    """Finish and acknowledge an admitted prompt through the real reply and outbox transitions."""
+    """Finish and acknowledge admitted prompts through the real reply and outbox transitions."""
+    source_ids = (event_id, *other_event_ids)
     discovered = (discovery_event_id,) if discovery_event_id else ()
     record = TurnRecord.create(
-        [event_id],
+        source_ids,
         completed=False,
         requester_id=requester_id,
         conversation_target=MessageTarget.resolve(room_id, thread_id, discovery_event_id or event_id),
         discovery_event_ids=discovered,
-        source_event_metadata={event_id: SourceEventMetadata(requester_id, discovery_event_id=discovery_event_id)},
+        source_event_metadata={
+            source_id: SourceEventMetadata(
+                requester_id,
+                discovery_event_id=discovery_event_id if source_id == event_id else None,
+            )
+            for source_id in source_ids
+        },
     )
     assert isinstance(await turns.write(turn_rows.record_pending_turn, record, room_id=room_id), turn_rows.PendingTurn)
     await principal.replies.write_generation(generation)
     claim = rl.ClaimRequest(
         span_id=f"span:{event_id}",
         delivery_id=event_id,
-        sources=ResponseSources((event_id,), (event_id,), discovered),
+        sources=ResponseSources(source_ids, source_ids, discovered),
         bot_generation=generation,
         now_ns=10,
         membership_epoch=await principal.membership_epoch(room_id),
