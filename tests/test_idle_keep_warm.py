@@ -15,9 +15,9 @@ from mindroom.budgets.pricing import model_prices
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, PromptCacheKeepWarmConfig, resolve_prompt_cache_keep_warm
+from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.file_locks import touch_file_version
 from mindroom.history.idle_policy import refresh_budget, supports_refresh
-from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.history.types import HistoryScope
 from mindroom.history.warm_frames import (
     _clear_fork_frames,
@@ -499,7 +499,12 @@ def test_session_warmth_cannot_cross_model_or_private_requester(
         )
         storage = resolve_agent_storage("agent", config, paths, identity)
         return session_warm_key(
-            storage.session_state_root, "agent", "thread", models[model], model_name=model, runtime_paths=paths,
+            storage.session_state_root,
+            "agent",
+            "thread",
+            models[model],
+            model_name=model,
+            runtime_paths=paths,
         )
 
     alice = key("@alice:example.org", "default")

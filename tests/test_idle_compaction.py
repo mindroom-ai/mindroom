@@ -568,7 +568,11 @@ def test_default_window_tracks_warm_not_cold_ttl(
         _T0 + ttl,
     )
     assert idle_compaction_window(
-        _T0, run.messages[-1], policy=policy, idle_seconds_override=None, now=_T0 + ttl,
+        _T0,
+        run.messages[-1],
+        policy=policy,
+        idle_seconds_override=None,
+        now=_T0 + ttl,
     ) is None
 
 

@@ -335,7 +335,10 @@ class IdleCompactionService:
         policy = resolve_idle_prompt_cache_policy(config, model_name)
         lease = lookup_warm_lease(warm_frame_key(context.storage.identity_key, scope, key.session_id), answer)
         if lease is not None and lease.credential_version != await asyncio.to_thread(
-            prompt_cache_credential_version, model_name, model_config, paths,
+            prompt_cache_credential_version,
+            model_name,
+            model_config,
+            paths,
         ):
             lease = None
         budget = None
