@@ -11,7 +11,7 @@ from mindroom.constants import SOURCE_KIND_KEY
 from mindroom.contacts.turns import is_active_remote_agent_in_room
 from mindroom.dispatch_source import EXTERNAL_TRIGGER_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.logging_config import get_logger
-from mindroom.matrix_content_keys import is_member_notification
+from mindroom.matrix_content_keys import EXTERNAL_TRIGGER_ID_KEY, REACTIVE_TRIGGER_ID_KEY, is_member_notification
 from mindroom.requester_identity import (
     equivalent_requester_ids,
     is_historical_managed_entity_id,
@@ -32,7 +32,6 @@ if TYPE_CHECKING:
 __all__ = [
     "EVENT_SOURCE_NOTICE_KEY",
     "REACTIVE_TRIGGER_DEDUPE_KEY",
-    "REACTIVE_TRIGGER_ID_KEY",
     "is_human_room_trigger_actor",
     "is_reactive_trigger_event_content",
     "lookup_data_key",
@@ -43,10 +42,8 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-REACTIVE_TRIGGER_ID_KEY = "io.mindroom.reactive_trigger.id"
 REACTIVE_TRIGGER_DEDUPE_KEY = "io.mindroom.reactive_trigger.dedupe_key"
 EVENT_SOURCE_NOTICE_KEY = "io.mindroom.event_source.notice"
-_EXTERNAL_TRIGGER_ID_KEY = "io.mindroom.external_trigger.id"
 _MAX_PATTERN_SEARCH_CHARS = 4_096
 _PATTERN_SEARCH_TIMEOUT_SECONDS = 0.05
 
@@ -57,7 +54,7 @@ def is_reactive_trigger_event_content(content: Mapping[str, object]) -> bool:
         return True
     if content.get("msgtype") == "m.notice" and content.get(EVENT_SOURCE_NOTICE_KEY) is True:
         return True  # Like the trigger markers, this opt-out grants no authority to its sender.
-    return is_member_notification(content) or REACTIVE_TRIGGER_ID_KEY in content or _EXTERNAL_TRIGGER_ID_KEY in content
+    return is_member_notification(content) or REACTIVE_TRIGGER_ID_KEY in content or EXTERNAL_TRIGGER_ID_KEY in content
 
 
 def is_human_room_trigger_actor(

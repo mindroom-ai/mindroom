@@ -40,6 +40,7 @@ from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix_content_keys import (
+    REACTIVE_TRIGGER_ID_KEY,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
@@ -55,7 +56,6 @@ from mindroom.reactive_triggers.dispatch import (
 )
 from mindroom.reactive_triggers.matching import (
     REACTIVE_TRIGGER_DEDUPE_KEY,
-    REACTIVE_TRIGGER_ID_KEY,
     is_reactive_trigger_event_content,
     matches_external_event,
     matches_room_message,

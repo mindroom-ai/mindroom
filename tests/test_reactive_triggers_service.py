@@ -47,7 +47,12 @@ from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix.state import MatrixState
-from mindroom.matrix_content_keys import STREAM_STATUS_KEY, STREAM_STATUS_STREAMING, TRIGGER_HEALTH_KEY
+from mindroom.matrix_content_keys import (
+    REACTIVE_TRIGGER_ID_KEY,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+    TRIGGER_HEALTH_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -55,7 +60,6 @@ from mindroom.reactive_triggers.dispatch import DispatchResult, _build_dispatch_
 from mindroom.reactive_triggers.matching import (
     EVENT_SOURCE_NOTICE_KEY,
     REACTIVE_TRIGGER_DEDUPE_KEY,
-    REACTIVE_TRIGGER_ID_KEY,
 )
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,

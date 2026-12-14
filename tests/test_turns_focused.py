@@ -1336,14 +1336,21 @@ async def test_unmentioned_reply_in_multi_human_thread_does_not_supersede_replay
 
 
 @pytest.mark.asyncio
-async def test_thread_reply_does_not_discard_coalesced_room_root_media(tmp_path: Path) -> None:
-    """A reply under the caption cannot recover an image posted separately at room scope."""
+@pytest.mark.parametrize("promoted", [False, True], ids=["room-root", "promoted-into-thread"])
+async def test_thread_reply_does_not_discard_coalesced_room_root_media(tmp_path: Path, *, promoted: bool) -> None:
+    """A newer thread reply cannot recover an image posted separately at room scope."""
     config = _single_agent_config(tmp_path, "thread")
     harness = _build_harness(config, tmp_path, debounce_seconds=30)
     room = _room_with_members(config, "general")
     mention = {"user_ids": [_entity_user_id(config, "general")]}
     image = _image_event(event_id="$image:localhost")
-    caption = _text_event("What's in this picture?", event_id=_THREAD_ROOT, origin_server_ts=2_000_000)
+    root = _image_event(event_id=_THREAD_ROOT) if promoted else None
+    caption = _text_event(
+        "What's in this picture?",
+        event_id="$caption:localhost" if promoted else _THREAD_ROOT,
+        thread_id=_THREAD_ROOT if promoted else None,
+        origin_server_ts=2_000_000,
+    )
     reply = _text_event(
         "Look at the foreground",
         event_id="$reply:localhost",
@@ -1351,23 +1358,34 @@ async def test_thread_reply_does_not_discard_coalesced_room_root_media(tmp_path:
         origin_server_ts=3_000_000,
     )
     caption.source["content"]["m.mentions"] = reply.source["content"]["m.mentions"] = mention
-    image.source["content"][constants.SUBMISSION_CONTENT_KEY] = {"id": "image-caption", "more": True}
+    images = (image, root) if root is not None else (image,)
+    for upload in images:
+        upload.source["content"][constants.SUBMISSION_CONTENT_KEY] = {"id": "image-caption", "more": True}
+        await harness.journal_principal.admit(
+            _inbound_event(room.room_id, upload, EventKind.MEDIA, EventClass.ACTIONABLE),
+        )
     caption.source["content"][constants.SUBMISSION_CONTENT_KEY] = {"id": "image-caption", "more": False}
-    for event, kind in ((image, EventKind.MEDIA), (caption, EventKind.MESSAGE), (reply, EventKind.MESSAGE)):
-        await harness.journal_principal.admit(_inbound_event(room.room_id, event, kind, EventClass.ACTIONABLE))
+    for event in (caption, reply):
+        await harness.journal_principal.admit(
+            _inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
+        )
+    if root is not None:
+        _serve_events(harness, (root, caption, reply))
 
     try:
         with turn_dispatch_recovery_scope(active=True):
-            assert await harness.ingress.handle_media_event(room, image) is TurnDispatchOutcome.DEFERRED
+            for upload in images:
+                assert await harness.ingress.handle_media_event(room, upload) is TurnDispatchOutcome.DEFERRED
             await harness.deliver(room, caption)
             [batch] = harness.gate_batches
-            assert batch.coalescing_key.thread_id is None
-            assert batch.handled_turn.source_event_ids == (image.event_id, caption.event_id)
+            assert batch.coalescing_key.thread_id == (_THREAD_ROOT if promoted else None)
+            image_ids = tuple(upload.event_id for upload in images)
+            assert batch.handled_turn.source_event_ids == (*image_ids, caption.event_id)
             await harness.deliver(room, reply)
         assert [request.reply_to_event_id for request in harness.runner.requests] == [caption.event_id, reply.event_id]
         preparation = harness.runner.requests[0].payload_preparation
         assert preparation is not None
-        assert [event.event_id for event in preparation.payload_inputs.media_events] == [image.event_id]
+        assert tuple(event.event_id for event in preparation.payload_inputs.media_events) == image_ids
         assert harness.ignored_dispatch_sources == []
     finally:
         await harness.journal_store.close()

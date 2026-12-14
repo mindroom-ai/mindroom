@@ -141,6 +141,7 @@ class ResponseRequest:
     # The person's messages a route names, which the prompt holds: the thread's copy of each is no history beside it.
     prompt_source_event_ids: tuple[str, ...] = ()
     scheduled_model: str | None = None
+    # Audit attribution for a silent wake or an eligible visible automation's no-report answer.
     silent_schedule: dict[str, str] | None = None
     payload_preparation: ResponsePayloadPreparation | None = None
     # A threaded question supplies history even if the selection's reply is delivered at room level.
@@ -241,6 +242,11 @@ class ResponseRequest:
     def quiet(self) -> bool:
         """Return whether the turn shows no placeholder, stream, or typing: a silent wake or a contact turn."""
         return self.response_envelope.origin.silent or self.contact is not None
+
+    @property
+    def collect_reply(self) -> bool:
+        """Hold reply publication until the final answer, without changing typing or tool policy."""
+        return self.quiet or self.silent_schedule is not None
 
 
 def correlation_id_for_request(request: ResponseRequest) -> str:

@@ -18348,7 +18348,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.shell.background_log"
-depends_on = ["mindroom.path_confinement"]
+depends_on = ["mindroom.background_tasks", "mindroom.path_confinement"]
 visibility = [
     "mindroom.shell.registry",
     "mindroom.shell.supervisor",
@@ -18420,6 +18420,7 @@ visibility = [
 [[modules]]
 path = "mindroom.shell.registry"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.shell.background_log",
     "mindroom.shell.output",
     "mindroom.shell.runner",
