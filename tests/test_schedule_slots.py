@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
@@ -36,7 +37,10 @@ _SLOT = "com.mindroom.scheduled.slot"
 
 
 @pytest.fixture
-def slot_room(tmp_path: Path) -> tuple[ToolRuntimeContext, dict[tuple[str, str], dict[str, Any]]]:
+def slot_room(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[ToolRuntimeContext, dict[tuple[str, str], dict[str, Any]]]:
     """Read and replace fixtures the way Matrix current state does, by event type and state key."""
     client = make_matrix_client_mock(user_id=SCHEDULE_WRITER_ID)
     events: dict[tuple[str, str], dict[str, Any]] = {}
@@ -74,12 +78,12 @@ def slot_room(tmp_path: Path) -> tuple[ToolRuntimeContext, dict[tuple[str, str],
         runtime_paths=schedule_runtime_paths(tmp_path),
         room=nio.MatrixRoom(_ROOM, client.user_id),
     )
+    monkeypatch.setattr(ToolRuntimeContext, "responder_candidates_for_current_room", AsyncMock(return_value=[object()]))
     return context, events
 
 
 async def _schedule(context: ToolRuntimeContext, message: str) -> str:
-    with patch.object(ToolRuntimeContext, "responder_candidates_for_current_room", AsyncMock(return_value=[object()])):
-        result = await schedule_task(context, message=message, delay_seconds=60, new_thread=False)
+    result = await schedule_task(context, message=message, delay_seconds=60, new_thread=False)
     return result.split("**Task ID:** `")[1].removesuffix("`")
 
 
@@ -128,14 +132,29 @@ async def test_concurrent_creators(slot_room: tuple[ToolRuntimeContext, dict[tup
         await cancel_scheduled_task(context.client, _ROOM, task_id, context.runtime_paths)
     old_addresses = set(events)
     old_state = nio.RoomGetStateResponse(list(events.values()), _ROOM)
-    both_read = asyncio.Barrier(2)
+    first_writing, finish_first = asyncio.Event(), asyncio.Event()
+    write = context.client.room_put_state
 
-    async def same_snapshot(_room_id: str) -> nio.RoomGetStateResponse:
-        await both_read.wait()
+    async def held_write(room_id: str, event_type: str, state_key: str, content: dict[str, object]) -> nio.Response:
+        first_writing.set()
+        await finish_first.wait()
+        return await write(room_id=room_id, event_type=event_type, state_key=state_key, content=content)
+
+    async def stale_snapshot(_room_id: str) -> nio.RoomGetStateResponse:
+        await first_writing.wait()
+        # The first PUT cannot resume until this creator yields, which the exact read mock won't do.
+        finish_first.set()
         return old_state
 
-    with patch.object(context.client, "room_get_state", AsyncMock(side_effect=same_snapshot)):
-        await asyncio.wait_for(asyncio.gather(_schedule(context, "A"), _schedule(context, "B")), timeout=3)
+    second = make_matrix_client_mock(user_id=context.client.user_id)
+    second.room_get_state.side_effect = stale_snapshot
+    second.room_get_state_event = context.client.room_get_state_event
+    second.room_put_state = write
+    serve_task_state_events(second)
+    with patch.object(context.client, "room_put_state", AsyncMock(side_effect=held_write)):
+        async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+            tasks.create_task(_schedule(context, "A"))
+            tasks.create_task(_schedule(replace(context, client=second), "B"))
     assert set(events) == old_addresses
     pending = await get_scheduled_tasks_for_room(context.client, _ROOM, context.runtime_paths)
     assert {task.workflow.message for task in pending} == {"A", "B"}

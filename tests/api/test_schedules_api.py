@@ -266,8 +266,9 @@ def test_retained_slot_history(test_client: TestClient, history_failure: str | N
             nio.LocalProtocolError("AsyncClient has been disposed"),
             "LocalProtocolError: AsyncClient has been disposed",
         ),
+        (TimeoutError("Room state read timed out"), "TimeoutError: Room state read timed out"),
     ],
-    ids=["error response", "broken-off response", "disposed client"],
+    ids=["error response", "broken-off response", "disposed client", "read timeout"],
 )
 def test_list_schedules_reports_an_unreadable_room_beside_the_readable_ones(
     test_client: TestClient,
