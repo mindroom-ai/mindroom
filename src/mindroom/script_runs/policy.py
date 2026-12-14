@@ -129,12 +129,22 @@ def known_script_function_keys(
     owner: str | None = None,
 ) -> Iterator[ToolKey]:
     """Read known, configured candidates without constructing unrelated toolkits."""
+    # Keep script-run state imports independent of runtime resolution, as in toolkit construction below.
+    from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
+
     agent_tools, entries = _resolve_script_tools(context, context.current_config, run_kind=run_kind)
     room_tools = turn_keeps_room_tools(context.execution_identity)
-    target = context.worker_target()
+    target = resolve_agent_execution(
+        agent_tools.agent_name,
+        agent_tools.config,
+        context.runtime_paths,
+        context.execution_identity,
+    ).worker_target
     for entry in entries:
-        declared = agent_tools.tools.entries[entry.name].function_names
-        if (owner is not None and entry.name != owner) or (declared and name not in declared):
+        if owner is not None and entry.name != owner:
+            continue
+        metadata = agent_tools.tools.entries[entry.name]
+        if metadata.mcp_server_id is None and metadata.function_names and name not in metadata.function_names:
             continue
         if not room_tools and not offered_without_room(entry.name, name):
             continue

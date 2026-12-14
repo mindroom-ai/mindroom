@@ -163,7 +163,7 @@ For inline tool errors, `ToolError.call_id` and `ToolError.status` identify the 
 The default is `tail=2000` with up to 50 KiB of inline output per stream (stdout and stderr separately); redirect to a file if you need the full output.
 Both fan-out helpers take `max_concurrent` by keyword and return results in input order.
 If an item fails, the other items finish before the helper raises `PartialFailure`, whose `.results` and `.errors` identify the results and exceptions by position.
-`describe_tool()` accepts `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`.
+`describe_tool()` accepts an exact function name, `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`, and describes the toolkit when a bare name matches both.
 Scheduled `watch_script` checks use pre-bound `tool()` and `state` in `def check():` instead of this SDK, and `python_sandbox` has no MindRoom tool bridge.
 
 ## Limits, Approvals, And Security

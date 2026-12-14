@@ -101,6 +101,7 @@ mindroom-agent workers run NAME -- COMMAND
 ```
 
 Tool names are qualified by toolkit, and `TOOLKIT.FUNCTION` works anywhere `TOOLKIT FUNCTION` does.
+`tools describe` accepts an exact function name or a toolkit name; when they overlap, it describes the toolkit.
 `tools describe TOOLKIT` returns one descriptor for a single-function toolkit or a `functions` list for a toolkit with multiple functions.
 `tools call` accepts the exact function name alone when unambiguous, including in background scripts.
 Outside background scripts, an unambiguous single-function toolkit name also works.

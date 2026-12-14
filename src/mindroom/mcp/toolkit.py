@@ -17,7 +17,7 @@ from mindroom.tool_system.filters import tool_name_allowed
 from mindroom.tool_system.tool_function import ToolOutcome
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
 
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
@@ -27,7 +27,13 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolValue
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
-__all__ = ["MindRoomMCPToolkit", "bind_mcp_server_manager", "mcp_server_manager_scope", "require_mcp_server_manager"]
+__all__ = [
+    "MindRoomMCPToolkit",
+    "bind_mcp_server_manager",
+    "filtered_catalog_tools",
+    "mcp_server_manager_scope",
+    "require_mcp_server_manager",
+]
 
 _ACTIVE_MCP_SERVER_MANAGER: MCPServerManager | None = None
 _UNSET = object()
@@ -65,6 +71,18 @@ def require_mcp_server_manager() -> MCPServerManager | None:
     """Return the active runtime manager when one is bound."""
     manager = _SCOPED_MCP_SERVER_MANAGER.get()
     return _ACTIVE_MCP_SERVER_MANAGER if manager is _UNSET else cast("MCPServerManager | None", manager)
+
+
+def filtered_catalog_tools(
+    catalog: MCPServerCatalog,
+    include_tools: Collection[str] | None,
+    exclude_tools: Collection[str] | None,
+) -> list[MCPDiscoveredTool]:
+    """Apply an assignment's filters to remote names before exposing local function names."""
+    include, exclude = set(include_tools or ()), set(exclude_tools or ())
+    return [
+        tool for tool in catalog.tools if tool_name_allowed(tool.remote_name, include=include or None, exclude=exclude)
+    ]
 
 
 class MindRoomMCPToolkit(Toolkit):
@@ -115,13 +133,7 @@ class MindRoomMCPToolkit(Toolkit):
         return self.server_config is not None and self.server_config.auth is not None
 
     def _filtered_catalog_tools(self, catalog: MCPServerCatalog) -> list[MCPDiscoveredTool]:
-        include_tools = set(self.include_tools) if self.include_tools else None
-        exclude_tools = set(self.exclude_tools) if self.exclude_tools else None
-        return [
-            tool
-            for tool in catalog.tools
-            if tool_name_allowed(tool.remote_name, include=include_tools, exclude=exclude_tools)
-        ]
+        return filtered_catalog_tools(catalog, self.include_tools, self.exclude_tools)
 
     def _register_catalog_tools(self, tools: list[MCPDiscoveredTool]) -> None:
         for tool in tools:

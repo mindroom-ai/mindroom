@@ -14,6 +14,7 @@ from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -29,6 +30,10 @@ from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM
 from mindroom.llm.errors import ProviderError
+from mindroom.mcp.config import MCPServerConfig
+from mindroom.mcp.manager import MCPServerManager
+from mindroom.mcp.toolkit import mcp_server_manager_scope
+from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.script_runs.broker import ScriptBrokerAuthenticationError, ScriptToolCallRequest, _shell_exit_completes
 from mindroom.script_runs.launch_contract import (
@@ -44,9 +49,11 @@ from mindroom.script_runs.models import (
     ScriptRunState,
     ScriptToolGrant,
 )
+from mindroom.script_runs.policy import resolve_script_launch_grants
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
 from mindroom.script_runs.store import mint_script_capability
 from mindroom.tool_system.invocation import CallResult
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, serialize_tool_execution_identity
 from mindroom.workers.runtime import idle_worker_cleanup_owner
@@ -64,7 +71,7 @@ from mindroom.workflow_runs.replay import node_digest
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from mindroom.workflow_runs.structured import SCHEMA_TURNS
 from tests.fakes.scripted_model import answer, calls, tool_call
-from tests.scripted_agent_helpers import raising
+from tests.scripted_agent_helpers import raising, registered_toolkit
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_tool_hooks import _plugin
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
@@ -444,6 +451,134 @@ async def test_exact_name_and_qualified_replay_share_the_saved_effect(stack: Wor
     assert (await stack.submit("@0", "tool", _APPEND)).cached
     assert (await stack.submit("@1", "tool", bare)).cached
     assert stack.counting_tool.lines == ["a", "a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replay", ["edited", "uncached", "rerun"])
+async def test_bare_tool_binds_live_only_for_a_new_generation(stack: WorkflowStack, replay: str) -> None:
+    """An old receipt supplies its owner for replay, not for a fresh ambiguous side effect."""
+    first = await stack.submit("@0", "tool", _APPEND)
+    assert (await stack.settled(first)).result == "appended"
+    await stack.finish_attempt(error="resume for the test")
+
+    with registered_toolkit("cedar", stack.counting_tool.toolkit(), function_names=("append",)):
+        config = stack.context.config.model_copy(deep=True)
+        config.agents["watcher"] = AgentConfig(display_name="Watcher", tools=["counter", "shell", "cedar"])
+        stack.context = stack.resolver.context = replace(
+            stack.context,
+            config=config,
+            plugins=config_plugins(config, stack.context.runtime_paths),
+        )
+        await stack.resume(
+            stack.run_id,
+            source='tool("append", line="b")' if replay == "edited" else None,
+            rerun=[first.id] if replay == "rerun" else [],
+        )
+        bare = {"function": "append", "arguments": {"line": "b" if replay == "edited" else "a"}}
+        with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+            await stack.result("@0", "tool", bare, {"cached": replay != "uncached"})
+    assert stack.counting_tool.lines == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_unavailable_bare_tool_is_a_failed_receipt_not_a_gateway_error(stack: WorkflowStack) -> None:
+    """The SDK can catch routine bare-name refusals as ToolError, like qualified refusals."""
+    body = {"key": "@0", "kind": "tool", "args": {"function": "stamp_parcel", "arguments": {}}}
+    async with stack.http() as client:
+        response = await client.post("nodes", json=body)
+        assert response.status_code == 200, response.text
+        receipt = response.json()
+        assert receipt["state"] == "failed"
+        assert receipt["error"] == {"kind": "failed", "message": "Tool is unavailable"}
+        assert (await client.get(f"nodes/{receipt['id']}")).json() == receipt
+        malformed = body | {"key": "@1", "args": {"function": "stamp_parcel", "arguments": []}}
+        assert (await client.post("nodes", json=malformed)).status_code == 422
+        stack.access = "pending"
+        assert (await client.post("nodes", json=body | {"key": "@1"})).status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oauth", [False, True], ids=["shared-catalog", "requester-catalog"])
+async def test_script_and_workflow_bind_published_mcp_function_through_remote_name_filter(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    oauth: bool,
+) -> None:
+    """Both gateways accept the exposed function name, not the remote allowlist spelling."""
+    config = stack.context.config.model_copy(deep=True)
+    server = MCPServerConfig(
+        transport="streamable-http",
+        url="https://catalog.example.test/mcp",
+        auth={"type": "oauth"} if oauth else None,
+    )
+    config.mcp_servers["almanac"] = server
+    config.agents["watcher"] = AgentConfig(
+        display_name="Watcher",
+        worker_scope="user" if oauth else None,
+        tools=[{"mcp_almanac": {"exclude_tools": ["read_index"]} if oauth else {"include_tools": ["look_up"]}}],
+    )
+    paths = stack.context.runtime_paths
+    context = replace(stack.context, config=config, plugins=config_plugins(config, paths))
+    stack.context = stack.resolver.context = context
+    catalog = MCPServerCatalog(
+        server_id="almanac",
+        tool_name="mcp_almanac",
+        tool_prefix="almanac",
+        tools=(
+            MCPDiscoveredTool("look_up", "almanac_look_up", "Look up an item", {"type": "object"}, None),
+            MCPDiscoveredTool("read_index", "almanac_read_index", "Read the index", {"type": "object"}, None),
+        ),
+        instructions=None,
+        catalog_hash="catalog",
+    )
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(config, discover=False)
+    state = manager._states["almanac"]
+    if oauth:
+        provider_id = state.oauth_provider_id
+        assert provider_id is not None
+        key = manager._scope_session_key(state, context.worker_target(), provider_id=provider_id)
+        manager._scoped_states[key] = replace(state, catalog=catalog)
+    else:
+        state.catalog = catalog
+    remote_call = AsyncMock(return_value=ToolValue(content="found"))
+    monkeypatch.setattr(manager, "call_tool", remote_call)
+
+    arguments: dict[str, object] = {"item": "quartz"}
+    args: dict[str, object] = {"function": "almanac_look_up", "arguments": arguments}
+    grant = ScriptToolGrant("mcp_almanac", "almanac_look_up")
+    with mcp_server_manager_scope(manager):
+        assert await stack.result("@0", "tool", args | {"toolkit": grant.toolkit_name}) == "found"
+        assert await stack.result("@1", "tool", args) == "found"
+        for index, name in enumerate(("look_up", "almanac_read_index"), start=2):
+            with pytest.raises(NodeFailed, match=r"^Tool is unavailable$"):
+                await stack.result(f"@{index}", "tool", args | {"function": name})
+
+        token, token_hash = mint_script_capability()
+        grants = resolve_script_launch_grants(context)
+        assert grant in grants
+        stack.script_store.create_run(
+            replace(
+                stack.attempt,
+                run_id="plain-script",
+                workflow_run_id=None,
+                grants=grants,
+                token_hash=token_hash,
+                state=ScriptRunState.STARTING,
+            ),
+        )
+        unbound = ScriptToolGrant("", grant.function_name)
+        request = ScriptToolCallRequest("plain-script", "first-call", unbound, arguments)
+        authorization = f"Bearer {token}"
+        await stack.broker.accept_authenticated(request, authorization)
+        await stack.until(
+            lambda: stack.script_store.get_call(request.run_id, request.call_id).state is not ScriptCallState.PENDING,
+        )
+        receipt = await stack.broker.get_authenticated(request.run_id, request.call_id, authorization)
+        assert (receipt.state, receipt.grant, receipt.result) == (ScriptCallState.COMPLETED, grant, "found")
+    assert [call.args[:3] for call in remote_call.await_args_list] == [
+        ("almanac", "look_up", {"item": "quartz"}),
+    ] * 3
 
 
 @pytest.mark.asyncio

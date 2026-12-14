@@ -110,7 +110,7 @@ def _build_cli_authorizer(
 
         def check_authority(target: ToolKey | str) -> None:
             # An unknown bare toolkit cannot build anything; only deferred materialization needs the broad check.
-            if isinstance(target, str) and not current.is_deferred(target):
+            if isinstance(target, str) and current.deferred_function_names(target) is None:
                 return
             try:
                 check_prepared_catalog_authority(current, key=target)

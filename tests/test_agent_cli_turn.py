@@ -2553,6 +2553,41 @@ async def test_describe_without_function_resolves_singletons_and_dedups_overflow
 
 
 @pytest.mark.asyncio
+async def test_exact_function_is_not_shadowed_by_a_deferred_multi_function_toolkit(tmp_path: Path) -> None:
+    """A deferred toolkit with two published functions cannot be a singleton shorthand."""
+    loaded: list[str] = []
+    name = "mcp_almanac"
+    catalog = await _catalog(tmp_path, [_toolkit("mcp_library", _named_tool(name))])
+    catalog.add_deferred(
+        _deferred_toolkit(
+            name,
+            [_named_tool("read_index"), _named_tool("read_entry")],
+            loaded,
+            functions=frozenset({"read_index", "read_entry"}),
+        ),
+    )
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=_allow,
+        output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
+    )
+    try:
+        async with owner._window("bash") as window:
+            selector = ToolDescribeOperation(operation="tools.describe", toolkit=name, require_single=True)
+            first = await owner.operation(window=window, operation=selector)
+            assert (first["toolkit"], first["function"], loaded) == ("mcp_library", name, [])
+            discovery = selector.model_copy(update={"require_single": False})
+            group = await owner.operation(window=window, operation=discovery)
+            assert isinstance(functions := group["functions"], list)
+            assert {function["function"] for function in functions} == {"read_index", "read_entry"}
+            assert loaded == [name]
+            assert await owner.operation(window=window, operation=selector) == first
+    finally:
+        await owner.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("paged", [False, True], ids=["inline", "paged"])
 async def test_describe_includes_output_metadata(tmp_path: Path, *, paged: bool) -> None:
     # Only the output schema pushes this descriptor past the inline limit.

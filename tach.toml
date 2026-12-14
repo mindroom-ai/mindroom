@@ -13515,6 +13515,7 @@ from = ["mindroom.tool_system.dynamic_toolkits"]
 expose = [
     "MindRoomMCPToolkit",
     "bind_mcp_server_manager",
+    "filtered_catalog_tools",
     "mcp_server_manager_scope",
     "require_mcp_server_manager",
 ]

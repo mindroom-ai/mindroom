@@ -282,20 +282,18 @@ class AgentTools:
             paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             or self.runs_in_worker(entry.name, tool_placement(paths, self.tools))
         )
+        metadata = self.tools.entries[entry.name]
+        if published_mcp and metadata.mcp_server_id is not None:
+            # MCP filters remote names, not the exposed function names used by generic tool settings.
+            from mindroom.mcp.registry import published_mcp_function_names  # noqa: PLC0415
+
+            return published_mcp_function_names(metadata, settings.values, target), metadata.executes_code
         available_functions = None
         if (toolkit := self.local_toolkits.get(entry.name)) is not None:
             # Keep schema adaptation off the config-validation import path.
             from mindroom.tool_system.toolkits import toolkit_function_names  # noqa: PLC0415
 
             available_functions = toolkit_function_names(toolkit)
-        metadata = self.tools.entries[entry.name]
-        if published_mcp and metadata.mcp_server_id is not None:
-            # The server's published catalog is already in memory; do not connect to discover names.
-            from mindroom.mcp.registry import with_catalog_function_names  # noqa: PLC0415
-
-            published = with_catalog_function_names({entry.name: metadata})[entry.name]
-            if published is not metadata:
-                available_functions = published.function_names
         return offered_functions(
             metadata,
             settings.values,
