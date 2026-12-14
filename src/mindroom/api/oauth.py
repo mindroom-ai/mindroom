@@ -1813,12 +1813,13 @@ async def connection_status(
     connected = has_service_account_config or (
         not credential_status.reset_required and verification.status == "ok" and credentials_usable
     )
-    if client_config_resolution is not None:
-        client_config_service = client_config_resolution.service
-    elif provider.all_client_config_services:
-        client_config_service = provider.all_client_config_services[0]
+    if client_config_resolution is None:
+        client_config_service = next(iter(provider.all_client_config_services), None)
+    elif client_config_resolution.platform_relayed:
+        # This is the dashboard's write target, not the shared relay metadata used at runtime.
+        client_config_service = next(iter(provider.client_config_services), None)
     else:
-        client_config_service = None
+        client_config_service = client_config_resolution.service
     client_config_redirect_uri_supported = (
         client_config_service is not None and client_config_service in provider.client_config_services
     )

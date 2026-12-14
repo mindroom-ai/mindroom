@@ -7762,25 +7762,34 @@ def test_relay_status_offers_client_setup_when_bootstrap_is_unavailable(
 
 
 @pytest.mark.parametrize(
-    ("provider_id", "tool"),
-    [("google_gmail", "gmail"), ("google_drive", "google_drive"), ("google_cloud", "google_bigquery")],
+    ("provider_id", "tool", "relay_allowed"),
+    [
+        ("google_sheets", "google_sheets", True),
+        ("google_gmail", "gmail", False),
+        ("google_drive", "google_drive", False),
+        ("google_cloud", "google_bigquery", False),
+    ],
 )
-def test_custom_excluded_google_client_setup_does_not_replace_the_shared_relay(
+def test_custom_google_client_setup_does_not_replace_the_shared_relay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     provider_id: str,
     tool: str,
+    *,
+    relay_allowed: bool,
 ) -> None:
-    """Configuring a provider that the relay excludes must not disconnect providers it serves."""
+    """A custom client must not disconnect another provider using the relay, even if both are allowlisted."""
     paths = _relay_paths(tmp_path)
     payload = _config_payload()
     payload["agents"]["general"]["tools"] = [tool, "google_calendar"]
     api_app = _make_test_app(paths, payload)
     api_app.include_router(credentials_router, dependencies=[Depends(auth.verify_user)])
+    calendar_provider = google_oauth_provider("google_calendar")
+    allowed_providers = [calendar_provider.id, provider_id] if relay_allowed else [calendar_provider.id]
 
     def metadata(request: Request) -> Response:
         assert str(request.url) == f"{_RELAY_URL}/client"
-        return Response(200, json={"client_id": "relay-client", "allowed_providers": ["google_calendar"]})
+        return Response(200, json={"client_id": "relay-client", "allowed_providers": allowed_providers})
 
     _mock_relay_transport(monkeypatch, metadata)
     with TestClient(api_app, base_url=_RELAY_ORIGIN) as client:
@@ -7788,20 +7797,32 @@ def test_custom_excluded_google_client_setup_does_not_replace_the_shared_relay(
         authorize_calendar = "/api/oauth/google_calendar/authorize?agent_name=general"
         calendar = client.get(authorize_calendar, follow_redirects=False)
         assert calendar.status_code == 307, calendar.text
-        calendar_status = client.get("/api/oauth/google_calendar/status")
-        assert calendar_status.json()["has_client_config"] is True
+        _publish_stored_oauth_credentials(
+            calendar_provider,
+            paths,
+            {
+                "client_id": "relay-client",
+                "token": "saved-calendar-access",
+                "token_uri": f"{_RELAY_URL}/token",
+                "scopes": list(calendar_provider.scopes),
+            },
+        )
+        calendar_status_path = "/api/oauth/google_calendar/status?agent_name=general"
+        assert client.get(calendar_status_path).json()["connected"] is True
         status_path = f"/api/oauth/{provider_id}/status"
         status = client.get(status_path)
         assert status.status_code == 200, status.text
-        assert status.json()["has_client_config"] is False
+        assert status.json()["has_client_config"] is relay_allowed
         assert status.json()["can_provision_client"] is False
         service = status.json()["client_config_service"]
-        assert service == f"{provider_id}_oauth_client"
         saved = client.post(
             f"/api/credentials/{service}",
             json={"credentials": {"client_id": "custom-client", "client_secret": "custom-secret"}},
         )
         assert saved.status_code == 200, saved.text
+        assert client.get(calendar_status_path).json()["connected"] is True
+        assert service == f"{provider_id}_oauth_client"
+        assert status.json()["client_config_redirect_uri_supported"] is True
         assert client.get(status_path).json()["has_custom_client_config"] is True
         custom = client.get(f"/api/oauth/{provider_id}/authorize?agent_name=general", follow_redirects=False)
         assert custom.status_code == 307, custom.text
