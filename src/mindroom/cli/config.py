@@ -1593,6 +1593,8 @@ rooms:
 matrix_space:
   enabled: true
   name: MindRoom
+  # Space members can see linked personal room IDs, but this does not grant message access.
+  include_personal_rooms: true
 
 # File-based memory requires no external LLM.
 memory:

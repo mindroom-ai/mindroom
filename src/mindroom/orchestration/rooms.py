@@ -164,6 +164,7 @@ class RoomSetup:
     reconcile_room_states: Callable[[], Awaitable[None]]
     publication_allowed: Callable[[], bool] = field(default=lambda: True)
     excluded_unmanaged_room_ids: Callable[[], Awaitable[set[str] | None]] | None = None
+    on_root_space_ready: Callable[[], None] = field(default=lambda: None)
 
     async def setup(self, bots: list[AgentBot]) -> None:
         """Setup rooms and ensure all bots have correct memberships.
@@ -236,17 +237,26 @@ class RoomSetup:
         """Reconcile the optional root Space's child links, admins, and invitations."""
         client = self.owner_client()
         config = self.config_provider()
-        if client is None or not config.matrix_space.enabled or not room_ids:
+        if client is None or not config.matrix_space.enabled:
             return
-        root_space_id = await ensure_root_space(
-            client,
-            config,
-            self.runtime_paths,
-            room_ids,
-            admin_user_ids=_root_space_admin_user_ids(config),
-        )
+        root_space_id = None
+        try:
+            if room_ids:
+                root_space_id = await ensure_root_space(
+                    client,
+                    config,
+                    self.runtime_paths,
+                    room_ids,
+                    admin_user_ids=_root_space_admin_user_ids(config),
+                )
+        except Exception:
+            self._notify_saved_root_space(config)
+            raise
+        self._notify_saved_root_space(config)
+        if root_space_id is None:
+            return
         invite_user_ids = _root_space_user_ids_to_invite(config)
-        if root_space_id is None or not invite_user_ids:
+        if not invite_user_ids:
             return
         # Read members from room state: the durable client's member lookup fails when a sync
         # changes the new Space's membership mid-request, and nothing would retry this invite.
@@ -255,6 +265,10 @@ class RoomSetup:
             logger.warning("room_invitations_skipped_members_unavailable", room_id=root_space_id)
             return
         await _invite_missing(client, root_space_id, invite_user_ids, snapshot.present_user_ids())
+
+    def _notify_saved_root_space(self, config: Config) -> None:
+        if config.matrix_space.include_personal_rooms and matrix_state_for_runtime(self.runtime_paths).space_room_id:
+            self.on_root_space_ready()
 
     async def ensure_server_emoji_room(self) -> None:
         """Create and maintain the optional server custom emoji room through the owner account."""

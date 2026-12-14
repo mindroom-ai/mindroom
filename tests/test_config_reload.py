@@ -1634,11 +1634,22 @@ async def test_initialize_and_reload_warn_about_foreign_homeserver_authorities(
 
 
 @pytest.mark.asyncio
-async def test_update_config_reconciles_root_space_when_room_defaults_admins_change(tmp_path: Path) -> None:
-    """A room-defaults-only reload grants Space power to the newly configured admin."""
+@pytest.mark.parametrize("change", ["admins", "name", "personal-on", "personal-off"])
+async def test_update_config_only_reconciles_managed_space_for_managed_changes(tmp_path: Path, change: str) -> None:
+    """The personal-link flag publishes normally without rerunning managed Space setup/invitations."""
     owner, new_admin = "@owner:localhost", "@new-admin:localhost"
-    initial_config = Config(rooms={"lobby": {}}, room_defaults={"admins": [owner]})
-    updated_config = Config(rooms={"lobby": {}}, room_defaults={"admins": [owner, new_admin]})
+    initial_config = Config(
+        rooms={"lobby": {}},
+        room_defaults={"admins": [owner]},
+        matrix_space={"include_personal_rooms": change == "personal-off"},
+    )
+    updated_config = initial_config.model_copy(deep=True)
+    if change == "admins":
+        updated_config.room_defaults.admins = [owner, new_admin]
+    elif change == "name":
+        updated_config.matrix_space.name = "New root"
+    else:
+        updated_config.matrix_space.include_personal_rooms = change == "personal-on"
     orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=initial_config)
     client = AsyncMock(spec=nio.AsyncClient, user_id="@router:localhost", rooms={})
     client.room_get_state.return_value = nio.RoomGetStateResponse([], "!lobby:localhost")
@@ -1649,7 +1660,7 @@ async def test_update_config_reconciles_root_space_when_room_defaults_admins_cha
 
     with (
         patch.object(orchestrator.config_reload, "load_config", return_value=published_config_load(updated_config)),
-        patch.object(orchestrator._rooms, "ensure_rooms_exist", new=AsyncMock(return_value=room_ids)),
+        patch.object(orchestrator._rooms, "ensure_rooms_exist", new=AsyncMock(return_value=room_ids)) as ensure_rooms,
         patch(
             "mindroom.orchestration.rooms.ensure_root_space",
             new=AsyncMock(return_value="!space:localhost"),
@@ -1658,8 +1669,11 @@ async def test_update_config_reconciles_root_space_when_room_defaults_admins_cha
         updated = await orchestrator.config_reload._update_config()
 
     assert updated is False  # No bots had to restart.
-    space.assert_awaited_once()
-    assert space.await_args.kwargs["admin_user_ids"] == {owner, new_admin}
+    router.apply_published_config.assert_called_once_with()
+    should_reconcile = change in {"admins", "name"}
+    assert ensure_rooms.await_count == space.await_count == int(should_reconcile)
+    if should_reconcile:
+        assert space.await_args.kwargs["admin_user_ids"] == ({owner, new_admin} if change == "admins" else {owner})
 
 
 @pytest.mark.asyncio

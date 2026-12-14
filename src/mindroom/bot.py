@@ -393,6 +393,7 @@ class AgentBot:
             lambda room_id: self.steward_duties.is_steward(room_id),
             lambda room, sender: None if (bot := orchestrator.room_poster(room, sender)) is None else bot.client,
             lambda: orchestrator.running_entity_client(ROUTER_AGENT_NAME),
+            lambda room: None if (bot := orchestrator.room_steward(room)) is None else bot._personal_room_lifecycle,
         )
         self._room_lifecycle = BotRoomLifecycle(
             BotRoomLifecycleDeps(
@@ -2486,6 +2487,10 @@ class AgentBot:
     def personal_room_target_ready(self) -> None:
         """Onboard a user at once where this bot observes onboarding, because their own agent finished its first sync."""
         self._personal_room_lifecycle.target_ready()
+
+    def personal_room_root_space_ready(self) -> None:
+        """Revisit personal rooms now that their root Space is available."""
+        self._personal_room_lifecycle.root_space_ready()
 
     def _report_personal_room_membership_change(self, room_id: str, event_id: str) -> None:
         """Forward a room's membership event to every bot; the one that observes onboarding owns personal-room retries."""

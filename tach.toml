@@ -4849,6 +4849,7 @@ depends_on = [
     "mindroom.managed_room_notice",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.client_room_admin",
+    "mindroom.matrix.client_session",
     "mindroom.matrix.provenance",
     "mindroom.matrix.room_power",
     "mindroom.matrix.state",
@@ -7980,6 +7981,7 @@ visibility = [
     "mindroom.bot",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.large_messages",
+    "mindroom.matrix.personal_rooms",
     "mindroom.cli.doctor",
     "mindroom.desktop.session",
     "mindroom.matrix.appservice",
@@ -12563,7 +12565,7 @@ visibility = [
 [[interfaces]]
 expose = ["single_attempt_transport"]
 from = ["mindroom.matrix.client_session"]
-visibility = ["mindroom.matrix.large_messages"]
+visibility = ["mindroom.matrix.large_messages", "mindroom.matrix.personal_rooms"]
 
 [[interfaces]]
 expose = ["MatrixRoomSendAbortedError"]

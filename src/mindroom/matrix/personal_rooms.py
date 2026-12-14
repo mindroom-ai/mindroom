@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -27,6 +28,7 @@ from mindroom.managed_room_notice import join_names
 from mindroom.matrix.avatar import set_room_avatar_from_file
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.client_room_admin import (
+    add_room_to_space,
     admin_join_room_user_failure,
     create_room,
     ensure_managed_room_power_levels,
@@ -34,6 +36,7 @@ from mindroom.matrix.client_room_admin import (
     get_room_members,
     invite_to_room,
 )
+from mindroom.matrix.client_session import single_attempt_transport
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.personal_room_store import (
     PersonalRoomRecord,
@@ -45,7 +48,7 @@ from mindroom.matrix.personal_room_store import (
 )
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.room_power import privileged_creators, user_power_level
-from mindroom.matrix.state import resolve_room_aliases
+from mindroom.matrix.state import matrix_state_for_runtime, resolve_room_aliases
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_identifiers import managed_room_alias
 from mindroom.requester_identity import (
@@ -64,6 +67,7 @@ if TYPE_CHECKING:
     from mindroom.runtime_protocols import SupportsClientConfigMemberships
 
 __all__ = [
+    "PersonalRoomLinkError",
     "PersonalRoomRosterMismatchError",
     "PersonalRoomService",
     "PersonalRoomValidationError",
@@ -114,6 +118,10 @@ async def is_onboarding_room_member(source_client: nio.AsyncClient, user_id: str
 
 class _PolicyChangedError(Exception):
     """Current policy no longer authorizes this provisioning attempt."""
+
+
+class PersonalRoomLinkError(RuntimeError):
+    """The room needs another Space linking attempt, but onboarding is complete."""
 
 
 class PersonalRoomValidationError(RuntimeError):
@@ -244,13 +252,13 @@ class PersonalRoomService:
     ) -> str | None:
         """Reconcile a currently eligible human from a room its steward observed through ``source_client``.
 
-        ``poster`` gives the account that sends the confirmation, and ``admin`` the one for the optional admin join;
-        the observing account does both where neither is given.
+        ``poster`` sends the confirmation, and ``admin`` handles the optional admin join and root Space link.
+        The observing account can confirm or admin-join, but only the owner account can link the room.
         """
         if await self._eligible_settings(user_id, source_room_id, source_client) is None:
             return None
         path = personal_room_record_path(self.runtime_paths, self.agent_name, user_id)
-        try:
+        with suppress(_PolicyChangedError):
             async with async_exclusive_file_lock(path.with_suffix(".lock")):
                 settings = await self._eligible_settings(user_id, source_room_id, source_client)
                 if settings is None:
@@ -287,13 +295,58 @@ class PersonalRoomService:
                 await ensure_managed_room_power_levels(self._client(), record.room_id)
                 if human_joined is None:
                     return record.room_id
-                await self._finish(record, path, source_room_id, human_joined=human_joined)
-                settings = self._require_current_settings(user_id, source_room_id)
-                if source_room_id == record.source_room_id:
-                    await self._confirm(record, path, settings, poster or (lambda _sender: source_client))
+                try:
+                    await self._finish(record, path, source_room_id, human_joined=human_joined)
+                    settings = self._require_current_settings(user_id, source_room_id)
+                    if source_room_id == record.source_room_id:
+                        await self._confirm(record, path, settings, poster or (lambda _sender: source_client))
+                except Exception:
+                    # A notice error must not block publication or be replaced by a link error.
+                    with suppress(Exception):
+                        await self._link_root_space(record, source_room_id, admin)
+                    raise
+                if not await self._link_root_space(record, source_room_id, admin):
+                    msg = "Personal-room root Space link failed"
+                    raise PersonalRoomLinkError(msg)
                 return record.room_id
-        except _PolicyChangedError:
-            return None
+        return None
+
+    async def _link_root_space(
+        self,
+        record: PersonalRoomRecord,
+        source_room_id: str,
+        admin: nio.AsyncClient | None,
+    ) -> bool:
+        def write_allowed() -> bool:
+            config = self.runtime.config
+            space = config.matrix_space
+            return (
+                space.enabled
+                and space.include_personal_rooms
+                and self._current_settings(record.user_id, source_room_id) is not None
+                and record.room_id not in resolve_room_aliases(list(config.managed_room_keys()), self.runtime_paths)
+            )
+
+        if admin is None:
+            return True
+        assert record.room_id is not None
+        space_id = None
+        try:
+            if not write_allowed() or not (space_id := matrix_state_for_runtime(self.runtime_paths).space_room_id):
+                return True
+            with single_attempt_transport():
+                if await add_room_to_space(
+                    admin,
+                    space_id,
+                    record.room_id,
+                    runtime_matrix_domain(self.runtime_paths),
+                    personal_room=True,
+                    write_allowed=write_allowed,
+                ):
+                    return True
+        except Exception:
+            logger.warning("Failed to link personal room under root Space", room_id=record.room_id, exc_info=True)
+        return space_id is None or not write_allowed()
 
     async def _reconcile_membership(
         self,
