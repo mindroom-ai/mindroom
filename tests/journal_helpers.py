@@ -15,6 +15,7 @@ from mindroom.event_journal.schema import SQLITE_DIALECT, render, schema_stateme
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.message_target import MessageTarget
 from mindroom.response_sources import ResponseSources
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, AI_RUN_METADATA_VERSION
 from mindroom.turn_record import SourceEventMetadata, TurnRecord
 
 if TYPE_CHECKING:
@@ -75,6 +76,7 @@ async def answer_journal_source(
     generation: str = "answer-generation",
     discovery_event_id: str | None = None,
     other_event_ids: tuple[str, ...] = (),
+    payload: Mapping[str, object] | None = None,
 ) -> None:
     """Finish and acknowledge admitted prompts through the real reply and outbox transitions."""
     source_ids = (event_id, *other_event_ids)
@@ -109,6 +111,17 @@ async def answer_journal_source(
         empty_presentation="{}",
     )
     assert (await principal.replies.claim(claim)).transition.claimed is not None
+    if payload is None:
+        payload = {
+            "msgtype": "m.text",
+            "body": "answer",
+            AI_RUN_METADATA_KEY: {
+                "version": AI_RUN_METADATA_VERSION,
+                "status": "completed",
+                "run_id": "example-run",
+                "model": {"config": "test-model"},
+            },
+        }
     final = await principal.enqueue_reply_row(
         ReplyRowRequest(
             reply_id=claim.new_reply_id,
@@ -120,7 +133,7 @@ async def answer_journal_source(
                 now_ns=20,
             ),
         ),
-        PreparedReplyRow(payload={"body": "answer"}, result={RUN_SUCCEEDED_RESULT_KEY: True}),
+        PreparedReplyRow(payload=payload, result={RUN_SUCCEEDED_RESULT_KEY: True}),
     )
     assert final is not None
     assert final.applied.transition.applied

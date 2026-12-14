@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from mindroom import reply_lifecycle as rl
 from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 
 from . import journal, outbox, replies, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
@@ -401,15 +402,29 @@ def _active_run_outcome(delivery: Row, active_epoch: int | None) -> bool | None:
     return succeeded if type(succeeded) is bool else None
 
 
+def _is_completed_ai_run_payload(payload_json: str) -> bool:
+    """An acknowledged fixed notice also looks successful, but does not identify an AI run."""
+    try:
+        content = json.loads(payload_json)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(content, dict):
+        return False
+    relation = content.get("m.relates_to")
+    if isinstance(relation, dict) and relation.get("rel_type") == "m.replace":
+        content = content.get("m.new_content")
+    ai_run = content.get(AI_RUN_METADATA_KEY) if isinstance(content, dict) else None
+    if not isinstance(ai_run, dict) or ai_run.get("status") != "completed":
+        return False
+    run_id, model = ai_run.get("run_id"), ai_run.get("model")
+    return (isinstance(run_id, str) and bool(run_id.strip())) or (isinstance(model, dict) and bool(model))
+
+
 @dataclass(frozen=True, slots=True)
 class AnsweredThreadTurnSource:
     """A successfully answered logical source, with the projection of its original message if retained."""
 
     event_id: str
-    origin_server_ts: int
-    requester_id: str | None
-    sender: str | None
-    speaker: str | None
     discovery_event_id: str | None
     prepared_voice_json: str | None
     visible_content_json: str | None
@@ -424,6 +439,8 @@ def answered_thread_turn_sources_after(
     agent_name: str,
     room_id: str,
     thread_id: str,
+    requester_id: str,
+    speaker: str | None,
     after_origin_server_ts: int,
     exclude_event_ids: tuple[str, ...],
 ) -> tuple[AnsweredThreadTurnSource, ...]:
@@ -434,36 +451,42 @@ def answered_thread_turn_sources_after(
     kinds = tuple(sorted(TURN_BACKED_KINDS))
     kind_slots = ", ".join("?" for _ in kinds)
     excluded = f"AND event.event_id NOT IN ({', '.join('?' for _ in exclude_event_ids)})" if exclude_event_ids else ""
+    # CROSS JOIN anchors SQLite on this thread's completed replies, not every source of this principal.
     rows = transaction.fetchall(
         f"""
         SELECT event.event_id,
                CASE WHEN source.discovery_event_id IS NULL THEN event.origin_server_ts ELSE visible.created_ts END
                  AS authored_ts,
-               turn.requester_id, source.sender, source.speaker,
                source.discovery_event_id, source.prepared_voice_json, visible.content_json AS visible_content_json,
                visible.sender AS visible_sender, visible.event_type AS visible_event_type,
-               delivery.membership_epoch, delivery.result_json
+               delivery.membership_epoch, delivery.result_json, delivery.payload_json
         FROM reply_messages AS reply
-        JOIN reply_spans AS span ON span.principal_id = reply.principal_id AND span.reply_id = reply.reply_id
-          AND span.outcome = 'completed'
-        JOIN matrix_delivery_outbox AS delivery
-          ON delivery.principal_id = span.principal_id AND delivery.delivery_id = span.delivery_id
-          AND delivery.span_id = span.span_id AND delivery.room_id = reply.room_id
-          AND delivery.stage = 'final' AND delivery.retired = 0
-          AND delivery.acknowledged_event_id IS NOT NULL AND delivery.result_json IS NOT NULL
-        JOIN reply_span_sources AS logical ON logical.principal_id = span.principal_id
-          AND logical.span_id = span.span_id AND logical.role = 'logical'
-        JOIN journal_events AS event ON event.principal_id = logical.principal_id AND event.event_id = logical.event_id
-          AND event.room_id = reply.room_id AND event.kind IN ({kind_slots}) {excluded}
-        JOIN turn_sources AS source ON source.agent_name = reply.entity_name AND source.event_id = event.event_id
-          AND source.disposition IS NULL
-        JOIN turns AS turn ON turn.agent_name = source.agent_name AND turn.turn_key = source.turn_key
-          AND turn.room_id = reply.room_id AND turn.completed AND NOT turn.command_execution_started
-        LEFT JOIN visible_messages AS visible
+        CROSS JOIN reply_spans AS span
+        CROSS JOIN matrix_delivery_outbox AS delivery
+        CROSS JOIN reply_span_sources AS logical
+        CROSS JOIN journal_events AS event
+        CROSS JOIN turn_sources AS source
+        CROSS JOIN turns AS turn
+        JOIN visible_messages AS visible
           ON visible.principal_id = event.principal_id AND visible.room_id = event.room_id AND visible.membership_epoch = ?
           AND visible.logical_event_id = COALESCE(source.discovery_event_id, event.event_id)
         WHERE reply.principal_id = ? AND reply.entity_name = ? AND reply.room_id = ?
           AND reply.state = 'completed' AND reply.thread_id IS NOT NULL AND reply.thread_id = ?
+          AND span.principal_id = reply.principal_id AND span.reply_id = reply.reply_id AND span.outcome = 'completed'
+          AND delivery.principal_id = span.principal_id AND delivery.delivery_id = span.delivery_id
+          AND delivery.span_id = span.span_id AND delivery.room_id = reply.room_id
+          AND delivery.stage = 'final' AND delivery.retired = 0
+          AND delivery.acknowledged_event_id IS NOT NULL AND delivery.result_json IS NOT NULL
+          AND delivery.payload_json IS NOT NULL
+          AND logical.principal_id = span.principal_id AND logical.span_id = span.span_id AND logical.role = 'logical'
+          AND event.principal_id = logical.principal_id AND event.event_id = logical.event_id
+          AND event.room_id = reply.room_id AND event.kind IN ({kind_slots}) {excluded}
+          -- turn_sources.sender stores the attributed requester, not the Matrix transport sender.
+          AND source.agent_name = reply.entity_name AND source.event_id = event.event_id
+          AND source.disposition IS NULL AND source.sender = ? AND source.speaker IS NOT DISTINCT FROM ?
+          AND turn.agent_name = source.agent_name AND turn.turn_key = source.turn_key
+          AND turn.room_id = reply.room_id AND turn.completed AND NOT turn.command_execution_started
+          AND turn.requester_id = ?
           -- A batch can answer in a thread while carrying prompts authored outside it.
           AND (visible.thread_id = reply.thread_id OR visible.logical_event_id = reply.thread_id)
           -- A steward can route an old message after a later one was written. Compare authored timestamps.
@@ -483,15 +506,23 @@ def answered_thread_turn_sources_after(
           )
         ORDER BY authored_ts DESC, event.receipt_order DESC
         """,  # noqa: S608 - only generated placeholders
-        (*kinds, *exclude_event_ids, epoch, principal_id, agent_name, room_id, thread_id, after_origin_server_ts),
+        (
+            epoch,
+            principal_id,
+            agent_name,
+            room_id,
+            thread_id,
+            *kinds,
+            *exclude_event_ids,
+            requester_id,
+            speaker,
+            requester_id,
+            after_origin_server_ts,
+        ),
     )
     return tuple(
         AnsweredThreadTurnSource(
             event_id=row["event_id"],
-            origin_server_ts=row["authored_ts"],
-            requester_id=row["requester_id"],
-            sender=row["sender"],
-            speaker=row["speaker"],
             discovery_event_id=row["discovery_event_id"],
             prepared_voice_json=row["prepared_voice_json"],
             visible_content_json=row["visible_content_json"],
@@ -499,7 +530,7 @@ def answered_thread_turn_sources_after(
             visible_event_type=row["visible_event_type"],
         )
         for row in rows
-        if _active_run_outcome(row, epoch) is True
+        if _active_run_outcome(row, epoch) is True and _is_completed_ai_run_payload(row["payload_json"])
     )
 
 

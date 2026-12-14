@@ -13,24 +13,29 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, cast
 
 from mindroom.tool_system.events import body_without_tool_markers
-from mindroom.turn_record import PreparedVoiceSource
+from mindroom.turn_record import PreparedVoiceSource, SourceDisposition
 from mindroom.turns.facts import command_for, is_voice_echo, source_disposition_for
 
 if TYPE_CHECKING:
     import structlog
 
+    from mindroom.coalescing.batch import PreparedTurn
     from mindroom.dispatch_handoff import PreparedIngress
     from mindroom.event_journal.matrix_delivery_rows import AnsweredThreadTurnSource
     from mindroom.event_journal.models import JournalEvent
     from mindroom.event_journal.views import PendingTurnView
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-    from mindroom.turn_record import SourceEventRevision
+    from mindroom.turn_policy import PreparedDispatch
+    from mindroom.turn_record import SourceEventRevision, TurnRecord
     from mindroom.turns.facts import IngressFacts, RunIdentity
 
 __all__ = [
     "has_newer_answered_thread_turn",
     "has_newer_unresponded_in_thread",
     "has_newer_unresponded_journal_thread_event",
+    "may_be_superseded_by_answered_turn",
+    "may_be_superseded_static",
+    "newest_source_timestamp",
 ]
 
 # Classify a stored item from its sender and Matrix source the way ingress classifies a live event.
@@ -42,6 +47,48 @@ type _CommandClaimLookup = Callable[[str], Awaitable[bool]]
 type _ForAnotherParticipant = Callable[[str, Mapping[str, object], IngressFacts], Awaitable[bool]]
 
 
+def may_be_superseded_static(turn: PreparedTurn, dispatch: PreparedDispatch, record: TurnRecord) -> bool:
+    """Only ordinary requester turns can be skipped in favor of a newer prompt."""
+    return (
+        dispatch.envelope.origin.may_be_superseded_by_newer_requester_turn
+        and record.sources_all_from_requester(dispatch.requester_user_id)
+        # A later prompt cannot stand in for a goal change before admission applies it.
+        and dispatch.source_disposition not in {SourceDisposition.GOAL, SourceDisposition.GOAL_RESUME}
+        # History shows a voice message as a file, not as the transcript the turn would post.
+        and not (turn.payload.voice_transcript or turn.payload.raw_audio_fallback)
+    )
+
+
+def may_be_superseded_by_answered_turn(turn: PreparedTurn, dispatch: PreparedDispatch, record: TurnRecord) -> bool:
+    """Require one thread and a way to prove the authored time of every source."""
+    thread_id = dispatch.target.resolved_thread_id
+    if thread_id is None or (
+        record.is_coalesced
+        and (not turn.all_sources_in_coalescing_thread or turn.coalescing_key.thread_id != thread_id)
+    ):
+        return False
+    # Hidden routes bypass coalescing: only a lone route naming one original has a revision to check.
+    if (record.discovery_event_ids or turn.facts.discovery_event_ids) and (
+        record.is_coalesced or not (turn.facts.human_route and len(turn.facts.routed_event_ids) == 1)
+    ):
+        return False
+    return may_be_superseded_static(turn, dispatch, record)
+
+
+def newest_source_timestamp(record: TurnRecord, event_timestamp: float | None) -> float | None:
+    """The answer must postdate every coalesced source, not just the last one received."""
+    if not record.is_coalesced:
+        return event_timestamp
+    metadata = record.source_event_metadata or {}
+    timestamps = []
+    for source_id in record.source_event_ids:
+        source = metadata.get(source_id)
+        if source is None or source.timestamp_ms is None:
+            return None
+        timestamps.append(source.timestamp_ms)
+    return max(timestamps)
+
+
 def _is_requester_prompt(
     facts: IngressFacts,
     content: Mapping[str, object],
@@ -49,14 +96,14 @@ def _is_requester_prompt(
     *,
     prepared_voice_json: str | None = None,
 ) -> bool:
+    """Read the human-authored prompt, not a relay's own visible message."""
     if (
         not isinstance(body := content.get("body"), str)
         or facts.run_identity != run_identity
         or not facts.origin.may_be_superseded_by_newer_requester_turn
-        or not (facts.physical_sender_is_human or facts.trusted_user_relay)
+        or not facts.physical_sender_is_human
         or facts.automation_origin is not None
         or facts.contact_refused
-        or is_voice_echo(facts, content)
     ):
         return False
 
@@ -107,11 +154,7 @@ async def _routed_prompt_timestamp(
     if selected != (original.revision_ts, original.revision_event_id):
         return None
     facts = classify(original.sender, {"content": original.content, "type": original.event_type})
-    return (
-        original.created_ts
-        if facts.physical_sender_is_human and _is_requester_prompt(facts, original.content, run_identity)
-        else None
-    )
+    return original.created_ts if _is_requester_prompt(facts, original.content, run_identity) else None
 
 
 async def has_newer_answered_thread_turn(
@@ -152,15 +195,13 @@ async def has_newer_answered_thread_turn(
             agent_name=agent_name,
             room_id=room_id,
             thread_id=thread_id,
+            requester_id=run_identity[0],
+            speaker=run_identity[1],
             after_origin_server_ts=int(event_ts),
             exclude_event_ids=excluded,
         )
         for candidate in candidates:
-            if (
-                (candidate.requester_id, candidate.speaker) != run_identity
-                or candidate.sender != run_identity[0]
-                or candidate.discovery_event_id in excluded
-            ):
+            if candidate.discovery_event_id in excluded:
                 continue
             try:
                 if not _is_answered_requester_prompt(candidate, run_identity, classify):

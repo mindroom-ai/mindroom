@@ -1,0 +1,272 @@
+"""An interrupted replay is superseded only by durable proof of a newer answer."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
+
+import pytest
+import structlog
+
+from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY, VISIBLE_ROUTER_VOICE_ECHO_KEY
+from mindroom.dispatch_replay_guard import has_newer_answered_thread_turn
+from mindroom.dispatch_source import (
+    EXTERNAL_TRIGGER_SOURCE_KIND,
+    HOOK_DISPATCH_SOURCE_KIND,
+    MESSAGE_SOURCE_KIND,
+    SCHEDULED_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+    source_kind_from_content,
+)
+from mindroom.event_journal import matrix_delivery_rows, turn_rows
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.projection import ProjectedEvent
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.turn_record import TurnRecord
+from tests.journal_helpers import PlanRecorder, answer_journal_source, sqlite_plan_database
+from tests.support.turn_inputs import make_ingress_facts
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
+
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
+    from mindroom.turns.facts import IngressFacts
+
+ROOM = "!room:example.org"
+THREAD = "$thread-root"
+ALICE = "@alice:example.org"
+OLDER = "$older"
+NEWER = "$newer"
+MANAGED = "@steward:example.org"
+
+
+async def _admit_answer_candidate(
+    principal: PrincipalStore,
+    *,
+    event_id: str,
+    sender: str,
+    body: str,
+    kind: EventKind,
+    timestamp: int = 2_000,
+    thread_id: str | None = THREAD,
+) -> None:
+    content = {"body": body, "msgtype": "m.image" if kind is EventKind.MEDIA else "m.text"}
+    await principal.admit(
+        InboundEvent(event_id, ROOM, thread_id, kind, EventClass.ACTIONABLE, sender, timestamp, {"content": content}),
+        ProjectedEvent(
+            event_id,
+            ROOM,
+            thread_id,
+            sender,
+            timestamp,
+            content,
+            replaces_event_id=None,
+            redacts_event_id=None,
+        )
+        if kind in {EventKind.MESSAGE, EventKind.MEDIA}
+        else None,
+    )
+
+
+def _classify_answer(sender: str, source: Mapping[str, object]) -> IngressFacts:
+    content = source["content"]
+    assert isinstance(content, dict)
+    original = content.get(ORIGINAL_SENDER_KEY) if sender == MANAGED else None
+    return replace(
+        make_ingress_facts(
+            sender,
+            source_kind=(source_kind_from_content(content) or MESSAGE_SOURCE_KIND)
+            if sender == MANAGED
+            else MESSAGE_SOURCE_KIND,
+            requester_user_id=original or sender,
+            original_sender=original,
+            original_sender_is_human=original is not None,
+            sender_entity_name="router" if sender == MANAGED else None,
+        ),
+        physical_sender_is_human=sender != MANAGED,
+    )
+
+
+def _answer_payload(case: str) -> dict[str, object] | None:
+    # An older binary recorded both notice varieties as successfully delivered, just as it did real answers.
+    plain = {"msgtype": "m.text", "body": "visible reply"}
+    if case == "answered":  # A workflow response can identify the run without a model.
+        return {**plain, AI_RUN_METADATA_KEY: {"status": "completed", "run_id": "example-run"}}
+    if case == "fixed-notice-send":
+        return plain
+    if case == "error-status":
+        return {**plain, AI_RUN_METADATA_KEY: {"status": "error", "run_id": "example-run"}}
+    if case in {"fixed-notice-edit", "answered-edit"}:
+        ai_run: dict[str, object] = {"status": "completed"}
+        if case == "answered-edit":
+            ai_run["model"] = {"config": "test-model"}
+        return {
+            **plain,
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$placeholder"},
+            "m.new_content": {**plain, AI_RUN_METADATA_KEY: ai_run},
+        }
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "mutation"),
+    [
+        ("answered", ""),
+        ("answered-edit", ""),
+        ("fixed-notice-send", ""),
+        ("fixed-notice-edit", ""),
+        ("error-status", ""),
+        ("unreadable-payload", "UPDATE matrix_delivery_outbox SET payload_json = '{'"),
+        ("thread-root", ""),
+        ("mixed-scope-batch", ""),
+        ("routed", ""),
+        ("routed-thread-root", ""),
+        ("routed-outside-thread", ""),
+        ("routed-older-original", ""),
+        ("routed-equal-original", ""),
+        ("unverified-route", "DELETE FROM reply_span_sources WHERE role = 'discovery'"),
+        ("redacted-discovery", "INSERT INTO event_redactions VALUES ('general', '!room:example.org', '$original')"),
+        ("ignored", ""),
+        ("failed", "UPDATE reply_messages SET state = 'failed'"),
+        ("cancelled", "UPDATE reply_messages SET state = 'cancelled'"),
+        ("suppressed", "UPDATE reply_spans SET outcome = 'suppressed'"),
+        ("unacknowledged", "UPDATE matrix_delivery_outbox SET acknowledged_event_id = NULL"),
+        ("retired", "UPDATE matrix_delivery_outbox SET retired = 1"),
+        ("stale-epoch", "UPDATE matrix_delivery_outbox SET membership_epoch = membership_epoch + 1"),
+        ("failed-run", "UPDATE matrix_delivery_outbox SET result_json = '{\"run_succeeded\": false}'"),
+        ("non-boolean-result", "UPDATE matrix_delivery_outbox SET result_json = '{\"run_succeeded\": 1}'"),
+        ("other-thread", "UPDATE reply_messages SET thread_id = '$elsewhere'"),
+        ("redacted", "INSERT INTO event_redactions VALUES ('general', '!room:example.org', '$newer')"),
+        ("started-command", "UPDATE turns SET command_execution_started = TRUE"),
+        ("goal", "UPDATE turn_sources SET disposition = 'goal'"),
+        ("goal-resume", "UPDATE turn_sources SET disposition = 'goal_resume'"),
+        ("other-requester", "UPDATE turns SET requester_id = '@bob:example.org'"),
+        ("other-speaker", "UPDATE turn_sources SET speaker = '@bob:example.org'"),
+        ("no-attribution", "UPDATE turn_sources SET sender = NULL"),
+        ("equal", "UPDATE journal_events SET origin_server_ts = 1000"),
+        ("older", "UPDATE journal_events SET origin_server_ts = 999"),
+        ("expired", "UPDATE visible_messages SET content_json = NULL"),
+        ("missing", "DELETE FROM visible_messages"),
+        ("unreadable", "UPDATE visible_messages SET content_json = '{'"),
+        ("voice-echo", ""),
+        ("visible-relay", ""),
+        (SCHEDULED_SOURCE_KIND, ""),
+        (EXTERNAL_TRIGGER_SOURCE_KIND, ""),
+        (HOOK_DISPATCH_SOURCE_KIND, ""),
+        ("goal-text", ""),
+        ("command-text", ""),
+        ("claimed-command", ""),
+        ("own-source", ""),
+        ("db-error", ""),
+    ],
+    ids=lambda case: case if case and not case.startswith(("UPDATE", "INSERT", "DELETE")) else None,
+)
+async def test_answered_thread_turn_supersession(journal_store: EventJournalStore, case: str, mutation: str) -> None:
+    """An ACK alone isn't enough: require successful delivery of the same requester's newer prompt."""
+    turns = journal_store.turn_records("general")
+    principal = journal_store.principal("general@alice")
+    routed = case.startswith("routed") or case in {"unverified-route", "redacted-discovery"}
+    automated = case in {SCHEDULED_SOURCE_KIND, EXTERNAL_TRIGGER_SOURCE_KIND, HOOK_DISPATCH_SOURCE_KIND}
+    relay = case in {"voice-echo", "visible-relay"}
+    managed = routed or automated or relay
+    body = {"goal-text": "/goal resume", "command-text": "!help"}.get(case, "newer prompt")
+    mixed = case == "mixed-scope-batch"
+    event_id = THREAD if case == "thread-root" else NEWER
+    discovery_id = THREAD if case == "routed-thread-root" else "$original"
+    await _admit_answer_candidate(
+        principal,
+        event_id=event_id,
+        sender=MANAGED if managed else ALICE,
+        body=body,
+        kind=EventKind.MEDIA if mixed else EventKind.ROUTE if routed else EventKind.MESSAGE,
+        thread_id=None if mixed or case == "thread-root" else THREAD,
+    )
+    if mixed:
+        # The reply was posted in the thread of the older caption, not of this separate top-level upload.
+        await _admit_answer_candidate(
+            principal,
+            event_id="$caption",
+            sender=ALICE,
+            body="older caption",
+            kind=EventKind.MESSAGE,
+            timestamp=900,
+        )
+    if routed:
+        await _admit_answer_candidate(
+            principal,
+            event_id=discovery_id,
+            sender=ALICE,
+            body=body,
+            kind=EventKind.MESSAGE,
+            timestamp={"routed-older-original": 900, "routed-equal-original": 1_000}.get(case, 1_500),
+            thread_id=None if case in {"routed-thread-root", "routed-outside-thread"} else THREAD,
+        )
+    if case == "ignored":
+        await turns.write(turn_rows.record_turn, TurnRecord.create([NEWER], requester_id=ALICE), room_id=ROOM)
+        await principal.settle(NEWER)
+    else:
+        await answer_journal_source(
+            principal,
+            turns,
+            event_id=event_id,
+            room_id=ROOM,
+            thread_id=THREAD,
+            requester_id=ALICE,
+            discovery_event_id=discovery_id if routed else None,
+            other_event_ids=("$caption",) if mixed else (),
+            payload=_answer_payload(case),
+        )
+    if automated or relay:
+        content = {
+            "body": body,
+            SOURCE_KIND_KEY: case if automated else TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+            ORIGINAL_SENDER_KEY: ALICE,
+            VISIBLE_ROUTER_VOICE_ECHO_KEY: case == "voice-echo",
+        }
+        await turns.backend.write(
+            lambda tx: tx.execute("UPDATE visible_messages SET content_json = ?", (json.dumps(content),)),
+        )
+    if mutation:
+        await turns.backend.write(lambda tx: tx.execute(mutation))
+    assert not await principal.is_pending(event_id)
+    assert await has_newer_answered_thread_turn(
+        agent_name="general",
+        room_id=ROOM,
+        thread_id=THREAD,
+        event_id=OLDER,
+        source_timestamp_ms=1_000,
+        run_identity=(ALICE, None),
+        exclude_event_ids=(NEWER,) if case == "own-source" else (),
+        pending_turns=AsyncMock(
+            answered_thread_turn_sources_after=AsyncMock(side_effect=RuntimeError("journal unavailable")),
+        )
+        if case == "db-error"
+        else principal,
+        classify=_classify_answer,
+        has_command_claim=AsyncMock(return_value=case == "claimed-command"),
+        logger=structlog.get_logger("test"),
+    ) is (case in {"answered", "answered-edit", "routed", "thread-root", "routed-thread-root"})
+
+
+def test_answered_turn_query_starts_at_completed_replies_in_the_thread(tmp_path: Path) -> None:
+    """Do not scan the principal's source history to find replies in one conversation."""
+    with sqlite_plan_database(tmp_path / "plan.db") as database:
+        recorder = PlanRecorder(database)
+        _epoch_plan, answer_plan = recorder.record(
+            lambda tx: matrix_delivery_rows.answered_thread_turn_sources_after(
+                tx,
+                "general@alice",
+                agent_name="general",
+                room_id=ROOM,
+                thread_id=THREAD,
+                requester_id=ALICE,
+                speaker=None,
+                after_origin_server_ts=1_000,
+                exclude_event_ids=(OLDER,),
+            ),
+        )
+    assert answer_plan.startswith("SEARCH reply USING INDEX reply_messages_completed_thread"), answer_plan

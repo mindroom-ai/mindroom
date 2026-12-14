@@ -28,6 +28,9 @@ from mindroom.dispatch_replay_guard import (
     has_newer_answered_thread_turn,
     has_newer_unresponded_in_thread,
     has_newer_unresponded_journal_thread_event,
+    may_be_superseded_by_answered_turn,
+    may_be_superseded_static,
+    newest_source_timestamp,
 )
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -344,32 +347,6 @@ class _PreparedTextDispatch:
     handled_turn: TurnRecord
     dispatch: PreparedDispatch
     dispatch_started_at: float
-
-
-def _may_be_superseded_static(prepared: _PreparedTextDispatch) -> bool:
-    return (
-        prepared.dispatch.envelope.origin.may_be_superseded_by_newer_requester_turn
-        and prepared.handled_turn.sources_all_from_requester(prepared.dispatch.requester_user_id)
-        # A later prompt cannot stand in for an authored goal change before admission applies it.
-        and prepared.dispatch.source_disposition not in {SourceDisposition.GOAL, SourceDisposition.GOAL_RESUME}
-        # A later turn's history shows a voice message only as a file, not as the transcript the turn would post.
-        and not (prepared.turn.payload.voice_transcript or prepared.turn.payload.raw_audio_fallback)
-    )
-
-
-def _may_be_superseded_by_answered_turn(prepared: _PreparedTextDispatch) -> bool:
-    turn = prepared.turn
-    target = prepared.dispatch.target
-    # A batch's reply thread need not contain every source (e.g. a separate top-level upload).
-    if target.resolved_thread_id is None or (
-        prepared.handled_turn.is_coalesced
-        and (not turn.all_sources_in_coalescing_thread or turn.coalescing_key.thread_id != target.resolved_thread_id)
-    ):
-        return False
-    # A route can carry several authored prompts. Only a single verified original has a revision we can compare.
-    if turn.facts.discovery_event_ids and not (turn.facts.human_route and len(turn.facts.routed_event_ids) == 1):
-        return False
-    return _may_be_superseded_static(prepared)
 
 
 def _attachment_parts(prepared: _PreparedTextDispatch) -> tuple[list[str], list[str], dict[str, Any]]:
@@ -819,9 +796,8 @@ class TurnDispatcher:
                 await visible_responses.settle_source_events_ignored(prepared.handled_turn)
             return True
 
-        may_be_superseded = _may_be_superseded_static(prepared)
         may_be_superseded_by_pending = (
-            may_be_superseded
+            may_be_superseded_static(prepared.turn, prepared.dispatch, prepared.handled_turn)
             # While another run still waits in the queue, whether another
             # requester's follow-ups, an entity's reply written for this
             # requester, or this requester's message for another participant, a
@@ -865,7 +841,11 @@ class TurnDispatcher:
                 may_be_superseded_by_newer_requester_turn=may_be_superseded_by_pending,
             )
         if not newer_turn_found:
-            return _may_be_superseded_by_answered_turn(prepared) and await self._try_supersede_before_claim(prepared)
+            return may_be_superseded_by_answered_turn(
+                prepared.turn,
+                prepared.dispatch,
+                prepared.handled_turn,
+            ) and await self._try_supersede_before_claim(prepared)
         if not await visible_responses.settle_superseded_turn(prepared.handled_turn):
             return False
         self.deps.logger.info(
@@ -880,25 +860,13 @@ class TurnDispatcher:
         target = prepared.dispatch.target
         record = prepared.handled_turn
         event = prepared.turn.event
-        source_timestamp_ms = event.server_timestamp
-        if record.is_coalesced:
-            # The primary event follows receipt order; the answer must be newer than every source it settles.
-            metadata = record.source_event_metadata or {}
-            timestamps = []
-            for source_id in record.source_event_ids:
-                source = metadata.get(source_id)
-                if source is None or source.timestamp_ms is None:
-                    return False
-                timestamps.append(source.timestamp_ms)
-            source_timestamp_ms = max(timestamps)
-
         route = prepared.turn.facts.routed_event_id
         if not await has_newer_answered_thread_turn(
             agent_name=self.deps.agent_name,
             room_id=target.room_id,
             thread_id=target.resolved_thread_id,
             event_id=event.event_id,
-            source_timestamp_ms=source_timestamp_ms,
+            source_timestamp_ms=newest_source_timestamp(record, event.server_timestamp),
             run_identity=prepared.turn.facts.run_identity,
             exclude_event_ids=record.indexed_event_ids,
             pending_turns=self.deps.pending_turns,
@@ -1022,7 +990,6 @@ class TurnDispatcher:
         # response lock; the response itself keeps running on a runner-owned task.
         own_notices = turn.notices
         response_started = asyncio.Event()
-        pending = replace(prepared, handled_turn=handled_turn)
         response_task = self.deps.response_runner.inbox.track_inbox_response(
             self._execute_response_action(
                 turn.room,
@@ -1035,8 +1002,11 @@ class TurnDispatcher:
                 matrix_run_metadata=self.deps.turn_store.build_run_metadata(handled_turn),
                 on_lifecycle_lock_acquired=response_started.set,
                 on_participation_approved=publish_voice if response_action.participation is not None else None,
-                try_supersede_before_claim=partial(self._try_supersede_before_claim, pending)
-                if _may_be_superseded_by_answered_turn(pending)
+                try_supersede_before_claim=partial(
+                    self._try_supersede_before_claim,
+                    replace(prepared, handled_turn=handled_turn),
+                )
+                if may_be_superseded_by_answered_turn(turn, prepared.dispatch, handled_turn)
                 else None,
                 human_route=turn.facts.human_route,
                 mention_names=turn.facts.mention_names,

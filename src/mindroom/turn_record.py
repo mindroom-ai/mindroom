@@ -139,7 +139,7 @@ SourceEventRevision = tuple[int, str]
 
 @dataclass(frozen=True, slots=True)
 class FixedReply:
-    """A terminal usage or rejection notice that needs a reply claim but no run."""
+    """A terminal answer that needs a reply claim but no model."""
 
     text: str
 

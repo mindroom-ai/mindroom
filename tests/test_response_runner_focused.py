@@ -75,7 +75,7 @@ from mindroom.event_journal.approval_cards import ApprovalCardReservation, Appro
 from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
-from mindroom.event_journal.replies import ReplyStore
+from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest, ReplyStore
 from mindroom.final_delivery import (
     AwaitingApproval,
     Cancelled,
@@ -164,6 +164,7 @@ from mindroom.response_turn import (
     stream_response_turn,
 )
 from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
     AUTOMATION_ORIGIN_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
@@ -1388,10 +1389,108 @@ async def test_refused_locked_supersession_falls_through_to_reply(tmp_path: Path
     assert supersede.await_count == (0 if refusal == "no_callback" else 1)
 
 
+async def _leave_unacknowledged_placeholder(store: PrincipalStore, request: ResponseRequest) -> None:
+    """Persist the placeholder an earlier generation queued but did not acknowledge."""
+    generation = "old-generation"
+    await store.replies.write_generation(generation)
+    claim = rl.ClaimRequest(
+        span_id="interrupted-span",
+        delivery_id=request.sources.delivery_id,
+        sources=request.sources,
+        bot_generation=generation,
+        now_ns=10,
+        membership_epoch=await store.membership_epoch(request.room_id),
+        new_reply_id="interrupted-reply",
+        entity_name="general",
+        room_id=request.room_id,
+        thread_id=request.thread_id,
+        empty_presentation=encode_presentation(Presentation()),
+    )
+    assert (await store.replies.claim(claim)).transition.claimed is not None
+    row = await store.enqueue_reply_row(
+        ReplyRowRequest(
+            reply_id=claim.new_reply_id,
+            span_id=claim.span_id,
+            decide=lambda reply, span: rl.enqueue_initial(
+                reply,
+                span,
+                shown=encode_presentation(Presentation(placeholder="Thinking...")),
+                placeholder_only=True,
+                prepared_revision=reply.revision,
+                now_ns=20,
+            ),
+            placeholder_only=True,
+        ),
+        PreparedReplyRow(payload={"body": "Thinking...", "msgtype": "m.text"}),
+    )
+    assert row is not None
+    assert row.applied.transition.applied
+
+
+async def _ack_interrupted_placeholder(store: PrincipalStore, request: ResponseRequest) -> None:
+    assert await store.claim_matrix_delivery(delivery_id=request.sources.delivery_id, stage=DeliveryStage.INITIAL)
+    await store.acknowledge_matrix_delivery(
+        delivery_id=request.sources.delivery_id,
+        stage=DeliveryStage.INITIAL,
+        event_id="$interrupted-placeholder",
+        delivered_projections=(),
+    )
+
+
 @pytest.mark.asyncio
+async def test_locked_supersession_refuses_to_discard_a_replay_with_write_debt(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """A refused settlement does not skip the claim; when the write clears, replay continues the old reply."""
+    bot = _bot(tmp_path, journal_store=journal_store)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    unique_room_send_responses(runner.locked.client())
+    store = runner.deps.replies.store
+    request = _plain_request(_target(thread_id="$thread"))
+    source = request.response_envelope.source_event_id
+    record = TurnRecord.create([source], requester_id=request.user_id)
+    await _admit_approval_source(store, event_id=source)
+    await _leave_unacknowledged_placeholder(store, request)
+    await runner.deps.replies.start()
+
+    async def attempt_supersession() -> bool:
+        settled = await bot._turn_dispatcher.deps.visible_responses.settle_superseded_turn(record)
+        assert settled is False
+        assert await store.is_pending(source)
+        # Simulate outbox recovery acknowledging the first write before the runner tries to claim.
+        await _ack_interrupted_placeholder(store, request)
+        return settled
+
+    async def generate(*_args: object, **_kwargs: object) -> str:
+        handle = current_span()
+        assert handle is not None
+        assert handle.span.kind is rl.SpanKind.REPLAY
+        return "Recovered answer"
+
+    answer = AsyncMock(side_effect=generate)
+    with patch_response_runner_module(
+        stream_agent_response=streamed_answer(answer),
+        should_use_streaming=AsyncMock(return_value=False),
+    ):
+        assert (
+            await runner.generate_response(replace(request, try_supersede_before_claim=attempt_supersession)) == Owned()
+        )
+    answer.assert_awaited_once()
+    reply = await store.replies.for_sources(request.sources.logical_source_event_ids)
+    assert reply is not None
+    assert reply.state is ReplyState.COMPLETED
+    assert reply.event_id == "$interrupted-placeholder"
+    assert not await store.is_pending(source)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True], ids=["fresh", "edit"])
 async def test_delivered_policy_rejection_is_not_answered_turn_proof(
     tmp_path: Path,
     journal_store: EventJournalStore,
+    *,
+    edit: bool,
 ) -> None:
     """Discharging a rejected turn with a notice must not let it supersede an older pending prompt."""
     runner = unwrap_extracted_collaborator(_bot(tmp_path, journal_store=journal_store)._response_runner)
@@ -1420,8 +1519,28 @@ async def test_delivered_policy_rejection_is_not_answered_turn_proof(
     )
     await journal_store.turn_records("general").write(turn_rows.record_pending_turn, record, room_id=request.room_id)
 
+    if edit:
+        await _leave_unacknowledged_placeholder(store, request)
+        await _ack_interrupted_placeholder(store, request)
+        await runner.deps.replies.start()
     action = ResponseAction(kind="reject", rejection_message="This team is unavailable.")
-    assert await run_response_action(runner, request, action) == Owned()
+    post_effects = AsyncMock()
+    with patch_response_runner_module(apply_post_response_effects=post_effects):
+        assert await run_response_action(runner, request, action) == Owned()
+    post_effects.assert_awaited_once()
+    assert post_effects.await_args.args[1] == ResponseOutcome()
+
+    delivery = await store.load_matrix_delivery(delivery_id=request.sources.delivery_id, stage=DeliveryStage.FINAL)
+    assert delivery is not None
+    assert delivery.payload is not None
+    if edit:
+        assert delivery.payload["m.relates_to"]["rel_type"] == "m.replace"
+        ai_run = delivery.payload["m.new_content"][AI_RUN_METADATA_KEY]
+        assert ai_run["status"] == "completed"
+        assert "run_id" not in ai_run
+        assert "model" not in ai_run
+    else:
+        assert AI_RUN_METADATA_KEY not in delivery.payload
 
     assert not await store.is_pending("$rejected")
     assert (
@@ -1429,12 +1548,14 @@ async def test_delivered_policy_rejection_is_not_answered_turn_proof(
             agent_name="general",
             room_id=request.room_id,
             thread_id="$thread",
+            requester_id=request.response_envelope.requester_id,
+            speaker=None,
             after_origin_server_ts=0,
             exclude_event_ids=("$older",),
         )
         == ()
     )
-    assert await store.acknowledged_response_outcomes(("$rejected",)) == {"$rejected": False}
+    assert await store.acknowledged_response_outcomes(("$rejected",)) == {"$rejected": True}
     assert await store.is_pending("$older")
 
 

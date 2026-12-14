@@ -301,6 +301,8 @@ class _RecordingPendingTurns:
         agent_name: str,
         room_id: str,
         thread_id: str,
+        requester_id: str,
+        speaker: str | None,
         after_origin_server_ts: int,
         exclude_event_ids: tuple[str, ...],
     ) -> tuple[AnsweredThreadTurnSource, ...]:
@@ -309,6 +311,8 @@ class _RecordingPendingTurns:
             agent_name=agent_name,
             room_id=room_id,
             thread_id=thread_id,
+            requester_id=requester_id,
+            speaker=speaker,
             after_origin_server_ts=after_origin_server_ts,
             exclude_event_ids=exclude_event_ids,
         )
