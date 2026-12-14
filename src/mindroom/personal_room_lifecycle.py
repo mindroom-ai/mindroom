@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import nio
 
+from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import create_background_task
 from mindroom.config.personal_agents import read_personal_agent_roster
 from mindroom.logging_config import get_logger
@@ -30,7 +31,7 @@ from mindroom.personal_agents import is_mindroom_account_id, provision_personal_
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from mindroom.config.personal_rooms import PersonalRoomsConfig
     from mindroom.constants import RuntimePaths
@@ -113,6 +114,8 @@ class PersonalRoomLifecycle:
     poster_client: Callable[[str, tuple[str | None, str] | None], nio.AsyncClient | None]
     # The owner account's client while it runs, which backs the optional admin join.
     owner_client: Callable[[], nio.AsyncClient | None]
+    # The runtime's shared refresh, which reconciliation can wait for without holding a live event lane.
+    refresh_reply_memberships: Callable[[], Awaitable[None]]
     # A live join and a reconciliation pass can both reach one user; only one may register the account.
     _provisioning: set[tuple[str, str]] = field(default_factory=set, init=False)
     _reconciled: bool = field(default=False, init=False)
@@ -131,8 +134,8 @@ class PersonalRoomLifecycle:
     # The personal room and unattested members each candidate last reported, warned about only when they change.
     # Kept across reloads, which each user's provisioning from a template requests.
     _roster_mismatches: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = field(default_factory=dict, init=False)
-    # Candidates whose personal room's membership changed since their last attempt, retried without their delay.
-    _membership_changed: set[tuple[str, str]] = field(default_factory=set, init=False)
+    # Candidates nudged by a roster change or a live trigger waiting for reply grants.
+    _retry_without_delay: set[tuple[str, str]] = field(default_factory=set, init=False)
     # Recently reported membership events, in arrival order.
     _reported_events: dict[str, None] = field(default_factory=dict, init=False)
     # Rooms whose membership changed during the reconciliation attempt in flight, if one is.
@@ -185,9 +188,9 @@ class PersonalRoomLifecycle:
 
     def _retry_at_once(self, candidates: set[tuple[str, str]]) -> None:
         """Mark candidates to retry without their delay, starting a pass only for ones not marked yet."""
-        new = candidates - self._membership_changed
+        new = candidates - self._retry_without_delay
         if new:
-            self._membership_changed |= new
+            self._retry_without_delay |= new
             self._reconcile_now()
 
     def _reconcile_now(self) -> None:
@@ -387,6 +390,8 @@ class PersonalRoomLifecycle:
         that agent is ready. A requester's own agent that is still starting
         settles the event and hands the trigger to reconciliation without a
         delay, and that agent's first sync asks for a pass at once.
+        Pending reply grants ask for a pass at once instead of waiting for a
+        refresh in the event lane.
         """
         candidate = (user_id, source_room_id)
         try:
@@ -396,6 +401,9 @@ class PersonalRoomLifecycle:
         except _TargetPendingError:
             logger.info("Personal agent is starting", user_id=user_id, room_id=source_room_id)
             self._queue_retry(candidate, reinvite_departed_owner=reinvite_departed_owner)
+        except ReplyMembershipPendingError:
+            self._queue_retry(candidate, reinvite_departed_owner=reinvite_departed_owner)
+            self._retry_at_once({candidate})
         except PersonalRoomValidationError as error:
             logger.warning(
                 "Personal-room validation failed for an onboarding trigger",
@@ -593,30 +601,59 @@ class PersonalRoomLifecycle:
             # Forget what requesters whose intent is gone last reported.
             self._roster_mismatches = {key: seen for key, seen in self._roster_mismatches.items() if key in candidates}
             self._failure_streaks = {key: seen for key, seen in self._failure_streaks.items() if key in candidates}
-            self._membership_changed &= candidates
+            self._retry_without_delay &= candidates
+        onboard = self._onboard_attempt_for_pass(revision)
         for candidate in sorted(candidates - self._completed_candidates):
             if revision != self._config_revision:
                 return
-            if not await self._reconcile_candidate(candidate, revision):
+            if not await self._reconcile_candidate(candidate, revision, onboard):
                 failed = True
         # A live trigger that failed during this pass is still owed a retry, and a pass for retries alone read no lobby.
         stewarded &= self._held_through_pass
         if stewarded and not failed and not self._retry_candidates and revision == self._config_revision:
             self._reconciled, self._reconciled_rooms = True, stewarded
 
-    async def _reconcile_candidate(self, candidate: tuple[str, str], revision: int) -> bool:
-        """Retry one candidate when due or its personal room's membership changed; False leaves it pending."""
+    def _onboard_attempt_for_pass(self, revision: int) -> Callable[[str, str, bool], Awaitable[bool]]:
+        """Share one grant refresh across the pass; return False if a reload cuts an attempt short."""
+        refresh_spent = False
+
+        async def onboard(user_id: str, room_id: str, reinvite_departed_owner: bool) -> bool:
+            nonlocal refresh_spent
+            try:
+                await self._onboard(user_id, room_id, reinvite_departed_owner=reinvite_departed_owner)
+            except ReplyMembershipPendingError:
+                if revision != self._config_revision:
+                    return False
+                if refresh_spent:
+                    raise
+                refresh_spent = True
+                await self.refresh_reply_memberships()
+                if revision != self._config_revision:
+                    return False
+                await self._onboard(user_id, room_id, reinvite_departed_owner=reinvite_departed_owner)
+            return True
+
+        return onboard
+
+    async def _reconcile_candidate(
+        self,
+        candidate: tuple[str, str],
+        revision: int,
+        onboard: Callable[[str, str, bool], Awaitable[bool]],
+    ) -> bool:
+        """Retry one candidate when due or nudged; False leaves it pending."""
         previous = self._candidate_backoff.get(candidate)
-        if previous is not None and monotonic() < previous.retry_at and candidate not in self._membership_changed:
+        if previous is not None and monotonic() < previous.retry_at and candidate not in self._retry_without_delay:
             return False
         # A change during this attempt may come after the state it reads, so it marks the candidate again.
-        self._membership_changed.discard(candidate)
+        self._retry_without_delay.discard(candidate)
         user_id, room_id = candidate
         reinvite_departed_owner = self._retry_candidates.get(candidate, False)
         changed: set[str] = set()
         self._changes_during_attempt = changed
         try:
-            await self._onboard(user_id, room_id, reinvite_departed_owner=reinvite_departed_owner)
+            if not await onboard(user_id, room_id, reinvite_departed_owner):
+                return False
         except _TargetPendingError:
             # The user's own agent is starting; its first sync asks for the next pass.
             return False
@@ -672,7 +709,7 @@ class PersonalRoomLifecycle:
         self._roster_mismatches.pop(candidate, None)
         self._end_failure_streak(candidate)
         # Its own owner invite comes back as a change, and the attempt already validated the room after it.
-        self._membership_changed.discard(candidate)
+        self._retry_without_delay.discard(candidate)
         if revision == self._config_revision:
             self._candidate_backoff.pop(candidate, None)
             # A live trigger can fail during this attempt and ask for a re-invite it did not carry.

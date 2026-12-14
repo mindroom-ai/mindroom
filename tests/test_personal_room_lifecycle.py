@@ -13,6 +13,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import personal_room_lifecycle
+from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.main import Config
 from mindroom.config.reload_status import ConfigReloadStatus
@@ -48,6 +49,7 @@ class Coordination:
     owner: Mock
     local: Mock
     lookup: Mock
+    refresh: AsyncMock
 
 
 @pytest.fixture
@@ -79,6 +81,7 @@ def coordination(tmp_path: Path) -> Coordination:
     owner = Mock(spec=PersonalRoomService)
     local = Mock(spec=PersonalRoomService)
     lookup = Mock(return_value=PersonalRoomTarget(owner, first_sync_complete=True))
+    refresh = AsyncMock()
     lifecycle = PersonalRoomLifecycle(
         "router",
         runtime,
@@ -90,8 +93,9 @@ def coordination(tmp_path: Path) -> Coordination:
         lambda _room_id: True,
         lambda _room_id, _device_id: runtime.client,
         lambda: runtime.client,
+        refresh_reply_memberships=refresh,
     )
-    return Coordination(lifecycle, owner, local, lookup)
+    return Coordination(lifecycle, owner, local, lookup, refresh)
 
 
 @dataclass
@@ -147,6 +151,7 @@ def template_coordination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Te
         lambda _room_id: True,
         lambda _room_id, _device_id: runtime.client,
         lambda: runtime.client,
+        refresh_reply_memberships=AsyncMock(),
     )
     return TemplateCoordination(lifecycle, target, lookup, provision, config_reload)
 
@@ -817,6 +822,101 @@ async def test_failed_live_trigger_is_retried_by_reconciliation_with_its_reinvit
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("clock")
+@pytest.mark.parametrize("in_flight", [False, True])
+async def test_pending_live_rejoin_nudges_reconciliation(coordination: Coordination, in_flight: bool) -> None:
+    """With no backfill, a live rejoin hands off its invite immediately, even during a pass or its cooldown."""
+    lifecycle = coordination.lifecycle
+    refresh = coordination.refresh
+
+    async def rejoin() -> None:
+        await lifecycle.member_event(LOBBY, lobby_rejoin())
+        refresh.assert_not_awaited()
+
+    async def ensure(user_id: str, *_args: object, **_kwargs: object) -> None:
+        if user_id == "@bob:localhost":
+            # This pass has already collected its candidates when Alice's event arrives.
+            await rejoin()
+        elif not refresh.await_count:
+            raise ReplyMembershipPendingError
+
+    coordination.owner.ensure.side_effect = ensure
+    if in_flight:
+        record_intent(lifecycle, "bob")
+    lifecycle.schedule_reconciliation()
+    if not in_flight:
+        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.runtime)
+        await rejoin()
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.runtime)
+
+    refresh.assert_awaited_once()
+    retry = _ensured("@alice:localhost", LOBBY.room_id, lifecycle.runtime.client, reinvite=True)
+    assert coordination.owner.ensure.await_args_list[int(in_flight) :] == [retry, retry, retry]
+    assert lifecycle._reconciled
+
+
+@pytest.mark.asyncio
+async def test_persistent_pending_grants_use_one_refresh_per_pass_and_back_off(
+    coordination: Coordination,
+    clock: Clock,
+) -> None:
+    """Both candidates stay pending, but only the first gets an immediate refresh and retry."""
+    lifecycle = coordination.lifecycle
+    refresh = coordination.refresh
+    record_intent(lifecycle, "bob")
+    coordination.owner.ensure.side_effect = ReplyMembershipPendingError
+    await lifecycle.baseline_join(_ALICE_JOIN)
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.runtime)
+    refresh.assert_awaited_once()
+    assert [attempt.args[0] for attempt in coordination.owner.ensure.await_args_list] == [
+        "@alice:localhost",
+        "@alice:localhost",
+        "@alice:localhost",
+        "@bob:localhost",
+    ]
+    assert not lifecycle._reconciled
+
+    clock.now += 29
+    lifecycle.schedule_reconciliation()
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.runtime)
+    assert coordination.owner.ensure.await_count == 4
+    clock.now += 1
+    lifecycle.schedule_reconciliation()
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.runtime)
+    assert refresh.await_count == 2
+    assert coordination.owner.ensure.await_count == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("clock")
+async def test_reload_during_grant_refresh_leaves_onboarding_for_fresh_pass(coordination: Coordination) -> None:
+    """A reload while resolving grants leaves the re-invite intent for a pass with the new configuration."""
+    lifecycle = coordination.lifecycle
+    coordination.owner.ensure.side_effect = ReplyMembershipPendingError
+    new_owner = Mock(spec=PersonalRoomService)
+
+    async def reload_config() -> None:
+        config = lifecycle.runtime.config
+        config.agents["new_helper"] = config.agents["helper"]
+        config.personal_rooms.agent = "new_helper"
+        coordination.lookup.return_value = PersonalRoomTarget(new_owner, first_sync_complete=True)
+        lifecycle.config_changed()
+
+    coordination.refresh.side_effect = reload_config
+    await lifecycle.member_event(LOBBY, lobby_rejoin())
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.runtime)
+    new_owner.ensure.assert_not_awaited()
+    assert coordination.owner.ensure.await_count == 2
+
+    lifecycle.schedule_reconciliation()
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.runtime)
+    coordination.lookup.assert_called_with("new_helper")
+    assert new_owner.ensure.await_args_list == [
+        _ensured("@alice:localhost", LOBBY.room_id, lifecycle.runtime.client, reinvite=True),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_failed_live_trigger_without_recorded_intent_is_retried(coordination: Coordination) -> None:
     """A command that fails before its owner records any intent is still retried by the next pass."""
     lifecycle = coordination.lifecycle
@@ -1417,7 +1517,7 @@ async def test_a_requester_whose_intent_is_gone_is_forgotten(coordination: Coord
     assert coordination.owner.ensure.await_count == 1
     assert lifecycle._reconciled
     assert not lifecycle._roster_mismatches
-    assert not lifecycle._membership_changed
+    assert not lifecycle._retry_without_delay
     assert not lifecycle._failure_streaks
 
 

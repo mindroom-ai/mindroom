@@ -316,6 +316,7 @@ def _lifecycle(service: PersonalRoomService, *, stewards_lobby: bool = False) ->
         is_steward=lambda _room_id: stewards_lobby,
         poster_client=lambda _room_id, _device_id: service.runtime.client,
         owner_client=lambda: service.runtime.client,
+        refresh_reply_memberships=AsyncMock(),
     )
 
 
