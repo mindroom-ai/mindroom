@@ -157,8 +157,8 @@ def _finish_queued_log(
     # The preceding job was submitted first. Neither job needs the loop, even during synchronous stop.
     try:
         log = previous.result()
-    except OSError:
-        return  # Adoption reports open failures; no descriptor survived.
+    except Exception:
+        return  # No descriptor survived the failed job; adoption still sees open failures.
     log.write(pending).finish(trailer)
 
 

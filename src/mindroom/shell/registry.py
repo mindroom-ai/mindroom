@@ -415,9 +415,9 @@ class ProcessRegistry:
 
     def _start_log(self, record: BackgroundProcess, policy: BackgroundLogPolicy) -> BackgroundLogWriter:
         active_paths = {
-            r._log_path
+            str(r.log_file.path)
             for r in self._records.values()
-            if r._log_path is not None and (not r.finished or (r.log_file is not None and not r.log_file.closed))
+            if r.log_file is not None and (not r.finished or not r.log_file.closed)
         }
         return BackgroundLogWriter(
             policy,

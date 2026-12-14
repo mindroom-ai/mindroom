@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import pytest
 import pytest_asyncio
 
-from mindroom.path_confinement import sweep_generated_output
+from mindroom.path_confinement import open_regular_file_at, sweep_generated_output
 from mindroom.shell import background_log
 from mindroom.shell.background_log import BackgroundLogPolicy
 from mindroom.shell.background_scope import shell_background_scope
@@ -257,6 +257,62 @@ async def test_kill_all_signals_unlogged_sibling_before_flushing_log(
         registry.kill_all()
         assert sibling_exited, "the log was joined before the later process was signalled"
     assert next((tmp_path / "logs").glob("*.log")).read_text(encoding="utf-8") == "\n[MindRoom: stopped]\n"
+
+
+@pytest.mark.asyncio
+async def test_kill_all_finishes_other_records_when_log_open_raises_value_error(
+    tmp_path: Path,
+    registry: ProcessRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown finishes a later record while adoption still reports the first log's open error."""
+    pause = _PausedLogIO()
+    handle = "shell:" + "a" * 32
+
+    def open_with_failure(directory_fd: int, name: str, flags: int, mode: int) -> int:
+        if name.endswith(f"-{handle.removeprefix('shell:')}.log"):
+            pause.pause()
+            msg = "invalid background log"
+            raise ValueError(msg)
+        return open_regular_file_at(directory_fd, name, flags, mode)
+
+    monkeypatch.setattr(background_log, "open_regular_file_at", open_with_failure)
+    policy = BackgroundLogPolicy(log_dir=str(tmp_path / "logs"))
+    launch = asyncio.create_task(
+        registry.spawn_background(
+            namespace="test",
+            handle=handle,
+            argv=["sleep", "30"],
+            env=_MINIMAL_ENV,
+            cwd=None,
+            background_log=policy,
+        ),
+    )
+    try:
+        async with asyncio.timeout(8):
+            await pause.entered.wait()
+            assert registry.get_process("test", handle) is not None
+            sibling = await registry.spawn_background(
+                namespace="test",
+                argv=["sleep", "30"],
+                env=_MINIMAL_ENV,
+                cwd=None,
+                background_log=policy,
+            )
+            assert sibling.handle is not None
+            record = registry.get_process("test", sibling.handle)
+            assert record is not None
+
+            pause.release.set()
+            registry.kill_all()  # No loop turn for adoption to consume the open failure first.
+            assert record.finished
+            assert not registry._records
+            assert next((tmp_path / "logs").glob("*.log")).read_text(encoding="utf-8") == "\n[MindRoom: stopped]\n"
+            with pytest.raises(ValueError, match="invalid background log"):
+                await launch
+    finally:
+        pause.release.set()
+        await asyncio.gather(launch, return_exceptions=True)
 
 
 @pytest.mark.asyncio
