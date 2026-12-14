@@ -912,6 +912,7 @@ def test_seed_42_journal_gate_keeps_its_workload(monkeypatch: pytest.MonkeyPatch
     assert kinds.count(LiveOperationKind.RESTART_MINDROOM) == 12
     assert kinds.count(LiveOperationKind.CRASH_MINDROOM) == 12
 
+
 def _stream_original(event_id: str, source_id: str, timestamp: int, status: str) -> dict[str, Any]:
     """Build one literal canonical Matrix response original."""
     return {
