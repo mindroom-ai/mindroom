@@ -479,16 +479,24 @@ class ProcessRegistry:
                 await record.log_file.wait_ready()
             await asyncio.sleep(0)
         except BaseException as exc:
-            if self._records.get(handle) is record:
-                self._records.pop(handle)
-            record._seal_log(with_trailer=False)
-            if record.monitor_task is not None:
-                record.monitor_task.cancel()
-            try:
-                await run_coroutine_until_complete(active.cancel_and_cleanup())
-            finally:
-                _stop_record(record)
-                await _finish_stops([record])
+            # Once shutdown takes the record, adoption no longer owns process cleanup.
+            if record.monitor_task is None or (not self.closed and self._records.get(handle) is record):
+                self._records.pop(handle, None)
+                record._seal_log(with_trailer=False)
+                if record.monitor_task is not None:
+                    record.monitor_task.cancel()
+                # Keep graceful cancellation for a running leader; an unreturned adoption
+                # must not preserve descendants just because its leader exited naturally.
+                cleanup = (
+                    active.cancel_and_cleanup
+                    if isinstance(exc, asyncio.CancelledError) and active.managed.returncode is None
+                    else active.discard_unregistered
+                )
+                try:
+                    await run_coroutine_until_complete(cleanup())
+                finally:
+                    _stop_record(record)
+                    await _finish_stops([record])
             if isinstance(exc, OSError):
                 return ShellRunResult(
                     message=f"Error: Failed to open background shell log: {exc}",

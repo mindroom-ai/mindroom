@@ -315,56 +315,101 @@ async def test_kill_all_finishes_other_records_when_log_open_raises_value_error(
         await asyncio.gather(launch, return_exceptions=True)
 
 
+def _pause_detached_adoption(monkeypatch: pytest.MonkeyPatch, adoption: str) -> tuple[_PausedLogIO, asyncio.Event]:
+    pause = _PausedLogIO()
+    if adoption == "success":
+        finish = background_log._LogFile.finish
+
+        def paused_finish(log: background_log._LogFile, trailer: str | None = None) -> None:
+            pause.pause()
+            finish(log, trailer)
+
+        monkeypatch.setattr(background_log._LogFile, "finish", paused_finish)
+        return pause, pause.entered
+
+    drained = asyncio.Event()
+    wait_closed = background_log.BackgroundLogWriter.wait_closed
+
+    async def observe_close(log: background_log.BackgroundLogWriter) -> None:
+        drained.set()
+        await wait_closed(log)
+
+    def paused_open(directory_fd: int, name: str, flags: int, mode: int) -> int:
+        pause.pause()
+        if adoption == "failed_open":
+            msg = "test log open failed"
+            raise OSError(msg)
+        return open_regular_file_at(directory_fd, name, flags, mode)
+
+    monkeypatch.setattr(background_log, "open_regular_file_at", paused_open)
+    monkeypatch.setattr(background_log.BackgroundLogWriter, "wait_closed", observe_close)
+    return pause, drained
+
+
 @pytest.mark.asyncio
-async def test_kill_all_does_not_signal_detached_child_during_log_close(
+@pytest.mark.parametrize("adoption", ["success", "failed_open", "cancel"])
+async def test_detached_child_survives_only_successful_adoption(
     tmp_path: Path,
     registry: ProcessRegistry,
     cat_input: tuple[int, BinaryIO],
     monkeypatch: pytest.MonkeyPatch,
+    adoption: str,
 ) -> None:
-    """Natural exit protects a nohup child even before finished status can be published."""
-    pause = _PausedLogIO()
-    finish = background_log._LogFile.finish
-
-    def paused_finish(log: background_log._LogFile, trailer: str | None = None) -> None:
-        pause.pause()
-        finish(log, trailer)
-
+    """After natural exit, preserve a nohup child only if the adoption is delivered."""
+    pause, closing = _pause_detached_adoption(monkeypatch, adoption)
     reader, writer = cat_input
+    handle = "shell:" + "a" * 32
     probe, stderr = socket.socketpair()
     with probe, stderr:
         # The child keeps its own socket endpoint, and exits on EOF if the test fails.
-        result = await registry.spawn_background(
-            namespace="test",
-            argv=[
-                "bash",
-                "-c",
-                "read -r; nohup bash -c 'read -r -u 2 && echo alive >&2' </dev/null >/dev/null &",
-            ],
-            env=_MINIMAL_ENV,
-            cwd=None,
-            stdin=reader,
-            stderr=stderr.fileno(),
-            kill_group_after_exit=False,
-            background_log=BackgroundLogPolicy(log_dir=str(tmp_path / "logs")),
+        launch = asyncio.create_task(
+            registry.spawn_background(
+                namespace="test",
+                handle=handle,
+                argv=["bash", "-c", "read -r; nohup bash -c 'read -r -u 2 && echo alive >&2' </dev/null >/dev/null &"],
+                env=_MINIMAL_ENV,
+                cwd=None,
+                stdin=reader,
+                stderr=stderr.fileno(),
+                kill_group_after_exit=False,
+                background_log=BackgroundLogPolicy(log_dir=str(tmp_path / "logs")),
+            ),
         )
-        stderr.close()
-        assert result.handle is not None
-        monkeypatch.setattr(background_log._LogFile, "finish", paused_finish)
         try:
             async with asyncio.timeout(8):
+                if adoption == "success":
+                    assert (await launch).handle == handle
+                else:
+                    await pause.entered.wait()
+                    assert pause.blocked
+                stderr.close()
                 writer.write(b"exit\n")
-                await pause.entered.wait()
-                assert registry.status("test", result.handle).state == "running"
+                await closing.wait()
+                if adoption == "success":
+                    assert registry.status("test", handle).state == "running"
+                else:
+                    assert not launch.done()
+                if adoption == "cancel":
+                    launch.cancel()
                 pause.release.set()
-                # No loop turn between releasing close and shutdown: finished status is still pending.
-                registry.kill_all()
+                if adoption == "success":
+                    # No loop turn between releasing close and shutdown: finished status is still pending.
+                    registry.kill_all()
+                elif adoption == "cancel":
+                    with pytest.raises(asyncio.CancelledError):
+                        await launch
+                else:
+                    assert (await launch).background_rejected
                 loop = asyncio.get_running_loop()
                 probe.setblocking(False)
-                await loop.sock_sendall(probe, b"ping\n")
-                assert await loop.sock_recv(probe, 128) == b"alive\n"
+                reply = b""
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    await loop.sock_sendall(probe, b"ping\n")
+                    reply = await loop.sock_recv(probe, 128)
+                assert reply == (b"alive\n" if adoption == "success" else b"")
         finally:
             pause.release.set()
+            await asyncio.gather(launch, return_exceptions=True)
 
 
 @pytest.mark.asyncio

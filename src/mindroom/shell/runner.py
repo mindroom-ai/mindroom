@@ -357,7 +357,7 @@ class ActiveCommand:
                 self.close_captures()
 
     async def discard_unregistered(self) -> None:
-        """Force-kill and clean up a command that was rejected before background registration."""
+        """Force-kill and clean up a command whose background adoption did not complete."""
         self.managed.kill_tree()
         try:
             await cancel_pending_tasks(self.stdout_reader, self.stderr_reader)
