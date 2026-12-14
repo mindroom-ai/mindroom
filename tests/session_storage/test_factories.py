@@ -266,8 +266,8 @@ def test_a_private_agents_store_is_the_requesters_own(tmp_path: Path) -> None:
     assert for_bob.load_session("session-alice") is None
 
 
-def test_a_current_database_costs_reading_its_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Preparing an indexed database checks its version and index without taking a write lock."""
+def test_a_current_database_costs_reading_its_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preparing a database in the current layout reads only its marker and version."""
     database, names = _open(tmp_path).path, _NAMES
     statements: list[str] = []
     connect = store_module.connect_conversation_database
@@ -275,7 +275,7 @@ def test_a_current_database_costs_reading_its_schema(tmp_path: Path, monkeypatch
     def traced(
         path: Path,
         *,
-        timeout: float = 0.0,
+        timeout: float = store_module.BUSY_TIMEOUT_SECONDS,
         create: bool = True,
     ) -> sqlite3.Connection:
         connection = connect(path, timeout=timeout, create=create)
@@ -283,11 +283,8 @@ def test_a_current_database_costs_reading_its_schema(tmp_path: Path, monkeypatch
         return connection
 
     monkeypatch.setattr(agent_storage, "connect_conversation_database", traced)
-    with closing(connect(database)) as writer:
-        writer.execute("BEGIN IMMEDIATE")
-        prepare_conversation_database(database, names, _OWNER)
+    prepare_conversation_database(database, names, _OWNER)
 
-    assert len(statements) == 3
+    assert len(statements) == 2
     assert statements[0].startswith("SELECT 1 FROM sqlite_master")
     assert statements[1].startswith("SELECT version FROM")
-    assert statements[2].startswith("CREATE INDEX IF NOT EXISTS")

@@ -33,7 +33,6 @@ from mindroom.session_storage.schema import (
     LOG_VERSION,
     TableNames,
     create_log_schema,
-    folded_messages_index_sql,
     is_current_layout,
     layout_version,
     table_names,
@@ -143,15 +142,13 @@ def create_agent_state_storage(agent_name: str, state_root: Path) -> Conversatio
 def prepare_conversation_database(path: Path, names: TableNames, owner: HistoryScope) -> None:
     """Bring the database at ``path``, which ``owner`` owns, to the current layout before a store opens it.
 
-    A database in the current layout gets any missing folded-message index. An older layout is upgraded, a new or
-    empty database gets every table, and a database with legacy tables but no layout marker goes through conversion.
+    A database in the current layout only needs a version check. An older layout is upgraded, a new or empty database
+    gets every table, and a database with legacy tables but no layout marker goes through the one-way conversion.
     """
     with ExitStack() as descriptors, closing(connect_conversation_database(path)) as connection:
         if (version := layout_version(connection, names)) is not None:
             if version < LOG_VERSION:
                 upgrade_layout(connection, path, names, descriptors, owner)
-            elif version == LOG_VERSION:
-                connection.execute(folded_messages_index_sql(names))
             return
         if not table_names(connection):
             _create_tables(connection, names, owner)

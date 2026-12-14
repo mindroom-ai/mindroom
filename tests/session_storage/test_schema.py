@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 from mindroom.history.types import HistoryScope
-from mindroom.session_storage.agent_storage import create_agent_state_storage
+from mindroom.session_storage import agent_storage
 from mindroom.session_storage.legacy_agno3_conversion import _prepare_at_startup
 from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames, agno_runs_sql, agno_schema_sql
 from mindroom.session_storage.schema import (
@@ -280,8 +281,8 @@ def test_the_schema_changes_nothing_when_run_again() -> None:
     assert meta == [(1, LOG_VERSION, 7, "agent", "code")]
 
 
-@pytest.mark.parametrize("preparation", ["new", "startup", "reopen"])
-def test_checkpoint_lookup_uses_the_folded_messages_index(tmp_path: Path, preparation: str) -> None:
+@pytest.mark.parametrize("preparation", ["new", "startup"])
+def test_checkpoint_uses_folded_index(tmp_path: Path, preparation: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """The checkpoint lookup searches only its run's folded rows, including on a database already at layout 8."""
     names = TableNames("code")
     path = names.database_path(tmp_path)
@@ -303,12 +304,14 @@ def test_checkpoint_lookup_uses_the_folded_messages_index(tmp_path: Path, prepar
         )
         if preparation == "startup":
             _prepare_at_startup(path, names, _OWNER, None, defer=True)
+            db.execute("BEGIN IMMEDIATE")  # A writer can make startup skip this current store.
+            connect_nowait = partial(agent_storage.connect_conversation_database, timeout=0)
+            monkeypatch.setattr(agent_storage, "connect_conversation_database", connect_nowait)
+            assert agent_storage.create_agent_state_storage("code", tmp_path).has_session("s")
             assert db.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (index,)).fetchone() is None
 
     if preparation == "startup":
         _prepare_at_startup(path, names, _OWNER, None, defer=False)
-    elif preparation == "reopen":
-        create_agent_state_storage("code", tmp_path)
     lookup = "SELECT message_id FROM code_sessions_log_messages WHERE run_id = ? AND folded_by IS NOT NULL"
     with closing(sqlite3.connect(path)) as db:
         assert db.execute(lookup, ("r1",)).fetchall() == [("folded",)]
