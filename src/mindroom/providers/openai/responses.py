@@ -511,6 +511,27 @@ class ResponsesAdapter:
             else:
                 return
 
+    async def _responses_stream_accumulator(
+        self,
+        request: ModelRequest,
+        replay: ResponsesReplay,
+        *,
+        encrypted_owner: str | None,
+    ) -> ResponsesStream:
+        store = request_store(self.wire, request)
+        digest = "" if store is False else await asyncio.to_thread(conversation_digest, request.messages)
+        return ResponsesStream(
+            provider=self.identity.provider,
+            store=store,
+            portable_replay=request.portable_replay,
+            native_compaction=request.native_compaction,
+            compact_on_demand=request.compact_on_demand,
+            conversation_digest=digest,
+            sent_messages=replay.history[replay.sent_from :],
+            encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
+            encrypted_owner=encrypted_owner,
+        )
+
     async def _stream_once(  # noqa: C901 - keep SDK error normalization and recovery at the request boundary
         self,
         request: ModelRequest,
@@ -562,15 +583,9 @@ class ResponsesAdapter:
                 kwargs["extra_headers"] = merge_headers(kwargs.get("extra_headers"), injected)
             if managed and (extra := without_codex_auth_headers(kwargs.pop("extra_headers", None))):
                 kwargs["extra_headers"] = extra
-            accumulator = ResponsesStream(
-                provider=self.identity.provider,
-                store=request_store(self.wire, request),
-                portable_replay=request.portable_replay,
-                native_compaction=request.native_compaction,
-                compact_on_demand=request.compact_on_demand,
-                conversation_digest=await asyncio.to_thread(conversation_digest, request.messages),
-                sent_messages=replay.history[replay.sent_from :],
-                encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
+            accumulator = await self._responses_stream_accumulator(
+                request,
+                replay,
                 encrypted_owner=encrypted_owner,
             )
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))

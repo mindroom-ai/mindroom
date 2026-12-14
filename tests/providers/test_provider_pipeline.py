@@ -2799,3 +2799,29 @@ async def test_a_run_cancelled_during_the_retried_request_keeps_the_failed_attem
         1840,
         40,
     )
+
+
+@pytest.mark.asyncio
+async def test_sticky_replay_recovery_runs_off_the_event_loop() -> None:
+    """Sticky replay recovery inspects message digests synchronously, so retry offloads it to a worker thread."""
+    event_loop_thread = threading.get_ident()
+    recovery_threads: list[int] = []
+    base = ModelRequest(messages=[_user()])
+
+    def recover(request: ModelRequest, _error: ProviderError) -> ModelRequest:
+        recovery_threads.append(threading.get_ident())
+        return replace(request, strip_encrypted_replay=True)
+
+    inner = _ScriptedProvider(
+        [[InvalidRequest("sticky upstream", provider="Scripted", status_code=400)], [_turn()]],
+        capabilities=Capabilities(sticky_replay_recovery=recover),
+    )
+    provider = WrappedProvider(inner, retrying_stream)
+
+    finished = (await drain(provider, base))[-1]
+
+    assert isinstance(finished, TurnCompleted)
+    assert len(inner.requests) == 2
+    assert inner.requests[1].strip_encrypted_replay is True
+    assert recovery_threads
+    assert all(tid != event_loop_thread for tid in recovery_threads)
