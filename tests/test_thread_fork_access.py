@@ -299,7 +299,7 @@ async def test_fork_authorization_parity_on_a_cold_homeserver(
             if destination == "invalid-tombstone":
                 events.append({**initial[0], "type": "m.room.tombstone", "content": {"replacement_room": None}})
         if strict:
-            types = json.loads(request.query["cc.koja.types"])
+            types = json.loads(request.query["io.mindroom.types"])
             events = [event for event in events if event["type"] in types]
         else:
             assert not request.query

@@ -134,7 +134,7 @@ class _AsyncRequestHeaders(Protocol):
 
 
 _STATE_EVENT_STRING_FIELDS = ("type", "state_key", "sender", "event_id")
-_AUTHORIZATION_STATE_FILTER = "cc.koja.types"
+_AUTHORIZATION_STATE_FILTER = "io.mindroom.types"
 _AUTHORIZATION_STATE_TYPES_JSON = json.dumps(list(AUTHORIZATION_STATE_TYPES), separators=(",", ":"))
 
 

@@ -149,7 +149,7 @@ async def test_full_and_strict_history_preserve_policy_upgrade_and_membership_wa
         if not strict:
             assert not request.query
             return web.json_response(snapshots)
-        types = json.loads(request.query["cc.koja.types"])
+        types = json.loads(request.query["io.mindroom.types"])
         assert {"m.room.create", "m.room.tombstone", "m.room.history_visibility", "m.room.member"} <= set(types)
         return web.json_response([event for event in snapshots if event["type"] in types])
 
@@ -206,7 +206,7 @@ async def test_strict_history_window_denies_a_snapshot_without_room_creation(
         return web.json_response({"unstable_features": {STRICT_FILTERED_STATE_FEATURE: True}})
 
     async def state(request: web.Request) -> web.Response:
-        assert "cc.koja.types" in request.query
+        assert "io.mindroom.types" in request.query
         return web.json_response(state_events)
 
     async with authorization_state_client(versions, state) as client:

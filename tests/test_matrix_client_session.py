@@ -11,6 +11,7 @@ import ssl
 import stat
 from collections.abc import Iterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from json import scanner
 from threading import Barrier
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -232,6 +233,27 @@ async def test_unstable_features_remain_uncached_bounded_and_do_not_follow_redir
             await server_features.homeserver_unstable_features(url, failure_message="versions failed") for _ in range(4)
         ]
     assert actual == [None, None, {_STRICT_FEATURE: True}, {_STRICT_FEATURE: False}]
+
+
+@pytest.mark.asyncio
+async def test_unstable_features_treat_deeply_nested_json_as_discovery_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A response under the byte limit can still be too deeply nested to parse."""
+    # The C accelerator can accept this nesting depth. Use the stdlib's Python scanner to exercise the failure.
+    decoder = json.JSONDecoder()
+    decoder.scan_once = scanner.py_make_scanner(decoder)
+    monkeypatch.setattr(server_features, "json", SimpleNamespace(loads=lambda body: decoder.decode(body.decode())))
+
+    async def versions(_request: web.Request) -> web.Response:
+        return web.Response(text="[" * 2000 + "]" * 2000, content_type="application/json")
+
+    app = web.Application()
+    app.router.add_get("/_matrix/client/versions", versions)
+    async with TestServer(app) as server:
+        features = await server_features.homeserver_unstable_features(
+            str(server.make_url("")),
+            failure_message="versions failed",
+        )
+    assert features is None
 
 
 @pytest.mark.asyncio
@@ -838,7 +860,7 @@ async def test_process_shutdown_transport_fence_before_queued_versions_probe(*, 
         return web.json_response({"unstable_features": {_STRICT_FEATURE: True}})
 
     async def state(request: web.Request) -> web.Response:
-        assert "cc.koja.types" in request.query
+        assert "io.mindroom.types" in request.query
         return web.json_response(
             [
                 {

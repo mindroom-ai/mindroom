@@ -71,7 +71,7 @@ async def homeserver_unstable_features(
                     return None
                 body = await collect_bounded_bytes(response.content.iter_chunked(4096), max_bytes=16384)
         payload = json.loads(body)
-    except (aiohttp.ClientError, TimeoutError, ByteLimitExceededError, ValueError, UnicodeError) as exc:
+    except (aiohttp.ClientError, TimeoutError, ByteLimitExceededError, ValueError, UnicodeError, RecursionError) as exc:
         logger.warning(failure_message, error=type(exc).__name__)
         return None
     if not isinstance(payload, dict):
