@@ -1067,12 +1067,9 @@ class TurnDispatcher:
         content = voice.to_content() if voice is not None else source.get("content")
         config, paths = self.deps.runtime.config, self.deps.runtime_paths
         candidate = {**source, "content": content}
-        if (
-            root_without_history
-            and facts.origin.may_answer_interactive_prompt
-            and config.get_room_reply_mode(paths, room.room_id) == "mentions"
-        ):
-            # An unmentioned reply might need the root to open the conversation first.
+        if root_without_history:
+            # A pending row cannot tell us whether an unmentioned reply will get an answer:
+            # that depends on who has already spoken in the thread, even in auto rooms.
             analysis = analyze_message_mentions(
                 candidate,
                 self.deps.matrix_id,

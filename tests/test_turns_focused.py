@@ -1227,7 +1227,8 @@ async def _hold_thread_response(lifecycle: ResponseLifecycleCoordinator, *, send
 @pytest.mark.parametrize(
     ("reply_mode", "reply_mentions_agent", "superseded"),
     [
-        pytest.param("auto", False, True, id="auto-unmentioned"),
+        pytest.param("auto", False, False, id="auto-unmentioned"),
+        pytest.param("auto", True, True, id="auto-addressed"),
         pytest.param("mentions", True, True, id="mentions-addressed"),
         pytest.param("mentions", False, False, id="mentions-unmentioned"),
     ],
@@ -1275,6 +1276,57 @@ async def test_replayed_media_root_needs_a_newer_reply_that_can_answer_independe
         assert _skip_logs(logs) == ([(root.event_id, _THREAD_ROOT)] if superseded else [])
         assert await harness.journal_principal.is_pending(reply.event_id)
     await harness.journal_store.close()
+
+
+@pytest.mark.asyncio
+async def test_unmentioned_reply_in_multi_human_thread_does_not_supersede_replayed_root(tmp_path: Path) -> None:
+    """An auto room still needs an explicit address once multiple people are talking in a thread."""
+    bob = "@bob:localhost"
+    config = with_responder_access(_single_agent_config(tmp_path, "thread"), "general", users=[_SENDER, bob])
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    room.add_member(bob, "Bob", None)
+    root = _text_event("Can you help?", event_id=_THREAD_ROOT)
+    root.source["content"]["m.mentions"] = {"user_ids": [_entity_user_id(config, "general")]}
+    other = _text_event(
+        "What happened?",
+        event_id="$bob",
+        thread_id=_THREAD_ROOT,
+        origin_server_ts=2_000_000,
+        sender=bob,
+    )
+    follow_up = _text_event(
+        "The build failed",
+        event_id="$follow-up",
+        thread_id=_THREAD_ROOT,
+        origin_server_ts=3_000_000,
+    )
+    events = (root, other, follow_up)
+    for event in events:
+        await harness.journal_principal.admit(
+            _inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
+        )
+    _serve_conversation(
+        harness,
+        [
+            make_visible_message(
+                sender=event.sender,
+                event_id=event.event_id,
+                timestamp=event.server_timestamp,
+                content=event.source["content"],
+            )
+            for event in events
+        ],
+    )
+
+    try:
+        with turn_dispatch_recovery_scope(active=True):
+            for event in events:
+                await harness.deliver(room, event)
+        assert [request.response_envelope.source_event_id for request in harness.runner.requests] == [root.event_id]
+        assert harness.ignored_dispatch_sources == [(other.event_id,), (follow_up.event_id,)]
+    finally:
+        await harness.journal_store.close()
 
 
 @pytest.mark.asyncio
