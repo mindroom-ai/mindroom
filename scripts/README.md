@@ -186,7 +186,7 @@ It runs the fuzz profile with restarts turned up and then the restart-recovery p
 This gate is deliberately not a CI job, and the reason is wall time and latency sensitivity rather than missing infrastructure.
 The harness needs nothing supplied: it starts its own Tuwunel through `just local-instances-create`, its own model stub, and its own MindRoom child, so Docker is the only requirement and `ubuntu-latest` has it.
 What it needs that a shared runner does not have is quiet.
-Measured here on 32 cores at load 16, a deliberately small 40-step, 6-thread, 3-interruption run took 105 seconds end to end at 4.9 seconds per agent turn; the gate above is 200 steps across 45 threads with around forty interruptions, and every interruption is a full MindRoom boot.
+Measured here on 32 cores at load 16, a deliberately small 40-step, 6-thread, 3-interruption run took 105 seconds end to end at 4.9 seconds per agent turn; the gate’s randomized profile is 200 steps across 45 threads with 24 interruptions, and every interruption includes a full MindRoom boot.
 The harness scales its deadlines from measured turn latency and prints a contention warning precisely because that latency is what decides whether a red run means anything, so a busy four-core runner does not fail fast — it fails slowly, for reasons that have nothing to do with the code under test.
 A gate that is allowed to be flaky gets muted, which leaves the same hole this section exists to close while looking like it does not.
 A job that skipped itself would be worse still: it would report green on every PR without ever having run.
