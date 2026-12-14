@@ -1554,12 +1554,14 @@ async def _finish_root_space_setup(
     lobby: str,
     space: str,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    managed_links_succeeded: bool = True,
 ) -> None:
     """Complete room setup after the first personal-room pass, as can happen at startup."""
 
-    def ensure_space(*_args: Any, **_kwargs: Any) -> str:
+    def ensure_space(*_args: Any, **_kwargs: Any) -> str | None:
         update_matrix_state(steward.runtime_paths, lambda state: state.set_space_room_id(space))
-        return space
+        return space if managed_links_succeeded else None
 
     monkeypatch.setattr("mindroom.orchestration.rooms.ensure_root_space", AsyncMock(side_effect=ensure_space))
     setup = RoomSetup(
@@ -1610,6 +1612,14 @@ async def test_root_space_links_eligible_existing_and_new_personal_rooms(  # noq
     expected = [power] if departed else [power, {**child, "state_key": "!personal1:localhost"}]
     assert server.state[space] == expected
 
+    notices_at_first_read: dict[str, set[str]] = {}
+
+    async def read_child(room_id: str, event_type: str, state_key: str) -> object:
+        bodies = {message["content"]["body"] for message in server.messages.values()}
+        notices_at_first_read.setdefault(state_key, bodies)
+        return await server.room_get_state_event(room_id, event_type, state_key)
+
+    monkeypatch.setattr(admin, "room_get_state_event", read_child)
     if unavailable == "space":
         update_matrix_state(router.runtime_paths, lambda state: state.set_space_room_id(None))
     elif unavailable:
@@ -1631,8 +1641,9 @@ async def test_root_space_links_eligible_existing_and_new_personal_rooms(  # noq
     assert unavailable != "baseline" or router._settled()
     await claim_holder.baseline_join(RoomMemberJoin(lobby, "$join", bob, bob, None, None, "join", None))
     assert server.membership("!personal2:localhost", bob) == "invite"
-    assert any(message["content"]["body"] == "Hello @bob:localhost" for message in server.messages.values())
-    assert any(message["content"]["body"] == "Ready @bob:localhost" for message in server.messages.values())
+    expected_notices = {"Hello @bob:localhost", "Ready @bob:localhost"}
+    assert expected_notices <= {message["content"]["body"] for message in server.messages.values()}
+    assert expected_notices <= notices_at_first_read.get("!personal2:localhost", expected_notices)
     linked = [*expected, {**child, "state_key": "!personal2:localhost"}]
     assert server.state[space] == (expected if unavailable else linked)
     assert server.membership("!personal2:localhost", admin.user_id) is None
@@ -1652,13 +1663,13 @@ async def test_root_space_links_eligible_existing_and_new_personal_rooms(  # noq
     invite = AsyncMock(wraps=server.room_invite)
     monkeypatch.setattr(server, "room_invite", invite)
     if unavailable == "space":
-        await _finish_root_space_setup(router, lobby, space, monkeypatch)
+        assert router._settled()
+        await _finish_root_space_setup(router, lobby, space, monkeypatch, managed_links_succeeded=False)
     elif unavailable:
         monkeypatch.setattr(admin, "room_put_state", put_child)
         monkeypatch.setattr("mindroom.personal_room_lifecycle.monotonic", lambda: 1_000_000_000.0)
         await router._reconcile()  # Normal retry, with no config reload or new trigger.
-    if departed:
-        assert server.membership("!personal1:localhost", alice) == "leave"
+    assert not departed or server.membership("!personal1:localhost", alice) == "leave"
     assert server.state[space] == linked
     assert server.messages == notices
     invite.assert_not_awaited()

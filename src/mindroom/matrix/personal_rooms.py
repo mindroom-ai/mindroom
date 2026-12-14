@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -257,7 +258,7 @@ class PersonalRoomService:
         if await self._eligible_settings(user_id, source_room_id, source_client) is None:
             return None
         path = personal_room_record_path(self.runtime_paths, self.agent_name, user_id)
-        try:
+        with suppress(_PolicyChangedError):
             async with async_exclusive_file_lock(path.with_suffix(".lock")):
                 settings = await self._eligible_settings(user_id, source_room_id, source_client)
                 if settings is None:
@@ -294,18 +295,21 @@ class PersonalRoomService:
                 await ensure_managed_room_power_levels(self._client(), record.room_id)
                 if human_joined is None:
                     return record.room_id
-                # Publishing the validated room does not depend on welcome or confirmation delivery.
-                space_link_settled = await self._link_root_space(record, source_room_id, admin)
-                await self._finish(record, path, source_room_id, human_joined=human_joined)
-                settings = self._require_current_settings(user_id, source_room_id)
-                if source_room_id == record.source_room_id:
-                    await self._confirm(record, path, settings, poster or (lambda _sender: source_client))
-                if not space_link_settled:
+                try:
+                    await self._finish(record, path, source_room_id, human_joined=human_joined)
+                    settings = self._require_current_settings(user_id, source_room_id)
+                    if source_room_id == record.source_room_id:
+                        await self._confirm(record, path, settings, poster or (lambda _sender: source_client))
+                except Exception:
+                    # A notice error must not block publication or be replaced by a link error.
+                    with suppress(Exception):
+                        await self._link_root_space(record, source_room_id, admin)
+                    raise
+                if not await self._link_root_space(record, source_room_id, admin):
                     msg = "Personal-room root Space link failed"
                     raise PersonalRoomLinkError(msg)
                 return record.room_id
-        except _PolicyChangedError:
-            return None
+        return None
 
     async def _link_root_space(
         self,

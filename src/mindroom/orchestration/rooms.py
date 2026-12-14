@@ -246,10 +246,13 @@ class RoomSetup:
             room_ids,
             admin_user_ids=_root_space_admin_user_ids(config),
         )
+        # The Space may already be persisted even if managed-room linking failed.
+        if config.matrix_space.include_personal_rooms and (
+            root_space_id or matrix_state_for_runtime(self.runtime_paths).space_room_id
+        ):
+            self.on_root_space_ready()
         if root_space_id is None:
             return
-        if config.matrix_space.include_personal_rooms:
-            self.on_root_space_ready()
         invite_user_ids = _root_space_user_ids_to_invite(config)
         if not invite_user_ids:
             return
