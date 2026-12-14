@@ -322,6 +322,12 @@ class WorkflowEngine:
         if (state := self._runs.get(run_id)) is not None and state.is_idle():
             self._runs.pop(run_id, None)
 
+    def _charge_span(self, run_id: str) -> tuple[float, float]:
+        """Read the last charge and the clock on the event loop, without advancing the charge."""
+        now = self.clock()
+        state = self._runs.get(run_id)
+        return (now if state is None or state.charged_at is None else state.charged_at), now
+
     def _record_charge(self, run_id: str, at: float) -> None:
         self._state(run_id).charged_at = at
 
@@ -736,9 +742,7 @@ class WorkflowEngine:
         the run's lock. The clock and the time of the last charge are read and written here, on the loop: the
         thread that looks at the run is handed both.
         """
-        now = self.clock()
-        state = self._runs.get(run_id)
-        since = now if state is None or state.charged_at is None else state.charged_at
+        since, now = self._charge_span(run_id)
         if await asyncio.to_thread(self._restated, run_id, (since, now)):
             self._record_charge(run_id, now)
 
@@ -767,22 +771,16 @@ class WorkflowEngine:
                     return True
         return False
 
-    def _time_left(self, run: WorkflowRun, span: tuple[float, float] | None = None) -> float | None:
+    def _time_left(self, run: WorkflowRun, span: tuple[float, float]) -> float | None:
         """Return the working time *run* has left after what it used since the last charge, or None when unchanged.
 
         Only a running run uses any, up to where its script ended: time spent waiting, starting or
-        ended is not charged, and neither is the time until somebody looked at a script that had ended. Off the
-        loop, *span* is the time of the last charge and now, which the caller read there and records itself.
+        ended is not charged, and neither is the time until somebody looked at a script that had ended.
+        The caller samples *span* on the loop and advances the last charge separately.
         """
-        if span is None:
-            now = self.clock()
-            state = self._state(run.run_id)
-            since = now if state.charged_at is None else state.charged_at
-            self._record_charge(run.run_id, now)
-        else:
-            since, now = span
         if run.state is not WorkflowRunState.RUNNING or run.runtime_seconds_left is None:
             return None
+        since, now = span
         with suppress(ScriptRunNotFoundError):
             if ended := self.scripts.store.get_run(run.script_run_id or "").finished_at:
                 now -= (datetime.now(UTC) - datetime.fromisoformat(ended)).total_seconds()
@@ -1134,10 +1132,9 @@ class WorkflowEngine:
             # Before any call of the run is stopped: the place it gives up starts no call that waited for one.
             run_state.places = None
             mine = set(run_state.tasks)
-            if ended:
-                run_state.tasks.clear()
             # The wait for a timed agent outlives the attempt: it stops the turn on time while no attempt waits.
             kept = () if ended else [task for task in mine if task.get_name().startswith(TIMED_PREFIX)]
+            # Keep the ending task tracked too: a failed commit can leave it retrying until shutdown.
             tasks = mine - {asyncio.current_task(), *kept}
             for task in tasks:
                 task.cancel()
@@ -1202,7 +1199,7 @@ class WorkflowEngine:
                     # What the completed script no longer reaches leaves the run's current view.
                     await asyncio.to_thread(self.store.mark_stale, run.run_id, run.epoch)
                 at = current.finished_at or utc_timestamp() if finished_at is _UNSET else finished_at
-                left = self._time_left(current)
+                left = self._time_left(current, self._charge_span(run.run_id))
                 attempt = current.script_run_id or ""
 
                 binding = self._budgets.bindings.get(run.run_id)
@@ -1274,22 +1271,50 @@ class WorkflowEngine:
 
     async def watch_time(self, run_id: str, epoch: int, hours: float) -> None:
         """Save the working time the attempt that began with *epoch* uses, and stop it when none is left."""
-        left = (await run_blocking_until_complete(self.store.get_run, run_id)).runtime_seconds_left
-        with suppress(SupersededAttemptError):
-            while left is not None and left > 0:
-                await asyncio.sleep(min(_CHARGE_SECONDS, left))
-                # Under the run's lock, as a change of the run's state charges it: the time left is read and written
-                # by one of them at a time, so neither takes the same time off twice or writes back an older time.
+        initial_backoff = backoff = min(RECHECK_SECONDS, _CHARGE_SECONDS)
+        left: float | None = None
+        while not self.closed:
+            try:
+                # State changes also charge the run. Read and write together so neither charges the same time twice.
                 async with self.condition(run_id):
                     run = await run_blocking_until_complete(self.store.get_run, run_id)
-                    if (left := self._time_left(run)) is not None:
-                        run = await asyncio.to_thread(self.store.update_run, run_id, epoch, runtime_seconds_left=left)
-                left = run.runtime_seconds_left
-            if left is not None:
+                    if (
+                        self.closed
+                        or run.epoch != epoch
+                        or run.state in TERMINAL_RUN_STATES
+                        or run.runtime_seconds_left is None
+                    ):
+                        return
+                    if run.runtime_seconds_left > 0:
+                        if left is not None:
+                            since, now = self._charge_span(run_id)
+                            if (computed := self._time_left(run, (since, now))) is not None:
+                                run = await asyncio.to_thread(
+                                    self.store.update_run,
+                                    run_id,
+                                    epoch,
+                                    runtime_seconds_left=computed,
+                                )
+                            # While waiting there is no charge to save, but the clock still moves forward.
+                            self._record_charge(run_id, now)
+                        backoff = initial_backoff
+                    left = run.runtime_seconds_left
+                if left is None:
+                    return
+                if left > 0:
+                    await asyncio.sleep(min(_CHARGE_SECONDS, left))
+                    continue
                 # An attempt that had ended already is judged as the pass judges it, before the run is stopped.
-                await self.settle(await run_blocking_until_complete(self.store.get_run, run_id), replay=True)
+                await self.settle(run, replay=True)
                 msg = OUT_OF_TIME.format(hours=hours)
                 await self.cancel(run_id, reason=msg, state=WorkflowRunState.INTERRUPTED, epoch=epoch)
+                break
+            except Exception as exc:
+                if self.closed or isinstance(exc, (SupersededAttemptError, WorkflowRunNotFoundError)):
+                    return
+                logger.warning("workflow_time_watch_failed", run_id=run_id, epoch=epoch, exc_info=True)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, _CHARGE_SECONDS)
 
     async def resumable(
         self,
