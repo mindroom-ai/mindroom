@@ -79,6 +79,8 @@ if TYPE_CHECKING:
     from .backend import Row, Transaction
 
 __all__ = [
+    "TURN_BACKED_KIND_PLACEHOLDERS",
+    "TURN_BACKED_KIND_VALUES",
     "admit_ingestion_batch",
     "admit_snapshotting_source",
     "admitted_membership_owner",
@@ -125,8 +127,8 @@ _EVENT_JOURNAL_COLUMNS = """
 # Successful repair is hidden from callers but retained as the revision carrier,
 # so a later gap cannot reuse the identity of an old in-flight walk.
 _REPAIRED_RECOVERY_STATE = "repaired"
-_TURN_BACKED_KIND_VALUES = tuple(sorted(kind.value for kind in TURN_BACKED_KINDS))
-_TURN_BACKED_KIND_PLACEHOLDERS = ", ".join("?" for _ in _TURN_BACKED_KIND_VALUES)
+TURN_BACKED_KIND_VALUES = tuple(sorted(kind.value for kind in TURN_BACKED_KINDS))
+TURN_BACKED_KIND_PLACEHOLDERS = ", ".join("?" for _ in TURN_BACKED_KIND_VALUES)
 _MATRIX_MEMBERSHIPS = frozenset({"ban", "invite", "join", "knock", "leave"})
 
 
@@ -859,7 +861,7 @@ def _advance_membership_epoch(
         SET state = ?, source_json = '', semantic_consumer = NULL
         WHERE principal_id = ? AND room_id = ? AND state = 'pending'
           AND (
-            kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS})
+            kind IN ({TURN_BACKED_KIND_PLACEHOLDERS})
             OR (kind = ? AND semantic_consumer = ?)
           )
         """,  # noqa: S608 - placeholders are generated, values are still bound
@@ -867,7 +869,7 @@ def _advance_membership_epoch(
             SETTLED_STATE,
             principal_id,
             room_id,
-            *_TURN_BACKED_KIND_VALUES,
+            *TURN_BACKED_KIND_VALUES,
             EventKind.REACTION.value,
             SemanticConsumer.INTERACTIVE_REACTION.value,
         ),
@@ -1162,7 +1164,7 @@ def _settle_redacted_turn_source(
         UPDATE journal_events
         SET state = ?, source_json = '', semantic_consumer = NULL
         WHERE principal_id = ? AND room_id = ? AND event_id = ? AND state = ?
-          AND kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS})
+          AND kind IN ({TURN_BACKED_KIND_PLACEHOLDERS})
           AND NOT EXISTS (
               SELECT 1 FROM {approval_continuations.HELD_SOURCES}
               WHERE held_source.principal_id = ? AND held_source.event_id = ?
@@ -1174,7 +1176,7 @@ def _settle_redacted_turn_source(
             room_id,
             event_id,
             PENDING_STATE,
-            *_TURN_BACKED_KIND_VALUES,
+            *TURN_BACKED_KIND_VALUES,
             principal_id,
             event_id,
         ),
@@ -1421,7 +1423,7 @@ def pending_thread_events_after(
         SELECT {_JOURNAL_COLUMNS} FROM journal_events
         WHERE principal_id = ? AND state = 'pending'
           AND room_id = ? AND thread_id = ?
-          AND kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS})
+          AND kind IN ({TURN_BACKED_KIND_PLACEHOLDERS})
           AND origin_server_ts > ? AND event_id <> ?
         ORDER BY origin_server_ts, receipt_order
         LIMIT ?
@@ -1430,7 +1432,7 @@ def pending_thread_events_after(
             principal_id,
             room_id,
             encode_thread_id(thread_id),
-            *_TURN_BACKED_KIND_VALUES,
+            *TURN_BACKED_KIND_VALUES,
             after_origin_server_ts,
             excluding_event_id,
             limit,

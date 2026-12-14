@@ -128,7 +128,6 @@ from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.pipeline import retry
-from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
     _RESTART_INTERRUPTED_RESPONSE_NOTE,
@@ -1385,7 +1384,7 @@ async def test_refused_locked_supersession_falls_through_to_reply(tmp_path: Path
         assert await runner.deliver_fixed_reply(request, FixedReply("answer")) == Owned()
         reply = await runner.deps.replies.store.replies.for_sources(request.sources.logical_source_event_ids)
         assert reply is not None
-        assert reply.state is ReplyState.COMPLETED
+        assert reply.state is rl.ReplyState.COMPLETED
     assert supersede.await_count == (0 if refusal == "no_callback" else 1)
 
 
@@ -1479,7 +1478,7 @@ async def test_locked_supersession_refuses_to_discard_a_replay_with_write_debt(
     answer.assert_awaited_once()
     reply = await store.replies.for_sources(request.sources.logical_source_event_ids)
     assert reply is not None
-    assert reply.state is ReplyState.COMPLETED
+    assert reply.state is rl.ReplyState.COMPLETED
     assert reply.event_id == "$interrupted-placeholder"
     assert not await store.is_pending(source)
 
@@ -1543,18 +1542,17 @@ async def test_delivered_policy_rejection_is_not_answered_turn_proof(
         assert AI_RUN_METADATA_KEY not in delivery.payload
 
     assert not await store.is_pending("$rejected")
-    assert (
-        await store.answered_thread_turn_sources_after(
-            agent_name="general",
-            room_id=request.room_id,
-            thread_id="$thread",
-            requester_id=request.response_envelope.requester_id,
-            speaker=None,
-            after_origin_server_ts=0,
-            exclude_event_ids=("$older",),
-        )
-        == ()
+    page = await store.answered_thread_turn_sources_after(
+        agent_name="general",
+        room_id=request.room_id,
+        thread_id="$thread",
+        requester_id=request.response_envelope.requester_id,
+        speaker=None,
+        after_origin_server_ts=0,
+        exclude_event_ids=("$older",),
     )
+    assert page.sources == ()
+    assert page.next_cursor is None
     assert await store.acknowledged_response_outcomes(("$rejected",)) == {"$rejected": True}
     assert await store.is_pending("$older")
 

@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
     from mindroom.coalescing.batch import PreparedTurn
     from mindroom.dispatch_handoff import PreparedIngress
-    from mindroom.event_journal.matrix_delivery_rows import AnsweredThreadTurnSource
+    from mindroom.event_journal.answered_turns import AnsweredThreadTurnSource, AnsweredTurnCursor
     from mindroom.event_journal.models import JournalEvent
     from mindroom.event_journal.views import PendingTurnView
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -70,9 +70,10 @@ def may_be_superseded_static(turn: PreparedTurn, dispatch: PreparedDispatch, rec
 def may_be_superseded_by_answered_turn(turn: PreparedTurn, dispatch: PreparedDispatch, record: TurnRecord) -> bool:
     """Require one thread and a way to prove the authored time of every source."""
     thread_id = dispatch.target.resolved_thread_id
-    if thread_id is None or (
-        record.is_coalesced
-        and (not turn.all_sources_in_coalescing_thread or turn.coalescing_key.thread_id != thread_id)
+    if (
+        thread_id is None
+        or (turn.coalescing_key.thread_id is not None and not turn.all_sources_in_coalescing_thread)
+        or (record.is_coalesced and turn.coalescing_key.thread_id != thread_id)
     ):
         return False
     # Hidden routes bypass coalescing: only a lone route naming one original has a revision to check.
@@ -167,13 +168,28 @@ async def _is_answered_requester_prompt(
     pending_turns: PendingTurnView,
     room_id: str,
     thread_id: str,
+    excluded: tuple[str, ...],
+    has_command_claim: _CommandClaimLookup,
+    logger: structlog.stdlib.BoundLogger,
 ) -> bool:
-    content = json.loads(candidate.visible_content_json)
-    if not isinstance(content, dict):
+    if candidate.discovery_event_id in excluded:
         return False
-    source: dict[str, object] = {"content": content, "type": candidate.visible_event_type}
-    return _is_requester_prompt(classify(candidate.visible_sender, source), content, run_identity) and (
-        candidate.in_thread or await _has_retained_thread_relation(pending_turns, room_id, thread_id, source)
+    try:
+        content = json.loads(candidate.visible_content_json)
+        if not isinstance(content, dict):
+            return False
+        source: dict[str, object] = {"content": content, "type": candidate.visible_event_type}
+        if not _is_requester_prompt(classify(candidate.visible_sender, source), content, run_identity) or not (
+            candidate.in_thread or await _has_retained_thread_relation(pending_turns, room_id, thread_id, source)
+        ):
+            logger.debug("No requester prompt proof for answered turn", candidate_event_id=candidate.event_id)
+            return False
+    except (TypeError, ValueError):
+        logger.debug("Unreadable answered turn payload", candidate_event_id=candidate.event_id)
+        return False
+    return not (
+        await has_command_claim(candidate.event_id)
+        or (candidate.discovery_event_id is not None and await has_command_claim(candidate.discovery_event_id))
     )
 
 
@@ -211,7 +227,7 @@ async def has_newer_answered_thread_turn(
     source_timestamp_ms: float | None,
     run_identity: RunIdentity,
     exclude_event_ids: tuple[str, ...],
-    pending_turns: PendingTurnView | None,
+    pending_turns: PendingTurnView,
     classify: _Classify,
     has_command_claim: _CommandClaimLookup,
     logger: structlog.stdlib.BoundLogger,
@@ -219,7 +235,7 @@ async def has_newer_answered_thread_turn(
     routed_revision: SourceEventRevision | None = None,
 ) -> bool:
     """Find a durably answered requester prompt newer than the sources it would supersede."""
-    if thread_id is None or pending_turns is None:
+    if thread_id is None:
         return False
     excluded = tuple(dict.fromkeys((event_id, *exclude_event_ids)))
     try:
@@ -236,19 +252,19 @@ async def has_newer_answered_thread_turn(
         if event_ts is None:
             logger.debug("No authored timestamp proof for replay", event_id=event_id)
             return False
-        candidates = await pending_turns.answered_thread_turn_sources_after(
-            agent_name=agent_name,
-            room_id=room_id,
-            thread_id=thread_id,
-            requester_id=run_identity[0],
-            speaker=run_identity[1],
-            after_origin_server_ts=int(event_ts),
-            exclude_event_ids=excluded,
-        )
-        for candidate in candidates:
-            if candidate.discovery_event_id in excluded:
-                continue
-            try:
+        before: AnsweredTurnCursor | None = None
+        while True:
+            page = await pending_turns.answered_thread_turn_sources_after(
+                agent_name=agent_name,
+                room_id=room_id,
+                thread_id=thread_id,
+                requester_id=run_identity[0],
+                speaker=run_identity[1],
+                after_origin_server_ts=int(event_ts),
+                exclude_event_ids=excluded,
+                before=before,
+            )
+            for candidate in page.sources:
                 if not await _is_answered_requester_prompt(
                     candidate,
                     run_identity,
@@ -256,23 +272,21 @@ async def has_newer_answered_thread_turn(
                     pending_turns=pending_turns,
                     room_id=room_id,
                     thread_id=thread_id,
+                    excluded=excluded,
+                    has_command_claim=has_command_claim,
+                    logger=logger,
                 ):
-                    logger.debug("No requester prompt proof for answered turn", candidate_event_id=candidate.event_id)
                     continue
-            except (TypeError, ValueError):
-                logger.debug("Unreadable answered turn payload", candidate_event_id=candidate.event_id)
-                continue
-            if await has_command_claim(candidate.event_id) or (
-                candidate.discovery_event_id is not None and await has_command_claim(candidate.discovery_event_id)
-            ):
-                continue
-            logger.info(
-                "Newer answered thread turn may supersede older message",
-                older_event_id=event_id,
-                newer_event_id=candidate.event_id,
-                thread_id=thread_id,
-            )
-            return True
+                logger.info(
+                    "Newer answered thread turn may supersede older message",
+                    older_event_id=event_id,
+                    newer_event_id=candidate.event_id,
+                    thread_id=thread_id,
+                )
+                return True
+            before = page.next_cursor
+            if before is None:
+                return False
     except Exception:
         logger.exception("Failed to verify newer answered thread turns", event_id=event_id, thread_id=thread_id)
     return False

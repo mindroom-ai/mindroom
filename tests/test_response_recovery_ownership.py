@@ -14,7 +14,7 @@ import pytest
 from mindroom import reply_lifecycle as rl
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.bot_runtime_view import RunPhase
-from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner, build_prepared_turn
+from mindroom.coalescing.batch import build_prepared_turn, requester_coalescing_key
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_source import EDIT_SOURCE_KIND, MESSAGE_SOURCE_KIND
@@ -505,7 +505,7 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
     requester = events[-1].sender
     target = MessageTarget.resolve(room_id, "$thread", source_ids[-1])
     turn = build_prepared_turn(
-        CoalescingKey(room_id, "$thread", RequesterCoalescingOwner(requester)),
+        requester_coalescing_key(room_id, "$thread", requester),
         [
             replace(make_pending_event(event, room, source_kind=MESSAGE_SOURCE_KIND), admitted_thread_id="$thread")
             for event in events
@@ -566,11 +566,7 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
     owned.clear()
     with (
         patch.object(runner, "_lock_wait_indicator", return_value=observe_lock_wait),
-        patch.object(
-            runner,
-            "_claim_reply_span",
-            side_effect=AssertionError("superseded replay claimed a reply"),
-        ) as claim,
+        patch.object(replies, "claim", new=AsyncMock(wraps=replies.claim)) as claim,
     ):
         async with asyncio.TaskGroup() as group:
             await runner.lifecycle_coordinator.run_locked(target, runner.deps.runtime, finish_newer_while_replay_waits)

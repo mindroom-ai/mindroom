@@ -212,7 +212,7 @@ from tests.support.turn_mocks import install_model_providers, make_visible_messa
 from tests.turn_dispatch_helpers import make_test_turn, mentioned_voice_event, nothing_else_queued
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterable, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.coalescing.gate import CoalescingDrainResult
@@ -1547,10 +1547,45 @@ async def _serve_newer_requester_message(
     return newer
 
 
+async def _admit_answered_prompt(
+    harness: _Harness,
+    room: nio.MatrixRoom,
+    events: Sequence[nio.RoomMessageText],
+    *,
+    answered: nio.RoomMessageText,
+    thread_id: str,
+) -> None:
+    """Admit the conversation in receipt order, then acknowledge the answer to one prompt."""
+    for event in events:
+        await harness.journal_principal.admit(
+            _inbound_event(_ROOM_ID, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
+            _projected_event(_ROOM_ID, event, EventKind.MESSAGE, self_sender=room.own_user_id),
+        )
+    await answer_journal_source(
+        harness.journal_principal,
+        harness.journal_store.turn_records("general"),
+        event_id=answered.event_id,
+        room_id=_ROOM_ID,
+        thread_id=thread_id,
+        requester_id=_SENDER,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["root", "degraded", "history", "voice", "goal", "mixed_sources", "refused", "upload-caption", "promoted"],
+    [
+        "root",
+        "degraded",
+        "degraded-idle",
+        "history",
+        "voice",
+        "goal",
+        "mixed_sources",
+        "refused",
+        "upload-caption",
+        "promoted",
+    ],
 )
 async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
     config: Config,
@@ -1560,24 +1595,13 @@ async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
     """An answered follow-up is proof even when the queue or unavailable history rules out pending-turn proof."""
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general")
-    if case == "degraded":
+    if case in {"degraded", "degraded-idle"}:
         _serve_degraded_history(harness)
-    source_thread = _THREAD_ROOT if case in {"degraded", "history", "promoted"} else None
+    source_thread = _THREAD_ROOT if case in {"degraded", "degraded-idle", "history", "promoted"} else None
     older = _text_event("/goal resume" if case == "goal" else "older question", thread_id=source_thread)
     thread = source_thread or older.event_id
     newer = _text_event("newer question", event_id="$answered:localhost", thread_id=thread, origin_server_ts=2_000_000)
-    await harness.journal_principal.admit(
-        _inbound_event(_ROOM_ID, newer, EventKind.MESSAGE, EventClass.ACTIONABLE),
-        _projected_event(_ROOM_ID, newer, EventKind.MESSAGE, self_sender=room.own_user_id),
-    )
-    await answer_journal_source(
-        harness.journal_principal,
-        harness.journal_store.turn_records("general"),
-        event_id=newer.event_id,
-        room_id=_ROOM_ID,
-        thread_id=thread,
-        requester_id=_SENDER,
-    )
+    await _admit_answered_prompt(harness, room, [newer], answered=newer, thread_id=thread)
     incoming: list[nio.RoomMessageText | nio.RoomMessageImage] = [older]
     if case in {"upload-caption", "promoted"}:
         # Promotion moves the entire room burst, not just the upload the caption made into its root.
@@ -1596,10 +1620,11 @@ async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
         )
         for event in incoming
     ]
+    events[-1].admitted_thread_id = source_thread
     turn = build_prepared_turn(
-        CoalescingKey(_ROOM_ID, source_thread, RequesterCoalescingOwner(_SENDER)),
+        requester_coalescing_key(_ROOM_ID, source_thread, _SENDER),
         events,
-        queues_other_run=lambda _identity: True,
+        queues_other_run=lambda _identity: case != "degraded-idle",
     )
     if case == "voice":
         turn = replace(turn, payload=replace(turn.payload, voice_transcript=True))
@@ -1614,8 +1639,12 @@ async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
     assert prepared.dispatch.target.resolved_thread_id == thread
     if source_thread is None:
         assert not prepared.dispatch.context.thread_history
-    dropped = case in {"root", "degraded", "history"}
-    assert await harness.dispatcher._blocked_before_plan(prepared) is dropped
+    dropped = case in {"root", "degraded", "degraded-idle", "history"}
+    with capture_logs() as logs:
+        assert await harness.dispatcher._blocked_before_plan(prepared) is dropped
+    assert not any(
+        log["event"] == "Thread replay guard degraded; proceeding without negative newer-message proof" for log in logs
+    )
     assert harness.ignored_dispatch_sources == ([(older.event_id,)] if dropped else [])
     if case in {"upload-caption", "promoted"}:
         assert await harness.dispatcher.dispatch_turn(turn)
@@ -1623,6 +1652,42 @@ async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
         [request] = harness.runner.requests
         assert request.sources.logical_source_event_ids == tuple(event.event_id for event in incoming)
         assert request.try_supersede_before_claim is None
+
+
+@pytest.mark.asyncio
+async def test_answered_turn_does_not_supersede_a_promoted_upload(config: Config, tmp_path: Path) -> None:
+    """Promotion moves lanes, not authored thread membership, even when the room burst splits into a singleton."""
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    upload = _thread_upload_event("m.image", event_id="$upload:localhost", origin_server_ts=1_000_000)
+    assert isinstance(upload, nio.RoomMessageImage)
+    del upload.source["content"]["m.relates_to"]
+    pending = make_pending_event(
+        upload,
+        room,
+        source_kind=MESSAGE_SOURCE_KIND,
+        facts=harness.ingress.deps.ingress.classify(upload, room_id=_ROOM_ID),
+    )
+    assert pending.admitted_thread_id is None
+    key = requester_coalescing_key(_ROOM_ID, _THREAD_ROOT, _SENDER)
+    turn = build_prepared_turn(key, [pending], queues_other_run=nothing_else_queued)
+    assert not turn.handled_turn.is_coalesced
+    assert not turn.all_sources_in_coalescing_thread
+    newer = _text_event(
+        "newer question",
+        event_id="$answered:localhost",
+        thread_id=_THREAD_ROOT,
+        origin_server_ts=2_000_000,
+    )
+    await _admit_answered_prompt(harness, room, [newer], answered=newer, thread_id=_THREAD_ROOT)
+
+    assert await harness.dispatcher.dispatch_turn(turn)
+    await harness.runner.settle_inbox_responses()
+
+    assert harness.ignored_dispatch_sources == []
+    [request] = harness.runner.requests
+    assert request.sources.logical_source_event_ids == (upload.event_id,)
+    assert request.try_supersede_before_claim is None
 
 
 @pytest.mark.asyncio
@@ -1675,7 +1740,7 @@ async def test_answered_turn_must_be_newer_than_every_coalesced_source(
     if not first_ts_known:
         pending[0].event = replace(pending[0].event, server_timestamp=None)
     turn = build_prepared_turn(
-        CoalescingKey(_ROOM_ID, _THREAD_ROOT, RequesterCoalescingOwner(_SENDER)),
+        requester_coalescing_key(_ROOM_ID, _THREAD_ROOT, _SENDER),
         pending,
         queues_other_run=lambda _identity: True,
     )
@@ -1686,29 +1751,15 @@ async def test_answered_turn_must_be_newer_than_every_coalesced_source(
         origin_server_ts=answer_ts,
     )
 
-    async def record_answer() -> None:
-        await harness.journal_principal.admit(
-            _inbound_event(_ROOM_ID, answered, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(_ROOM_ID, answered, EventKind.MESSAGE, self_sender=room.own_user_id),
-        )
-        await answer_journal_source(
-            harness.journal_principal,
-            harness.journal_store.turn_records("general"),
-            event_id=answered.event_id,
-            room_id=_ROOM_ID,
-            thread_id=_THREAD_ROOT,
-            requester_id=_SENDER,
-        )
-
     if answer_before_plan:
-        await record_answer()
+        await _admit_answered_prompt(harness, room, [answered], answered=answered, thread_id=_THREAD_ROOT)
     assert await harness.dispatcher.dispatch_turn(turn)
     await harness.runner.settle_inbox_responses()
 
     if not answer_before_plan:
         [request] = harness.runner.requests
         assert request.try_supersede_before_claim is not None
-        await record_answer()
+        await _admit_answered_prompt(harness, room, [answered], answered=answered, thread_id=_THREAD_ROOT)
         assert await request.try_supersede_before_claim() is superseded
     assert harness.ignored_dispatch_sources == ([(first.event_id, last.event_id)] if superseded else [])
 
@@ -9962,19 +10013,7 @@ async def test_answered_turn_supersession_requires_the_current_authored_route_re
             route.server_timestamp = route.source["origin_server_ts"] = edit.server_timestamp + 1
             route.source["content"]["body"] = change
             route.source["content"][content_keys.ROUTE_REVISION_KEY] = [edit.server_timestamp, edit.event_id]
-    for event in incoming:
-        await harness.journal_principal.admit(
-            _inbound_event(_ROOM_ID, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(_ROOM_ID, event, EventKind.MESSAGE, self_sender=room.own_user_id),
-        )
-    await answer_journal_source(
-        harness.journal_principal,
-        harness.journal_store.turn_records("general"),
-        event_id=newer.event_id,
-        room_id=_ROOM_ID,
-        thread_id=_THREAD_ROOT,
-        requester_id=_SENDER,
-    )
+    await _admit_answered_prompt(harness, room, incoming, answered=newer, thread_id=_THREAD_ROOT)
 
     await harness.deliver(room, route)
 

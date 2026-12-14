@@ -19,7 +19,16 @@ from __future__ import annotations
 from itertools import batched
 from typing import TYPE_CHECKING
 
-from . import interactive_questions, journal, matrix_delivery_rows, membership_hooks, outbox, projection, reads
+from . import (
+    answered_turns,
+    interactive_questions,
+    journal,
+    matrix_delivery_rows,
+    membership_hooks,
+    outbox,
+    projection,
+    reads,
+)
 from .approval_store import ApprovalStore
 from .matrix_delivery_rows import ReplyRowRefusedError
 from .membership_state import current_active_membership_epoch, current_membership_epoch, projection_generation
@@ -36,8 +45,8 @@ if TYPE_CHECKING:
     from mindroom.interactive_models import InteractiveSelection
     from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
+    from .answered_turns import AnsweredThreadTurnPage, AnsweredTurnCursor
     from .approval_signals import ApprovalSignals
-    from .matrix_delivery_rows import AnsweredThreadTurnSource
     from .models import (
         AdmissionFacts,
         ConversationCursor,
@@ -232,10 +241,12 @@ class PendingTurnView(PrincipalRows):
         speaker: str | None,
         after_origin_server_ts: int,
         exclude_event_ids: tuple[str, ...],
-    ) -> tuple[AnsweredThreadTurnSource, ...]:
-        """Return newer sources with positive answer proof for this agent and thread."""
+        before: AnsweredTurnCursor | None = None,
+        limit: int = answered_turns.DEFAULT_ANSWERED_TURN_LIMIT,
+    ) -> AnsweredThreadTurnPage:
+        """Return a page of newer sources with positive answer proof for this agent and thread."""
         return await self._read(
-            matrix_delivery_rows.answered_thread_turn_sources_after,
+            answered_turns.answered_thread_turn_sources_after,
             agent_name=agent_name,
             room_id=room_id,
             thread_id=thread_id,
@@ -243,6 +254,8 @@ class PendingTurnView(PrincipalRows):
             speaker=speaker,
             after_origin_server_ts=after_origin_server_ts,
             exclude_event_ids=exclude_event_ids,
+            before=before,
+            limit=limit,
         )
 
 

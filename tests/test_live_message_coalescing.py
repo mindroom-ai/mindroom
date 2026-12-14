@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -65,7 +65,7 @@ from mindroom.dispatch_source import (
     source_kind_bypasses_coalescing,
 )
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, JournalEvent
+from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind
 from mindroom.event_journal.store import PrincipalStore
 from mindroom.event_journal.views import PendingTurnView
 from mindroom.hooks.context import MessageEnvelope
@@ -123,12 +123,10 @@ from tests.threading_helpers import seed_hydrated_conversation, seed_unhydrated_
 from tests.turn_dispatch_helpers import dispatch_test_turn, nothing_else_queued, prepared_turn_recorder
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal.matrix_delivery_rows import AnsweredThreadTurnSource
-    from mindroom.event_journal.models import VisibleMessage
     from mindroom.response_turn import ResponseTurnContext
 
 
@@ -261,77 +259,19 @@ async def _admitted_thread_history(
     )
 
 
-@dataclass
-class _RecordingPendingTurns:
-    """A real journal read that also records how the replay guard asked for it."""
-
-    store: PendingTurnView
-    calls: list[tuple[str, str, int, str]] = field(default_factory=list)
-
-    async def pending_thread_events_after(
-        self,
-        *,
-        room_id: str,
-        thread_id: str,
-        after_origin_server_ts: int,
-        excluding_event_id: str,
-        limit: int = 256,
-    ) -> tuple[JournalEvent, ...]:
-        """Record the bounds this read was given, then answer from the journal."""
-        self.calls.append((room_id, thread_id, after_origin_server_ts, excluding_event_id))
-        return await self.store.pending_thread_events_after(
-            room_id=room_id,
-            thread_id=thread_id,
-            after_origin_server_ts=after_origin_server_ts,
-            excluding_event_id=excluding_event_id,
-            limit=limit,
-        )
-
-    async def pending_among(self, event_ids: Collection[str]) -> frozenset[str]:
-        """Answer from the journal; only the degraded read's bounds are recorded."""
-        return await self.store.pending_among(event_ids)
-
-    async def read_retained_message(self, *, room_id: str, event_id: str) -> VisibleMessage | None:
-        """Read a routed prompt without counting it as a pending query."""
-        return await self.store.read_retained_message(room_id=room_id, event_id=event_id)
-
-    async def answered_thread_turn_sources_after(
-        self,
-        *,
-        agent_name: str,
-        room_id: str,
-        thread_id: str,
-        requester_id: str,
-        speaker: str | None,
-        after_origin_server_ts: int,
-        exclude_event_ids: tuple[str, ...],
-    ) -> tuple[AnsweredThreadTurnSource, ...]:
-        """Forward answered-turn queries without counting them as pending queries."""
-        return await self.store.answered_thread_turn_sources_after(
-            agent_name=agent_name,
-            room_id=room_id,
-            thread_id=thread_id,
-            requester_id=requester_id,
-            speaker=speaker,
-            after_origin_server_ts=after_origin_server_ts,
-            exclude_event_ids=exclude_event_ids,
-        )
-
-
 def _journal_owing_every_event() -> PendingTurnView:
     """Return a journal read that still owes work for every event it is asked about."""
     pending_turns = MagicMock(spec=PendingTurnView)
     pending_turns.pending_among = AsyncMock(side_effect=frozenset)
-    pending_turns.answered_thread_turn_sources_after = AsyncMock(return_value=())
-    pending_turns.read_retained_message = AsyncMock(return_value=None)
     return pending_turns
 
 
-def _watch_pending_turns(bot: AgentBot) -> _RecordingPendingTurns:
+def _watch_pending_turns(bot: AgentBot) -> AsyncMock:
     """Route the bot's degraded replay-guard reads through a recorder."""
-    recorder = _RecordingPendingTurns(store=bot._turn_dispatcher.deps.pending_turns)
-    replace_turn_deps(bot, pending_turns=cast("PendingTurnView", recorder))
-    return recorder
+    store = bot._turn_dispatcher.deps.pending_turns
+    read = AsyncMock(wraps=store.pending_thread_events_after)
+    replace_turn_deps(bot, pending_turns=MagicMock(spec=PendingTurnView, wraps=store, pending_thread_events_after=read))
+    return read
 
 
 async def _enqueue_for_dispatch(
@@ -1566,17 +1506,8 @@ async def test_room_message_and_plain_reply_to_known_thread_do_not_coalesce_toge
         body="thread seed",
         thread_id="$thread-root",
     )
-    calls: list[PreparedTurn] = []
-
-    async def record_dispatch(turn: PreparedTurn) -> bool:
-        calls.append(turn)
-        return True
-
-    with patch.object(
-        TurnDispatcher,
-        "dispatch_turn",
-        new=AsyncMock(side_effect=record_dispatch),
-    ):
+    dispatch = AsyncMock(return_value=True)
+    with patch.object(TurnDispatcher, "dispatch_turn", new=dispatch):
         await _enqueue_for_dispatch(
             bot,
             room_message,
@@ -1598,9 +1529,12 @@ async def test_room_message_and_plain_reply_to_known_thread_do_not_coalesce_toge
             source_kind="message",
             requester_user_id="@user:localhost",
         )
-        await _wait_for(lambda: len(calls) == 2)
+        await _wait_for(lambda: dispatch.await_count == 2)
 
-    threaded, room_level = sorted(calls, key=lambda turn: turn.handled_turn.source_event_ids)
+    threaded, room_level = sorted(
+        (call.args[0] for call in dispatch.await_args_list),
+        key=lambda turn: turn.handled_turn.source_event_ids,
+    )
     assert threaded.handled_turn.source_event_ids == ("$reply", "$reply2")
     assert threaded.all_sources_in_coalescing_thread
     assert room_level.handled_turn.source_event_ids == ("$roommsg",)
@@ -2623,7 +2557,7 @@ async def test_active_follow_up_owner_includes_later_media_payload(tmp_path: Pat
                 "build_dispatch_payload_with_attachments",
                 new=fake_build_payload,
             ),
-            patch.object(bot._turn_dispatcher, "_has_newer_unresponded_in_thread", return_value=False),
+            patch("mindroom.turns.dispatch.has_newer_unresponded_in_thread", return_value=False),
             patch.object(ResponsePayloadPreparer, "_log_dispatch_latency"),
             patch(
                 "mindroom.response_runner.ResponseRunner._run_locked_turn",
@@ -5506,9 +5440,14 @@ async def test_backlog_replay_respects_coalesced_source_ownership(
         for log in captured_logs
     )
     if degraded and superseded:
-        assert pending_turns.calls == [(room.room_id, "$thread", 2000, "$bob")]
+        pending_turns.assert_awaited_once_with(
+            room_id=room.room_id,
+            thread_id="$thread",
+            after_origin_server_ts=2000,
+            excluding_event_id="$bob",
+        )
     else:
-        assert pending_turns.calls == []
+        pending_turns.assert_not_awaited()
     assert not await bot._turn_store.is_handled(room.room_id, "$alice")
     assert not await bot._turn_store.is_handled(room.room_id, "$bob")
 
@@ -5628,20 +5567,25 @@ async def test_backlog_replay_degraded_thread_history_uses_pending_journal_event
     pending_turns = _watch_pending_turns(bot)
 
     action_mock = AsyncMock()
-    history_guard = MagicMock(wraps=bot._turn_dispatcher._has_newer_unresponded_in_thread)
+    history_guard = AsyncMock(wraps=has_newer_unresponded_in_thread)
     with (
         patch.object(
             bot._turn_dispatcher,
             "_prepare_dispatch",
             new=AsyncMock(return_value=dispatch),
         ),
-        patch.object(bot._turn_dispatcher, "_has_newer_unresponded_in_thread", new=history_guard),
+        patch("mindroom.turns.dispatch.has_newer_unresponded_in_thread", new=history_guard),
         patch.object(bot._turn_policy, "plan_turn", new=action_mock),
     ):
         await dispatch_test_turn(bot._turn_dispatcher, room, older_event, "@user:localhost")
 
-    history_guard.assert_not_called()
-    assert pending_turns.calls == [(room.room_id, "$thread", 1000, "$m1")]
+    history_guard.assert_not_awaited()
+    pending_turns.assert_awaited_once_with(
+        room_id=room.room_id,
+        thread_id="$thread",
+        after_origin_server_ts=1000,
+        excluding_event_id="$m1",
+    )
     action_mock.assert_not_awaited()
     assert not await bot._turn_store.is_handled(room.room_id, "$m1")
 
@@ -5688,20 +5632,25 @@ async def test_backlog_replay_degraded_thread_history_ignores_equal_timestamp_pe
     pending_turns = _watch_pending_turns(bot)
 
     action_mock = AsyncMock(return_value=DispatchPlan(kind="ignore"))
-    history_guard = MagicMock(wraps=bot._turn_dispatcher._has_newer_unresponded_in_thread)
+    history_guard = AsyncMock(wraps=has_newer_unresponded_in_thread)
     with (
         patch.object(
             bot._turn_dispatcher,
             "_prepare_dispatch",
             new=AsyncMock(return_value=dispatch),
         ),
-        patch.object(bot._turn_dispatcher, "_has_newer_unresponded_in_thread", new=history_guard),
+        patch("mindroom.turns.dispatch.has_newer_unresponded_in_thread", new=history_guard),
         patch.object(bot._turn_policy, "plan_turn", new=action_mock),
     ):
         await dispatch_test_turn(bot._turn_dispatcher, room, older_event, "@user:localhost")
 
-    history_guard.assert_not_called()
-    assert pending_turns.calls == [(room.room_id, "$thread", 1000, "$m1")]
+    history_guard.assert_not_awaited()
+    pending_turns.assert_awaited_once_with(
+        room_id=room.room_id,
+        thread_id="$thread",
+        after_origin_server_ts=1000,
+        excluding_event_id="$m1",
+    )
     action_mock.assert_awaited_once()
     assert not await bot._turn_store.is_handled(room.room_id, "$m1")
 
@@ -5889,20 +5838,25 @@ async def test_backlog_replay_degraded_thread_history_ignores_visible_router_voi
     pending_turns = _watch_pending_turns(bot)
 
     action_mock = AsyncMock(return_value=DispatchPlan(kind="ignore"))
-    history_guard = MagicMock(wraps=bot._turn_dispatcher._has_newer_unresponded_in_thread)
+    history_guard = AsyncMock(wraps=has_newer_unresponded_in_thread)
     with (
         patch.object(
             bot._turn_dispatcher,
             "_prepare_dispatch",
             new=AsyncMock(return_value=dispatch),
         ),
-        patch.object(bot._turn_dispatcher, "_has_newer_unresponded_in_thread", new=history_guard),
+        patch("mindroom.turns.dispatch.has_newer_unresponded_in_thread", new=history_guard),
         patch.object(bot._turn_policy, "plan_turn", new=action_mock),
     ):
         await dispatch_test_turn(bot._turn_dispatcher, room, older_event, "@user:localhost")
 
-    history_guard.assert_not_called()
-    assert pending_turns.calls == [(room.room_id, "$thread", 1000, "$voice")]
+    history_guard.assert_not_awaited()
+    pending_turns.assert_awaited_once_with(
+        room_id=room.room_id,
+        thread_id="$thread",
+        after_origin_server_ts=1000,
+        excluding_event_id="$voice",
+    )
     action_mock.assert_awaited_once()
     assert not await bot._turn_store.is_handled(room.room_id, "$voice")
 
@@ -5954,20 +5908,25 @@ async def test_backlog_replay_degraded_thread_history_ignores_plain_reply_outsid
     await _admit_pending_thread_event(bot, newer_event_source)
     pending_turns = _watch_pending_turns(bot)
     action_mock = AsyncMock(return_value=DispatchPlan(kind="ignore"))
-    history_guard = MagicMock(wraps=bot._turn_dispatcher._has_newer_unresponded_in_thread)
+    history_guard = AsyncMock(wraps=has_newer_unresponded_in_thread)
     with (
         patch.object(
             bot._turn_dispatcher,
             "_prepare_dispatch",
             new=AsyncMock(return_value=dispatch),
         ),
-        patch.object(bot._turn_dispatcher, "_has_newer_unresponded_in_thread", new=history_guard),
+        patch("mindroom.turns.dispatch.has_newer_unresponded_in_thread", new=history_guard),
         patch.object(bot._turn_policy, "plan_turn", new=action_mock),
     ):
         await dispatch_test_turn(bot._turn_dispatcher, room, older_event, "@user:localhost")
 
-    history_guard.assert_not_called()
-    assert pending_turns.calls == [(room.room_id, "$thread", 1000, "$m1")]
+    history_guard.assert_not_awaited()
+    pending_turns.assert_awaited_once_with(
+        room_id=room.room_id,
+        thread_id="$thread",
+        after_origin_server_ts=1000,
+        excluding_event_id="$m1",
+    )
     action_mock.assert_awaited_once()
     assert not await bot._turn_store.is_handled(room.room_id, "$m1")
 
@@ -6016,19 +5975,19 @@ async def test_backlog_replay_degraded_thread_history_ignores_edit_events(tmp_pa
     await _admit_pending_thread_event(bot, edit_event_source)
 
     action_mock = AsyncMock(return_value=DispatchPlan(kind="ignore"))
-    history_guard = MagicMock(wraps=bot._turn_dispatcher._has_newer_unresponded_in_thread)
+    history_guard = AsyncMock(wraps=has_newer_unresponded_in_thread)
     with (
         patch.object(
             bot._turn_dispatcher,
             "_prepare_dispatch",
             new=AsyncMock(return_value=dispatch),
         ),
-        patch.object(bot._turn_dispatcher, "_has_newer_unresponded_in_thread", new=history_guard),
+        patch("mindroom.turns.dispatch.has_newer_unresponded_in_thread", new=history_guard),
         patch.object(bot._turn_policy, "plan_turn", new=action_mock),
     ):
         await dispatch_test_turn(bot._turn_dispatcher, room, older_event, "@user:localhost")
 
-    history_guard.assert_not_called()
+    history_guard.assert_not_awaited()
     action_mock.assert_awaited_once()
     assert not await bot._turn_store.is_handled(room.room_id, "$m1")
 
@@ -6062,7 +6021,7 @@ async def test_backlog_replay_degraded_thread_history_fails_open_without_positiv
     pending_turns = _watch_pending_turns(bot)
 
     action_mock = AsyncMock(return_value=DispatchPlan(kind="ignore"))
-    history_guard = MagicMock(wraps=bot._turn_dispatcher._has_newer_unresponded_in_thread)
+    history_guard = AsyncMock(wraps=has_newer_unresponded_in_thread)
     with (
         capture_logs() as captured_logs,
         patch.object(
@@ -6070,13 +6029,18 @@ async def test_backlog_replay_degraded_thread_history_fails_open_without_positiv
             "_prepare_dispatch",
             new=AsyncMock(return_value=dispatch),
         ),
-        patch.object(bot._turn_dispatcher, "_has_newer_unresponded_in_thread", new=history_guard),
+        patch("mindroom.turns.dispatch.has_newer_unresponded_in_thread", new=history_guard),
         patch.object(bot._turn_policy, "plan_turn", new=action_mock),
     ):
         await dispatch_test_turn(bot._turn_dispatcher, room, older_event, "@user:localhost")
 
-    history_guard.assert_not_called()
-    assert pending_turns.calls == [(room.room_id, "$thread", 1000, "$m1")]
+    history_guard.assert_not_awaited()
+    pending_turns.assert_awaited_once_with(
+        room_id=room.room_id,
+        thread_id="$thread",
+        after_origin_server_ts=1000,
+        excluding_event_id="$m1",
+    )
     action_mock.assert_awaited_once()
     assert not await bot._turn_store.is_handled(room.room_id, "$m1")
     assert any(
@@ -6150,7 +6114,12 @@ async def test_backlog_replay_degraded_thread_history_only_counts_unsettled_jour
     ):
         await dispatch_test_turn(bot._turn_dispatcher, room, older_event, "@user:localhost")
 
-    assert pending_turns.calls == [(room.room_id, "$thread", 1000, "$m1")]
+    pending_turns.assert_awaited_once_with(
+        room_id=room.room_id,
+        thread_id="$thread",
+        after_origin_server_ts=1000,
+        excluding_event_id="$m1",
+    )
     assert action_mock.await_count == (1 if settled else 0)
     assert not await bot._turn_store.is_handled(room.room_id, "$m1")
 

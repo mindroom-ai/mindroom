@@ -461,7 +461,7 @@ def _batch_source_event_metadata(ordered_pending_events: list[PendingEvent]) -> 
     return {
         pending_event.event.event_id: SourceEventMetadata(
             sender=pending_event.facts.run_requester_id,
-            timestamp_ms=normalize_timestamp_ms(pending_event.event.server_timestamp),
+            timestamp_ms=pending_event.event.server_timestamp,
             discovery_event_id=pending_event.facts.discovery_event_id,
             speaker=pending_event.facts.physical_sender if pending_event.facts.acts_for_requester else None,
         )

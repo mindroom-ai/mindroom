@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import structlog
@@ -20,9 +21,10 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     source_kind_from_content,
 )
-from mindroom.event_journal import matrix_delivery_rows, turn_rows
+from mindroom.event_journal import answered_turns, turn_rows
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
+from mindroom.event_journal.views import PendingTurnView
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.turn_record import TurnRecord
 from tests.journal_helpers import PlanRecorder, answer_journal_source, sqlite_plan_database
@@ -32,6 +34,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
+    from mindroom.event_journal.answered_turns import AnsweredTurnCursor
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.turns.facts import IngressFacts
 
@@ -103,9 +106,9 @@ def _answer_payload(case: str) -> dict[str, object] | None:
     if case == "error-status":
         return {**plain, AI_RUN_METADATA_KEY: {"status": "error", "run_id": "example-run"}}
     if case in {"fixed-notice-edit", "answered-edit"}:
-        ai_run: dict[str, object] = {"status": "completed"}
+        ai_run: dict[str, object] = {"status": "completed", "model": {"config": "test-model"}}
         if case == "answered-edit":
-            ai_run["model"] = {"config": "test-model"}
+            ai_run["run_id"] = "example-run"
         return {
             **plain,
             "m.relates_to": {"rel_type": "m.replace", "event_id": "$placeholder"},
@@ -299,12 +302,63 @@ async def test_answered_thread_turn_supersession(journal_store: EventJournalStor
     )
 
 
-def test_answered_turn_query_starts_at_completed_replies_in_the_thread(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_answered_turn_guard_advances_past_pages_with_no_answer_proof(journal_store: EventJournalStore) -> None:
+    """A full page of fixed notices cannot supersede the replay or hide an actual answer on a later page."""
+    principal = journal_store.principal("general@alice")
+    turns = journal_store.turn_records("general")
+    # The fixed notices tie on authored time, so continuing past them also requires the receipt-order cursor.
+    for event_id, timestamp, answer in (
+        (NEWER, 2_000, "answered"),
+        *((f"$notice-{index}", 3_000, "fixed-notice-edit") for index in range(4)),
+    ):
+        await _admit_answer_candidate(
+            principal,
+            event_id=event_id,
+            sender=ALICE,
+            body="newer prompt",
+            kind=EventKind.MESSAGE,
+            timestamp=timestamp,
+        )
+        await answer_journal_source(
+            principal,
+            turns,
+            event_id=event_id,
+            room_id=ROOM,
+            thread_id=THREAD,
+            requester_id=ALICE,
+            payload=_answer_payload(answer),
+        )
+    query = AsyncMock(side_effect=partial(principal.answered_thread_turn_sources_after, limit=2))
+    view = MagicMock(spec=PendingTurnView, wraps=principal, answered_thread_turn_sources_after=query)
+    has_command_claim = AsyncMock(return_value=False)
+    assert await has_newer_answered_thread_turn(
+        agent_name="general",
+        room_id=ROOM,
+        thread_id=THREAD,
+        event_id=OLDER,
+        source_timestamp_ms=1_000,
+        run_identity=(ALICE, None),
+        exclude_event_ids=(),
+        pending_turns=view,
+        classify=_classify_answer,
+        has_command_claim=has_command_claim,
+        logger=structlog.get_logger("test"),
+    )
+    assert query.await_count == 3
+    has_command_claim.assert_awaited_once_with(NEWER)
+
+
+@pytest.mark.parametrize("before", [None, (2_000, 42, "span:$example")], ids=["first-page", "later-page"])
+def test_answered_turn_query_starts_at_completed_replies_in_the_thread(
+    tmp_path: Path,
+    before: AnsweredTurnCursor | None,
+) -> None:
     """Do not scan the principal's source history to find replies in one conversation."""
     with sqlite_plan_database(tmp_path / "plan.db") as database:
         recorder = PlanRecorder(database)
         _epoch_plan, answer_plan = recorder.record(
-            lambda tx: matrix_delivery_rows.answered_thread_turn_sources_after(
+            lambda tx: answered_turns.answered_thread_turn_sources_after(
                 tx,
                 "general@alice",
                 agent_name="general",
@@ -314,6 +368,7 @@ def test_answered_turn_query_starts_at_completed_replies_in_the_thread(tmp_path:
                 speaker=None,
                 after_origin_server_ts=1_000,
                 exclude_event_ids=(OLDER,),
+                before=before,
             ),
         )
     assert answer_plan.startswith("SEARCH reply USING INDEX reply_messages_completed_thread"), answer_plan

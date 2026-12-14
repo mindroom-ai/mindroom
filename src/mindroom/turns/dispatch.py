@@ -130,7 +130,7 @@ if TYPE_CHECKING:
     from mindroom.turn_policy import DispatchPlan, TurnPolicy
     from mindroom.turn_record import SourceEventRevision
     from mindroom.turn_store import TurnClaim, TurnStore
-    from mindroom.turns.facts import IngressFacts, RunIdentity
+    from mindroom.turns.facts import IngressFacts
     from mindroom.turns.interactive_selection import InteractiveSelections
     from mindroom.visible_response_reconciliation import VisibleResponseReconciler
     from mindroom.voice.visible_voice_echo import VisibleVoiceEchoLifecycle
@@ -809,7 +809,8 @@ class TurnDispatcher:
         )
         thread_history = prepared.dispatch.context.thread_history
         thread_id = prepared.dispatch.target.resolved_thread_id
-        if is_thread_history_degraded(thread_history):
+        history_degraded = is_thread_history_degraded(thread_history)
+        if history_degraded:
             # Thread history degraded, so consult the journal for pending turns.
             newer_turn_found = await has_newer_unresponded_journal_thread_event(
                 room_id=room.room_id,
@@ -824,7 +825,27 @@ class TurnDispatcher:
                 has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
                 logger=self.deps.logger,
             )
-            if may_be_superseded_by_pending and not newer_turn_found:
+        else:
+            newer_turn_found = await has_newer_unresponded_in_thread(
+                event,
+                prepared.turn.facts.run_identity,
+                thread_history,
+                may_be_superseded_by_newer_requester_turn=may_be_superseded_by_pending,
+                pending_turns=self.deps.pending_turns,
+                classify=partial(self.deps.ingress.classify_source, room_id=room.room_id),
+                is_handled=partial(self.deps.turn_store.handled_among, room.room_id),
+                for_another_participant=partial(self._for_another_participant, room),
+                has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
+                logger=self.deps.logger,
+            )
+        if not newer_turn_found:
+            if may_be_superseded_by_answered_turn(
+                prepared.turn,
+                prepared.dispatch,
+                prepared.handled_turn,
+            ) and await self._try_supersede_before_claim(prepared, prepared.handled_turn):
+                return True
+            if history_degraded and may_be_superseded_by_pending:
                 self.deps.logger.warning(
                     "Thread replay guard degraded; proceeding without negative newer-message proof",
                     event_id=event.event_id,
@@ -832,20 +853,7 @@ class TurnDispatcher:
                     thread_id=thread_id,
                     thread_read_degraded=True,
                 )
-        else:
-            newer_turn_found = await self._has_newer_unresponded_in_thread(
-                room,
-                event,
-                prepared.turn.facts.run_identity,
-                thread_history,
-                may_be_superseded_by_newer_requester_turn=may_be_superseded_by_pending,
-            )
-        if not newer_turn_found:
-            return may_be_superseded_by_answered_turn(
-                prepared.turn,
-                prepared.dispatch,
-                prepared.handled_turn,
-            ) and await self._try_supersede_before_claim(prepared)
+            return False
         if not await visible_responses.settle_superseded_turn(prepared.handled_turn):
             return False
         self.deps.logger.info(
@@ -855,10 +863,9 @@ class TurnDispatcher:
         )
         return True
 
-    async def _try_supersede_before_claim(self, prepared: _PreparedTextDispatch) -> bool:
+    async def _try_supersede_before_claim(self, prepared: _PreparedTextDispatch, record: TurnRecord) -> bool:
         """Settle a replay a newer answered turn made stale, unless its own reply still needs it."""
         target = prepared.dispatch.target
-        record = prepared.handled_turn
         event = prepared.turn.event
         route = prepared.turn.facts.routed_event_id
         if not await has_newer_answered_thread_turn(
@@ -879,7 +886,14 @@ class TurnDispatcher:
             else None,
         ):
             return False
-        return await self.deps.visible_responses.settle_superseded_turn(record)
+        if not await self.deps.visible_responses.settle_superseded_turn(record):
+            return False
+        self.deps.logger.info(
+            "Skipping older message — a newer answered turn from same sender in thread superseded it",
+            skipped_event_id=event.event_id,
+            thread_id=target.resolved_thread_id,
+        )
+        return True
 
     async def _apply_turn_plan(
         self,
@@ -1009,7 +1023,8 @@ class TurnDispatcher:
                 on_participation_approved=publish_voice if response_action.participation is not None else None,
                 try_supersede_before_claim=partial(
                     self._try_supersede_before_claim,
-                    replace(prepared, handled_turn=handled_turn),
+                    prepared,
+                    handled_turn,
                 )
                 if may_be_superseded_by_answered_turn(turn, prepared.dispatch, handled_turn)
                 else None,
@@ -1103,29 +1118,6 @@ class TurnDispatcher:
                     prompt_is_structured=turn.current_prompt_is_structured,
                     mid_turn_mode=prepared.dispatch.mid_turn_mode,
                 )
-
-    async def _has_newer_unresponded_in_thread(
-        self,
-        room: nio.MatrixRoom,
-        event: PreparedIngress,
-        run_identity: RunIdentity,
-        thread_history: Sequence[ResolvedVisibleMessage],
-        *,
-        may_be_superseded_by_newer_requester_turn: bool,
-    ) -> bool:
-        """Return True when a newer unresponded message of the same run identity exists."""
-        return await has_newer_unresponded_in_thread(
-            event,
-            run_identity,
-            thread_history,
-            may_be_superseded_by_newer_requester_turn=may_be_superseded_by_newer_requester_turn,
-            pending_turns=self.deps.pending_turns,
-            classify=partial(self.deps.ingress.classify_source, room_id=room.room_id),
-            is_handled=partial(self.deps.turn_store.handled_among, room.room_id),
-            for_another_participant=partial(self._for_another_participant, room),
-            has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
-            logger=self.deps.logger,
-        )
 
     async def _for_another_participant(
         self,

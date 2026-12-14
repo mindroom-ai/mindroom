@@ -908,7 +908,7 @@ class TestAgentBot(AgentBotTestBase):
                 "mindroom.turns.dispatch.execute_router_relay",
                 new=AsyncMock(side_effect=fake_execute_router_relay),
             ),
-            patch.object(bot._turn_dispatcher, "_has_newer_unresponded_in_thread", return_value=False),
+            patch("mindroom.turns.dispatch.has_newer_unresponded_in_thread", return_value=False),
         ):
             await dispatch_test_turn(
                 bot._turn_dispatcher,
