@@ -842,11 +842,13 @@ async def test_working_time_expiry_retries_after_sqlite_lock(
 
 
 @pytest.mark.asyncio
-async def test_shutdown_waits_for_working_time_expiry_to_be_saved(
+@pytest.mark.parametrize("expired", [True, False], ids=["expiry", "explicit-stop"])
+async def test_shutdown_waits_for_workflow_stop_to_be_saved(
     timed: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    expired: bool,
 ) -> None:
-    """Once expiry has stopped the script, shutdown must not leave the workflow running at zero."""
+    """Once an engine task has stopped the script, shutdown must wait for it to save the workflow outcome."""
     reconciling = threading.Event()
     reconcile = timed.engine._stop_and_reconcile
 
@@ -856,7 +858,11 @@ async def test_shutdown_waits_for_working_time_expiry_to_be_saved(
 
     monkeypatch.setattr(timed.engine, "_stop_and_reconcile", mark_reconciliation)
     read = HeldWrite(timed.store, "get_run", monkeypatch, when=lambda _run_id: reconciling.is_set())
-    timed.now += 3600
+    reason = _OUT_OF_TIME if expired else "The reply that owned this workflow was interrupted."
+    if expired:
+        timed.now += 3600
+    else:
+        timed.engine.cancel_as_task(timed.run_id, reason=reason, state=WorkflowRunState.INTERRUPTED)
     await read.reached()
     try:
         assert timed.attempt.state is ScriptRunState.CANCELLED
@@ -868,7 +874,8 @@ async def test_shutdown_waits_for_working_time_expiry_to_be_saved(
     await closing
 
     run = timed.store.get_run(timed.run_id)
-    assert (run.state, run.error, run.runtime_seconds_left) == (WorkflowRunState.INTERRUPTED, _OUT_OF_TIME, 0)
+    assert (run.state, run.error) == (WorkflowRunState.INTERRUPTED, reason)
+    assert run.runtime_seconds_left == (0 if expired else 3600)
 
 
 @pytest.mark.asyncio
