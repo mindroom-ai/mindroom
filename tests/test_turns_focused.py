@@ -369,8 +369,7 @@ class _RecordingResponseRunner:
         self.response_started.set()
         if self.pre_lock_error is not None:
             raise self.pre_lock_error
-        if (handoff := request.on_lifecycle_reserved or request.on_lifecycle_lock_acquired) is not None:
-            handoff()
+        _signal_handoff(request)
         if (fate := await _suppressed_before_reply(request)) is not None:
             return fate
         preparation = request.payload_preparation
@@ -388,8 +387,7 @@ class _RecordingResponseRunner:
 
     async def deliver_fixed_reply(self, request: ResponseRequest, reply: FixedReply) -> SourceFate:
         self.fixed_replies.append((request, reply))
-        if (handoff := request.on_lifecycle_reserved or request.on_lifecycle_lock_acquired) is not None:
-            handoff()
+        _signal_handoff(request)
         return Owned()
 
     async def generate_team_response_helper(
@@ -401,8 +399,7 @@ class _RecordingResponseRunner:
     ) -> SourceFate:
         if self.pre_lock_error is not None:
             raise self.pre_lock_error
-        if (handoff := request.on_lifecycle_reserved or request.on_lifecycle_lock_acquired) is not None:
-            handoff()
+        _signal_handoff(request)
         if (fate := await _suppressed_before_reply(request)) is not None:
             return fate
         preparation = request.payload_preparation
@@ -412,6 +409,11 @@ class _RecordingResponseRunner:
         if self.answers and self.answered is not None:
             await self.answered(request.sources.logical_source_event_ids)
         return Owned()
+
+
+def _signal_handoff(request: ResponseRequest) -> None:
+    if (handoff := request.on_lifecycle_reserved or request.on_lifecycle_lock_acquired) is not None:
+        handoff()
 
 
 async def _suppressed_before_reply(request: ResponseRequest) -> SourceFate | None:
@@ -645,6 +647,21 @@ def _serve_conversation(harness: _Harness, messages: Iterable[ResolvedVisibleMes
     reader = harness.ingress.deps.resolver.deps.conversation_reader
     reader.read.return_value = page
     reader.read_strict.return_value = page
+
+
+def _serve_events(harness: _Harness, events: Iterable[nio.RoomMessage]) -> None:
+    _serve_conversation(
+        harness,
+        [
+            make_visible_message(
+                sender=event.sender,
+                event_id=event.event_id,
+                timestamp=event.server_timestamp,
+                content=event.source["content"],
+            )
+            for event in events
+        ],
+    )
 
 
 def _conversation_reader(thread_history: ThreadHistoryResult | None = None) -> ConversationReader:
@@ -1306,18 +1323,7 @@ async def test_unmentioned_reply_in_multi_human_thread_does_not_supersede_replay
         await harness.journal_principal.admit(
             _inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
         )
-    _serve_conversation(
-        harness,
-        [
-            make_visible_message(
-                sender=event.sender,
-                event_id=event.event_id,
-                timestamp=event.server_timestamp,
-                content=event.source["content"],
-            )
-            for event in events
-        ],
-    )
+    _serve_events(harness, events)
 
     try:
         with turn_dispatch_recovery_scope(active=True):
@@ -1391,18 +1397,7 @@ async def test_addressed_successor_keeps_opening_request_in_mentions_room(
     if history_degraded:
         _serve_degraded_history(harness)
     else:
-        _serve_conversation(
-            harness,
-            [
-                make_visible_message(
-                    sender=event.sender,
-                    event_id=event.event_id,
-                    timestamp=event.server_timestamp,
-                    content=event.source["content"],
-                )
-                for event in events
-            ],
-        )
+        _serve_events(harness, events)
 
     try:
         with turn_dispatch_recovery_scope(active=True), capture_logs() as logs:
@@ -1605,17 +1600,7 @@ async def test_goal_resume_cannot_supersede_pending_request(tmp_path: Path, scop
             _inbound_event(room.room_id, pending, EventKind.MESSAGE, EventClass.ACTIONABLE),
         )
     if scope == "visible-history":
-        _serve_conversation(
-            harness,
-            [
-                make_visible_message(
-                    sender=resume.sender,
-                    event_id=resume.event_id,
-                    timestamp=resume.server_timestamp,
-                    content=resume.source["content"],
-                ),
-            ],
-        )
+        _serve_events(harness, (resume,))
     elif scope == "journal-fallback":
         _serve_degraded_history(harness)
 
