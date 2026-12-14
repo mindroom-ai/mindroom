@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from mindroom.config.cold_cache import ColdCacheConfig
 from mindroom.config.judgment import DEFAULT_JUDGMENT, LLMJudgmentConfig
 from mindroom.config.mid_turn import MidTurnConfig
-from mindroom.config.models import unsupported_level_message
+from mindroom.config.models import allows_connection_fallback, unsupported_level_message
 from mindroom.config.participation import ParticipationConfig
 from mindroom.config.resolution import cheap_model
 
@@ -83,7 +83,7 @@ def mid_turn_judgment(config: Config, settings: MidTurnConfig) -> JudgmentConfig
 
 
 def cold_cache_cheap_model_issue(config: Config, agent_name: str, cheap_model_name: str) -> str | None:
-    """Explain why the model cannot be used without risking history the agent model still needs."""
+    """Reject substitutions that change Codex connections or shrink the agent's context."""
     if cheap_model_name not in config.models:
         label = f"cheap_model for agent {agent_name!r}"
         if reason := unsupported_level_message(config.models, cheap_model_name):
@@ -92,6 +92,11 @@ def cold_cache_cheap_model_issue(config: Config, agent_name: str, cheap_model_na
     agent_model = config.get_agent(agent_name).model
     if cheap_model_name == agent_model:
         return f"cheap_model must differ from the model of agent {agent_name!r}"
+    if agent_model in config.models and any(
+        not allows_connection_fallback(config.models[agent_model], config.models[reference])
+        for reference in (cheap_model_name, *config.fallback_references(cheap_model_name))
+    ):
+        return f"cheap_model {cheap_model_name!r} and its fallbacks cannot switch Codex connections for agent {agent_name!r}"
     cheap_window = config.get_model_context_window(cheap_model_name)
     agent_window = config.get_model_context_window(agent_model)
     # Without a window on both sides, compaction cannot keep the cheap model's turns in bounds.
