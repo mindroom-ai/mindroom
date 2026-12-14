@@ -160,11 +160,14 @@ def _idle_timing(
 ) -> tuple[float | None, float | None]:
     if (anchor := latest_idle_anchor(visible_runs)) is None or (activity := prompt_activity_window(anchor[1])) is None:
         return None, None
-    cache_start, _ = warm_activity_window(
-        key,
-        anchor[1],
-        credential_version=model.capabilities.prompt_cache_credential_version,
-    ) or activity
+    cache_start, _ = (
+        warm_activity_window(
+            key,
+            anchor[1],
+            credential_version=model.capabilities.prompt_cache_credential_version,
+        )
+        or activity
+    )
     idle_since = max(updated_at, activity[1])
     return round(max(0.0, now - idle_since), 1), round(max(0.0, now - cache_start), 1)
 

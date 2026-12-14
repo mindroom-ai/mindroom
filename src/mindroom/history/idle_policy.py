@@ -19,7 +19,6 @@ if TYPE_CHECKING:
 __all__ = [
     "IdleAction",
     "RefreshBudget",
-    "idle_compaction_window",
     "idle_policy_eligible",
     "plan_idle_action",
     "refresh_budget",
@@ -74,7 +73,7 @@ def idle_policy_eligible(policy: PromptCachePolicy | None, idle_seconds_override
     return policy is not None and (policy.fixed_ttl or idle_seconds_override is not None)
 
 
-def idle_compaction_window(
+def _idle_compaction_window(
     updated_at: float,
     answer: Message,
     *,
@@ -124,7 +123,7 @@ def plan_idle_action(
     if (
         idle is not None
         and (
-            window := idle_compaction_window(
+            window := _idle_compaction_window(
                 updated_at,
                 answer,
                 policy=policy,

@@ -50,7 +50,7 @@ from mindroom.file_locks import advisory_file_lock, touch_file_version
 from mindroom.history import compaction as history_compaction
 from mindroom.history import idle_compaction, idle_keep_warm, native_checkpoint
 from mindroom.history.idle_compaction import resolve_idle_prompt_cache_policy
-from mindroom.history.idle_policy import idle_compaction_window
+from mindroom.history.idle_policy import _idle_compaction_window
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.session_context import create_scope_session_storage, load_scope_session
@@ -563,17 +563,20 @@ def test_default_window_tracks_warm_not_cold_ttl(
     policy = resolve_idle_prompt_cache_policy(config, "default")
     assert policy is not None
     run = _run("fresh", at=_T0)
-    assert idle_compaction_window(_T0, run.messages[-1], policy=policy, idle_seconds_override=None, now=_T0) == (
+    assert _idle_compaction_window(_T0, run.messages[-1], policy=policy, idle_seconds_override=None, now=_T0) == (
         _T0 + offset,
         _T0 + ttl,
     )
-    assert idle_compaction_window(
-        _T0,
-        run.messages[-1],
-        policy=policy,
-        idle_seconds_override=None,
-        now=_T0 + ttl,
-    ) is None
+    assert (
+        _idle_compaction_window(
+            _T0,
+            run.messages[-1],
+            policy=policy,
+            idle_seconds_override=None,
+            now=_T0 + ttl,
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -591,7 +594,7 @@ def test_elastic_cache_has_a_window_only_with_an_idle_override(model: ModelConfi
     """An explicit opt-in still has to leave room for an attempt while warm."""
     policy = resolve_idle_prompt_cache_policy(Config(models={"default": model}), "default")
     run = _run("fresh", at=_T0)
-    window = partial(idle_compaction_window, _T0, run.messages[-1], policy=policy, now=_T0)
+    window = partial(_idle_compaction_window, _T0, run.messages[-1], policy=policy, now=_T0)
     assert window(idle_seconds_override=None) is None
     assert window(idle_seconds_override=60) == (_T0 + 60, _T0 + 240)
     assert window(idle_seconds_override=225) is None
@@ -602,7 +605,7 @@ def test_quiet_time_uses_turn_end_and_storage_touch_without_moving_cache_expiry(
     run = _run("long", at=_T0 + 190)
     reply = run.messages[-1]
     reply.metrics.duration = 190
-    window = partial(idle_compaction_window, answer=reply, policy=FIXED_5M_PROMPT_CACHE, now=_T0 + 190)
+    window = partial(_idle_compaction_window, answer=reply, policy=FIXED_5M_PROMPT_CACHE, now=_T0 + 190)
     assert window(_T0 + 191, idle_seconds_override=None) == (_T0 + 221, _T0 + 240)
     assert window(_T0 + 200, idle_seconds_override=None) is None
     reply.metrics.duration = 250
@@ -621,7 +624,7 @@ def test_quiet_time_uses_turn_end_and_storage_touch_without_moving_cache_expiry(
     anchor = idle_compaction.latest_idle_anchor([run, late])
     assert anchor is not None
     assert anchor[1] is reply
-    window = partial(idle_compaction_window, answer=anchor[1], policy=policy, now=_T0 + 1000)
+    window = partial(_idle_compaction_window, answer=anchor[1], policy=policy, now=_T0 + 1000)
     assert window(_T0 + 1000, idle_seconds_override=120) == (_T0 + 1120, _T0 + 3490)
     assert window(_T0 + 1000, idle_seconds_override=2480) is None
 
