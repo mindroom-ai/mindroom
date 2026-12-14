@@ -216,6 +216,7 @@ async def routed_eligible_prompt(
     original_sender: str | None,
     run_identity: RunIdentity,
     classify: _Classify,
+    resolve_alias: Callable[[str], str],
     logger: structlog.stdlib.BoundLogger,
 ) -> tuple[EligiblePrompt, ...]:
     """Certify the retained human original selected by an authenticated, single-original route."""
@@ -227,7 +228,11 @@ async def routed_eligible_prompt(
             event_id=event_id,
             selected_revision=selected_revision,
         )
-        if original is not None and original.sender == original_sender:
+        if (
+            original is not None
+            and original_sender is not None
+            and resolve_alias(original.sender) == resolve_alias(original_sender)
+        ):
             content = original.content
             facts = classify(original.sender, {"content": content, "type": original.event_type})
             if (

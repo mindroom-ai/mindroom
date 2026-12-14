@@ -170,7 +170,7 @@ class IngressValidator:
             original_sender_is_access_checked=original_sender is not None,
             source_kind=content_source_kind,
         )
-        lane_requester_id = self._resolve_alias(promoted_requester or sender)
+        lane_requester_id = self.resolve_requester_alias(promoted_requester or sender)
         sender_replies = self._sender_replies(sender)
         acting_requester_id = self._acting_requester_id(sender_replies, trusted_content, content_source_kind)
         contact = contact_admission(
@@ -189,7 +189,7 @@ class IngressValidator:
         if contact is not None and contact.requester_id is not None:
             # Every turn of an agent party in its contact room runs as its owner; anyone else stays the speaker.
             lane_requester_id = contact.requester_id
-            contact_owner_substituted = self._resolve_alias(sender) != contact.requester_id
+            contact_owner_substituted = self.resolve_requester_alias(sender) != contact.requester_id
             acting_requester_id = contact.requester_id if contact_owner_substituted else None
         original_sender_is_human = original_sender is not None and is_human_requester_id(
             original_sender,
@@ -264,7 +264,8 @@ class IngressValidator:
     def _is_access_checked(self, user_id: str) -> bool:
         return is_access_checked_requester_id(user_id, self.deps.runtime.config, self.deps.runtime_paths)
 
-    def _resolve_alias(self, user_id: str) -> str:
+    def resolve_requester_alias(self, user_id: str) -> str:
+        """Canonicalize configured human aliases before comparing requester identities."""
         return resolve_human_requester_alias(user_id, self.deps.runtime.config, self.deps.runtime_paths)
 
     def _acting_requester_id(
@@ -287,7 +288,7 @@ class IngressValidator:
             or not self._is_access_checked(acting_requester)
         ):
             return None
-        return self._resolve_alias(acting_requester)
+        return self.resolve_requester_alias(acting_requester)
 
     def entity_final_reply_original_event_id(self, event: DispatchEvent | MatrixMediaEvent) -> str | None:
         """Return the reply a managed entity's completed edit finalizes, or None for any other event."""

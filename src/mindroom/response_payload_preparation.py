@@ -139,13 +139,6 @@ class ResponsePayloadPreparation:
     on_model_response_selected: Callable[[], Awaitable[None]] | None = None
     select_team_mode: bool = False
 
-    async def routed_eligible_prompts(self) -> tuple[EligiblePrompt, ...]:
-        """Certify the selected route revision, or nothing if the revision is malformed or unproven."""
-        revision = _routed_revision_tuple(self.routed_revision)
-        if self.certify_route is None or (self.routed_revision is not None and revision is None):
-            return ()
-        return await self.certify_route(revision)
-
 
 @dataclass
 class ResponsePayloadPreparer:
@@ -174,9 +167,15 @@ class ResponsePayloadPreparer:
                 request, preparation = await self._with_routed_edit(request, preparation, source, revision)
         dispatch = preparation.dispatch
         unjoined = unjoined_mentions_in_sources(sources.values(), preparation.room, runtime.config, deps.runtime_paths)
+        selected_revision = _routed_revision_tuple(preparation.routed_revision)
         return replace(
             request,
-            eligible_prompts=await preparation.routed_eligible_prompts(),
+            eligible_prompts=(
+                await preparation.certify_route(selected_revision)
+                if preparation.certify_route is not None
+                and (preparation.routed_revision is None or selected_revision is not None)
+                else ()
+            ),
             payload_preparation=replace(
                 preparation,
                 dispatch=replace(

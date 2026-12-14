@@ -1760,23 +1760,50 @@ async def test_answered_follow_up_can_supersede_despite_the_pending_turn_guard(
 
 
 @pytest.mark.asyncio
-async def test_answered_turn_does_not_supersede_a_promoted_upload(config: Config, tmp_path: Path) -> None:
-    """Promotion moves lanes, not authored thread membership, even when the room burst splits into a singleton."""
+@pytest.mark.parametrize("mixed", [False, True], ids=["singleton", "mixed-burst"])
+async def test_promoted_upload_is_not_thread_prompt_evidence(config: Config, tmp_path: Path, *, mixed: bool) -> None:
+    """Do not discard a mixed burst as a whole, but keep evidence for the root and caption it answers."""
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general")
+    ingress = harness.ingress.deps.ingress
     upload = _thread_upload_event("m.image", event_id="$upload:localhost", origin_server_ts=1_000_000)
     assert isinstance(upload, nio.RoomMessageImage)
     del upload.source["content"]["m.relates_to"]
-    pending = make_pending_event(
-        upload,
-        room,
-        source_kind=MESSAGE_SOURCE_KIND,
-        facts=harness.ingress.deps.ingress.classify(upload, room_id=_ROOM_ID),
-    )
-    assert pending.admitted_thread_id is None
+    await _admit_prompt(harness, room, upload, kind=EventKind.MEDIA)
+    pending = [
+        make_pending_event(
+            upload,
+            room,
+            source_kind=MEDIA_SOURCE_KIND,
+            facts=ingress.classify(upload, source_kind=MEDIA_SOURCE_KIND, room_id=_ROOM_ID),
+        ),
+    ]
+    expected: tuple[str, ...] = ()
+    if mixed:
+        root = _thread_upload_event("m.image", event_id=_THREAD_ROOT, origin_server_ts=1_000_001)
+        assert isinstance(root, nio.RoomMessageImage)
+        del root.source["content"]["m.relates_to"]
+        caption = _text_event("Compare these", event_id="$caption:localhost", thread_id=_THREAD_ROOT)
+        await _admit_prompt(harness, room, root, kind=EventKind.MEDIA)
+        await _admit_prompt(harness, room, caption)
+        root_pending = make_pending_event(
+            root,
+            room,
+            source_kind=MEDIA_SOURCE_KIND,
+            facts=ingress.classify(root, source_kind=MEDIA_SOURCE_KIND, room_id=_ROOM_ID),
+        )
+        caption_pending = make_pending_event(
+            caption,
+            room,
+            source_kind=MESSAGE_SOURCE_KIND,
+            facts=ingress.classify(caption, room_id=_ROOM_ID),
+        )
+        caption_pending.admitted_thread_id = _THREAD_ROOT
+        pending.extend((root_pending, caption_pending))
+        expected = (root.event_id, caption.event_id)
     key = requester_coalescing_key(_ROOM_ID, _THREAD_ROOT, _SENDER)
-    turn = build_prepared_turn(key, [pending], queues_other_run=nothing_else_queued)
-    assert not turn.handled_turn.is_coalesced
+    turn = build_prepared_turn(key, pending, queues_other_run=nothing_else_queued)
+    assert turn.handled_turn.is_coalesced is mixed
     assert not turn.all_sources_in_coalescing_thread
     newer = _text_event(
         "newer question",
@@ -1784,7 +1811,6 @@ async def test_answered_turn_does_not_supersede_a_promoted_upload(config: Config
         thread_id=_THREAD_ROOT,
         origin_server_ts=2_000_000,
     )
-    await _admit_prompt(harness, room, upload, kind=EventKind.MEDIA)
     await _admit_prompt(harness, room, newer)
     await _answer_prompt(harness, newer, thread_id=_THREAD_ROOT)
 
@@ -1793,8 +1819,8 @@ async def test_answered_turn_does_not_supersede_a_promoted_upload(config: Config
 
     assert harness.ignored_dispatch_sources == []
     [request] = harness.runner.requests
-    assert request.sources.logical_source_event_ids == (upload.event_id,)
-    assert request.eligible_prompts == ()
+    assert request.sources.logical_source_event_ids == (upload.event_id, *expected)
+    assert tuple(prompt.logical_event_id for prompt in request.eligible_prompts) == expected
     assert request.try_supersede_before_claim is None
 
 
@@ -10190,7 +10216,16 @@ async def test_a_route_is_answered_with_the_text_it_carries_whatever_the_person_
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change",
-    ["unchanged", "missing", "late discovery", "selected edit", "/goal write a plan", "/goal resume"],
+    [
+        "unchanged",
+        "missing",
+        "late discovery",
+        "selected edit",
+        "bridge alias",
+        "unrelated author",
+        "/goal write a plan",
+        "/goal resume",
+    ],
 )
 async def test_answered_turn_supersession_requires_the_current_authored_route_revision(
     tmp_path: Path,
@@ -10198,17 +10233,26 @@ async def test_answered_turn_supersession_requires_the_current_authored_route_re
 ) -> None:
     """An answer cannot supersede a route of an edited prompt before locked refresh can see the edit."""
     config = _two_agent_config(tmp_path)
+    bridge_sender = "@bridge_user:localhost"
+    if change == "bridge alias":
+        config.authorization.aliases[_SENDER] = [bridge_sender]
     harness = _build_harness(config, tmp_path)
     harness.runner.answers = False
     room = _room_with_members(config, "general", "research")
-    original = _text_event("earlier question", event_id="$question:localhost", thread_id=_THREAD_ROOT)
+    original = _text_event(
+        "earlier question",
+        event_id="$question:localhost",
+        thread_id=_THREAD_ROOT,
+        sender=bridge_sender if change in {"bridge alias", "unrelated author"} else _SENDER,
+    )
     route = _route_message(config, steward="research", thread_id=_THREAD_ROOT, body=original.body)
     # The authored comparison uses the human prompt, not the steward's route timestamp.
+    superseded = change in {"unchanged", "bridge alias"}
     newer = _text_event(
         "later question",
         event_id="$answered:localhost",
         thread_id=_THREAD_ROOT,
-        origin_server_ts=route.server_timestamp if change == "unchanged" else 2_000_000,
+        origin_server_ts=route.server_timestamp if superseded else 2_000_000,
     )
     incoming = [original, route, newer]
     if change == "missing":
@@ -10232,17 +10276,18 @@ async def test_answered_turn_supersession_requires_the_current_authored_route_re
     await harness.deliver(room, route)
 
     [request] = harness.runner.requests
+    assert request.eligible_prompts == ()  # The selected revision is certified only under lock.
     expected: tuple[EligiblePrompt, ...] = ()
-    if change in {"unchanged", "late discovery", "selected edit"}:
+    if change in {"unchanged", "late discovery", "selected edit", "bridge alias"}:
         revision_id = "$edit:localhost" if change == "selected edit" else original.event_id
         expected = (
             EligiblePrompt(route.event_id, original.event_id, revision_id, _SENDER, None, original.server_timestamp),
         )
-    assert request.eligible_prompts == expected
+    assert (await _prepare_response_request(harness, request)).eligible_prompts == expected
     assert request.try_supersede_before_claim is not None
     assert not harness.ignored_dispatch_sources
-    assert await request.try_supersede_before_claim() is (change == "unchanged")
-    assert harness.ignored_dispatch_sources == ([(route.event_id,)] if change == "unchanged" else [])
+    assert await request.try_supersede_before_claim() is superseded
+    assert harness.ignored_dispatch_sources == ([(route.event_id,)] if superseded else [])
 
 
 async def _route_with_file(sent: dict[str, Any]) -> tuple[dict[str, Any], bytes]:

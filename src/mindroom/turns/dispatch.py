@@ -1103,11 +1103,11 @@ class TurnDispatcher:
                     original_sender=turn.facts.original_sender,
                     run_identity=identity,
                     classify=partial(self.deps.ingress.classify_source, room_id=turn.room.room_id),
+                    resolve_alias=self.deps.ingress.resolve_requester_alias,
                     logger=self.deps.logger,
                 )
-            elif not handled_turn.is_coalesced or (
-                turn.all_sources_in_coalescing_thread and turn.coalescing_key.thread_id == thread_id
-            ):
+            else:
+                # Lane promotion can mix thread members with unrelated uploads; certify each source separately.
                 revisions = handled_turn.source_event_revisions or {}
                 eligible_prompts = tuple(
                     replace(
@@ -1628,11 +1628,7 @@ class TurnDispatcher:
                     logical_source_event_ids=handled_turn.source_event_ids,
                     discovery_event_ids=handled_turn.discovery_event_ids,
                 ),
-                eligible_prompts=(
-                    await payload_preparation.routed_eligible_prompts()
-                    if certify_route is not None and payload_preparation is not None
-                    else eligible_prompts
-                ),
+                eligible_prompts=eligible_prompts,
                 prompt_source_event_ids=route_ids,
                 user_id=dispatch.requester_user_id,
                 # A replay finds the reply its earlier attempt left through the reply's records.
