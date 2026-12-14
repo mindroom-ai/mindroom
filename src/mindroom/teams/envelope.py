@@ -852,7 +852,7 @@ class _TeamTurn:
                 async for event in events:
                     if not attempt.apply(event):
                         continue
-                    chunk = attempt.chunk(finished=False)
+                    chunk = attempt.chunk(finished=False, hold_no_reply=visible_check)
                     if chunk is not None:
                         shown = chunk.content
                         yield chunk

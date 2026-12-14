@@ -89,6 +89,7 @@ from mindroom.reply_scope import (
     current_span,
     current_span_stopped,
     initial_write,
+    provisional_reply,
     release_decision,
     suppress_decision,
     terminal_source_decision,
@@ -1187,7 +1188,7 @@ class ResponseRunner:
         compactions: ReplyCompactions,
     ) -> ReplyCompactionLifecycle:
         """Record idle compactions on replies, and report foreground compaction only on turns that publish progress."""
-        if request.collect_reply or request.participation is not None:
+        if request.quiet or request.participation is not None:
             return ReplyCompactionLifecycle(compactions, None)
         event_id, shows_placeholder = existing_event(request)
         reply_to_event_id = event_id if shows_placeholder else request.reply_to_event_id
@@ -1643,6 +1644,8 @@ class ResponseRunner:
         handle = current_span()
         assert handle is not None, "a placeholder is its reply's create"
         extra_content: dict[str, Any] = {STREAM_STATUS_KEY: STREAM_STATUS_PENDING}
+        if request.silent_schedule is not None:
+            extra_content["msgtype"] = "m.notice"
         if handle.reply_model is not None:
             extra_content.update(streaming_ai_run_content(handle.reply_model))
         try:
@@ -2100,7 +2103,7 @@ class ResponseRunner:
             execution_identity=execution_identity,
             placeholder_message=(
                 None
-                if request.collect_reply or request.participation is not None
+                if request.quiet or request.participation is not None
                 else AGENT_PLACEHOLDER
                 if team is None
                 else TEAM_PLACEHOLDER
@@ -2156,8 +2159,6 @@ class ResponseRunner:
                     error,
                     retry_selection_history=request.selection_thread_id is not None,
                     show_on_reply=new_placeholder_event_id is not None
-                    # A visible automation holds speculative output, not preparation failures.
-                    or (request.silent_schedule is not None and not request.quiet and request.participation is None)
                     or (
                         handle is not None
                         and request.interactive_span_id == handle.span_id
@@ -2388,10 +2389,9 @@ class ResponseRunner:
     async def _generate_and_settle(self, turn: _LockedTurn) -> None:
         """Generate a prepared turn's reply, streamed or delivered whole, and settle its lifecycle once."""
         request = turn.request
-        # Collected turns cannot show speculative text. Other resumed replies stream below their stopped attempts.
-        if turn.collect_only or request.collect_reply:
+        if turn.collect_only or request.quiet:
             use_streaming = False
-        elif _stopped_work() is not None:
+        elif request.silent_schedule is None and _stopped_work() is not None:
             use_streaming = True
         else:
             streaming_decision = await self._run_cancellable_preparation(
@@ -2400,7 +2400,7 @@ class ResponseRunner:
                 coroutine=should_use_streaming(
                     self.locked.client(),
                     request.room_id,
-                    requester_user_id=request.user_id,
+                    requester_user_id=request.progress_requester_id,
                     enable_streaming=self.deps.runtime.config.defaults.enable_streaming,
                 ),
             )
@@ -2515,7 +2515,7 @@ class ResponseRunner:
         ) as runtime:
             yield replace(turn, runtime=runtime)
 
-    async def _deliver_turn(
+    async def _deliver_turn(  # noqa: C901
         self,
         turn: _LockedTurn,
         *,
@@ -2545,6 +2545,16 @@ class ResponseRunner:
                 recorder.telemetry.model_name = model_name
             handle.set_reply_model(model_payload(self.deps.runtime.config, model_name))
 
+        def response_event_for_snapshot() -> str | None:
+            # An interrupted attempt may be stored before we know that its provisional reply will be retired.
+            if (
+                request.silent_schedule is not None
+                and provisional_reply(handle.reply, handle.span)
+                and not current_span_stopped()
+            ):
+                return None
+            return current_reply_event_id()
+
         completed: list[CompletedAttempt] = []
         sinks = TurnSinks(
             on_completed=completed.append,
@@ -2552,7 +2562,7 @@ class ResponseRunner:
             run_metadata_collector=run_metadata_content,
             on_model_resolved=note_resolved_model,
             active_model=lambda: handle.reply_model,
-            response_event_id=current_reply_event_id,
+            response_event_id=response_event_for_snapshot,
             stopped_by_user=current_span_stopped,
             live_ai_run=handle.ai_run_progress,
             prior_provider_calls=await prior_provider_calls(

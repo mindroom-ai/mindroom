@@ -75,14 +75,14 @@ Even when streaming is enabled, MindRoom streams a response only when the user w
 Everyone in the room sees the same edits.
 If the presence check fails, for example because the homeserver has presence disabled, MindRoom does not stream.
 A reply that continues after a restart keeps the part it already showed.
-The rest streams even when streaming is off or the requester is offline, except for the automation replies described below.
+The rest of an ordinary human reply streams even when streaming is off or the requester is offline.
 When no requester can be identified and streaming is enabled, MindRoom streams replies that aren't collected.
 
 ### Automation Replies
 
-[Silent wakes](scheduling.md#silent-delivery) and eligible visible [scheduled](scheduling.md) or [trigger](external-triggers.md) wakes collect their replies instead of streaming, including after a restart.
-A visible wake is eligible when sent directly to a single agent or team, not as a relay or batched with other messages; it need not mention the responder.
-Visible wakes can still show typing and tool approvals, but there is no initial `Thinking...` message or reply Stop button, and no live foreground progress while generating the reply.
+[Silent wakes](scheduling.md#silent-delivery) do not stream.
+Visible [scheduled](scheduling.md) or [trigger](external-triggers.md) wakes sent directly to a single agent or team show progress when streaming is enabled, even if the creator is offline or presence is unavailable.
+They show the usual placeholder and Stop control, and when a successful run has only the standalone `NO_REPLY` marker to report, the progress message gives way to the audit without showing that marker.
 A visible wake's no-report audit omits tool details when `show_tool_calls: false`; genuinely silent wakes still include them.
 
 ## Presence

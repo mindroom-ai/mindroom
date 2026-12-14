@@ -1197,6 +1197,7 @@ def suppress(
     span: Span,
     *,
     reason: _SuppressReason,
+    retire_progress: bool = False,
     confirms: ProgressConfirmation | None = None,
     now_ns: int,
 ) -> Transition:
@@ -1216,8 +1217,17 @@ def suppress(
     if for_approval:
         # Its failure settlement writes the reply's end, the FINAL that lets the approval finish.
         return Transition(outcome=Outcome.APPLIED, reply=_touch(updated, now_ns), spans=ended)
-    if reply.event_id is None or reply.placeholder_only:
-        return Transition(outcome=Outcome.APPLIED, reply=_gone(updated, now_ns), spans=ended, effects=effects)
+    if retire_progress and reply.unapplied_stop:
+        return stopped(reply, span, None, now_ns=now_ns)
+    if retire_progress or reply.event_id is None or reply.placeholder_only:
+        gone = _gone(updated, now_ns)
+        # The automation's provisional parent was not a report. Queue both redactions but don't link its event.
+        return Transition(
+            outcome=Outcome.APPLIED,
+            reply=replace(gone, event_id=None) if retire_progress else gone,
+            spans=ended,
+            effects=effects,
+        )
     if (kept := _kept_answer(reply, span)) is not None:
         return _restored(reply, span, kept, now_ns, *effects)
     # What the reply showed stays, ended by a note: nothing else would replace the in-progress status it shows.

@@ -115,6 +115,7 @@ from mindroom.reply_scope import (
     initial_write,
     interrupted_end,
     owed_note_write,
+    provisional_reply,
     release_decision,
     replaced_for_config_change,
     suppress_decision,
@@ -122,12 +123,16 @@ from mindroom.reply_scope import (
     terminal_write,
 )
 from mindroom.requester_identity import is_access_checked_requester_id
-from mindroom.response_lifecycle import answer_suppression
+from mindroom.response_lifecycle import answer_suppression, standalone_no_report
 from mindroom.response_shutdown_diagnostics import ResponseShutdownPhase, response_shutdown_phase
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
 from mindroom.stop import send_stop_button
 from mindroom.streaming import ProgressState, send_streaming_response, stream_progress_edits
-from mindroom.tool_system.events import build_tool_trace_content, tool_markers_in_text
+from mindroom.tool_system.events import (
+    build_tool_trace_content,
+    strip_matching_visible_tool_markers,
+    tool_markers_in_text,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
@@ -367,11 +372,17 @@ async def _silent_run_trace(handle: SpanHandle, captured: tuple[ToolTraceEntry, 
         (entry.tool_name, entry.tool_call_id): i for i, entry in enumerate(durable) if entry.tool_call_id is not None
     }
     trace = list(durable)
-    for entry in (*render_body(handle.base)[1], *captured):
+    # A replay's displayed tools no longer spin, but that doesn't mean its interrupted calls completed.
+    prior = render_body(handle.base)[1]
+    for position, entry in enumerate((*prior, *captured)):
         if entry.tool_call_id is not None:
             key = (entry.tool_name, entry.tool_call_id)
             if (index := known.get(key)) is not None:
-                if trace[index].type == "tool_call_started" and entry.type == "tool_call_completed":
+                if (
+                    position >= len(prior)
+                    and trace[index].type == "tool_call_started"
+                    and entry.type == "tool_call_completed"
+                ):
                     trace[index] = entry
                 continue
             known[key] = len(trace)
@@ -2043,7 +2054,7 @@ class DeliveryGateway:
             or request.identity.contact_turn
             or not (suppression is Suppression.SILENT_NO_REPORT or (silent and suppression is Suppression.HOOK))
             or reply is None
-            or reply.event_id is not None
+            or (reply.event_id is not None and (silent or not provisional_reply(reply, handle.span)))
             or reply.unapplied_stop
         ):
             return None
@@ -2151,7 +2162,7 @@ class DeliveryGateway:
         if stream is not None and stream.record_live_presentation is not None and not _answer_owed(current_span()):
             await stream.record_live_presentation()
 
-    async def _deliver_final(self, request: FinalDeliveryRequest) -> FinalDeliveryOutcome:  # noqa: C901, PLR0911
+    async def _deliver_final(self, request: FinalDeliveryRequest) -> FinalDeliveryOutcome:  # noqa: C901, PLR0911, PLR0912
         """Prepare the answer, then write a single terminal row for its reply."""
         stream = request.stream_completion
         edited_event_id = (stream.event_id if stream is not None else None) or request.existing_event_id
@@ -2168,11 +2179,17 @@ class DeliveryGateway:
         handle.silent_schedule = request.identity.response_envelope.origin.silent_reply_metadata(
             request.identity.silent_schedule,
         )
+        text = request.response_text if stream is None else stream.canonical_final_body_candidate or ""
         streamed_answer = stream if stream is not None and (stream.span.text.strip() or handle.base.segments) else None
+        if stream is not None and request.identity.silent_schedule is not None:
+            streamed_text, trace = stream.span.text, stream.span.tool_trace
+            text = streamed_text if strip_matching_visible_tool_markers(streamed_text, trace).strip() else text
+            if standalone_no_report(text, trace, request.identity, run_succeeded=request.run_succeeded is True):
+                streamed_answer = None  # The marker was withheld from progress; whole-answer hooks still own it.
         if streamed_answer is not None:
             answer = await self._prepare_streamed_answer(request, handle, streamed_answer)
-        elif stream is None or stream.canonical_final_body_candidate is not None or request.empty_reply_text:
-            prepared = await self._prepare_whole_answer(request, handle, edited_event_id=edited_event_id)
+        elif stream is None or text or stream.canonical_final_body_candidate is not None or request.empty_reply_text:
+            prepared = await self._prepare_whole_answer(request, handle, text=text)
             if isinstance(prepared, FinalDeliveryOutcome):
                 return prepared
             answer = prepared
@@ -2309,11 +2326,10 @@ class DeliveryGateway:
         request: FinalDeliveryRequest,
         handle: SpanHandle,
         *,
-        edited_event_id: str | None,
+        text: str,
     ) -> _PreparedAnswer | FinalDeliveryOutcome:
         """Apply whole-answer hooks and suppression before choosing a wire body."""
         stream = request.stream_completion
-        text = request.response_text if stream is None else stream.canonical_final_body_candidate or ""
         trace = (
             request.tool_trace
             if stream is None
@@ -2348,11 +2364,12 @@ class DeliveryGateway:
             runtime_paths=self.deps.runtime_paths,
             run_succeeded=request.run_succeeded is True,
         )
-        if suppression_reason is Suppression.SILENT_NO_REPORT and edited_event_id is not None:
-            # A no-report answer completes the message its reply already shows, the one
-            # its approval pause showed, without the no-report token, so its approval finishes, resumed or approved in
-            # place; with nothing left to show it ends with the nothing-to-show note's text, never its placeholder.
-            # Redacting the message would cut the run from history.
+        if (
+            suppression_reason is Suppression.SILENT_NO_REPORT
+            and handle.reply.event_id is not None
+            and not provisional_reply(handle.reply, handle.span)
+        ):
+            # Complete an approval or a previously shown answer in place; never show the no-report token.
             shown = content_keys.without_no_report_lines(draft.response_text)
             draft.response_text = shown or note_segment(NoteKind.NOTHING_TO_SHOW).text
         elif suppression_reason is not None:
@@ -2362,7 +2379,6 @@ class DeliveryGateway:
                 draft,
                 suppression_reason,
                 snapshot=snapshot,
-                edited_event_id=edited_event_id,
             )
 
         interactive_response = interactive.parse_and_format_interactive(draft.response_text, extract_mapping=True)
@@ -2422,7 +2438,6 @@ class DeliveryGateway:
         suppression_reason: Suppression,
         *,
         snapshot: _SilentRunSnapshot,
-        edited_event_id: str | None,
     ) -> FinalDeliveryOutcome:
         """Keep suppression in force even when preparing its silent audit fails."""
         self.deps.logger.info(
@@ -2434,15 +2449,16 @@ class DeliveryGateway:
         )
         reply = await self.deps.outbox.replies.load(handle.reply_id)
         audit = None
-        if edited_event_id is None:
-            try:
-                audit = await self._prepare_silent_run(request, handle, reply, suppression_reason, snapshot)
-            except Exception:
-                self.deps.logger.exception("Could not prepare silent schedule audit", reply_id=handle.reply_id)
+        try:
+            audit = await self._prepare_silent_run(request, handle, reply, suppression_reason, snapshot)
+        except Exception:
+            self.deps.logger.exception("Could not prepare silent schedule audit", reply_id=handle.reply_id)
+        visible_automation = (
+            request.identity.silent_schedule is not None and not request.identity.response_envelope.origin.silent
+        )
         return await self._end_unshown(
             handle,
-            reply,
-            suppress_decision(handle),
+            suppress_decision(handle, retire_progress=visible_automation),
             ending=Suppressed(suppression_reason),
             tool_trace=draft.tool_trace,
             extra_content=draft.extra_content,
@@ -2460,8 +2476,8 @@ class DeliveryGateway:
         automation = identity.response_envelope.origin.silent or (
             identity.silent_schedule is not None and not identity.contact_turn
         )
-        if automation and reply is not None and (reply.event_id is None or reply.placeholder_only):
-            # A collected wake may not have a placeholder, but still reports its failure durably.
+        if automation and reply is not None and provisional_reply(reply, handle.span):
+            # Report the hook failure even if the wake has so far shown only progress (or nothing).
             note = note_segment(NoteKind.ERROR, _BEFORE_RESPONSE_HOOK_FAILURE_TEXT)
             return await self._end_reply_span_with_note(
                 handle,
@@ -2472,7 +2488,6 @@ class DeliveryGateway:
             )
         return await self._end_unshown(
             handle,
-            reply,
             suppress_decision(handle, reason="hook_failed"),
             ending=Failed(FailureCause.HOOK_FAILED),
             tool_trace=request.tool_trace,
@@ -2482,10 +2497,9 @@ class DeliveryGateway:
     async def _end_unshown(
         self,
         handle: SpanHandle,
-        reply: rl.Reply | None,
         decide: Decide,
         *,
-        ending: Failed | Suppressed,
+        ending: Cancelled | Failed | Suppressed,
         tool_trace: list[ToolTraceEntry] | None,
         extra_content: dict[str, Any] | None,
         audit: tuple[str, dict[str, Any]] | None = None,
@@ -2497,7 +2511,10 @@ class DeliveryGateway:
         else:
             await self._settle_silent_run(handle, decide, *audit)
             await self.settle_reply_debt(handle.reply_id)
-        event_id = None if reply is None or reply.placeholder_only else reply.event_id
+        reply = handle.reply
+        if handle.span.outcome is rl.SpanOutcome.CANCELLED:
+            ending = Cancelled("user_stop")
+        event_id = None if reply.placeholder_only or reply.state is ReplyState.GONE else reply.event_id
         return FinalDeliveryOutcome(
             ending=ending,
             event_id=event_id,
@@ -2740,6 +2757,7 @@ class DeliveryGateway:
             request.response_stream,
             replaces_text=request.replaces_text,
             show_tool_calls=handle.base.show_tool_calls,
+            hold_no_reply=request.identity.silent_schedule is not None,
             existing_event_id=request.existing_event_id,
             adopt_existing_placeholder=request.adopt_existing_placeholder,
             # A live view, because the caller keeps adding run metadata to its dict while the stream runs.
@@ -2810,6 +2828,7 @@ class DeliveryGateway:
             base_presentation=handle.base,
             span_id=handle.span_id,
             show_tool_calls=show_tool_calls,
+            hold_no_reply=identity.silent_schedule is not None,
             extra_content=dict(extra_content) if extra_content is not None else None,
             provenance=provenance,
             active_model=lambda: handle.reply_model,

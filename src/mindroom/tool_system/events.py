@@ -22,6 +22,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix_content_keys import (
     DURABLE_DELIVERY_ID_KEY,
     NONTERMINAL_STREAM_STATUSES,
+    SILENT_SCHEDULE_NO_REPLY_TOKEN,
     STREAM_STATUS_KEY,
     STREAM_VISIBLE_BODY_KEY,
     TOOL_TRACE_CONTENT_KEY,
@@ -63,6 +64,7 @@ __all__ = [
     "renumbered_tool_trace",
     "serialize_tool_trace",
     "serialize_tool_trace_entry",
+    "strip_matching_visible_tool_markers",
     "strip_visible_tool_markers",
     "tool_args_chat_preview",
     "tool_entry_live_started_at",
@@ -72,6 +74,7 @@ __all__ = [
     "tool_trace_identity",
     "tool_traces_match",
     "with_stored_calls",
+    "without_no_reply_prefix",
 ]
 
 logger = get_logger(__name__)
@@ -1375,6 +1378,34 @@ def tool_markers_match_trace(text: str, tool_trace: Sequence[ToolTraceEntry]) ->
     """Return whether visible marker lines exactly match the ordered trace slots."""
     visible_markers = tuple(line.strip() for line in text.splitlines() if is_visible_tool_marker_line(line))
     return visible_markers == _trace_marker_lines(tool_trace)
+
+
+def strip_matching_visible_tool_markers(text: str, tool_trace: Sequence[ToolTraceEntry]) -> str:
+    """Strip display-only markers only when they exactly represent the structured trace."""
+    return strip_visible_tool_markers(text) if tool_trace and tool_markers_match_trace(text, tool_trace) else text
+
+
+def without_no_reply_prefix(
+    text: str,
+    tool_trace: Sequence[ToolTraceEntry],
+    *,
+    member_id: str | None = None,
+) -> str:
+    """Hold a possible standalone NO_REPLY, showing real tools in their original slot and order."""
+    token = SILENT_SCHEDULE_NO_REPLY_TOKEN.casefold()
+    if token.startswith(text.strip().casefold()):
+        return ""
+    if not tool_trace or _TOOL_REF_ICON not in text:
+        return text
+    markers = tuple(line.strip() for line in text.splitlines() if is_visible_tool_marker_line(line))
+    expected = tuple(
+        marker
+        for marker, entry in zip(_trace_marker_lines(tool_trace), tool_trace, strict=True)
+        if entry.member_id == member_id
+    )
+    if markers and markers == expected and token.startswith(strip_visible_tool_markers(text).strip().casefold()):
+        return "\n\n".join(markers)
+    return text
 
 
 def _preview_target(tool_name: str | None, tool_args: dict[str, object]) -> str | None:

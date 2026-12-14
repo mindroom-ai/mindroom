@@ -185,6 +185,7 @@ async def _run(
     compactions: ReplyCompactions | None = None,
     base_presentation: Presentation | None = None,
     placeholder_ready: Callable[[], Awaitable[bool]] | None = None,
+    hold_no_reply: bool = False,
     client: nio.AsyncClient | None = None,
 ) -> StreamCompletion:
     with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=edits.edit)):
@@ -201,6 +202,7 @@ async def _run(
             compactions=compactions,
             base_presentation=base_presentation,
             placeholder_ready=placeholder_ready,
+            hold_no_reply=hold_no_reply,
             **records.hooks(),
         )
 
@@ -896,6 +898,26 @@ async def test_tool_calls_ride_in_frames_until_the_checkpoint(tmp_path: Path, fr
     tools = [frame["delta"]["tools"] for frame in frames.sent if "tools" in frame.get("delta", {})]
     assert [change["set"][0][1]["type"] for change in tools] == ["tool_call_started", "tool_call_completed"]
     assert completion.span.tool_trace[0].type == "tool_call_completed"
+
+
+@pytest.mark.asyncio
+async def test_no_reply_prefix_stays_out_of_frames_and_checkpoints(tmp_path: Path, frames: _Frames) -> None:
+    """Live and durable progress keep tool events but not the split no-report token."""
+    records, edits = _records(), _Edits()
+    call = ReportedCall(tool_call_id="call-1", tool_name="calculator", tool_args={})
+    completion = await _run(
+        _config(tmp_path, update_interval=0.05),
+        _stream(ToolStarted(call), "no_", 0.10, "REpLy", 0.10, ToolCompleted(call), 0.10),
+        records,
+        edits,
+        placeholder_event_id="$answer",
+        hold_no_reply=True,
+    )
+    assert "no_reply" in completion.span.text.casefold()
+    assert any("tools" in frame.get("delta", {}) for frame in frames.sent)
+    assert all("no_" not in str(frame).casefold() for frame in frames.sent)
+    assert edits.contents
+    assert all("no_" not in content["body"].casefold() for content in edits.contents)
 
 
 @pytest.mark.asyncio

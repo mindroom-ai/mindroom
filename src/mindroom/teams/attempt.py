@@ -157,18 +157,19 @@ class TeamAttempt:
             if run.run_id not in skip_run_ids and (not failures_only or run.status is RunStatus.error):
                 self._show_unshown_handover(run)
 
-    def chunk(self, *, finished: bool) -> StructuredStreamChunk | None:
+    def chunk(self, *, finished: bool, hold_no_reply: bool = False) -> StructuredStreamChunk | None:
         """Return the rendered document as a stream chunk, or None while it is still empty.
 
         A live chunk shows the run still running; the ``finished`` one shows the reply its completed run ends with.
         """
-        rendered_body = self.presentation.render_body(finished=finished)
+        shown = self.presentation.progress_view() if hold_no_reply else self.presentation
+        rendered_body = shown.render_body(finished=finished, provisional_tools=hold_no_reply)
         if not rendered_body:
             return None
         return StructuredStreamChunk(
             content=rendered_body,
             tool_trace=self.presentation.tool_trace.copy(),
-            presentation_state=self.presentation.to_state(),
+            presentation_state=shown.to_state(),
         )
 
     def metadata_content(

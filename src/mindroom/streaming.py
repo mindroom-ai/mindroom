@@ -64,8 +64,7 @@ from mindroom.tool_system.events import (
     StreamingPresentation,
     StructuredStreamChunk,
     serialize_tool_trace_entry,
-    strip_visible_tool_markers,
-    tool_markers_match_trace,
+    without_no_reply_prefix,
 )
 from mindroom.tool_system.events import tool_entry_live_started_at as _tool_entry_live_started_at
 from mindroom.tool_system.events import tool_trace_identity as _tool_trace_identity
@@ -101,7 +100,6 @@ __all__ = [
     "StreamingDeliveryError",
     "send_streaming_response",
     "stream_progress_edits",
-    "strip_matching_visible_tool_markers",
 ]
 
 _INTERRUPTED_RESPONSE_NOTE = INTERRUPTED_RESPONSE_NOTE
@@ -133,13 +131,6 @@ class _NonTerminalDeliveryError(Exception):
     def __init__(self, error: Exception) -> None:
         super().__init__(str(error))
         self.error = error
-
-
-def strip_matching_visible_tool_markers(text: str, tool_trace: Sequence[ToolTraceEntry]) -> str:
-    """Strip display-only markers only when they exactly represent the structured trace."""
-    if not tool_markers_match_trace(text, tool_trace):
-        return text
-    return strip_visible_tool_markers(text)
 
 
 class StreamingDeliveryError(Exception):
@@ -416,6 +407,7 @@ class _StreamingResponse:
     show_tool_calls: bool = True  # When False, omit inline tool call text and tool-trace metadata
     # Teams yield whole snapshots rather than deltas that continue the body.
     replaces_text: bool = field(default=False, kw_only=True)
+    hold_no_reply: bool = False
     _presentation: CollectedStreamPresentation = field(init=False, repr=False)
     provenance: TurnOutput = field(kw_only=True)
     extra_content: Mapping[str, Any] | None = None
@@ -569,6 +561,12 @@ class _StreamingResponse:
             team_state=self.presentation_state,
         )
 
+    def _visible_span(self, span: Segment) -> Segment:
+        if not self.hold_no_reply:
+            return span
+        text = without_no_reply_prefix(span.text, span.tool_trace)
+        return span if text == span.text else replace(span, text=text)
+
     def _visible_trace(self, presentation: Presentation) -> tuple[ToolTraceEntry, ...]:
         if not self.show_tool_calls:
             return ()
@@ -719,7 +717,7 @@ class _StreamingResponse:
         if reuse_body and reuse_tools and cached is not None:
             md, tools = cached[1].md, cached[1].tools
         else:
-            span = self._span_answer()
+            span = self._visible_span(self._span_answer())
             body, trace = self._body_and_trace(with_answer(self.base_presentation, span), span)
             if reuse_body and cached is not None:
                 md = cached[1].md
@@ -1070,8 +1068,9 @@ class _StreamingResponse:
 
         ai_run_version = self.ai_run_progress.snapshot_version() if self.ai_run_progress is not None else None
         span = _copy_span(self._span_answer())
-        presentation = with_answer(self.base_presentation, span)
-        body, trace = self._body_and_trace(presentation, span)
+        visible = self._visible_span(span)
+        presentation = with_answer(self.base_presentation, visible)
+        body, trace = self._body_and_trace(presentation, visible)
         return _StreamingDeliverySnapshot(
             config=self.config,
             runtime_paths=self.runtime_paths,
@@ -1278,7 +1277,7 @@ class _StreamingResponse:
         ack = self._acknowledged_progress
         if ack is None:
             return StreamingPresentation(response_text="")
-        response_text = ack.span.text.rstrip()
+        response_text = self._visible_span(ack.span).text.rstrip()
         # Keep a placeholder that withheld raw text; an empty one can give way to the approval wait message.
         return StreamingPresentation(
             response_text=response_text,
@@ -1973,6 +1972,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     base_presentation: Presentation | None = None,
     span_id: str | None = None,
     placeholder_ready: Callable[[], Awaitable[bool]] | None = None,
+    hold_no_reply: bool = False,
     resolved_in_turn: Callable[[], bool] | None = None,
 ) -> StreamCompletion:
     """Stream chunks to a Matrix room and return the drained presentation for terminal delivery.
@@ -1989,6 +1989,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
         latest_thread_event_id=latest_thread_event_id,
         show_tool_calls=show_tool_calls,
         replaces_text=replaces_text,
+        hold_no_reply=hold_no_reply,
         provenance=provenance,
         extra_content=extra_content,
         update_interval=sc.update_interval,
@@ -2117,6 +2118,7 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
     *,
     event_id: str,
     show_tool_calls: bool,
+    hold_no_reply: bool = False,
     progress_write_ahead: ProgressWriteAhead,
     progress_delivered: ProgressDelivered,
     provenance: TurnOutput,
@@ -2157,6 +2159,7 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
         interval_ramp_seconds=stream_config.interval_ramp_seconds,
         max_idle=stream_config.max_idle,
         show_tool_calls=show_tool_calls,
+        hold_no_reply=hold_no_reply,
         provenance=provenance,
         extra_content=extra_content,
         active_model=active_model,

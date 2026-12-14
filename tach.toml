@@ -6753,7 +6753,7 @@ depends_on = [
     "mindroom.mid_turn",
     "mindroom.ai_runtime",
     "mindroom.post_response_effects",
-    "mindroom.streaming",
+    "mindroom.tool_system.events",
     "mindroom.scheduling.scheduled_run_records",
     "mindroom.background_tasks",
     "mindroom.final_delivery",
@@ -13196,6 +13196,21 @@ expose = [
     "with_stored_calls",
 ]
 from = ["mindroom.tool_system.events"]
+
+[[interfaces]]
+expose = ["strip_matching_visible_tool_markers"]
+from = ["mindroom.tool_system.events"]
+visibility = [
+    "mindroom.delivery_gateway",
+    "mindroom.reply_scope",
+    "mindroom.response_lifecycle",
+    "mindroom.teams.presentation",
+]
+
+[[interfaces]]
+expose = ["without_no_reply_prefix"]
+from = ["mindroom.tool_system.events"]
+visibility = ["mindroom.streaming", "mindroom.teams.presentation"]
 
 [[interfaces]]
 expose = ["StreamInputChunk"]

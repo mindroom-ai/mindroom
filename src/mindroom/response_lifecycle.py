@@ -55,8 +55,8 @@ from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage, messag
 from mindroom.post_response_effects import apply_post_response_effects
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_result_if_needed
-from mindroom.streaming import strip_matching_visible_tool_markers
 from mindroom.tool_jobs.control import ReplyToolCalls, pending_human_messages_context
+from mindroom.tool_system.events import strip_matching_visible_tool_markers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
@@ -86,6 +86,7 @@ __all__ = [
     "ResponseLifecycleDeps",
     "answer_suppression",
     "response_lifecycle_reservation_context",
+    "standalone_no_report",
 ]
 
 logger = get_logger(__name__)
@@ -1132,6 +1133,23 @@ def _turn_end_for(ending: TurnEnding, *, run_succeeded: bool) -> TurnOutcome | L
             return TurnOutcome.COMPLETED
 
 
+def standalone_no_report(
+    text: str,
+    trace: Sequence[ToolTraceEntry],
+    identity: ResponseIdentity,
+    *,
+    run_succeeded: bool,
+) -> bool:
+    """Whether a successful visible automation produced only the no-report token and tools."""
+    return (
+        run_succeeded
+        and identity.silent_schedule is not None
+        and not identity.contact_turn
+        and not identity.response_envelope.origin.silent
+        and is_standalone_no_reply(strip_matching_visible_tool_markers(text, trace))
+    )
+
+
 async def answer_suppression(
     draft: ResponseDraft,
     identity: ResponseIdentity,
@@ -1147,15 +1165,13 @@ async def answer_suppression(
     """
     suppression = Suppression.HOOK if draft.suppress else None
     silent = draft.envelope.origin.silent
-    visible_automation = run_succeeded and identity.silent_schedule is not None and not identity.contact_turn
-    if suppression is None and (silent or visible_automation):
-        no_report_text = draft.response_text
-        if draft.tool_trace:
-            no_report_text = strip_matching_visible_tool_markers(no_report_text, draft.tool_trace)
-        no_report = (
-            is_silent_schedule_no_report_response(no_report_text) if silent else is_standalone_no_reply(no_report_text)
-        )
-        if no_report:
+    if suppression is None:
+        trace = draft.tool_trace or ()
+        if (
+            is_silent_schedule_no_report_response(strip_matching_visible_tool_markers(draft.response_text, trace))
+            if silent
+            else standalone_no_report(draft.response_text, trace, identity, run_succeeded=run_succeeded)
+        ):
             suppression = Suppression.SILENT_NO_REPORT
     if suppression is None and identity.contact_turn:
         suppression = Suppression.CONTACT_TURN

@@ -10,7 +10,7 @@ and the consensus slot by None, in the document and in each tool call's ``ToolTr
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast
 
 from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS, ToolTracePreviewLimits
@@ -28,7 +28,9 @@ from mindroom.tool_system.events import (
     complete_pending_tool_block,
     is_visible_tool_marker_line,
     remap_visible_tool_marker_indices,
+    strip_matching_visible_tool_markers,
     strip_visible_tool_markers,
+    without_no_reply_prefix,
 )
 
 if TYPE_CHECKING:
@@ -351,11 +353,30 @@ class TeamStreamPresentation:
             ),
         )
 
-    def render_body(self, *, finished: bool) -> str:
+    def progress_view(self) -> TeamStreamPresentation:
+        """Project possible no-report answers out of each slot, leaving the attempt's document intact."""
+        shown = replace(
+            self,
+            consensus=without_no_reply_prefix(self.consensus, self.tool_trace),
+            per_member={
+                slot: without_no_reply_prefix(text, self.tool_trace, member_id=slot)
+                for slot, text in self.per_member.items()
+            },
+        )
+        shown.separate_next_slots = {slot for slot in self.separate_next_slots if shown._slot_text(slot)}
+        return shown
+
+    def render_body(self, *, finished: bool, provisional_tools: bool = False) -> str:
         """Render the current structured document: a ``finished`` reply's, or one still running or waiting.
 
         Only a finished reply whose leader said nothing ends with the no-consensus note.
         """
+        if provisional_tools and self.tool_trace:
+            # The trace indexes are aligned to this same slot order, not tool start time.
+            slots = "\n\n".join(filter(None, (*(self.per_member[slot] for slot in self.member_ids), self.consensus)))
+            if not strip_matching_visible_tool_markers(slots, self.tool_trace).strip():
+                # Headers and member labels alone don't turn tool progress into a finding.
+                return slots
         parts = _render_team_member_slots(
             self.member_ids,
             display_names_by_id=self.display_names_by_id,
@@ -389,12 +410,13 @@ def apply_team_event(presentation: TeamStreamPresentation, event: TeamRunEvent) 
 async def publish_team_presentation(
     progress: ProgressPublisher | None,
     presentation: TeamStreamPresentation,
+    *,
+    hold_no_reply: bool = False,
 ) -> None:
     """Show the team continuation's current document, still running, in the reply it resumes."""
     if progress is not None:
-        await progress(
-            StructuredStreamChunk(content=presentation.render_body(finished=False), tool_trace=presentation.tool_trace),
-        )
+        shown = presentation.progress_view() if hold_no_reply else presentation
+        await progress(StructuredStreamChunk(content=shown.render_body(finished=False), tool_trace=shown.tool_trace))
 
 
 __all__ = [

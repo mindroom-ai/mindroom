@@ -270,9 +270,11 @@ def continued_team_pause(
             member_id = presentation.resolve_member_id(member_id, requirement.member_display_name)
         presentation.start_tool(requirement.tool_execution.call, member_id=member_id)
     shown = presentation
-    if quiet or allow_standalone_no_report:
+    if quiet:
         shown = replace(presentation)
-        _strip_no_report_lines(shown, quiet=quiet)
+        _strip_no_report_lines(shown, quiet=True)
+    elif allow_standalone_no_report:
+        shown = presentation.progress_view()
     return replace(
         paused,
         response_text=shown.render_body(finished=False),
@@ -581,11 +583,12 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         )
         events = with_resumed_turn_log_context(events, entity_name=entity_name)
         with helper_usage_context(scope), receiving_subagent_cost(subagent_cost):
-            await publish_team_presentation(progress, presentation)
+            publish = partial(publish_team_presentation, progress, hold_no_reply=allow_standalone_no_report)
+            await publish(presentation)
             async with closing_async_stream(events):
                 async for event in events:
                     if attempt.apply(event):
-                        await publish_team_presentation(progress, presentation)
+                        await publish(presentation)
         continued = attempt.terminal_record()
         attempt.reconcile_handovers(continued, skip_run_ids=pre_pause_finished_ids)
         paused = paused_attempt_from_response(continued, toolkit_owners=built.spec.tool_owners())

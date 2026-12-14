@@ -244,9 +244,9 @@ class ResponseRequest:
         return self.response_envelope.origin.silent or self.contact is not None
 
     @property
-    def collect_reply(self) -> bool:
-        """Hold reply publication until the final answer, without changing typing or tool policy."""
-        return self.quiet or self.silent_schedule is not None
+    def progress_requester_id(self) -> str | None:
+        """Use human presence for ordinary replies, not for unattended automation."""
+        return None if self.silent_schedule is not None else self.user_id
 
 
 def correlation_id_for_request(request: ResponseRequest) -> str:

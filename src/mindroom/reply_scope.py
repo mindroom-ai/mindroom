@@ -61,6 +61,7 @@ from mindroom.tool_system.events import (
     deserialize_tool_trace,
     format_tool_combined,
     serialize_tool_trace,
+    strip_matching_visible_tool_markers,
 )
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.turn_restrictions import UNRESTRICTED
@@ -94,6 +95,7 @@ __all__ = [
     "owed_note_write",
     "pause_decision",
     "pause_write",
+    "provisional_reply",
     "release_decision",
     "replaced_for_config_change",
     "suppress_decision",
@@ -946,10 +948,37 @@ def terminal_source_decision(*, source_deleted: bool) -> Decide:
     return lambda reply, span: rl.sources_settled_without_reply(reply, span, now_ns=time.time_ns())
 
 
-def suppress_decision(handle: SpanHandle, *, reason: Literal["suppressed", "hook_failed"] = "suppressed") -> Decide:
+def provisional_reply(reply: rl.Reply, span: rl.Span) -> bool:
+    """Whether only a placeholder or tool progress stands behind this automation's answer."""
+    if reply.approval_id is not None or span.kind not in {rl.SpanKind.TURN, rl.SpanKind.REPLAY}:
+        return False
+    canonical = decode_presentation(reply.presentation)
+    shown = decode_presentation(reply.possibly_shown) if reply.possibly_shown is not None else canonical
+    if canonical.trailing_note is not None or shown.trailing_note is not None:
+        return False
+    return all(
+        segment.note is rl.NoteKind.RESTART
+        or not strip_matching_visible_tool_markers(segment.text, segment.tool_trace).strip()
+        for segment in shown.segments
+    )
+
+
+def suppress_decision(
+    handle: SpanHandle,
+    *,
+    reason: Literal["suppressed", "hook_failed"] = "suppressed",
+    retire_progress: bool = False,
+) -> Decide:
     """Return the rule that ends a span whose answer must not be shown."""
     confirms = handle.unconfirmed_progress
-    return lambda reply, span: rl.suppress(reply, span, reason=reason, confirms=confirms, now_ns=time.time_ns())
+    return lambda reply, span: rl.suppress(
+        reply,
+        span,
+        reason=reason,
+        confirms=confirms,
+        now_ns=time.time_ns(),
+        retire_progress=retire_progress and provisional_reply(reply, span),
+    )
 
 
 def pause_write(

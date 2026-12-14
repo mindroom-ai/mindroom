@@ -993,11 +993,11 @@ class ApprovalContinuationRunner:
                 visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(target),
                 pending_mid_turn_callback=self.lifecycle_coordinator.pending_mid_turn_callback(target),
             )
-            if not request.collect_reply
+            if not request.quiet
             and await should_use_streaming(
                 self.locked.client(),
                 claimed.room_id,
-                requester_user_id=claimed.requester_id,
+                requester_user_id=request.progress_requester_id,
                 enable_streaming=self.deps.runtime.config.defaults.enable_streaming,
             )
             else nullcontext()

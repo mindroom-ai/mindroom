@@ -231,9 +231,10 @@ def settle_silent_run(
             transition.applied
             and any(ended.outcome is rl.SpanOutcome.SUPPRESSED for ended in transition.spans)
             and any(isinstance(effect, rl.SettleSources) for effect in transition.effects)
-            and reply.event_id is None
             and transition.reply is not None
+            and transition.reply.state is rl.ReplyState.GONE
             and transition.reply.event_id is None
+            and (reply.event_id is None or reply.event_id in transition.reply.redaction_pending)
             and not replies.has_unresolved_rows(transaction, principal_id, reply_id)
         ):
             # The trigger authorizes the send. The audit is not a reply row and never binds a visible event.
