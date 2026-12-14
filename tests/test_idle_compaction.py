@@ -591,7 +591,7 @@ def test_elastic_cache_has_a_window_only_with_an_idle_override(model: ModelConfi
     """An explicit opt-in still has to leave room for an attempt while warm."""
     policy = resolve_idle_prompt_cache_policy(Config(models={"default": model}), "default")
     run = _run("fresh", at=_T0)
-    window = partial(idle_compaction_window, _T0, [run], policy=policy, now=_T0)
+    window = partial(idle_compaction_window, _T0, run.messages[-1], policy=policy, now=_T0)
     assert window(idle_seconds_override=None) is None
     assert window(idle_seconds_override=60) == (_T0 + 60, _T0 + 240)
     assert window(idle_seconds_override=225) is None
@@ -602,7 +602,7 @@ def test_quiet_time_uses_turn_end_and_storage_touch_without_moving_cache_expiry(
     run = _run("long", at=_T0 + 190)
     reply = run.messages[-1]
     reply.metrics.duration = 190
-    window = partial(idle_compaction_window, visible_runs=[run], policy=FIXED_5M_PROMPT_CACHE, now=_T0 + 190)
+    window = partial(idle_compaction_window, answer=reply, policy=FIXED_5M_PROMPT_CACHE, now=_T0 + 190)
     assert window(_T0 + 191, idle_seconds_override=None) == (_T0 + 221, _T0 + 240)
     assert window(_T0 + 200, idle_seconds_override=None) is None
     reply.metrics.duration = 250
@@ -618,7 +618,10 @@ def test_quiet_time_uses_turn_end_and_storage_touch_without_moving_cache_expiry(
         ),
         "extended",
     )
-    window = partial(idle_compaction_window, visible_runs=[run, late], policy=policy, now=_T0 + 1000)
+    anchor = idle_compaction.latest_idle_anchor([run, late])
+    assert anchor is not None
+    assert anchor[1] is reply
+    window = partial(idle_compaction_window, answer=anchor[1], policy=policy, now=_T0 + 1000)
     assert window(_T0 + 1000, idle_seconds_override=120) == (_T0 + 1120, _T0 + 3490)
     assert window(_T0 + 1000, idle_seconds_override=2480) is None
 
