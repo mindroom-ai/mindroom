@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
-    from mindroom.workflow_runs.models import NodeReceipt
+    from mindroom.workflow_runs.models import NodeReceipt, WorkflowRun
 
 _A = tool_args("counter", "append", line="a")
 _B = tool_args("counter", "append", line="b")
@@ -779,6 +779,103 @@ async def test_working_time_limit_interrupts_and_resume_continues(timed: Workflo
 
     assert (_left(timed), (await timed.submit("@0", "tool", _A)).cached) == (7200, True)
     assert timed.store.get_run(timed.run_id).state is WorkflowRunState.RUNNING
+
+
+def _lock_next_time_write(timed: WorkflowStack, monkeypatch: pytest.MonkeyPatch, **expected: object) -> threading.Event:
+    update = timed.store.update_run
+    locked = threading.Event()
+
+    def once(run_id: str, epoch: int, **changes: object) -> WorkflowRun:
+        if not locked.is_set() and all(changes.get(key) == value for key, value in expected.items()):
+            locked.set()
+            msg = "database is locked"
+            raise sqlite3.OperationalError(msg)
+        return update(run_id, epoch, **changes)
+
+    monkeypatch.setattr(timed.store, "update_run", once)
+    return locked
+
+
+@pytest.mark.asyncio
+async def test_working_time_charge_retries_after_sqlite_lock(
+    timed: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The next charge includes all the time since the last successful write, including the failed tick."""
+    locked = _lock_next_time_write(timed, monkeypatch, **_CHARGED)
+    timed.now += 600
+    await timed.until(locked.is_set)
+
+    timed.now += 300
+    with suppress(TimeoutError):
+        await asyncio.wait_for(timed.until(lambda: _left(timed) == 2700), timeout=3)
+    remaining = _left(timed)
+
+    timed.now += 2701
+    with suppress(TimeoutError):
+        await asyncio.wait_for(timed.engine.wait(timed.run_id), timeout=3)
+    run = timed.store.get_run(timed.run_id)
+    assert (remaining, run.state, run.error, run.runtime_seconds_left) == (
+        2700,
+        WorkflowRunState.INTERRUPTED,
+        _OUT_OF_TIME,
+        0,
+    )
+    assert timed.attempt.state is ScriptRunState.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_working_time_expiry_retries_after_sqlite_lock(
+    timed: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even if the final write after revoking the script fails, the run must still end as out of time."""
+    locked = _lock_next_time_write(timed, monkeypatch, state=WorkflowRunState.INTERRUPTED, runtime_seconds_left=0)
+    timed.now += 3600
+    await timed.until(locked.is_set)
+
+    with suppress(TimeoutError):
+        await asyncio.wait_for(timed.engine.wait(timed.run_id), timeout=3)
+    run = timed.store.get_run(timed.run_id)
+    assert (run.state, run.error, run.runtime_seconds_left) == (WorkflowRunState.INTERRUPTED, _OUT_OF_TIME, 0)
+    assert timed.attempt.state is ScriptRunState.CANCELLED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [True, False], ids=["expiry", "explicit-stop"])
+async def test_shutdown_waits_for_workflow_stop_to_be_saved(
+    timed: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    expired: bool,
+) -> None:
+    """Once an engine task has stopped the script, shutdown must wait for it to save the workflow outcome."""
+    reconciling = threading.Event()
+    reconcile = timed.engine._stop_and_reconcile
+
+    async def mark_reconciliation(run: WorkflowRun, *, ended: bool) -> WorkflowRun:
+        reconciling.set()
+        return await reconcile(run, ended=ended)
+
+    monkeypatch.setattr(timed.engine, "_stop_and_reconcile", mark_reconciliation)
+    read = HeldWrite(timed.store, "get_run", monkeypatch, when=lambda _run_id: reconciling.is_set())
+    reason = _OUT_OF_TIME if expired else "The reply that owned this workflow was interrupted."
+    if expired:
+        timed.now += 3600
+    else:
+        timed.engine.cancel_as_task(timed.run_id, reason=reason, state=WorkflowRunState.INTERRUPTED)
+    await read.reached()
+    try:
+        assert timed.attempt.state is ScriptRunState.CANCELLED
+        closing = asyncio.create_task(timed.engine.close())
+        await timed.until(lambda: timed.engine.closed)
+        assert not closing.done()
+    finally:
+        await read.release()
+    await closing
+
+    run = timed.store.get_run(timed.run_id)
+    assert (run.state, run.error) == (WorkflowRunState.INTERRUPTED, reason)
+    assert run.runtime_seconds_left == (0 if expired else 3600)
 
 
 @pytest.mark.asyncio

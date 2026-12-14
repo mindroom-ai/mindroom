@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import time
 from collections import Counter, deque
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -67,7 +67,7 @@ from mindroom.workflow_runs.replay import CALLING_NODE, OUT_OF_TIME, OWNER_NOT_R
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 
     import nio
 
@@ -221,6 +221,8 @@ class WorkflowEngine:
         self._runs: dict[str, _RunState] = {}
         # Tasks that admit calls: they outlive their requests, and a run's end waits for them, not stops them.
         self._admissions: set[asyncio.Task[Any]] = set()
+        # Shutdown drains engine tasks saving a run's outcome, but cancels watcher sleeps and retry backoff.
+        self._finishing: set[asyncio.Task[Any]] = set()
         # One per run with a waiter or a launch in progress: `wait` sleeps on it, and a launch holds its lock.
         self._conditions: WeakValueDictionary[str, asyncio.Condition] = WeakValueDictionary()
         self._node_events: WeakValueDictionary[tuple[str, str], asyncio.Event] = WeakValueDictionary()
@@ -321,6 +323,12 @@ class WorkflowEngine:
     def _gc(self, run_id: str) -> None:
         if (state := self._runs.get(run_id)) is not None and state.is_idle():
             self._runs.pop(run_id, None)
+
+    def _charge_span(self, run_id: str) -> tuple[float, float]:
+        """Read the last charge and the clock on the event loop, without advancing the charge."""
+        now = self.clock()
+        state = self._runs.get(run_id)
+        return (now if state is None or state.charged_at is None else state.charged_at), now
 
     def _record_charge(self, run_id: str, at: float) -> None:
         self._state(run_id).charged_at = at
@@ -736,9 +744,7 @@ class WorkflowEngine:
         the run's lock. The clock and the time of the last charge are read and written here, on the loop: the
         thread that looks at the run is handed both.
         """
-        now = self.clock()
-        state = self._runs.get(run_id)
-        since = now if state is None or state.charged_at is None else state.charged_at
+        since, now = self._charge_span(run_id)
         if await asyncio.to_thread(self._restated, run_id, (since, now)):
             self._record_charge(run_id, now)
 
@@ -767,22 +773,16 @@ class WorkflowEngine:
                     return True
         return False
 
-    def _time_left(self, run: WorkflowRun, span: tuple[float, float] | None = None) -> float | None:
+    def _time_left(self, run: WorkflowRun, span: tuple[float, float]) -> float | None:
         """Return the working time *run* has left after what it used since the last charge, or None when unchanged.
 
         Only a running run uses any, up to where its script ended: time spent waiting, starting or
-        ended is not charged, and neither is the time until somebody looked at a script that had ended. Off the
-        loop, *span* is the time of the last charge and now, which the caller read there and records itself.
+        ended is not charged, and neither is the time until somebody looked at a script that had ended.
+        The caller samples *span* on the loop and advances the last charge separately.
         """
-        if span is None:
-            now = self.clock()
-            state = self._state(run.run_id)
-            since = now if state.charged_at is None else state.charged_at
-            self._record_charge(run.run_id, now)
-        else:
-            since, now = span
         if run.state is not WorkflowRunState.RUNNING or run.runtime_seconds_left is None:
             return None
+        since, now = span
         with suppress(ScriptRunNotFoundError):
             if ended := self.scripts.store.get_run(run.script_run_id or "").finished_at:
                 now -= (datetime.now(UTC) - datetime.fromisoformat(ended)).total_seconds()
@@ -1053,25 +1053,26 @@ class WorkflowEngine:
         async with self.condition(run_id):
             run = await run_blocking_until_complete(self.store.get_run, run_id)
         while run.state not in TERMINAL_RUN_STATES and owner in (None, run.owner) and epoch in (None, run.epoch):
-            # Before anything of the run is stopped: the place a stopped call gives up starts no queued one.
-            run_state = self._state(run_id)
-            run_state.places = None
-            if run_state.stop_intent is None or run_state.stop_intent[0] != run.epoch:
-                run_state.stop_intent = (run.epoch, state, reason, budget_stop)
-            _, stopped, why, for_budget = run_state.stop_intent
-            outcome: tuple[WorkflowRunState, str | None] = (stopped, why)
-            # A run that waits for its next attempt has no process: how its last one ended says nothing about this stop.
-            if run.script_run_id is not None and run.state is not WorkflowRunState.STARTING:
-                try:
-                    await self.scripts.revoke(run.script_run_id, reason=why)
-                    attempt = await self.scripts.reconcile_durable(run_id=run.script_run_id)
-                except ScriptRunNotFoundError:
-                    attempt = None
-                if attempt is None or attempt.state in TERMINAL_SCRIPT_RUN_STATES:
-                    # The same rule as the maintenance pass: an attempt that ended before the stop ends as it did.
-                    current = await run_blocking_until_complete(self.store.get_run, run_id)
-                    outcome = _run_outcome(current, attempt, stopped=stopped)
-            run = await self.end_run(run, *outcome, budget_stop=for_budget and outcome == (stopped, why))
+            with self._finish_before_close():
+                # Before anything is stopped: the place a stopped call gives up starts no queued one.
+                run_state = self._state(run_id)
+                run_state.places = None
+                if run_state.stop_intent is None or run_state.stop_intent[0] != run.epoch:
+                    run_state.stop_intent = (run.epoch, state, reason, budget_stop)
+                _, stopped, why, for_budget = run_state.stop_intent
+                outcome: tuple[WorkflowRunState, str | None] = (stopped, why)
+                # A run waiting for its next attempt has no process; its last attempt doesn't decide this stop.
+                if run.script_run_id is not None and run.state is not WorkflowRunState.STARTING:
+                    try:
+                        await self.scripts.revoke(run.script_run_id, reason=why)
+                        attempt = await self.scripts.reconcile_durable(run_id=run.script_run_id)
+                    except ScriptRunNotFoundError:
+                        attempt = None
+                    if attempt is None or attempt.state in TERMINAL_SCRIPT_RUN_STATES:
+                        # As in maintenance: an attempt that ended before the stop ends as it did.
+                        current = await run_blocking_until_complete(self.store.get_run, run_id)
+                        outcome = _run_outcome(current, attempt, stopped=stopped)
+                run = await self.end_run(run, *outcome, budget_stop=for_budget and outcome == (stopped, why))
         return run
 
     def cancel_as_task(self, run_id: str, **how: Any) -> asyncio.Task[WorkflowRun]:  # noqa: ANN401 - forwards to cancel
@@ -1134,10 +1135,9 @@ class WorkflowEngine:
             # Before any call of the run is stopped: the place it gives up starts no call that waited for one.
             run_state.places = None
             mine = set(run_state.tasks)
-            if ended:
-                run_state.tasks.clear()
             # The wait for a timed agent outlives the attempt: it stops the turn on time while no attempt waits.
             kept = () if ended else [task for task in mine if task.get_name().startswith(TIMED_PREFIX)]
+            # Keep the ending task tracked too: a failed commit can leave it retrying until shutdown.
             tasks = mine - {asyncio.current_task(), *kept}
             for task in tasks:
                 task.cancel()
@@ -1165,7 +1165,31 @@ class WorkflowEngine:
             run_state.stop_intent = None
             self._gc(run.run_id)
 
-    async def end_run(  # noqa: C901
+    @contextmanager
+    def _finish_before_close(self) -> Iterator[None]:
+        """If this is an engine task, let shutdown drain it through the active stop or settlement."""
+        task = asyncio.current_task()
+        assert task is not None
+        if task in self._finishing:
+            yield
+            return
+        self._finishing.add(task)
+        try:
+            yield
+        finally:
+            self._finishing.remove(task)
+
+    @asynccontextmanager
+    async def _reconciling_end(self, run: WorkflowRun, *, terminal: bool) -> AsyncIterator[asyncio.Condition]:
+        """Stop agents without the run's lock, then hold it through the outcome write to fence new calls."""
+        cond = self.condition(run.run_id)
+        with self._finish_before_close() if terminal else nullcontext():
+            if terminal:
+                await self._stop_agents(run)
+            async with cond:
+                yield cond
+
+    async def end_run(
         self,
         run: WorkflowRun,
         state: WorkflowRunState,
@@ -1181,20 +1205,15 @@ class WorkflowEngine:
         ended. With the state `starting` only the run's attempt is over. A run that has ended, or that moved on
         from the epoch *run* has, is returned as it is: what was decided about *run* says nothing about it.
         """
-        cond = self.condition(run.run_id)
+        ended = state in TERMINAL_RUN_STATES
         release_resources = False
         try:
-            if state in TERMINAL_RUN_STATES:
-                # Without the lock, which the wait for the run's agents must not hold.
-                await self._stop_agents(run)
-            # Held to the run's last write, so no call is admitted between the look at its nodes and its end.
-            async with cond:
+            async with self._reconciling_end(run, terminal=ended) as cond:
                 current = await run_blocking_until_complete(self.store.get_run, run.run_id)
                 if current.epoch != run.epoch or current.state in TERMINAL_RUN_STATES:
                     self._clear_stop_intent(current)
                     release_resources = current.state in TERMINAL_RUN_STATES
                     return current
-                ended = state in TERMINAL_RUN_STATES
                 current = await self._stop_and_reconcile(run, ended=ended)
                 # Reconciliation may have recorded spend from jobs that finished without a watcher.
                 budget_cutoff = await asyncio.to_thread(budget_exceeded, self.store, current) if budget_stop else None
@@ -1202,7 +1221,7 @@ class WorkflowEngine:
                     # What the completed script no longer reaches leaves the run's current view.
                     await asyncio.to_thread(self.store.mark_stale, run.run_id, run.epoch)
                 at = current.finished_at or utc_timestamp() if finished_at is _UNSET else finished_at
-                left = self._time_left(current)
+                left = self._time_left(current, self._charge_span(run.run_id))
                 attempt = current.script_run_id or ""
 
                 binding = self._budgets.bindings.get(run.run_id)
@@ -1274,22 +1293,51 @@ class WorkflowEngine:
 
     async def watch_time(self, run_id: str, epoch: int, hours: float) -> None:
         """Save the working time the attempt that began with *epoch* uses, and stop it when none is left."""
-        left = (await run_blocking_until_complete(self.store.get_run, run_id)).runtime_seconds_left
-        with suppress(SupersededAttemptError):
-            while left is not None and left > 0:
-                await asyncio.sleep(min(_CHARGE_SECONDS, left))
-                # Under the run's lock, as a change of the run's state charges it: the time left is read and written
-                # by one of them at a time, so neither takes the same time off twice or writes back an older time.
+        initial_backoff = backoff = min(RECHECK_SECONDS, _CHARGE_SECONDS)
+        left: float | None = None
+        while not self.closed:
+            try:
+                # State changes also charge the run. Read and write together so neither charges the same time twice.
                 async with self.condition(run_id):
                     run = await run_blocking_until_complete(self.store.get_run, run_id)
-                    if (left := self._time_left(run)) is not None:
-                        run = await asyncio.to_thread(self.store.update_run, run_id, epoch, runtime_seconds_left=left)
-                left = run.runtime_seconds_left
-            if left is not None:
-                # An attempt that had ended already is judged as the pass judges it, before the run is stopped.
-                await self.settle(await run_blocking_until_complete(self.store.get_run, run_id), replay=True)
-                msg = OUT_OF_TIME.format(hours=hours)
-                await self.cancel(run_id, reason=msg, state=WorkflowRunState.INTERRUPTED, epoch=epoch)
+                    if (
+                        self.closed
+                        or run.epoch != epoch
+                        or run.state in TERMINAL_RUN_STATES
+                        or run.runtime_seconds_left is None
+                    ):
+                        return
+                    if run.runtime_seconds_left > 0:
+                        if left is not None:
+                            since, now = self._charge_span(run_id)
+                            if (computed := self._time_left(run, (since, now))) is not None:
+                                run = await asyncio.to_thread(
+                                    self.store.update_run,
+                                    run_id,
+                                    epoch,
+                                    runtime_seconds_left=computed,
+                                )
+                            # While waiting there is no charge to save, but the clock still moves forward.
+                            self._record_charge(run_id, now)
+                        backoff = initial_backoff
+                    left = run.runtime_seconds_left
+                if left is None:
+                    return
+                if left > 0:
+                    await asyncio.sleep(min(_CHARGE_SECONDS, left))
+                    continue
+                with self._finish_before_close():
+                    # An attempt that had ended already is judged as the pass judges it, before the run is stopped.
+                    await self.settle(run, replay=True)
+                    msg = OUT_OF_TIME.format(hours=hours)
+                    await self.cancel(run_id, reason=msg, state=WorkflowRunState.INTERRUPTED, epoch=epoch)
+                break
+            except Exception as exc:
+                if self.closed or isinstance(exc, (SupersededAttemptError, WorkflowRunNotFoundError)):
+                    return
+                logger.warning("workflow_time_watch_failed", run_id=run_id, epoch=epoch, exc_info=True)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, _CHARGE_SECONDS)
 
     async def resumable(
         self,
@@ -1572,12 +1620,14 @@ class WorkflowEngine:
         """Stop the engine's own tasks and start no more; what was starting or unsettled stays for the next start."""
         self.closed = True
         tasks = [*self._admissions, *(task for st in self._runs.values() for task in st.tasks)]
-        holders = [st.worker_resources for st in self._runs.values() if st.worker_resources is not None]
         self._admissions.clear()
-        self._runs.clear()
         for task in tasks:
-            task.cancel()
+            if task not in self._finishing:
+                task.cancel()
+        # Preserve stop intents and resources while any in-flight stop or settlement is still saving its outcome.
         await asyncio.gather(*tasks, return_exceptions=True)
+        holders = [st.worker_resources for st in self._runs.values() if st.worker_resources is not None]
+        self._runs.clear()
         for run_id in tuple(self._budgets.bindings):
             self.unbind_run_budget(run_id)
         for holder in holders:
