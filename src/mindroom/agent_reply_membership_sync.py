@@ -31,8 +31,8 @@ class _ReplyGrantEffects(Protocol):
         """Recheck cached invites in the background."""
         ...
 
-    def personal_room_reply_memberships_published(self) -> None:
-        """Nudge personal-room onboarding that was waiting for an authoritative grant."""
+    def personal_room_reply_memberships_published(self, live_join: tuple[str, str] | None = None) -> None:
+        """Nudge personal-room onboarding waiting for a grant, scoped to the candidate for a live join."""
         ...
 
     async def revoke_reply_authorized_calls(self) -> None:
@@ -261,6 +261,9 @@ class AgentReplyMembershipSync:
             )
             if changed:
                 self._live_effects_pending = True
+                if event.membership == "join":
+                    for bot in self._bots():
+                        bot.personal_room_reply_memberships_published((event.state_key, room_id))
             if not self._live_effects_pending:
                 return
             await self.apply_grant_change()
@@ -270,7 +273,7 @@ class AgentReplyMembershipSync:
         """Recheck every bot's invites and calls after a grant change: denied calls end before any allowed call starts.
 
         A voided refresh rechecks invites only. A partial publication can already unblock onboarding and calls.
-        Only authoritative refreshes resolve unready rows; live transitions don't probe blocked onboarding.
+        Only authoritative refreshes resolve unready rows; live joins separately nudge the matching lobby waiter.
         Invite acceptance does not depend on grants; the invite recheck rides here because the authoritative refresh
         that room setup runs at startup and on reload is what retries invites recorded before a bot started or whose
         join failed.

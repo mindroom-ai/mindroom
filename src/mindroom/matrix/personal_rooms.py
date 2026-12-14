@@ -125,8 +125,9 @@ class _PolicyChangedError(Exception):
 class PersonalRoomMembershipPendingError(ReplyMembershipPendingError):
     """A personal-room authorization check is waiting for authoritative membership."""
 
-    def __init__(self, resolved: Callable[[], bool]) -> None:
+    def __init__(self, room_id: str, resolved: Callable[[], bool]) -> None:
         super().__init__()
+        self.room_id = room_id
         self.resolved = resolved
 
 
@@ -176,24 +177,24 @@ class PersonalRoomService:
             raise RuntimeError(msg)
         return client
 
-    def _allowed(self, user_id: str, room_id: str) -> bool:
+    def _allowed(self, user_id: str, room_id: str, source_client: nio.AsyncClient | None = None) -> bool:
         try:
-            return self._reply_allowed(user_id, room_id)
+            return self._reply_allowed(user_id, room_id, source_client)
         except ReplyMembershipPendingError:
-            resolved = partial(self._reply_membership_resolved, user_id, room_id)
-            raise PersonalRoomMembershipPendingError(resolved) from None
+            resolved = partial(self._reply_membership_resolved, user_id, room_id, source_client)
+            raise PersonalRoomMembershipPendingError(room_id, resolved) from None
 
-    def _reply_membership_resolved(self, user_id: str, room_id: str) -> bool:
+    def _reply_membership_resolved(self, user_id: str, room_id: str, source_client: nio.AsyncClient | None) -> bool:
         """Wake whether the grant now allows or denies; let the retry handle any other error."""
         try:
-            self._reply_allowed(user_id, room_id)
+            self._reply_allowed(user_id, room_id, source_client)
         except ReplyMembershipPendingError:
             return False
         except Exception:
             return True  # Let ordinary reconciliation report the error.
         return True
 
-    def _reply_allowed(self, user_id: str, room_id: str) -> bool:
+    def _reply_allowed(self, user_id: str, room_id: str, source_client: nio.AsyncClient | None) -> bool:
         config = self.runtime.config
         return is_human_requester_id(user_id, config, self.runtime_paths) and is_sender_allowed_for_agent_reply_in_room(
             user_id,
@@ -203,9 +204,15 @@ class PersonalRoomService:
             self.runtime_paths,
             self.runtime.agent_reply_memberships,
             require_resolved_membership=True,
+            observed_room=None if source_client is None else source_client.rooms.get(room_id),
         )
 
-    def _current_settings(self, user_id: str, source_room_id: str) -> PersonalRoomsConfig | None:
+    def _current_settings(
+        self,
+        user_id: str,
+        source_room_id: str,
+        source_client: nio.AsyncClient | None = None,
+    ) -> PersonalRoomsConfig | None:
         """Read current onboarding and access policy at an authority boundary; a user's own agent serves only them."""
         settings = self._settings()
         config = self.runtime.config
@@ -217,7 +224,7 @@ class PersonalRoomService:
                 and resolve_human_requester_alias(user_id, config, self.runtime_paths) != instance.user_id
             )
             or source_room_id not in resolve_room_aliases(settings.onboarding_rooms, self.runtime_paths)
-            or not self._allowed(user_id, source_room_id)
+            or not self._allowed(user_id, source_room_id, source_client)
         ):
             return None
         return settings
@@ -255,7 +262,8 @@ class PersonalRoomService:
         source_room_id: str,
         source_client: nio.AsyncClient,
     ) -> PersonalRoomsConfig | None:
-        if self._current_settings(user_id, source_room_id) is None:
+        # The source's sync can defer denial while the grant observer catches up, but never grants access.
+        if self._current_settings(user_id, source_room_id, source_client) is None:
             return None
         if not await is_onboarding_room_member(source_client, user_id, source_room_id):
             return None

@@ -2620,7 +2620,7 @@ class _ManagerBot:
     def schedule_pending_invite_reconciliation(self) -> None:
         return None
 
-    def personal_room_reply_memberships_published(self) -> None:
+    def personal_room_reply_memberships_published(self, live_join: tuple[str, str] | None = None) -> None:
         """Ignore personal-room onboarding in this fake."""
 
     async def revoke_reply_authorized_calls(self) -> None:

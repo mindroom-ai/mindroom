@@ -2018,6 +2018,14 @@ class _GrantOnboarding:
         self.joined_rooms.return_value = nio.JoinedRoomsResponse(list(rooms))
         return await self.runtime.refresh_agent_reply_memberships()
 
+    async def publish_live(self, room_id: str, event: nio.RoomMemberEvent) -> None:
+        await self.runtime.agent_reply_membership_sync.apply_live_transition(
+            self.runtime.config,
+            room_id,
+            event,
+            control_user_id=self.target.matrix_id.full_id,
+        )
+
     async def join(self) -> None:
         await self.lifecycle.member_event(nio.MatrixRoom(_LOBBY, self.router.agent_user.user_id), _room_member_event())
 
@@ -2056,6 +2064,84 @@ def grant_onboarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _GrantO
     case = _GrantOnboarding(server, router, target, runtime, joined)
     monkeypatch.setattr("mindroom.personal_room_lifecycle.monotonic", lambda: case.now)
     return case
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publication", ["live", "refresh", "denied"])
+async def test_baseline_join_ahead_of_grant_observer(
+    grant_onboarding: _GrantOnboarding,
+    monkeypatch: pytest.MonkeyPatch,
+    publication: str,
+) -> None:
+    """The router can defer a baseline denial, but only a grant publication can authorize the invite."""
+    case = grant_onboarding
+    config = case.runtime.config
+    if publication == "denied":
+        config.agents["helper"].access = ResponderAccessConfig(users=[_BOB])
+    case.server.lobby_members.clear()
+    assert await case.publish(_LOBBY) == "published"
+    case.server.lobby_members.add(_ALICE)
+    source = RouterAccount(case.server, _LOBBY)
+    source.lobby_members = case.server.lobby_members
+    case.router.client = source
+    room = source.rooms[_LOBBY]
+    room.add_member(_ALICE, None, None)
+    event = _room_member_event(prev_membership=None)
+    attempt = AsyncMock(wraps=case.target.personal_rooms.ensure)
+    monkeypatch.setattr(case.target.personal_rooms, "ensure", attempt)
+
+    await _dispatch_member(case.router, room, event)
+    await case.drain()
+    assert await case.router.journal_principal().is_room_member_join_suppressed(_LOBBY, event.event_id, _ALICE)
+    assert not personal_room_record_path(case.target.runtime_paths, "helper", _ALICE).exists()
+
+    await case.publish_live(_LOBBY, _room_member_event(user_id=_BOB))
+    await case.drain()
+    assert attempt.await_count == 1
+
+    if publication == "live":
+        await case.publish_live(_LOBBY, event)
+    else:
+        assert await case.publish(_LOBBY) == "published"
+    await case.drain()
+    admitted = publication != "denied"
+    assert attempt.await_count == (2 if admitted else 1)
+    assert case.server.create_count == int(admitted)
+    if admitted:
+        assert case.server.membership("!personal1:localhost", _ALICE) == "invite"
+
+
+@pytest.mark.asyncio
+async def test_lobby_publication_does_not_wake_pending_personal_room_welcome(
+    grant_onboarding: _GrantOnboarding,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A welcome pending on its own room's grant doesn't run a pass for an owner's lobby join."""
+    case = grant_onboarding
+    config = case.runtime.config
+    assert config.personal_rooms is not None
+    config.personal_rooms.welcome_dispatch = True
+    config.agents["helper"].access = ResponderAccessConfig(current_room_members=True)
+    assert await case.publish(_LOBBY) == "published"
+    await case.join()
+    personal = "!personal1:localhost"
+    case.server.set_member(personal, _ALICE, "join")
+
+    await case.publish_live(personal, _room_member_event())  # A new current-room grant awaits an authoritative read.
+    attempt = AsyncMock(wraps=case.target.personal_rooms.ensure)
+    monkeypatch.setattr(case.target.personal_rooms, "ensure", attempt)
+    await case.join()
+    await case.drain()
+
+    await case.publish_live(_LOBBY, _room_member_event(membership="leave", prev_membership="join"))
+    await case.publish_live(_LOBBY, _room_member_event())
+    await case.drain()
+    attempt.assert_awaited_once()
+    assert not any(message["room_id"] == personal for message in case.server.messages.values())
+
+    assert await case.publish(_LOBBY, personal) == "published"
+    await case.drain()
+    assert [m["room_id"] for m in case.server.messages.values() if m["content"].get(SOURCE_KIND_KEY)] == [personal]
 
 
 @pytest.mark.asyncio

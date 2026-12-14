@@ -135,8 +135,8 @@ class PersonalRoomLifecycle:
     # The personal room and unattested members each candidate last reported, warned about only when they change.
     # Kept across reloads, which each user's provisioning from a template requests.
     _roster_mismatches: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = field(default_factory=dict, init=False)
-    # Grant-blocked candidates, with a check for when the authorization that failed can be decided.
-    _pending_grants: dict[tuple[str, str], Callable[[], bool]] = field(default_factory=dict, init=False)
+    # Grant-blocked candidates, with the room checked (lobby or welcome room) and whether it can now be decided.
+    _pending_grants: dict[tuple[str, str], tuple[str, Callable[[], bool]]] = field(default_factory=dict, init=False)
     # Candidates whose personal room's membership changed since their last attempt, retried without their delay.
     _membership_changed: set[tuple[str, str]] = field(default_factory=set, init=False)
     # Recently reported membership events, in arrival order.
@@ -205,15 +205,25 @@ class PersonalRoomLifecycle:
             self._changes_during_attempt.add(room_id)
         self._retry_at_once({candidate for candidate, (room, _) in self._roster_mismatches.items() if room == room_id})
 
-    def reply_memberships_published(self) -> None:
+    def reply_memberships_published(self, live_join: tuple[str, str] | None = None) -> None:
         """Nudge reconciliation when a blocked authorization can now be decided."""
-        if any(resolved() for resolved in self._pending_grants.values()):
+        if live_join is not None:
+            pending = self._pending_grants.get(live_join)
+            if pending is not None and pending[0] == live_join[1]:
+                # Only the exact lobby waiter may be nudged here; don't read policy on the live transition lane.
+                asyncio.get_running_loop().call_soon(self._reconcile_now)
+        elif any(resolved() for _, resolved in self._pending_grants.values()):
             self._reconcile_now()
 
-    def _wait_for_grant(self, candidate: tuple[str, str], resolved: Callable[[], bool], revision: int) -> None:
+    def _wait_for_grant(
+        self,
+        candidate: tuple[str, str],
+        error: PersonalRoomMembershipPendingError,
+        revision: int,
+    ) -> None:
         if revision == self._config_revision:
-            self._pending_grants[candidate] = resolved
-            if not resolved():
+            self._pending_grants[candidate] = (error.room_id, error.resolved)
+            if not error.resolved():
                 return
         # A publication or config reload may have overtaken the attempt as it unwound.
         self._reconcile_now()
@@ -439,7 +449,7 @@ class PersonalRoomLifecycle:
             self._queue_retry(candidate, reinvite_departed_owner=reinvite_departed_owner)
         except PersonalRoomMembershipPendingError as error:
             self._queue_retry(candidate, reinvite_departed_owner=reinvite_departed_owner)
-            self._wait_for_grant(candidate, error.resolved, revision)
+            self._wait_for_grant(candidate, error, revision)
         except PersonalRoomLinkError:
             # A baseline claim holder need not be the steward that reads recorded intent.
             if (steward := self.lookup_steward(source_room_id)) is not None:
@@ -680,7 +690,7 @@ class PersonalRoomLifecycle:
             return False
         except PersonalRoomMembershipPendingError as error:
             # Like an agent still starting, this is an outstanding dependency. The grant owner logs failed reads.
-            self._wait_for_grant(candidate, error.resolved, revision)
+            self._wait_for_grant(candidate, error, revision)
             return False
         except Exception as error:
             backoff = _next_backoff(previous)

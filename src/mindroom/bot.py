@@ -2488,9 +2488,9 @@ class AgentBot:
         """Revisit observed onboarding when its serving agent finishes its first sync."""
         self._personal_room_lifecycle.target_ready()
 
-    def personal_room_reply_memberships_published(self) -> None:
+    def personal_room_reply_memberships_published(self, live_join: tuple[str, str] | None = None) -> None:
         """Revisit onboarding once its pending reply authorization resolves."""
-        self._personal_room_lifecycle.reply_memberships_published()
+        self._personal_room_lifecycle.reply_memberships_published(live_join)
 
     def personal_room_root_space_ready(self) -> None:
         """Revisit personal rooms now that their root Space is available."""
