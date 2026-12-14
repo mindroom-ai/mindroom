@@ -1622,7 +1622,6 @@ async def test_root_space_links_eligible_existing_and_new_personal_rooms(
     assert server.state[space] == (expected if unavailable else linked)
     assert server.membership("!personal2:localhost", admin.user_id) is None
 
-    router.owner_client = lambda: admin
     power["content"]["users"][admin.user_id] = 100
     router.config_changed()
     await router._reconcile()
@@ -1662,6 +1661,16 @@ async def test_owner_recovery_reconciles_personal_rooms_for_the_same_root_space(
     child = await server.room_get_state_event(space, "m.space.child", "!personal1:localhost")
     assert isinstance(child, nio.RoomGetStateEventResponse)
     assert child.content == {"via": ["localhost"], "suggested": False}
+    previously_linked = server.state[space].copy()
+
+    async def disable_linking(*args: str) -> object:
+        owner.runtime.config.matrix_space.include_personal_rooms = False
+        return await server.room_get_state_event(*args)
+
+    monkeypatch.setattr(admin, "room_get_state_event", disable_linking)
+    await steward._onboard_live("@bob:localhost", lobby)
+    assert not owner.runtime.config.matrix_space.include_personal_rooms
+    assert server.state[space] == previously_linked
 
 
 @pytest.mark.asyncio
@@ -1837,7 +1846,12 @@ async def test_notice_history_is_readable_after_invitation(tmp_path: Path, monke
 
 
 @pytest.mark.asyncio
-async def test_pending_welcome_refuses_changed_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("managed", [False, True])
+async def test_pending_welcome_refuses_changed_device(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    managed: bool,
+) -> None:
     """An ambiguous welcome may not replay on a new device or block linking a validated room."""
     server = MatrixServer()
     server.fail_send = True
@@ -1855,12 +1869,20 @@ async def test_pending_welcome_refuses_changed_device(tmp_path: Path, monkeypatc
     ]
     update_matrix_state(owner.runtime_paths, lambda state: state.set_space_room_id(space))
     owner.runtime.config.matrix_space.include_personal_rooms = True
+    if managed:
+        path = personal_room_record_path(owner.runtime_paths, "helper", alice)
+        record = read_personal_room(path)
+        record.adoption = PersonalRoomAdoption(creator_user_id=server.user_id, agent_user_id=server.user_id)
+        write_personal_room(path, record)
+        owner.runtime.config.rooms["adopted"] = owner.runtime.config.rooms["lobby"]
+        update_matrix_state(owner.runtime_paths, lambda s: s.add_room("adopted", room_id, record.alias, "Adopted"))
+        await admin.room_put_state(space, "m.space.child", {"via": ["localhost"], "suggested": True}, room_id)
 
     with pytest.raises(PersonalRoomValidationError, match="device"):
         await owner.ensure(alice, lobby, server, admin=admin)
     child = await server.room_get_state_event(space, "m.space.child", room_id)
     assert isinstance(child, nio.RoomGetStateEventResponse)
-    assert child.content == {"via": ["localhost"], "suggested": False}
+    assert child.content == {"via": ["localhost"], "suggested": managed}
     # The owner's join must settle rather than hold the room's event lane, since the old device never returns.
     with pytest.raises(PersonalRoomValidationError, match="device"):
         await owner.owner_membership_event(room_id, alice, "join")

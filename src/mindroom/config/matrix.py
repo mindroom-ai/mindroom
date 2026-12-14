@@ -110,7 +110,9 @@ class MatrixSpaceConfig(BaseModel):
     )
     include_personal_rooms: bool = Field(
         default=False,
-        description="Link rooms created through personal_rooms in the root Space, exposing their IDs to Space members",
+        description=(
+            "Show eligible personal rooms in the root Space. Space members can see room IDs but gain no access to messages."
+        ),
     )
 
     @field_validator("name")

@@ -35,6 +35,7 @@ from mindroom.matrix.client_room_admin import (
     get_room_members,
     invite_to_room,
 )
+from mindroom.matrix.client_session import single_attempt_transport
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.personal_room_store import (
     PersonalRoomRecord,
@@ -305,19 +306,22 @@ class PersonalRoomService:
         admin: nio.AsyncClient | None,
     ) -> None:
         def write_allowed() -> bool:
-            space = self.runtime.config.matrix_space
+            config = self.runtime.config
+            space = config.matrix_space
             return (
                 space.enabled
                 and space.include_personal_rooms
                 and self._current_settings(record.user_id, source_room_id) is not None
+                and record.room_id not in resolve_room_aliases(list(config.managed_room_keys()), self.runtime_paths)
             )
 
-        if admin is None or not write_allowed():
+        if admin is None:
             return
         assert record.room_id is not None
         try:
-            space_id = matrix_state_for_runtime(self.runtime_paths).space_room_id
-            if space_id is not None:
+            if not write_allowed() or not (space_id := matrix_state_for_runtime(self.runtime_paths).space_room_id):
+                return
+            with single_attempt_transport():
                 await add_room_to_space(
                     admin,
                     space_id,

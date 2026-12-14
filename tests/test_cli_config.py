@@ -609,7 +609,6 @@ class TestConfigInit:
         assert "models:" in content
         assert "access_model" not in content
         assert "authorization:" in content
-        assert "matrix_space:" in content
         assert "matrix_space:\n  enabled: true\n  name: MindRoom" in content
         assert OWNER_MATRIX_USER_ID_PLACEHOLDER in content
         config = yaml.safe_load(content)
