@@ -496,12 +496,14 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
     owner = restore_owner_run(response)
     goal_started = proposal is not None and owner is not None and owner.invocation == proposal[0].invocation
     stopped = reload_stop_text(controls)
-    text = append_stream_text(collected.terminal_content, stopped, separate=True)
+    terminal_text = collected.terminal_content
+    text = append_stream_text(terminal_text, stopped, separate=True)
     attempt = CompletedAttempt(
         response_text=text or ("" if presentation.final_text() else "Tool approval continuation completed"),
         # Text the run handed over whole is its answer too, which a quiet turn must not read as reporting nothing.
         replayable_text=append_stream_text(presentation.final_text(), text, separate=True),
         has_visible_content=collected.has_visible_content or bool(stopped),
+        generated_answer=bool(presentation.final_text().strip() or terminal_text.strip()),
         run_id=response.run_id,
         attempt_run_id=response.run_id,
         record=response,

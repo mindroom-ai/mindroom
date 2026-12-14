@@ -625,6 +625,7 @@ expose = [
 [[modules]]
 path = "mindroom.event_journal"
 depends_on = [
+    "mindroom.matrix.event_info",
     "mindroom.postgres_utils",
     "mindroom.dispatch_source",
     "mindroom.constants",

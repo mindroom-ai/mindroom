@@ -83,6 +83,13 @@ def _upgrade_source_disposition(transaction: Transaction, inspector: SchemaInspe
 # Last legacy release: v2026.12.391 at the native polls branch point; native polls record their exact wire type.
 # Handling: default old rows to m.room.message; rebuild held edits to include the event type in their primary key.
 # Coverage: tests/polls/test_poll_projection_upgrade.py::test_upgrade_backfills_projected_event_types.
+def _upgrade_projected_original_relation(transaction: Transaction, inspector: SchemaInspector) -> None:
+    columns = inspector.columns("visible_messages")
+    if columns and "original_related_event_id" not in columns:
+        # Selected edits cannot recover the relation of their original message.
+        transaction.execute("ALTER TABLE visible_messages ADD COLUMN original_related_event_id TEXT")
+
+
 def _upgrade_projected_event_type(transaction: Transaction, inspector: SchemaInspector) -> None:
     visible = inspector.columns("visible_messages")
     if visible and "event_type" not in visible:
@@ -117,6 +124,7 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     _upgrade_turn_media_provenance,
     _upgrade_source_disposition,
     _upgrade_projected_event_type,
+    _upgrade_projected_original_relation,
 )
 
 

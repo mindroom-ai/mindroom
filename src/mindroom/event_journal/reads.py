@@ -162,20 +162,20 @@ def read_retained_message(
     *,
     room_id: str,
     event_id: str,
-) -> VisibleMessage | None:
-    """Read one active, locally retained message without hydrating or refetching it."""
+) -> tuple[VisibleMessage, str | None] | None:
+    """Read the selected revision and the original relation, without fetching from Matrix."""
     epoch = current_active_membership_epoch(transaction, principal_id, room_id)
     if epoch is None or is_redacted(transaction, principal_id, room_id, event_id):
         return None
     row = transaction.fetchone(
         f"""
-        SELECT {_PAGE_COLUMNS} FROM visible_messages
+        SELECT {_PAGE_COLUMNS}, original_related_event_id FROM visible_messages
         WHERE principal_id = ? AND room_id = ? AND logical_event_id = ?
           AND membership_epoch = ? AND content_json IS NOT NULL
         """,  # noqa: S608 - constant column list
         (principal_id, room_id, event_id, epoch),
     )
-    return None if row is None else _visible_message(row)
+    return None if row is None else (_visible_message(row), row["original_related_event_id"])
 
 
 def read_conversation(

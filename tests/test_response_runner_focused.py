@@ -31,7 +31,13 @@ from mindroom import reply_lifecycle as rl
 from mindroom.agent_cli import cli_approval_waits
 from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.lifetime import current_cli_lifetime, response_cli_lifetime
-from mindroom.agent_cli.session import CliAuthenticationError, CliTurnOwner, TurnToolRegistry
+from mindroom.agent_cli.session import (
+    CONFIG_RELOAD_CALL,
+    RELOAD_STOPPED,
+    CliAuthenticationError,
+    CliTurnOwner,
+    TurnToolRegistry,
+)
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, queued_message_signal_context
 from mindroom.approval import receipt_readers as approval_receipt
 from mindroom.approval import response as approval_response
@@ -100,6 +106,7 @@ from mindroom.hooks.types import (
     EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
 )
 from mindroom.llm.errors import ProviderUnavailable
+from mindroom.llm.events import ReportedCall
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
@@ -1448,13 +1455,13 @@ async def test_locked_supersession_refuses_to_discard_a_replay_with_write_debt(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True], ids=["collected", "streamed"])
-@pytest.mark.parametrize("answered", [False, True], ids=["notice-only", "model-text"])
-async def test_empty_attempt_notice_does_not_supersede_older_prompt(
+@pytest.mark.parametrize("ending", ["empty", "reload-stopped", "model-text"])
+async def test_only_model_text_supersedes_older_prompt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     streaming: bool,
-    answered: bool,
+    ending: str,
 ) -> None:
     """Only an actual answer, even if the model uses the same wording, proves the older prompt stale."""
     bot = _bot(tmp_path)
@@ -1490,18 +1497,27 @@ async def test_empty_attempt_notice_does_not_supersede_older_prompt(
             TurnRecord.create(["$older"], requester_id=prompt.requester_id),
         )
 
-    model = ScriptedModel([answer(""), answer(EMPTY_RESPONSE_NOTICE if answered else ""), answer("Older answer")])
+    answered = ending == "model-text"
+    stopped = ending == "reload-stopped"
+    retry = [] if stopped else [answer(EMPTY_RESPONSE_NOTICE if answered else "")]
+    model = ScriptedModel([answer(""), *retry, answer("Older answer")])
     install_model_providers(monkeypatch, {"default": model})
+    if stopped:
+        reload_call = ReportedCall("reload", CONFIG_RELOAD_CALL, None, RELOAD_STOPPED)
+        monkeypatch.setattr(
+            "mindroom.ai.cli_control_calls",
+            lambda _run_id: (reload_call,) if len(model.requests) == 1 else (),
+        )
     with patch_response_runner_module(should_use_streaming=AsyncMock(return_value=streaming)):
         assert await runner.generate_response(replace(newer, eligible_prompts=(prompt,))) == Owned()
         final = await store.load_matrix_delivery(delivery_id="$source", stage=DeliveryStage.FINAL)
         assert final is not None
         assert final.acknowledged_event_id is not None
         assert final.payload is not None
-        assert final.payload["body"].removeprefix("* ") == EMPTY_RESPONSE_NOTICE
+        assert final.payload["body"].removeprefix("* ") == (RELOAD_STOPPED if stopped else EMPTY_RESPONSE_NOTICE)
         assert await runner.generate_response(replace(older, try_supersede_before_claim=try_supersede)) == Owned()
 
-    assert len(model.requests) == (2 if answered else 3)
+    assert len(model.requests) == (2 if answered or stopped else 3)
     assert not await store.is_pending("$older")
 
 
@@ -4264,12 +4280,13 @@ async def test_detached_approval_certifies_its_frozen_prompt_only_with_an_answer
     assert continuation.eligible_prompts == (prompt,)
 
     async def resume(*_args: object, recorder: TurnRecorder, **_kwargs: object) -> CompletedApprovalRun:
-        text = "Approved answer" if answered else "Tool approval continuation completed"
+        text = "Approved answer" if answered else RELOAD_STOPPED
         recorder.record_completed(
             run_id="run-1",
             run_metadata=None,
-            assistant_text=text if answered else "",
+            assistant_text=text,
             completed_tools=(),
+            generated_answer=answered,
         )
         return CompletedApprovalRun(response_text=text, metadata_content={})
 

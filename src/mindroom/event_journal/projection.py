@@ -16,6 +16,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
+from mindroom.matrix.event_info import EventInfo, event_type_supports_thread_relations
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
 from mindroom.matrix_identifiers import storable_matrix_id
 
@@ -223,13 +224,17 @@ def _project_original(
     revises was held, and is applied now that its target exists.
     """
     content_json, refresh_token = _stored_body(event.content, receipt_order)
+    related_event_id = None
+    if event.thread_id is None and event_type_supports_thread_relations(event.event_type):
+        info = EventInfo.from_event({"type": event.event_type, "content": dict(event.content)})
+        related_event_id = storable_matrix_id(info.next_related_event_id(event.event_id))
     transaction.execute(
         """
         INSERT INTO visible_messages (
             principal_id, room_id, logical_event_id, thread_id, sender,
             created_ts, revision_event_id, revision_ts, content_json,
-            refresh_token, membership_epoch, event_type
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            refresh_token, membership_epoch, event_type, original_related_event_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (principal_id, room_id, logical_event_id) DO NOTHING
         """,
         (
@@ -245,6 +250,7 @@ def _project_original(
             refresh_token,
             membership_epoch,
             event.event_type,
+            related_event_id,
         ),
     )
     record_projected_prompt(

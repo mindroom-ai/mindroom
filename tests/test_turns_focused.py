@@ -10290,6 +10290,45 @@ async def test_answered_turn_supersession_requires_the_current_authored_route_re
     assert harness.ignored_dispatch_sources == ([(route.event_id,)] if superseded else [])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inherited", [True, False], ids=["original-reply", "edit-only-reply"])
+async def test_edited_route_uses_original_reply_relation(tmp_path: Path, *, inherited: bool) -> None:
+    """The retained original relation proves membership, even after settlement and a conflicting edit."""
+    config = _two_agent_config(tmp_path)
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general", "research")
+    parent = _text_event("thread parent", event_id="$parent:localhost", thread_id=_THREAD_ROOT)
+    original = _text_event("original", event_id="$question:localhost")
+    edit = _text_event("* changed", event_id="$edit:localhost", origin_server_ts=original.server_timestamp + 1)
+    if inherited:
+        original.source["content"]["m.relates_to"] = {"m.in_reply_to": {"event_id": parent.event_id}}
+    edit.source["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": original.event_id}
+    edit.source["content"]["m.new_content"] = {
+        "body": "changed",
+        "msgtype": "m.text",
+        "m.relates_to": {"m.in_reply_to": {"event_id": "$outside" if inherited else parent.event_id}},
+    }
+    for event in (parent, original, edit):
+        await _admit_prompt(harness, room, event)
+        await harness.journal_principal.settle(event.event_id)
+    route = _route_message(config, steward="research", thread_id=_THREAD_ROOT, body="changed")
+    route.source["content"][content_keys.ROUTE_REVISION_KEY] = [edit.server_timestamp, edit.event_id]
+    await _admit_prompt(harness, room, route, kind=EventKind.ROUTE)
+    await harness.deliver(room, route)
+
+    [request] = harness.runner.requests
+    prepared = await _prepare_response_request(harness, request)
+    expected = EligiblePrompt(
+        route.event_id,
+        original.event_id,
+        edit.event_id,
+        _SENDER,
+        None,
+        original.server_timestamp,
+    )
+    assert prepared.eligible_prompts == ((expected,) if inherited else ())
+
+
 async def _route_with_file(sent: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
     """Return a route too long for one event as it goes out, and the long-text file that holds all of it."""
     uploads: list[bytes] = []

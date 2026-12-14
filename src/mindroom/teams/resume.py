@@ -626,6 +626,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                 if no_report_answer is not None
                 else presentation.text_without_tool_markers(finished=True),
                 completed_tools=presentation.tool_tracker.completed_tools,
+                generated_answer=bool(presentation.text_without_tool_markers(finished=False).strip()),
                 model_call_limit_reached=budget.stop_reason == "max_model_calls",
             )
         with receiving_subagent_cost(subagent_cost):

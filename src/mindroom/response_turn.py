@@ -638,6 +638,8 @@ class CompletedAttempt:
     response_text: str = ""
     replayable_text: str = ""
     has_visible_content: bool = False
+    # Actual answer text before the adapter or driver adds runtime notices.
+    generated_answer: bool = False
     # The run is an empty reply (``is_empty_reply``), as its storage read it (``replays_as_turn``).
     is_empty: bool = False
     run_id: str | None = None
@@ -1181,6 +1183,7 @@ def _record_completed_turn(
         run_metadata=metadata,
         assistant_text=settle.recorded_text,
         completed_tools=(*run.prior_completed_tools, *settle.recorded_tools),
+        generated_answer=resolution.generated_answer and not resolution.is_empty,
         model_call_limit_reached=run.model_call_budget is not None
         and run.model_call_budget.stop_reason == "max_model_calls",
     )

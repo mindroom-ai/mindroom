@@ -81,6 +81,7 @@ class _FakeTurnRecorder(TurnRecorder):
         run_metadata: Mapping[str, Any] | None,
         assistant_text: str,
         completed_tools: Sequence[ToolTraceEntry],
+        generated_answer: bool = False,
         model_call_limit_reached: bool = False,
     ) -> None:
         self.completed_calls.append(
@@ -95,6 +96,7 @@ class _FakeTurnRecorder(TurnRecorder):
             run_metadata=run_metadata,
             assistant_text=assistant_text,
             completed_tools=completed_tools,
+            generated_answer=generated_answer,
             model_call_limit_reached=model_call_limit_reached,
         )
 

@@ -1898,6 +1898,8 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             return
 
         control_calls = cli_control_calls(attempt.run_id)
+        final_text = record.content or ""
+        generated_answer = bool(state.assistant_text.strip() or final_text.strip())
         if stopped := reload_stop_text(control_calls):
             # The run stopped after the refused call, before the model could answer: the reply ends with why.
             shown = state.assistant_text
@@ -1917,13 +1919,13 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             if completed_without_output
             else None
         )
-        final_text = record.content or ""
         yield AttemptResolved(
             CompletedAttempt(
                 status=final_status,
                 login_fallback=state.login_fallback.notice,
                 replayable_text=state.assistant_text or final_text,
                 has_visible_content=bool(state.assistant_text or final_text),
+                generated_answer=generated_answer,
                 is_empty=is_empty,
                 run_id=record.run_id,
                 attempt_run_id=attempt.run_id,

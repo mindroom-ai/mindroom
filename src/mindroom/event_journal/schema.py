@@ -400,6 +400,7 @@ _TABLES = (
         refresh_token BIGINT,
         membership_epoch BIGINT NOT NULL,
         event_type TEXT NOT NULL DEFAULT 'm.room.message',
+        original_related_event_id TEXT,
         PRIMARY KEY (principal_id, room_id, logical_event_id)
     )
     """,

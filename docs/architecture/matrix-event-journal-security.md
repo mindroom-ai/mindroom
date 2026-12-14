@@ -22,6 +22,7 @@ A redaction one login observes is applied to the projection, pending journal row
   Settlement blanks it and keeps the row as proof the event already had its one turn, and context-only events are admitted settled without a payload.
   Unreadable history keeps only a settled envelope identity without its ciphertext, so a later decryption can add conversation context but never make the event actionable.
 - `visible_messages.content_json` holds the current visible body of each logical message and keeps no edit history.
+  `visible_messages.original_related_event_id` keeps only the original relation target ID so an edit cannot change the thread a reply inherits.
   Redacting a message deletes its row and its held edits, and redacting the revision on screen clears the body in the same transaction, after which no read returns that message until a refetch installs the server's replacement.
   The truncated preview carried by a message too large for one Matrix event is never stored as its body.
   A departure deletes the departing principal's projection for that room, including its held edits, while other bots in the room keep theirs; the agent's record of each redaction stays, so a bot that rejoins keeps hiding content redacted before it left.

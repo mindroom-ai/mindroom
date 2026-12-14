@@ -116,26 +116,31 @@ def _is_requester_prompt(
     return command_for(facts, text) is None and source_disposition_for(facts, text) is None
 
 
+def _retained_event_info(message: VisibleMessage, related_event_id: str | None) -> EventInfo | None:
+    if not event_type_supports_thread_relations(message.event_type):
+        return None
+    if message.revision_event_id == message.logical_event_id:
+        content = message.content
+    elif related_event_id is not None or message.thread_id is not None:
+        # Recreate only the original relation hop; an edit's m.new_content cannot establish membership.
+        content = {"m.relates_to": {"m.in_reply_to": {"event_id": related_event_id}}}
+    else:
+        return None
+    info = EventInfo.from_event({"content": content, "type": message.event_type})
+    return replace(info, thread_id=message.thread_id) if message.thread_id is not None else info
+
+
 async def _has_retained_thread_relation(
     pending_turns: PendingTurnView,
     room_id: str,
     thread_id: str,
-    original: VisibleMessage,
+    original: EventInfo,
 ) -> bool:
     """Follow ingress's relation rules using only the active journal projection."""
-    if not event_type_supports_thread_relations(original.event_type):
-        return False
 
     async def fetch_event_info(room_id: str, event_id: str) -> EventInfo | None:
-        message = await pending_turns.read_retained_message(room_id=room_id, event_id=event_id)
-        if message is None or not event_type_supports_thread_relations(message.event_type):
-            return None
-        info = EventInfo.from_event({"content": message.content, "type": message.event_type})
-        if message.thread_id is not None:
-            # The projection keeps the original native thread across edits.
-            return replace(info, thread_id=message.thread_id)
-        # An edit's m.new_content cannot establish the original's relations.
-        return info if message.revision_event_id == message.logical_event_id else None
+        retained = await pending_turns.read_retained_message(room_id=room_id, event_id=event_id)
+        return None if retained is None else _retained_event_info(*retained)
 
     async def lookup_thread_id(_room_id: str, _event_id: str) -> None:
         # One retained-message read supplies both the native thread and the relation.
@@ -149,7 +154,7 @@ async def _has_retained_thread_relation(
 
     resolution = await resolve_event_thread_membership(
         room_id,
-        EventInfo.from_event({"content": original.content, "type": original.event_type}),
+        original,
         access=ThreadMembershipAccess(lookup_thread_id, fetch_event_info, prove_thread_root),
     )
     return resolution.thread_id == thread_id
@@ -163,15 +168,16 @@ async def _retained_routed_original(
     event_id: str,
     selected_revision: SourceEventRevision | None,
 ) -> VisibleMessage | None:
-    original = await pending_turns.read_retained_message(room_id=room_id, event_id=event_id)
-    if original is None:
+    retained = await pending_turns.read_retained_message(room_id=room_id, event_id=event_id)
+    if retained is None:
         return None
+    original = retained[0]
     selected = selected_revision or (original.created_ts, event_id)
     if selected != (original.revision_ts, original.revision_event_id):
         return None
     if thread_id in {original.thread_id, event_id} or (
-        original.revision_event_id == event_id
-        and await _has_retained_thread_relation(pending_turns, room_id, thread_id, original)
+        (info := _retained_event_info(*retained)) is not None
+        and await _has_retained_thread_relation(pending_turns, room_id, thread_id, info)
     ):
         return original
     return None

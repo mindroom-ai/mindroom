@@ -226,8 +226,8 @@ class PendingTurnView(PrincipalRows):
             return frozenset()
         return await self._read(journal.pending_among, tuple(event_ids))
 
-    async def read_retained_message(self, *, room_id: str, event_id: str) -> VisibleMessage | None:
-        """Read the latest retained revision of a message without any Matrix reads."""
+    async def read_retained_message(self, *, room_id: str, event_id: str) -> tuple[VisibleMessage, str | None] | None:
+        """Read the retained revision and the original relation without any Matrix reads."""
         return await self._read(reads.read_retained_message, room_id=room_id, event_id=event_id)
 
     async def has_newer_answered_thread_prompt(

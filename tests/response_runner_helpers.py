@@ -127,6 +127,7 @@ def streamed_answer(answer: Callable[..., Awaitable[str]]) -> Callable[..., Asyn
                 run_metadata=None,
                 assistant_text=text,
                 completed_tools=(),
+                generated_answer=bool(text.strip()),
             )
         yield text
 

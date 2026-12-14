@@ -173,6 +173,7 @@ def scripted_team_stream(*chunks: str, completes: bool = False) -> MagicMock:
                 run_metadata=None,
                 assistant_text="".join(chunks),
                 completed_tools=(),
+                generated_answer=any(chunk.strip() for chunk in chunks),
             )
         for chunk in chunks:
             yield chunk

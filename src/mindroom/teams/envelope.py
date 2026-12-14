@@ -991,6 +991,7 @@ class _TeamTurn:
             response_text="" if shown else rendered,
             replayable_text=replayable_text,
             has_visible_content=has_visible_output,
+            generated_answer=bool(attempt.presentation.text_without_tool_markers(finished=False).strip()),
             is_empty=is_empty,
             run_id=record.run_id,
             attempt_run_id=attempt.run_id,

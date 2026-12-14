@@ -40,6 +40,7 @@ class TurnRecorder:
     completed_tools: list[ToolTraceEntry] = field(default_factory=list)
     interrupted_tools: list[ToolTraceEntry] = field(default_factory=list)
     outcome: _TurnOutcome = "pending"
+    generated_answer: bool = False
     model_call_limit_reached: bool = False
     original_status: RunStatus | None = None
     # Tool calls a mid-turn compaction folded into its summary; an interrupted record leaves these calls out. The stored
@@ -53,8 +54,8 @@ class TurnRecorder:
 
     @property
     def completed_with_answer(self) -> bool:
-        """Whether the turn recorded assistant text, not just a delivery-only notice."""
-        return self.outcome == "completed" and bool(self.assistant_text.strip())
+        """Whether the completed turn produced an answer, apart from runtime notices."""
+        return self.outcome == "completed" and self.generated_answer
 
     def start(self, *, user_message: str, user_message_is_structured: bool, run_metadata: Mapping[str, Any]) -> None:
         """Seed the record of a turn that starts: its user message, and the Matrix metadata it runs with."""
@@ -74,11 +75,13 @@ class TurnRecorder:
         run_metadata: Mapping[str, Any] | None,
         assistant_text: str,
         completed_tools: Sequence[ToolTraceEntry],
+        generated_answer: bool = False,
         model_call_limit_reached: bool = False,
     ) -> None:
         """Record a turn that completed, including when its request budget ends it early."""
         self._record(run_id, run_metadata, assistant_text, completed_tools, ())
         self.outcome = "completed"
+        self.generated_answer = generated_answer
         self.model_call_limit_reached = model_call_limit_reached
 
     def record_interrupted(
