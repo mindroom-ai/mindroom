@@ -85,6 +85,7 @@ import io
 import json
 import shutil
 from collections import defaultdict
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -2614,12 +2615,12 @@ def test_restart_model_latch_blocks_only_pre_restart_fresh_request() -> None:
         )
         assert "runtime-generation=recovered" in recovered.json()["choices"][0]["message"]["content"]
 
-        _ModelHandler.blocked_request_release.set()
+        _ModelHandler.restart_request_latch.release.set()
         request_thread.join(timeout=5)
         assert not request_thread.is_alive()
         assert "runtime-generation=replacement" in response_body[0]
     finally:
-        _ModelHandler.blocked_request_release.set()
+        _ModelHandler.restart_request_latch.release.set()
         stack.close()
 
 
@@ -3159,12 +3160,27 @@ def test_restart_refuses_to_continue_after_an_unclean_shutdown(monkeypatch: pyte
         stack.close()
 
 
-class _RestartOrderClient(_RecordingDormantClient):
-    """Record sends into the shared restart-boundary ordering."""
+async def _admit_fuzz_test_message(principal: PrincipalStore, event_id: str, room_id: str) -> None:
+    await principal.admit(
+        InboundEvent(
+            event_id=event_id,
+            room_id=room_id,
+            thread_id=None,
+            kind=EventKind.MESSAGE,
+            event_class=EventClass.ACTIONABLE,
+            sender="@sender:example",
+            origin_server_ts=1,
+            source={"event_id": event_id},
+        ),
+    )
 
-    def __init__(self, order: list[str]) -> None:
+
+class _RestartOrderClient(_RecordingDormantClient):
+    """Make the responder request before the selected send returns its Matrix ID."""
+
+    def __init__(self, stack: _RestartOrderStack, executor: ThreadPoolExecutor, port: int, case: str) -> None:
         super().__init__()
-        self.order = order
+        self.stack, self.executor, self.port, self.case = stack, executor, port, case
 
     async def send_event(
         self,
@@ -3174,30 +3190,65 @@ class _RestartOrderClient(_RecordingDormantClient):
         *,
         room_id: str | None = None,
     ) -> str:
-        self.order.append("send")
+        self.stack.order.append("send")
+        if txn_id == "live-fuzz-op-1":
+            marker = _source_marker("op:1", ORIGINAL_REVISION)
+            assert marker in content["body"]
+            model = live_fuzz.MODEL_ID
+
+            def current(body: str) -> str:
+                return (
+                    f'Current message:\n<msg event_id="$live-fuzz-op-1" from="@sender:example"><![CDATA[{body}]]></msg>'
+                )
+
+            payload = _marker_payload(current(content["body"]))
+            if self.case == "history":
+                payload = _marker_payload(current(content["body"]), current("Another turn"))
+            if self.case == "quoted-history":
+                payload = _marker_payload(current(f"> <@sender:example> {content['body']}\n\nAnother turn"))
+            if self.case == "trailing-context":
+                payload = _marker_payload(current(f"Another turn\n\nEarlier context: {content['body']}"))
+            if self.case == "router-request":
+                config = yaml.safe_load(self.stack.config_path.read_text(encoding="utf-8"))
+                model = config["models"]["router"]["id"]
+            self.stack.request = self.executor.submit(
+                httpx.post,
+                f"http://127.0.0.1:{self.port}/v1/chat/completions",
+                json={"model": model, **payload},
+                timeout=8,
+            )
+            assert live_fuzz._wait_until(lambda: bool(_ModelHandler.observations_snapshot()), timeout=2)
         return await super().send_event(event_type, txn_id, content, room_id=room_id)
 
 
 class _RestartOrderStack(ManagedTuwunelStack):
-    """Answer the interruption boundary without a live runtime or journal."""
+    """Stand in only for the process exits and replacement boot."""
 
-    def __init__(self, *, pending_work: bool) -> None:
-        super().__init__()
+    def __init__(self, *, state_root: Path, latch_timeout: float) -> None:
+        super().__init__(state_root=state_root, model_latch_timeout=latch_timeout)
+        self.room_id = _RestartOrderClient.room_id
         self.agent_id, self.router_id = "@agent:example", "@router:example"
-        self.pending_work = pending_work
         self.order: list[str] = []
+        self.request: Future[httpx.Response] | None = None
 
-    def wait_for_pending_journal_work(self, *, timeout: float) -> bool:
-        assert timeout == 1
-        self.order.append("wait-pending")
-        return self.pending_work
-
-    def restart_mindroom(self) -> None:
+    def stop_mindroom(self, *, timeout: float = 60) -> bool:
+        assert timeout == 60
         self.order.append("restart")
+        assert self.request is not None
+        assert not self.request.done()
+        return True
 
-    def crash_mindroom(self, *, timeout: float = 20) -> None:
-        del timeout
+    def _hard_kill(self, *, timeout: float) -> None:
+        assert timeout == 20
         self.order.append("crash")
+        assert self.request is not None
+        assert not self.request.done()
+
+    def _start_mindroom(self, *, timeout: float = 60) -> None:
+        del timeout
+        self.order.append("boot")
+        assert self.request is not None
+        self.request.result(timeout=2).raise_for_status()
 
 
 class _RestartOrderRunner(LiveFuzzRunner):
@@ -3211,68 +3262,89 @@ class _RestartOrderRunner(LiveFuzzRunner):
             self.oracle.response_ids[event_id].add(f"{event_id}-reply")
 
 
-def _restart_order_runner(
-    *,
-    pending_work: bool,
-    kind: LiveOperationKind = LiveOperationKind.RESTART_MINDROOM,
-) -> _RestartOrderRunner:
-    """Build one batch whose interruption must land while a reply is still owed."""
-    stack = _RestartOrderStack(pending_work=pending_work)
-    scenario = LiveFuzzScenario(
-        thread_count=1,
-        batches=(
-            (
-                LiveOperation(0, LiveOperationKind.THREAD_MESSAGE, 0, "root:0"),
-                LiveOperation(1, kind, 0, None),
-            ),
-        ),
-    )
-    scenario.validate()
-    runner = _RestartOrderRunner(
-        stack,
-        (cast("LiveMatrixClient", _RestartOrderClient(stack.order)),),
-        scenario,
-        reply_timeout=1,
-        settle_seconds=0,
-    )
-    runner.event_ids["root:0"] = "$root0"
-    return runner
-
-
 @pytest.mark.parametrize(
-    ("kind", "expected_call", "expected_counts"),
+    ("kind", "journal", "stop"),
     [
-        pytest.param(LiveOperationKind.RESTART_MINDROOM, "restart", (1, 0), id="graceful"),
-        pytest.param(LiveOperationKind.CRASH_MINDROOM, "crash", (0, 1), id="hard"),
+        pytest.param(LiveOperationKind.RESTART_MINDROOM, "pending", "restart", id="graceful"),
+        pytest.param(LiveOperationKind.CRASH_MINDROOM, "pending", "crash", id="hard"),
+        *[
+            pytest.param(LiveOperationKind.RESTART_MINDROOM, case, None, id=case)
+            for case in (
+                "absent",
+                "settled",
+                "router",
+                "wrong-room",
+                "expired",
+                "history",
+                "quoted-history",
+                "trailing-context",
+                "router-request",
+            )
+        ],
     ],
 )
 @pytest.mark.asyncio
-async def test_interruption_lands_after_the_batch_is_sent_and_before_its_replies(
+async def test_fuzz_interruption_requires_held_request_and_exact_pending_source(
+    tmp_path: Path,
     kind: LiveOperationKind,
-    expected_call: str,
-    expected_counts: tuple[int, int],
+    journal: str,
+    stop: str | None,
 ) -> None:
-    """The interruption must happen with the batch committed and unanswered."""
-    runner = _restart_order_runner(pending_work=True, kind=kind)
-    try:
-        result = await runner._run_batches(runner.scenario.batches)
+    """Unrelated pending debt cannot satisfy the probe; the old request survives until process exit."""
+    stack = _RestartOrderStack(state_root=tmp_path, latch_timeout=0 if journal == "expired" else 15)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        try:
+            port = stack._start_model_server()
+            stack._write_config(port)
+            client = _RestartOrderClient(stack, executor, port, journal)
+            scenario = LiveFuzzScenario(
+                thread_count=2,
+                batches=(
+                    (
+                        LiveOperation(0, LiveOperationKind.REACTION, 0, "root:0"),
+                        LiveOperation(1, LiveOperationKind.THREAD_MESSAGE, 0, "root:0"),
+                        LiveOperation(2, LiveOperationKind.THREAD_MESSAGE, 1, "root:1"),
+                        LiveOperation(3, kind, 0, None),
+                    ),
+                ),
+            )
+            scenario.validate()
+            runner = _RestartOrderRunner(
+                stack,
+                (cast("LiveMatrixClient", client),),
+                scenario,
+                reply_timeout=1,
+                settle_seconds=0,
+            )
+            runner.event_ids.update({"root:0": "$root0", "root:1": "$root1"})
+            store = EventJournalStore.open_sqlite(stack.storage_path / "tracking" / "event_journal.db")
+            agent = store.principal(journal_principal_id("general", stack.agent_id))
+            await _admit_fuzz_test_message(agent, "$unrelated", stack.room_id)
+            source = "$live-fuzz-op-1"
+            if journal != "absent":
+                principal = (
+                    store.principal(journal_principal_id("router", stack.router_id)) if journal == "router" else agent
+                )
+                await _admit_fuzz_test_message(
+                    principal,
+                    source,
+                    "!other:example" if journal == "wrong-room" else stack.room_id,
+                )
+            if journal == "settled":
+                await agent.settle(source)
 
-        assert cast("_RestartOrderStack", runner.stack).order == ["send", "wait-pending", expected_call, "await:1"]
-        assert (result["restarts"], result["crashes"]) == expected_counts
-        assert result["interruptions_with_work_outstanding"] == 1
-    finally:
-        runner.stack.close()
-
-
-@pytest.mark.asyncio
-async def test_run_fails_when_an_interruption_found_no_work_to_interrupt() -> None:
-    """`restarts: 18` must not be reportable when every one hit an idle runtime."""
-    runner = _restart_order_runner(pending_work=False)
-    try:
-        with pytest.raises(AssertionError, match="found no committed unfinished journal work"):
-            await runner._run_batches(runner.scenario.batches)
-    finally:
-        runner.stack.close()
+            if stop is None:
+                with pytest.raises(AssertionError, match=r"op:1.*(pending|held)"):
+                    await runner._run_batches(scenario.batches)
+                assert stack.order == ["send"] * 3
+            else:
+                result = await runner._run_batches(scenario.batches)
+                assert stack.order == ["send"] * 3 + [stop, "boot", "await:2"]
+                assert result["interruptions_with_work_outstanding"] == 1
+            assert stack.request is not None
+            stack.request.result(timeout=2).raise_for_status()
+        finally:
+            stack.close()
 
 
 def test_crash_kills_the_runtime_without_giving_it_a_chance_to_drain(
@@ -3315,45 +3387,6 @@ def test_crash_kills_the_runtime_without_giving_it_a_chance_to_drain(
         assert stack._mindroom_process is None
     finally:
         stack._mindroom_process = None
-        stack.close()
-
-
-def test_pending_journal_work_counts_only_unsettled_events() -> None:
-    """The interruption probe must read the production journal, not a log line.
-
-    A restart is worth taking only while the journal owes something, so what
-    the probe counts has to be the durable state MindRoom actually writes --
-    admitted and not yet settled -- and not a marker the harness invented.
-    """
-    stack = ManagedTuwunelStack()
-    try:
-        assert stack.pending_journal_event_count() == 0
-
-        stack.agent_id = "@agent:example"
-        store = EventJournalStore.open_sqlite(stack.storage_path / "tracking" / "event_journal.db")
-
-        async def seed() -> None:
-            principal = store.principal(journal_principal_id("general", stack.agent_id))
-            for event_id in ("$settled", "$pending"):
-                await principal.admit(
-                    InboundEvent(
-                        event_id=event_id,
-                        room_id="!room:example",
-                        thread_id=None,
-                        kind=EventKind.MESSAGE,
-                        event_class=EventClass.ACTIONABLE,
-                        sender="@user:example",
-                        origin_server_ts=1,
-                        source={"event_id": event_id},
-                    ),
-                )
-            await principal.settle("$settled")
-
-        asyncio.run(seed())
-
-        assert stack.pending_journal_event_count() == 1
-        assert stack.wait_for_pending_journal_work(timeout=0.1)
-    finally:
         stack.close()
 
 
@@ -4196,7 +4229,7 @@ def _outbox_row(*, acknowledged_event_id: str | None) -> OutboxRow:
         (
             (_journal_row(state="settled"),),
             (_outbox_row(acknowledged_event_id="$reply"),),
-            MissingReplyStage.SENT_BUT_UNOBSERVED,
+            MissingReplyStage.MATRIX_ACKNOWLEDGED,
         ),
     ],
     ids=[
@@ -4204,7 +4237,7 @@ def _outbox_row(*, acknowledged_event_id: str | None) -> OutboxRow:
         "admitted-never-dispatched",
         "settled-without-reply",
         "dispatched-never-sent",
-        "sent-but-unobserved",
+        "matrix-acknowledged",
     ],
 )
 def test_classify_missing_reply_names_the_durable_position(
@@ -6019,6 +6052,63 @@ async def test_exact_reply_oracle_drops_a_reply_its_redaction_removed() -> None:
         assert oracle.canonical_events["$placeholder"]["unsigned"]["redacted_because"]["event_id"] == "$removal"
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_fuzz_timeout_separates_acknowledged_unseen_and_removed_replies(tmp_path: Path) -> None:
+    """An ACK is only durable delivery evidence; only the live fold can say what it saw."""
+    stack = ManagedTuwunelStack(state_root=tmp_path)
+    stack.agent_id = "@agent:example"
+    client = LiveMatrixClient("http://matrix.invalid", "!room:example")
+    scenario = LiveFuzzScenario(thread_count=1, batches=())
+    runner = LiveFuzzRunner(stack, (client,), scenario, reply_timeout=0, settle_seconds=0)
+    oracle = runner.oracle
+    try:
+        store = EventJournalStore.open_sqlite(stack.storage_path / "tracking" / "event_journal.db")
+        agent = store.principal(journal_principal_id("general", stack.agent_id))
+        oracle.expect("op:1", "$source")
+        oracle._ingest_event(_agent_reply_event("$source", "$observed-reply", "Thinking..."))
+        assert oracle.outstanding() == {}
+        oracle.expect("op:2", "$unseen-source")
+        for source, ack in (("$source", "$observed-reply"), ("$unseen-source", "$unseen-ack")):
+            await _admit_fuzz_test_message(agent, source, client.room_id)
+            await agent.enqueue_matrix_delivery(
+                delivery_id=source,
+                stage=DeliveryStage.INITIAL,
+                room_id=client.room_id,
+                thread_id=None,
+                payload={},
+            )
+            await agent.claim_matrix_delivery(delivery_id=source, stage=DeliveryStage.INITIAL)
+            await agent.acknowledge_matrix_delivery(
+                delivery_id=source,
+                stage=DeliveryStage.INITIAL,
+                event_id=ack,
+                delivered_projections=(),
+            )
+        redaction = {
+            "event_id": "$redaction",
+            "sender": "@moderator:example",
+            "type": "m.room.redaction",
+            "content": {"redacts": "$observed-reply", "reason": "private reason"},
+        }
+        room = {"timeline": {"events": [redaction]}}
+        client.sync = AsyncMock(return_value={"next_batch": "later", "rooms": {"join": {client.room_id: room}}})
+
+        with pytest.raises(AssertionError, match="timed out waiting for exact agent replies") as error:
+            await runner._await_replies()
+
+        assert oracle.outstanding() == {"$source": "op:1", "$unseen-source": "op:2"}
+        report = str(error.value)
+        assert "acknowledged=$observed-reply" in report
+        assert "acknowledged=$unseen-ack" in report
+        assert "observed then removed: $observed-reply by $redaction (@moderator:example)" in report
+        assert "op:2 ($unseen-source): observer saw no exact reply" in report
+        assert "private reason" not in report
+        assert "Thinking..." not in report
+    finally:
+        await client.close()
+        stack.close()
 
 
 def test_chaos_validation_blocks_targets_of_redacted_unsettled_responses() -> None:
