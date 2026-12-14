@@ -69,6 +69,7 @@ __all__ = [
     "UNREADABLE_SIDECAR_NOTICE",
     "is_member_notification",
     "is_silent_schedule_no_report_response",
+    "is_standalone_no_reply",
     "without_no_report_lines",
 ]
 
@@ -112,9 +113,9 @@ SCHEDULED_TASK_EVENT_TYPE = "com.mindroom.scheduled.task"
 SILENT_SCHEDULE_NO_REPLY_TOKEN = "NO_REPLY"  # noqa: S105 - Public no-report marker, not a credential.
 
 
-def _is_no_report_line(line: str) -> bool:
-    """Return whether one line holds only the no-report token, in any case."""
-    return line.strip().casefold() == SILENT_SCHEDULE_NO_REPLY_TOKEN.casefold()
+def is_standalone_no_reply(text: str) -> bool:
+    """Return whether the text holds only the no-report token, in any case."""
+    return text.strip().casefold() == SILENT_SCHEDULE_NO_REPLY_TOKEN.casefold()
 
 
 def is_silent_schedule_no_report_response(response_text: str) -> bool:
@@ -123,12 +124,12 @@ def is_silent_schedule_no_report_response(response_text: str) -> bool:
     The token matches in any case, and the line holds nothing else, so a report must not end with it.
     """
     lines = response_text.strip().splitlines()
-    return not lines or _is_no_report_line(lines[-1])
+    return not lines or is_standalone_no_reply(lines[-1])
 
 
 def without_no_report_lines(text: str) -> str:
     """Return ``text`` without the lines that hold only the no-report token, which a reply never shows."""
-    return "\n".join(line for line in text.splitlines() if not _is_no_report_line(line)).rstrip()
+    return "\n".join(line for line in text.splitlines() if not is_standalone_no_reply(line)).rstrip()
 
 
 STREAM_STATUS_KEY = "io.mindroom.stream_status"

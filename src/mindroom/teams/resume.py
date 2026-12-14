@@ -34,7 +34,11 @@ from mindroom.hooks.enrichment import render_system_enrichment_block
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks
-from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, without_no_report_lines
+from mindroom.matrix_content_keys import (
+    is_silent_schedule_no_report_response,
+    is_standalone_no_reply,
+    without_no_report_lines,
+)
 from mindroom.owner_run_options import resume_owner_run
 from mindroom.response_turn import CompletedApprovalRun, pause_without_approval_error, paused_attempt_from_response
 from mindroom.run_storage import scope_run_storage
@@ -242,14 +246,18 @@ def drive_team_delegations(
     return cast("AsyncIterator[TeamRunEvent]", driven)
 
 
-def continued_team_pause(presentation: TeamStreamPresentation, paused: PausedAttempt, *, quiet: bool) -> PausedAttempt:
+def continued_team_pause(
+    presentation: TeamStreamPresentation,
+    paused: PausedAttempt,
+    *,
+    hide_no_report_lines: bool,
+) -> PausedAttempt:
     """Render the pending calls into their slots and freeze the document the pause shows.
 
     Each call waits in the slot ``pending_call_slot`` names, the rule the approval card anchors by too. The approval
     card of a member's own delegation call adds no marker: the member's slot already shows that call pending under
-    its own id, and the resume finishes it there. Every other call waits under its own id. A ``quiet`` turn's waiting
-    document shows no slot's no-report lines, as its answer would not; the frozen document keeps them, so its resume
-    reads each run as it was.
+    its own id, and the resume finishes it there. Every other call waits under its own id. When no-report lines
+    are hidden, the frozen document still keeps them so the resume reads each run as it was.
     """
     member_ids = presentation.member_ids
     for requirement in paused.requirements:
@@ -260,7 +268,7 @@ def continued_team_pause(presentation: TeamStreamPresentation, paused: PausedAtt
             member_id = presentation.resolve_member_id(member_id, requirement.member_display_name)
         presentation.start_tool(requirement.tool_execution.call, member_id=member_id)
     shown = presentation
-    if quiet:
+    if hide_no_report_lines:
         shown = replace(presentation)
         _strip_no_report_lines(shown)
     return replace(
@@ -271,20 +279,25 @@ def continued_team_pause(presentation: TeamStreamPresentation, paused: PausedAtt
     )
 
 
-def settle_quiet_team_answer(
+def settle_team_no_report(
     presentation: TeamStreamPresentation,
     record: TeamRunRecord,
     member_runs: Iterable[AnyRunRecord],
+    *,
+    quiet: bool,
 ) -> str | None:
-    """Settle a quiet turn's team answer: the leader's bare answer when the team reports nothing, else None.
+    """Return the bare leader answer for delivery to withhold only when the entire team reports nothing.
 
-    The team reports nothing when its leader does and so does each of its ``member_runs``, as an answer does; delivery
-    withholds that answer, as an agent's. A document that stays keeps every finding but loses its slots' no-report
-    lines, which this removes from ``presentation``.
+    Inspect raw handovers, before team labels and tool markers. A visible wake needs an explicit standalone
+    marker from its leader; an empty member slot is fine, but any substantive member finding keeps the report.
     """
     answer = (record.handover_content or "").strip()
-    if is_silent_schedule_no_report_response(answer) and all(
-        is_silent_schedule_no_report_response(run.handover_content or "") for run in member_runs
+    matches = is_silent_schedule_no_report_response if quiet else is_standalone_no_reply
+    leader_no_report = matches(answer)
+    if not quiet and (record.status is not RunStatus.completed or not leader_no_report):
+        return None
+    if leader_no_report and all(
+        not (text := (run.handover_content or "").strip()) or matches(text) for run in member_runs
     ):
         return answer
     _strip_no_report_lines(presentation)
@@ -380,6 +393,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
     progress: ProgressPublisher | None,
     system_enrichment_items: tuple[EnrichmentItem, ...],
     quiet: bool,
+    allow_standalone_no_report: bool = False,
     live_ai_run: ReplyAiRunProgress | None = None,
     turn_recorder: TurnRecorder | None = None,
     replay_stored_history: bool = True,
@@ -389,8 +403,8 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
     ``configured_team_name`` is the entity the approval was saved under: the configured team, or for an ad hoc team
     the member whose account handles it. ``progress``, when given, shows the resumed document live in the reply
     being continued; the terminal delivery stays with the caller. The resumed runs keep their stored system prompts,
-    and each member run the resume starts renders ``system_enrichment_items`` into its own. A ``quiet`` turn's team
-    that reports nothing answers as its turn would (``settle_quiet_team_answer``).
+    and each member run the resume starts renders ``system_enrichment_items`` into its own. A check that reports
+    nothing answers as its turn would (``settle_team_no_report``).
     """
     if not member_names:
         # Saved approvals name their members; without them no member could run the approved calls.
@@ -584,7 +598,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         _show_resumed_handovers(attempt, continued, pre_pause_finished_ids)
         paused = paused_attempt_from_response(continued, toolkit_owners=built.spec.tool_owners())
         if paused is not None:
-            return continued_team_pause(presentation, paused, quiet=quiet)
+            return continued_team_pause(presentation, paused, hide_no_report_lines=quiet or allow_standalone_no_report)
         if continued.status is not RunStatus.completed:
             # Paused on a call no approval asks about and no delegation answers, as the agent resume fails on it.
             raise pause_without_approval_error(continued, entity_label="team")
@@ -592,7 +606,11 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             tool_trace_collector.extend(presentation.tool_trace)
         # Each member run of this team run is a stored row of it, the resume's updated in place; read only when needed.
         member_runs = (row for row in storage.session.runs if row.parent_run_id == run_id)
-        quiet_answer = settle_quiet_team_answer(presentation, continued, member_runs) if quiet else None
+        no_report_answer = (
+            settle_team_no_report(presentation, continued, member_runs, quiet=quiet)
+            if quiet or allow_standalone_no_report
+            else None
+        )
         ended_for_follow_up = reply_ended_for_follow_up()
         # Keep the document if it has content. An empty steered resume still needs an acknowledged completion.
         fallback = (
@@ -601,14 +619,14 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             else format_team_header(members.display_names) + NO_TEAM_RESPONSE
         )
         response_text = (
-            quiet_answer if quiet_answer is not None else presentation.render_body(finished=True) or fallback
+            no_report_answer if no_report_answer is not None else presentation.render_body(finished=True) or fallback
         )
         if turn_recorder is not None:
             turn_recorder.record_completed(
                 run_id=continued.run_id,
                 run_metadata=continued.metadata,
-                assistant_text=quiet_answer
-                if quiet_answer is not None
+                assistant_text=no_report_answer
+                if no_report_answer is not None
                 else presentation.text_without_tool_markers(finished=True),
                 completed_tools=presentation.tool_tracker.completed_tools,
                 model_call_limit_reached=budget.stop_reason == "max_model_calls",
@@ -634,5 +652,5 @@ __all__ = [
     "continued_team_pause",
     "drive_team_delegations",
     "hydrate_team_member_runs",
-    "settle_quiet_team_answer",
+    "settle_team_no_report",
 ]

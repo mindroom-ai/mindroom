@@ -37,7 +37,7 @@ from mindroom.approval.continuation_runner import ApprovalContinuationRunner
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -412,7 +412,7 @@ def _hook_registry(
     return publish_hook_plugin(config, runtime_paths, "reply-endings", callbacks).hooks
 
 
-def _config(tmp_path: Path) -> Config:
+def _config(tmp_path: Path, *, team: bool = False) -> Config:
     """Return the bot's config: the answering agent, and two members an ad hoc team of it can run."""
     return bind_runtime_paths(
         with_current_room_member_access(
@@ -422,6 +422,17 @@ def _config(tmp_path: Path) -> Config:
                     "writer": AgentConfig(display_name="Writer", role="Writes.", model="writer-model"),
                     "checker": AgentConfig(display_name="Checker", role="Checks.", model="checker-model"),
                 },
+                teams={
+                    "check_team": TeamConfig(
+                        display_name="Check Team",
+                        role="Checks.",
+                        agents=list(_MEMBERS),
+                        rooms=[_ROOM],
+                        mode="collaborate",
+                    ),
+                }
+                if team
+                else {},
                 models={
                     "default": ModelConfig(provider="openai", id="test-model"),
                     "writer-model": ModelConfig(provider="openai", id="writer-model"),
@@ -435,12 +446,19 @@ def _config(tmp_path: Path) -> Config:
     )
 
 
-def _new_bot(tmp_path: Path, *, agent_name: str = "general", direct_response_admission: bool = True) -> AgentBot:
-    config = _config(tmp_path)
+def _new_bot(
+    tmp_path: Path,
+    *,
+    agent_name: str = "general",
+    direct_response_admission: bool = True,
+    team: bool = False,
+) -> AgentBot:
+    config = _config(tmp_path, team=team)
+    entity = config.teams[agent_name] if team else config.agents[agent_name]
     agent_user = AgentMatrixUser(
         agent_name=agent_name,
         password=TEST_PASSWORD,
-        display_name=config.agents[agent_name].display_name,
+        display_name=entity.display_name,
         user_id=f"@mindroom_{agent_name}:localhost",
     )
     bot = make_test_agent_bot(agent_user, config, runtime_paths_for(config), rooms=[_ROOM])
@@ -511,14 +529,19 @@ async def _turn(
     tools: Sequence[str | ToolConfigEntry] = (),
     seed_source: bool = True,
     agent_name: str = "general",
+    team: bool = False,
 ) -> _Turn:
     """Build a bot whose models play ``scripts``, optionally with ``$event`` already admitted and pending.
 
     ``streaming`` sets the requester's presence, which decides the driver as it does in production.
     """
-    bot = _new_bot(tmp_path, agent_name=agent_name, direct_response_admission=seed_source)
-    bot.config.agents[agent_name].show_tool_calls = show_tool_calls
-    bot.config.agents[agent_name].tools = list(tools)
+    if team:
+        bot = _new_bot(tmp_path, agent_name="check_team", direct_response_admission=seed_source, team=True)
+        bot.config.defaults.show_tool_calls = show_tool_calls
+    else:
+        bot = _new_bot(tmp_path, agent_name=agent_name, direct_response_admission=seed_source)
+        bot.config.agents[agent_name].show_tool_calls = show_tool_calls
+        bot.config.agents[agent_name].tools = list(tools)
     # Startup makes this bot instance the owner of its replies, so a Stop finds its spans live.
     await bot._reply_runtime.start()
     if seed_source:
@@ -1571,6 +1594,97 @@ async def test_visible_automation_no_reply_completes_its_approval_in_place(
     assert not await turn.pending()
     # The Stop button can be removed, but neither the waiting message nor its source may be redacted.
     assert {reply.event_id, _SOURCE}.isdisjoint(call.args[1] for call in turn.bot.client.room_redact.await_args_list)
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("approval", [False, True], ids=["whole", "approved"])
+@pytest.mark.parametrize(
+    ("leader_answer", "finding", "report"),
+    [
+        pytest.param("  no_REpLy  ", "NO_REPLY", None, id="no-report"),
+        pytest.param("NO_REPLY", "Disk full.\n\nNO_REPLY", "Disk full.", id="member-report"),
+        pytest.param("All checks passed.\n\nNO_REPLY", "NO_REPLY", "All checks passed.", id="leader-report"),
+    ],
+)
+async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    approval: bool,
+    leader_answer: str,
+    finding: str,
+    report: str | None,
+) -> None:
+    """A direct team wake audits only a standalone marker with no member findings, also after an approval."""
+
+    # A provider can return its answer only at completion, leaving no document chunks with the hidden tool trace.
+    def provider_answer(text: str) -> list[ScriptStep]:
+        if not approval and report is None:
+            return [TurnCompleted(message=Message(role="assistant", content=text), stop_reason="end")]
+        return answer(text)
+
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        seed_source=False,
+        show_tool_calls=False,
+        team=True,
+        scripts={
+            "default": [
+                calls(tool_call("delegate_task_to_members", "call-all", task="Check")),
+                provider_answer(leader_answer),
+            ],
+            "writer-model": [calls(tool_call("echo", "inspect", text="hi")), provider_answer("NO_REPLY")],
+            "checker-model": [provider_answer(finding)],
+        },
+    )
+    turn.bot.config.agents["writer"].tools = [_ECHO_TOOL]
+    sender = turn.bot.matrix_id.full_id
+    if approval:
+        _require_echo_approval(turn)
+    try:
+        with patch("mindroom.approval.response.evaluate_tool_approval", AsyncMock(return_value=(False, 60.0))):
+            await _dispatch_room_message(
+                turn,
+                _SOURCE,
+                2,
+                {
+                    "body": "Check disk usage",
+                    "msgtype": "m.text",
+                    "m.mentions": {"user_ids": [sender]},
+                    ORIGINAL_SENDER_KEY: _REQUESTER,
+                    SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND,
+                },
+                sender=sender,
+            )
+            await drain_coalescing(turn.bot)
+        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+    finally:
+        if approval:
+            await shutdown_approval_runtime()
+
+    assert not await turn.pending()
+    if approval:
+        assert turn.homeserver.statuses == ["pending", "completed"]
+        waiting, final = turn.homeserver.bodies
+        if report is None:
+            assert final == "Done."
+        else:
+            assert report in final
+        assert "NO_REPLY" not in waiting
+        reply = await turn.reply()
+        assert turn.homeserver.writes[-1]["m.relates_to"]["event_id"] == reply.event_id
+        assert reply.state is rl.ReplyState.COMPLETED
+        assert not turn.homeserver.audits
+    elif report is None:
+        assert not turn.homeserver.bodies
+        [audit] = turn.homeserver.audits.values()
+        assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
+        assert {"inspect", "call-all"} <= {event["tool_call_id"] for event in _trace_events(audit)}
+    else:
+        [final] = turn.homeserver.bodies
+        assert report in final
+        assert not turn.homeserver.audits
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "lost-ack", "shutdown", "replaced-device"])

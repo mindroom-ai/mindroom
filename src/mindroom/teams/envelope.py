@@ -91,7 +91,7 @@ from mindroom.teams.presentation import (
     TeamStreamPresentation,
     format_team_header,
 )
-from mindroom.teams.resume import TeamResume, continued_team_pause, drive_team_delegations, settle_quiet_team_answer
+from mindroom.teams.resume import TeamResume, continued_team_pause, drive_team_delegations, settle_team_no_report
 from mindroom.teams.runtime import leader_tool_specs
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_jobs.notices import turn_start_job_context_messages
@@ -576,6 +576,8 @@ class TeamTurnSpec:
     configured_team_name: str | None = None
     # The Matrix account the team's reply is sent from, which its prompt names.
     response_sender_id: str | None = None
+    # A visible automated check can end with an explicit marker, but still retries empty answers.
+    allow_standalone_no_report: bool = False
 
 
 @dataclass
@@ -884,17 +886,20 @@ class _TeamTurn:
                 )
             yield AttemptResolved(paused)
             return
+        quiet = self.ctx.allow_no_report_response
         silent_answer = (
-            settle_quiet_team_answer(attempt.presentation, record, record.ended_member_runs)
-            if self.ctx.allow_no_report_response
+            settle_team_no_report(attempt.presentation, record, record.ended_member_runs, quiet=quiet)
+            if quiet or self.spec.allow_standalone_no_report
             else None
         )
         if silent_answer is not None:
-            # A quiet scheduled check that found nothing replies with the leader's bare answer, which delivery then
-            # suppresses, instead of a team document around it.
-            # The document's trace stays, as the streamed reply keeps it.
+            # Delivery suppresses the bare answer, not a team document around it. For a visible wake's audit,
+            # retain the trace even when no earlier document chunk showed it.
             shown = silent_answer
-            yield StructuredStreamChunk(content=shown, tool_trace=None)
+            yield StructuredStreamChunk(
+                content=shown,
+                tool_trace=None if quiet else attempt.presentation.tool_trace.copy(),
+            )
         # The finished reply adds what no live chunk showed: a failed member run's reason, or the no-consensus note
         # when only members spoke.
         elif (chunk := attempt.chunk(finished=True)) is not None and chunk.content != shown:
@@ -938,7 +943,11 @@ class _TeamTurn:
         if paused is None:
             raise pause_without_approval_error(record, entity_label="team")
         return replace(
-            continued_team_pause(attempt.presentation, paused, quiet=self.ctx.allow_no_report_response),
+            continued_team_pause(
+                attempt.presentation,
+                paused,
+                hide_no_report_lines=self.ctx.allow_no_report_response or self.spec.allow_standalone_no_report,
+            ),
             runtime_model_name=attempt.runtime_model_name,
             team_member_model_names=tuple(sorted(attempt.members.model_names.items())),
         )
@@ -955,7 +964,7 @@ class _TeamTurn:
         """Return the completed attempt: what its reply still has to show, what replays, and the turn's metadata.
 
         ``shown`` says whether the attempt's chunks showed a document; one that showed nothing ends with the
-        no-response line unless it yielded for a follow-up. ``silent_answer`` is the bare answer of a quiet turn.
+        no-response line unless it yielded for a follow-up. ``silent_answer`` is the bare answer of a check with no findings.
         """
         tool_executions = run_tool_executions(record)
         header = format_team_header(attempt.members.display_names)

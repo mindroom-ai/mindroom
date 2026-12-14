@@ -49,7 +49,7 @@ from mindroom.hooks.types import (
     TurnOutcome,
 )
 from mindroom.logging_config import get_logger
-from mindroom.matrix_content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN, is_silent_schedule_no_report_response
+from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, is_standalone_no_reply
 from mindroom.message_target import ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage, message_text_for_judgment
 from mindroom.post_response_effects import apply_post_response_effects
@@ -1140,9 +1140,7 @@ async def answer_suppression(
         if draft.tool_trace:
             no_report_text = strip_matching_visible_tool_markers(no_report_text, draft.tool_trace)
         no_report = (
-            is_silent_schedule_no_report_response(no_report_text)
-            if silent
-            else no_report_text.strip().casefold() == SILENT_SCHEDULE_NO_REPLY_TOKEN.casefold()
+            is_silent_schedule_no_report_response(no_report_text) if silent else is_standalone_no_reply(no_report_text)
         )
         if no_report:
             suppression = Suppression.SILENT_NO_REPORT

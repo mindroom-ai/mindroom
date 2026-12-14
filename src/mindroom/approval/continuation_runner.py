@@ -1586,6 +1586,7 @@ class ApprovalContinuationRunner:
                             progress=progress,
                             system_enrichment_items=system_enrichment_items,
                             quiet=request.quiet,
+                            allow_standalone_no_report=request.silent_schedule is not None,
                             live_ai_run=(
                                 span_handle.ai_run_progress if (span_handle := current_span()) is not None else None
                             ),
