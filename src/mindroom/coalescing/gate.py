@@ -1261,14 +1261,27 @@ class CoalescingGate:
     ) -> bool:
         if front_kind is not QueueKind.BYPASS:
             return False
-        earlier = [task for task, (root_key, _) in self._root_dispatches.items() if root_key == key]
-        if earlier:
-            await asyncio.wait(earlier)
-            if not gate.queue or self._queued_kind(gate.queue[0]) is not QueueKind.BYPASS:
-                return False
+        parallel_root = self._allows_parallel_root_preparation(key)
+        if parallel_root:
+            await self._wait_for_root_preparation_slot()
+        else:
+            earlier = [task for task, (root_key, _) in self._root_dispatches.items() if root_key == key]
+            if earlier:
+                await asyncio.wait(earlier)
+        # A lane can insert an earlier event while we wait. Reconsider the front
+        # rather than claiming it as a BYPASS if it changed.
+        if not gate.queue or self._queued_kind(gate.queue[0]) is not QueueKind.BYPASS:
+            return True
         claimed_admissions = self._claim_front_events(gate, 1)
-        await self._dispatch_claim(key, gate, claimed_admissions)
+        if parallel_root:
+            self._start_root_dispatch(key, gate, claimed_admissions)
+        else:
+            await self._dispatch_claim(key, gate, claimed_admissions)
         return True
+
+    async def _wait_for_root_preparation_slot(self) -> None:
+        while len(self._root_dispatches) >= _MAX_ROOT_PREPARATIONS:
+            await asyncio.wait(self._root_dispatches, return_when=asyncio.FIRST_COMPLETED)
 
     def _allows_parallel_root_preparation(self, key: CoalescingKey) -> bool:
         return (
@@ -1342,8 +1355,7 @@ class CoalescingGate:
 
         parallel_root = self._allows_parallel_root_preparation(key)
         if parallel_root:
-            while len(self._root_dispatches) >= _MAX_ROOT_PREPARATIONS:
-                await asyncio.wait(self._root_dispatches, return_when=asyncio.FIRST_COMPLETED)
+            await self._wait_for_root_preparation_slot()
 
         candidate_count = self._front_live_run_length(
             gate,

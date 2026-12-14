@@ -149,6 +149,7 @@ class _ResponseLifecycleReservation:
         self,
         *,
         on_lock_wait: Callable[[], AbstractAsyncContextManager[object]] | None = None,
+        on_lock_reserved: Callable[[], None] | None = None,
     ) -> None:
         """Wait until this place owns its lifecycle lock: in the queue it reserved early, or else right here."""
         wait_cm = (
@@ -162,7 +163,15 @@ class _ResponseLifecycleReservation:
             else nullcontext()
         )
         async with wait_cm:
-            await (self._acquire_task or self._acquire())
+            # Keep acquisition inline: when this callback gets an event-loop turn, acquire()
+            # has either taken the lock or suspended after joining its FIFO queue.
+            ready = asyncio.get_running_loop().call_soon(on_lock_reserved) if on_lock_reserved is not None else None
+            try:
+                await (self._acquire_task or self._acquire())
+            except BaseException:
+                if ready is not None:
+                    ready.cancel()
+                raise
 
     def _consume_notice(self) -> None:
         if self._notice is None:
@@ -872,12 +881,16 @@ class ResponseLifecycleCoordinator:
         visible_event_ids: tuple[str, ...] | None = None,
         notify_response_finished: bool = True,
         on_lock_wait: Callable[[], AbstractAsyncContextManager[object]] | None = None,
+        on_lock_reserved: Callable[[], None] | None = None,
     ) -> _LockedResponseResult:
         """Run one locked response operation with shared queued-message bookkeeping.
 
         ``notices`` are this turn's own waiting-message reservations. Close
         them on lock acquisition, or before releasing the reservation if
         lock acquisition never completes.
+
+        ``on_lock_reserved`` lets a dispatcher hand off once the response has
+        begun its lifecycle turn and acquired or queued on the lock.
         """
         reservation: _ResponseLifecycleReservation | None = None
         try:
@@ -899,7 +912,7 @@ class ResponseLifecycleCoordinator:
             conversation = reservation._conversation
             if pipeline_timing is not None:
                 pipeline_timing.mark("lock_wait_start")
-            await reservation.wait_until_acquired(on_lock_wait=on_lock_wait)
+            await reservation.wait_until_acquired(on_lock_wait=on_lock_wait, on_lock_reserved=on_lock_reserved)
             if pipeline_timing is not None:
                 pipeline_timing.mark("lock_acquired")
             # Keep any stop on an ingress notice that shares the re-armed lock-wait entry.

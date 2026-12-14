@@ -150,12 +150,11 @@ async def has_newer_unresponded_journal_thread_event(
     has_command_claim: _CommandClaimLookup,
     logger: structlog.stdlib.BoundLogger,
 ) -> bool:
-    """Return positive journal proof of a newer requester turn for degraded replay history.
+    """Return positive journal proof of a newer requester turn without reading thread history.
 
-    The negative-proof sibling of ``has_newer_unresponded_in_thread``, for
-    turns whose thread history could not be read. It acts only on proof, so
-    every way of not knowing -- an unreadable journal included -- means the
-    older turn runs.
+    Use this when dispatch history could not be read or for a root that skips
+    reading its own thread. An unreadable journal or an absence of proof lets
+    the older turn run.
     """
     if thread_id is None or event.server_timestamp is None or not may_be_superseded_by_newer_requester_turn:
         return False

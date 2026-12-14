@@ -717,6 +717,7 @@ class ResponseRunner:
                             # Contacts are excluded, and a hosted ad hoc team does not write the host's history.
                             notify_response_finished=request.contact is None
                             and (response_kind != "team" or self.deps.agent_name in self.deps.runtime.config.teams),
+                            on_lock_reserved=request.on_lifecycle_reserved,
                             on_lock_wait=self._lock_wait_indicator(request),
                         )
             finally:
