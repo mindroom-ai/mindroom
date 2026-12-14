@@ -45,6 +45,7 @@ from mindroom.matrix.personal_rooms import (
     PersonalRoomService,
     PersonalRoomValidationError,
 )
+from mindroom.matrix.room_member_joins import RoomMemberJoin
 from mindroom.matrix.state import MatrixState, update_matrix_state
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestration.rooms import RoomSetup
@@ -306,7 +307,7 @@ def service(tmp_path: Path, server: MatrixServer, monkeypatch: pytest.MonkeyPatc
 
 def _lifecycle(service: PersonalRoomService, *, stewards_lobby: bool = False) -> PersonalRoomLifecycle:
     """Return a lifecycle on ``service``: the lobby's steward with a synced target, else a bot with neither."""
-    return PersonalRoomLifecycle(
+    lifecycle = PersonalRoomLifecycle(
         agent_name="router" if stewards_lobby else "helper",
         runtime=service.runtime,
         runtime_paths=service.runtime_paths,
@@ -317,7 +318,9 @@ def _lifecycle(service: PersonalRoomService, *, stewards_lobby: bool = False) ->
         is_steward=lambda _room_id: stewards_lobby,
         poster_client=lambda _room_id, _device_id: service.runtime.client,
         owner_client=lambda: service.runtime.client,
+        lookup_steward=lambda _room_id: lifecycle if stewards_lobby else None,
     )
+    return lifecycle
 
 
 def move_onboarding_to_new_room(owner: PersonalRoomService, server: MatrixServer) -> None:
@@ -1574,7 +1577,7 @@ async def _finish_root_space_setup(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "unavailable",
-    [None, "space", "limited", "queued"],
+    [None, "space", "limited", "queued", "template", "baseline"],
 )
 async def test_root_space_links_eligible_existing_and_new_personal_rooms(  # noqa: PLR0915 - one shared stateful flow
     tmp_path: Path,
@@ -1595,7 +1598,7 @@ async def test_root_space_links_eligible_existing_and_new_personal_rooms(  # noq
 
     await router._onboard_live(alice, lobby)
     assert server.state[space] == [power]  # Default off, even with the root Space present.
-    departed = unavailable is not None
+    departed = unavailable not in {None, "baseline"}
     if departed:
         server.set_member("!personal1:localhost", alice, "leave")
 
@@ -1621,13 +1624,29 @@ async def test_root_space_links_eligible_existing_and_new_personal_rooms(  # noq
             await router._reconcile()  # A real queued re-invite succeeds, but its link still fails.
         assert server.membership("!personal1:localhost", alice) == "invite"
         server.set_member("!personal1:localhost", alice, "leave")
-    await router._onboard_live(bob, lobby)
+    claim_holder = _lifecycle(service_owner) if unavailable == "baseline" else router
+    claim_holder.lookup_target = router.lookup_target
+    claim_holder.lookup_steward = router.lookup_steward
+    claim_holder.owner_client = router.owner_client
+    assert unavailable != "baseline" or router._settled()
+    await claim_holder.baseline_join(RoomMemberJoin(lobby, "$join", bob, bob, None, None, "join", None))
     assert server.membership("!personal2:localhost", bob) == "invite"
     assert any(message["content"]["body"] == "Hello @bob:localhost" for message in server.messages.values())
     assert any(message["content"]["body"] == "Ready @bob:localhost" for message in server.messages.values())
     linked = [*expected, {**child, "state_key": "!personal2:localhost"}]
     assert server.state[space] == (expected if unavailable else linked)
     assert server.membership("!personal2:localhost", admin.user_id) is None
+
+    if unavailable == "template":
+        # A link failure for a shared agent is not a trigger for a newly configured template.
+        provision = AsyncMock(return_value=("mind_bob", False))
+        monkeypatch.setattr("mindroom.personal_room_lifecycle.provision_personal_agent", provision)
+        monkeypatch.setattr(server, "get_displayname", AsyncMock(return_value=None), raising=False)
+        router.runtime.config = validate_config_with_runtime(deepcopy(PERSONAL_AGENTS_BASE), router.runtime_paths)
+        router.config_changed()
+        await router._reconcile()
+        provision.assert_not_awaited()
+        return
 
     notices = server.messages.copy()
     invite = AsyncMock(wraps=server.room_invite)

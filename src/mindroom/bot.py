@@ -392,6 +392,7 @@ class AgentBot:
             lambda room_id: self.steward_duties.is_steward(room_id),
             lambda room, sender: None if (bot := orchestrator.room_poster(room, sender)) is None else bot.client,
             lambda: orchestrator.running_entity_client(ROUTER_AGENT_NAME),
+            lambda room: None if (bot := orchestrator.room_steward(room)) is None else bot._personal_room_lifecycle,
         )
         self._room_lifecycle = BotRoomLifecycle(
             BotRoomLifecycleDeps(
