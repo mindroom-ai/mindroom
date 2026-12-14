@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -13,16 +12,6 @@ if TYPE_CHECKING:
 
     from mindroom.thread_summary.schedule import _ThreadSummaryBaselines
     from tests.team_turn_helpers import ProbeToolkit
-
-
-@pytest.fixture
-def isolated_prompt_cache_refreshes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give the test an empty refresh ledger and its matching lookup indexes."""
-    from mindroom.llm import prompt_cache  # noqa: PLC0415 - avoid loading the cache ledger until needed
-
-    monkeypatch.setattr(prompt_cache, "_REFRESHES", OrderedDict())
-    monkeypatch.setattr(prompt_cache, "_BY_REQUEST", {})
-    monkeypatch.setattr(prompt_cache, "_BY_SESSION", {})
 
 
 @pytest.fixture

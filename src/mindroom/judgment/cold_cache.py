@@ -6,9 +6,10 @@ from typing import TYPE_CHECKING
 
 from mindroom.config.judgment_resolution import cold_cache_judgment
 from mindroom.constants import PROMPT_CACHE_IDLE_SECONDS
+from mindroom.history.warm_frames import session_warm_touch
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, fit_judgment_request
-from mindroom.llm.prompt_cache import PromptCachePolicy, assess_idle_prompt_cache, session_warm_touch
+from mindroom.llm.prompt_cache import PromptCachePolicy, assess_idle_prompt_cache
 from mindroom.logging_config import get_logger
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 

@@ -22,7 +22,7 @@ from mindroom.llm.prompt_cache import (
     PromptCacheStatus,
     assess_idle_prompt_cache,
     assess_request_prompt_cache,
-    effective_activity_window,
+    prompt_activity_window,
 )
 from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec
 from mindroom.llm.request_identity import plain_context_key, v2_digest
@@ -116,9 +116,9 @@ def test_uncertain_time_neither_proves_warmth_nor_allows_mutation(
 def test_activity_ignores_unusable_durations_but_requires_a_timestamp(duration: float | None) -> None:
     """Timestamp gives the latest touch even if the duration is missing or invalid."""
     answer = Message(role="assistant", created_at=42, metrics=MessageMetrics(duration=duration))
-    assert effective_activity_window(answer) == (42.0, 42.0)
+    assert prompt_activity_window(answer) == (42.0, 42.0)
     for unusable in (None, inf, nan):
-        assert effective_activity_window(replace(answer, created_at=cast("int", unusable))) is None
+        assert prompt_activity_window(replace(answer, created_at=cast("int", unusable))) is None
 
 
 def _cache_request() -> tuple[ScriptedModel, ModelRequest]:

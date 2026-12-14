@@ -21,10 +21,10 @@ from mindroom.history.runtime import history_budget_for_runs, scope_fork_from_wa
 from mindroom.history.session_context import load_scope_session, scope_session_storage_identity
 from mindroom.history.storage import read_scope_state, set_pending_idle_compaction
 from mindroom.history.summarizer import Summarizer, SummaryModel
-from mindroom.history.summary_fork import has_fork_frame, warm_frame_key
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import PendingIdleCompaction, owner_scope
-from mindroom.llm.prompt_cache import effective_activity_window
+from mindroom.history.warm_frames import has_fork_frame, warm_activity_window, warm_frame_key
+from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import answering_identity
 from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
@@ -49,6 +49,7 @@ if TYPE_CHECKING:
         HistoryScope,
         ResolvedHistoryExecutionPlan,
     )
+    from mindroom.history.warm_frames import WarmFrameKey
     from mindroom.llm.messages import Message
     from mindroom.llm.prompt_cache import PromptCachePolicy
     from mindroom.llm.provider import ModelIdentity, ModelProvider
@@ -65,7 +66,6 @@ __all__ = [
     "idle_compaction_window",
     "idle_policy_eligible",
     "idle_session_blocked",
-    "latest_answer_window",
     "latest_idle_anchor",
     "load_framed_idle_session",
     "reload_anchored_idle_session",
@@ -153,18 +153,22 @@ async def reload_anchored_idle_session(
     return replace(context, session=session), runs
 
 
-def latest_answer_window(visible_runs: Sequence[AnyRunRecord]) -> tuple[float, float] | None:
+def _latest_answer_window(
+    visible_runs: Sequence[AnyRunRecord],
+    key: WarmFrameKey | None = None,
+) -> tuple[float, float] | None:
     """Return the idle anchor's cache activity, including confirmed keep-warm hits."""
     anchor = latest_idle_anchor(visible_runs)
-    return effective_activity_window(anchor[1]) if anchor is not None else None
+    return warm_activity_window(key, anchor[1]) if anchor is not None else None
 
 
 def _idle_timing(
     updated_at: float,
     visible_runs: Sequence[AnyRunRecord],
     now: float,
+    key: WarmFrameKey,
 ) -> tuple[float | None, float | None]:
-    if (window := latest_answer_window(visible_runs)) is None:
+    if (window := _latest_answer_window(visible_runs, key)) is None:
         return None, None
     earliest, latest = window
     return round(max(0.0, now - max(float(updated_at), latest)), 1), round(max(0.0, now - earliest), 1)
@@ -182,14 +186,15 @@ def idle_compaction_window(
     policy: PromptCachePolicy | None,
     idle_seconds_override: int | None,
     now: float,
+    touch: tuple[float, float] | None = None,
 ) -> tuple[float, float] | None:
     """Return the planned fire time and conservative cache expiry, if there is room for a warm attempt."""
     if not idle_policy_eligible(policy, idle_seconds_override):
         return None
     assert policy is not None
-    if (window := latest_answer_window(visible_runs)) is None:
+    if (anchor := latest_idle_anchor(visible_runs)) is None or (activity := prompt_activity_window(anchor[1])) is None:
         return None
-    earliest, latest = window
+    earliest, latest = touch or activity
     ttl = policy.warm_ttl_seconds
     quiet_since = max(float(updated_at), latest)
     expires = earliest + ttl
@@ -197,7 +202,7 @@ def idle_compaction_window(
     min_quiet = min(30, ttl * 0.2)
     headroom = min(15, ttl * 0.1)
     fire_at = (
-        quiet_since + idle_seconds_override
+        max(updated_at, activity[1]) + idle_seconds_override
         if idle_seconds_override is not None
         else max(quiet_since + min_quiet, expires - lead)
     )
@@ -364,7 +369,8 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
     if session is None or idle_session_blocked(session) or not (runs := scope_visible_runs(session)):
         return None
     started_wall, started_mono = clock(), time.monotonic()
-    timing = _idle_timing(session.updated_at, runs, started_wall)
+    key = warm_frame_key(storage.identity_key, context.scope, context.session_id)
+    timing = _idle_timing(session.updated_at, runs, started_wall, key)
     idle_elapsed_s, cache_age_s = timing
     fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs, fork_only=True)
     if fork is None:

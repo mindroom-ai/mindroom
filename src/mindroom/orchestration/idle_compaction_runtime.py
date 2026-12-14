@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -19,39 +18,43 @@ from mindroom.config.models import resolve_prompt_cache_keep_warm
 from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import (
     compact_idle_scope,
+    fast_below_idle_threshold,
+    idle_policy_eligible,
     idle_session_blocked,
     latest_idle_anchor,
     load_framed_idle_session,
     reload_anchored_idle_session,
+    resolve_idle_compaction_threshold,
+    resolve_idle_prompt_cache_policy,
 )
-from mindroom.history.idle_keep_warm import idle_keep_warm_window, idle_work_settings, keep_warm_idle_scope
+from mindroom.history.idle_keep_warm import keep_warm_idle_scope
+from mindroom.history.idle_policy import plan_idle_action, refresh_budget, supports_refresh
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.storage import redacted_scope_history_events, remove_history_of_redacted_events
 from mindroom.history.summary_call import SummaryBudgetExceededError
 from mindroom.history.types import HistoryScope
+from mindroom.history.warm_frames import invalidate_warm_leases, lookup_warm_lease, warm_frame_key
 from mindroom.llm.request_context import new_llm_request_log_context
-from mindroom.llm.request_identity import is_v2_stamp
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.identity import model_identity, session_warm_key
 from mindroom.session_ids import create_session_id
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tag_content, parse_thread_tag_record
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
-from mindroom.usage.settlement import price_run_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Callable
 
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
-    from mindroom.history.types import ResolvedHistorySettings
-    from mindroom.llm.messages import Message
-    from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import HelperUsage
+    from mindroom.history.types import HistoryPreparationInputs, ResolvedHistorySettings
+    from mindroom.history.warm_frames import WarmCacheLease
+    from mindroom.llm.provider import ModelProvider
     from mindroom.message_target import MessageTarget
 
 __all__ = ["IdleCompactionService"]
@@ -59,29 +62,12 @@ __all__ = ["IdleCompactionService"]
 logger = get_logger(__name__)
 _INITIAL_DELAY_SECONDS = 1.0
 _TRANSIENT_RETRY_SECONDS = 1.0
-_MAX_PING_ANCHORS = 512
 
 
 class _CandidateKey(NamedTuple):
     entity_name: str
     execution_identity_key: str | None
     session_id: str
-
-
-class _PingAnchor(NamedTuple):
-    key: _CandidateKey
-    answer_id: str
-    request_identity: str
-    cache_routing: str
-
-
-def _ping_anchor(key: _CandidateKey, answer: Message) -> _PingAnchor | None:
-    stamp, route = answer.meta.request_identity, answer.meta.cache_routing
-    return (
-        _PingAnchor(key, answer.id, stamp, route)
-        if stamp and route and is_v2_stamp(stamp) and is_v2_stamp(route)
-        else None
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,21 +112,24 @@ def _execution_identity_key(config: Config, entity: str, requester_id: str | Non
     return requester_id if agent is not None and agent.private is not None else None
 
 
-async def _run_locked_idle(
-    context: ScopeSessionContext,
-    anchor_ids: tuple[str, str],
-    blocked: Callable[[], Awaitable[bool]],
-    before_request: Callable[[], None],
-    warm_expired: Callable[[], bool],
-    dispatch: Callable[[ScopeSessionContext, list[AnyRunRecord]], Awaitable[None]],
-) -> bool:
-    """Revalidate under the conversation lock, returning true only for a transient blocker."""
-    if await blocked():
-        return True
-    before_request()
-    if not warm_expired() and (current := await reload_anchored_idle_session(context, anchor_ids)) is not None:
-        await dispatch(*current)
-    return False
+def _without_idle_tuning(config: Config) -> dict[str, object]:
+    """Compare live config objects, ignoring spend/deadline knobs, not prompt, tool, or credential changes."""
+    defaults = config.defaults
+    compaction = defaults.compaction
+    return {
+        **vars(config),
+        "defaults": defaults.model_copy(
+            update={
+                "prompt_cache_keep_warm": None,
+                "compaction": compaction.model_copy(update={"idle": None}) if compaction is not None else None,
+            },
+        ),
+        "agents": {
+            key: agent.model_copy(update={"prompt_cache_keep_warm": None}) for key, agent in config.agents.items()
+        },
+        "teams": {key: team.model_copy(update={"prompt_cache_keep_warm": None}) for key, team in config.teams.items()},
+        "models": {key: model.model_copy(update={"pricing": None}) for key, model in config.models.items()},
+    }
 
 
 @dataclass
@@ -154,7 +143,6 @@ class IdleCompactionService:
     budget_monitor: BudgetMonitor | None
     clock: Callable[[], float] = time.time
     _pending: dict[_CandidateKey, _PendingCandidate] = field(default_factory=dict, init=False, repr=False)
-    _ping_progress: OrderedDict[_PingAnchor, int | None] = field(default_factory=OrderedDict, init=False, repr=False)
     _wake: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _loop: SupervisedLoop = field(init=False, repr=False)
     _sleep_until: float | None = field(default=None, init=False, repr=False)
@@ -187,6 +175,11 @@ class IdleCompactionService:
         if self._sleep_until is None or wake_at < self._sleep_until:
             self._wake.set()
 
+    def on_config_published(self, previous: Config, config: Config, *, plugins_changed: bool) -> None:
+        """Invalidate opportunities before reloaded prompt or tool settings can race an idle send."""
+        if plugins_changed or _without_idle_tuning(previous) != _without_idle_tuning(config):
+            invalidate_warm_leases()
+
     async def sync(self, config: Config) -> None:
         """Recheck queued scopes and deadlines under a newly published config."""
         self._stopped = False
@@ -204,14 +197,7 @@ class IdleCompactionService:
         self._stopped = True
         self._pending.clear()
         await self._loop.stop()
-        self._ping_progress.clear()
-
-    def _remember_ping(self, anchor: _PingAnchor, count: int | None) -> None:
-        # None permanently stops this anchor, even if a reload raises the ping cap.
-        self._ping_progress[anchor] = count
-        self._ping_progress.move_to_end(anchor)
-        if len(self._ping_progress) > _MAX_PING_ANCHORS:
-            self._ping_progress.popitem(last=False)
+        invalidate_warm_leases()
 
     async def _run(self) -> None:
         while True:
@@ -249,125 +235,139 @@ class IdleCompactionService:
                 if self._pending.get(key) is candidate:
                     del self._pending[key]
 
-    def _notify_budget(self, config: Config, payer: str | None, usage: HelperUsage) -> None:
-        if self.budget_monitor is None:
-            return
-        amount, unknown, calls = price_run_usage(
-            usage.metrics,
-            usage.provider_calls,
-            model_provider=usage.provider,
-            model_id=usage.model,
-            prices=model_prices(config),
-            requests=usage.requests,
-            unpriced_as_zero=True,
-        )
-        cost = 0.0 if amount is None and calls and not unknown else (None if unknown else amount)
-        finished_at = datetime.fromtimestamp(usage.created_at, tz=UTC)
-        self.budget_monitor.response_finished(payer, cost, finished_at)
+    def _notify_budget(self, payer: str | None, cost: float | None, at: float) -> None:
+        if self.budget_monitor is not None:
+            self.budget_monitor.response_finished(payer, cost, datetime.fromtimestamp(at, tz=UTC))
 
-    async def _attempt(self, key: _CandidateKey, candidate: _PendingCandidate, turn_id: str) -> None:  # noqa: C901, PLR0911, PLR0912, PLR0915 - keep the send gates and reschedule callbacks tied to the same candidate
+    async def _dispatch_compaction(
+        self,
+        context: ScopeSessionContext,
+        inputs: HistoryPreparationInputs,
+        model: ModelProvider,
+        config: Config,
+        threshold: int,
+        check_current: Callable[[], None],
+        lease: WarmCacheLease | None,
+        log_context: dict[str, str | None],
+    ) -> bool:
+        """Return true if compaction consumed the turn's opportunity, even if its write failed."""
+        dispatched = False
+
+        def reserve() -> None:
+            nonlocal dispatched
+            dispatched = True
+            if lease is not None:
+                lease.stopped = True
+
+        fields = {**log_context, "kind": "idle_compaction"}
+        with bound_log_context(**fields), new_llm_request_log_context(**fields):
+            result = await compact_idle_scope(
+                context,
+                inputs,
+                model,
+                config,
+                idle_threshold=threshold,
+                before_request=check_current,
+                on_dispatch=reserve,
+                clock=self.clock,
+            )
+        return dispatched or result is not None
+
+    async def _attempt(self, key: _CandidateKey, candidate: _PendingCandidate, turn_id: str) -> None:  # noqa: C901, PLR0911, PLR0912, PLR0915 - coordinate one candidate and its race checks
         entity = key.entity_name
         target, user_id = candidate.target, candidate.requester_id
         room, thread = target.room_id, target.resolved_thread_id
         config = self.config_provider()
         threaded = _keep_warm_target(target)
         history = _enabled_history(config, entity, threaded=threaded)
+        bot = self.bot_provider(entity)
         if (
             history is None
             or key.execution_identity_key != _execution_identity_key(config, entity, user_id)
-            or (bot := self.bot_provider(entity)) is None
+            or bot is None
             or (client := bot.client) is None
             or room not in client.rooms
         ):
             return
+        keep = resolve_prompt_cache_keep_warm(config, entity) if threaded else None
+        idle = history.compaction_config.idle if history.idle_compaction_enabled else None
+        idle = idle.model_copy() if idle is not None else None
         paths = self.runtime_paths
         model_scope = ModelScope(entity, room, thread)
-        compaction_enabled = history.idle_compaction_enabled
-        idle = history.compaction_config.idle if compaction_enabled else None
-        settings_for = partial(
-            idle_work_settings,
-            config,
-            idle=None if candidate.compaction_checked else idle,
-            keep_warm=resolve_prompt_cache_keep_warm(config, entity),
-            threaded=threaded,
-        )
-        turn_model = resolve_turn_model(config, paths, model_scope, None)
-        budgets = config.budgets
-        if not settings_for(turn_model.model_name).enabled and (
-            budgets is None or not settings_for(budgets.fallback_model).enabled
-        ):
+        requested = resolve_turn_model(config, paths, model_scope, None).model_name
+        fallback = config.budgets.fallback_model if config.budgets is not None else requested
+        for name in {requested, fallback}:
+            candidate_policy = resolve_idle_prompt_cache_policy(config, name)
+            if (idle is not None and idle_policy_eligible(candidate_policy, idle.idle_seconds)) or (
+                keep is not None and keep.enabled and keep.max_pings and supports_refresh(candidate_policy)
+            ):
+                break
+        else:
             return
         scope = HistoryScope("team" if entity in config.teams else "agent", entity)
         tools = bot.tool_runtime_support
         identity = tools.build_execution_identity(target=target, user_id=user_id)
-
-        open_session = partial(load_framed_idle_session, scope, key.session_id, paths, config, identity)
-        context = await run_blocking_until_complete(open_session)
+        context = await run_blocking_until_complete(
+            partial(load_framed_idle_session, scope, key.session_id, paths, config, identity),
+        )
         if context is None or (session := context.session) is None or idle_session_blocked(session):
             return
         runs = scope_visible_runs(session)
         if (latest := latest_idle_anchor(runs)) is None or self._pending.get(key) is not candidate:
             return
         run, answer = latest
-        # A fixed reply may have requeued a shared thread for someone who did not use this cache.
         payer = run.user_id
-        if payer is not None and payer != user_id:
+        if user_id != payer:
             if key.execution_identity_key != _execution_identity_key(config, entity, payer):
-                return  # Never switch private workspaces based on a stored run.
-            user_id = payer
+                return
             identity = tools.build_execution_identity(target=target, user_id=payer)
-        if budgets is not None:
-            budget = TurnBudget(self.budget_monitor, payer, log_fallback=False)
-            turn_model = resolve_turn_model(config, paths, model_scope, budget)
+        turn_model = resolve_turn_model(
+            config,
+            paths,
+            model_scope,
+            TurnBudget(self.budget_monitor, payer, log_fallback=False),
+        )
         model_name = turn_model.model_name
-        settings = settings_for(model_name)
-        model_config = config.models.get(model_name)
-        ping_cap = settings.ping_cap(answer, config, model_config)
-        anchor = _ping_anchor(key, answer) if run.parent_run_id is None else None
-        pings_sent = self._ping_progress.get(anchor, 0) if anchor is not None else None
-        if anchor is not None and anchor in self._ping_progress:
-            self._ping_progress.move_to_end(anchor)
+        model_config = config.models[model_name]
+        policy = resolve_idle_prompt_cache_policy(config, model_name)
+        lease = lookup_warm_lease(warm_frame_key(context.storage.identity_key, scope, key.session_id), answer)
+        budget = None
+        if lease is not None and keep is not None and keep.enabled and supports_refresh(policy):
+            identity_for_price = model_identity(model_config)
+            priced = model_prices(config).get((identity_for_price.provider, identity_for_price.id))
+            budget = refresh_budget(answer, model_config, priced)
+        plan = partial(
+            plan_idle_action,
+            updated_at=session.updated_at,
+            runs=runs,
+            answer=answer,
+            lease=lease,
+            policy=policy,
+            keep_warm=keep,
+            budget=budget,
+        )
+        checked = candidate.compaction_checked
         now = self.clock()
-        plan = settings.deadlines(session.updated_at, runs, answer, pings_sent, ping_cap, now)
-        if (window := plan.deadline(now)) is None:
+        action = plan(now=now, idle=None if checked else idle)
+        if action is None:
             return
 
-        def schedule(at: float, *, ping: bool = False, retry: bool = False) -> None:
+        def schedule(at: float, *, retry: bool = False) -> None:
             if self._pending.get(key) is candidate:
-                checked = candidate.compaction_checked or ping
-                retried = not ping and (retry or candidate.retried)
-                self._pending[key] = replace(candidate, wake_at=at, compaction_checked=checked, retried=retried)
+                self._pending[key] = replace(candidate, wake_at=at, retried=retry, compaction_checked=checked)
 
-        fire_at, warm_expires_at = window
-        if fire_at > now:
-            schedule(fire_at)
+        if action.due > now:
+            schedule(action.due)
             return
-
-        def ping_due() -> bool:
-            current = self.clock()
-            if (ping := plan.deadline(current, compaction_checked=True)) is not None:
-                if ping[0] <= current:
-                    return True
-                schedule(ping[0], ping=True)
-            return False
+        sync_blocked, journal_blocked = bot.idle_blocker(room, thread)
 
         def retry() -> None:
-            wake_at = self.clock() + _TRANSIENT_RETRY_SECONDS
-            if not candidate.retried and wake_at < warm_expires_at:
-                schedule(wake_at, retry=True)
+            at = self.clock() + _TRANSIENT_RETRY_SECONDS
+            if not candidate.retried and at < action.expires:
+                schedule(at, retry=True)
 
-        sync_blocked, journal_blocked = bot.idle_blocker(room, thread)
         if sync_blocked() or bot.is_conversation_busy(room, thread) or await journal_blocked():
             retry()
-            return
-        inputs = resolve_history_preparation_inputs(
-            config=config,
-            history_settings=history,
-            active_model_name=model_name,
-            active_context_window=turn_model.context_window,
-        )
-        threshold = plan.compaction_threshold(inputs, settings.idle, runs, model_config)
-        if threshold is None and not ping_due():
             return
         if thread is not None:
             try:
@@ -378,7 +378,7 @@ class IdleCompactionService:
             if parse_thread_tag_record(RESOLVED_THREAD_TAG, content) is not None:
                 return
 
-        def before_request() -> None:
+        def check_current() -> None:
             if (
                 self._stopped
                 or not bot.running
@@ -389,115 +389,125 @@ class IdleCompactionService:
             ):
                 raise ConversationChangedError
             current = _enabled_history(config, entity, threaded=threaded)
-            # An in-place opt-out also invalidates the plan, even if the scope still allows keep-warm.
-            if current is None or current.idle_compaction_enabled != compaction_enabled:
+            current_idle = (
+                current.compaction_config.idle if current is not None and current.idle_compaction_enabled else None
+            )
+            if (
+                current is None
+                or current_idle != idle
+                or (threaded and resolve_prompt_cache_keep_warm(config, entity) != keep)
+            ):
                 raise ConversationChangedError
 
-        def warm_expired() -> bool:
-            expired = self.clock() >= warm_expires_at
-            if expired and threshold is not None:
-                logger.info(
-                    "Idle compaction skipped",
-                    kind="idle",
-                    reason="cache_cold",
-                    scope=scope.key,
-                    session_id=key.session_id,
-                    model_name=model_name,
-                    threshold_tokens=threshold,
-                )
-            return expired
-
-        log_context = {**_idle_log_context(key, target, turn_id), "requester_id": payer}
-
-        async def ping(current: ScopeSessionContext, current_runs: list[AnyRunRecord]) -> None:
-            assert anchor is not None
-            assert pings_sent is not None
+        async def work() -> bool:  # noqa: C901, PLR0911, PLR0912 - one lock owns validation and dispatch
+            nonlocal checked
+            if sync_blocked() or await journal_blocked() or sync_blocked():
+                return True
+            check_current()
+            anchored = await reload_anchored_idle_session(context, (run.run_id, answer.id))
+            if anchored is None:
+                return False
+            if self.clock() >= action.expires:
+                if action.kind == "compact":
+                    logger.info(
+                        "Idle compaction skipped",
+                        kind="idle",
+                        reason="cache_cold",
+                        scope=scope.key,
+                        session_id=key.session_id,
+                        model_name=model_name,
+                    )
+                return False
+            current, current_runs = anchored
             assert current.session is not None
-
-            def before_ping() -> None:
-                before_request()
-                self._remember_ping(anchor, None)
-
+            inputs = resolve_history_preparation_inputs(
+                config=config,
+                history_settings=history,
+                active_model_name=model_name,
+                active_context_window=turn_model.context_window,
+            )
+            threshold = None
+            if action.kind == "compact" and idle is not None:
+                threshold = resolve_idle_compaction_threshold(inputs.execution_plan, idle)
+                if threshold is not None and fast_below_idle_threshold(
+                    current_runs,
+                    model_config=model_config,
+                    idle_threshold=threshold,
+                ):
+                    threshold = None
+            removed = False
+            if threshold is not None:
+                removed = bool(await remove_history_of_redacted_events(current.storage, current.session, redactions))
+                if removed:
+                    current_runs = scope_visible_runs(current.session)
+            elif await redacted_scope_history_events(current.storage, current.session, redactions):
+                return False
+            check_current()
+            model = await provider_registry.abuild_model_provider(
+                config,
+                paths,
+                model_name,
+                execution_identity=identity,
+                purpose="chat",
+            )
+            if action.kind == "compact":
+                checked = True
+            if threshold is not None and await self._dispatch_compaction(
+                current,
+                inputs,
+                model,
+                config,
+                threshold,
+                check_current,
+                lease,
+                log_context,
+            ):
+                return False
+            follow = None if removed else plan(now=self.clock(), idle=None)
+            if follow is None:
+                return False
+            if follow.due > self.clock():
+                schedule(follow.due)
+                return False
+            assert lease is not None
+            assert budget is not None
+            owner = latest_idle_anchor(current_runs)
+            if owner is None or owner[0].user_id != payer or lease.payer != payer:
+                return False
+            hint = await asyncio.to_thread(
+                session_warm_key,
+                current.storage.path.parent.parent,
+                entity,
+                key.session_id,
+                model_config,
+                runtime_paths=paths,
+                built_endpoint=model.identity.endpoint,
+            )
             fields = {**log_context, "kind": "prompt_cache_keep_warm"}
             with bound_log_context(**fields), new_llm_request_log_context(**fields):
                 refreshed = await keep_warm_idle_scope(
                     current,
-                    inputs,
                     model,
                     config,
-                    runtime_paths=paths,
                     runs=current_runs,
-                    answer_id=anchor.answer_id,
-                    min_tokens=settings.min_tokens,
+                    answer=answer,
+                    lease=lease,
+                    covered_tokens=budget.cached_tokens,
+                    session_hint=hint,
                     requester_id=payer,
-                    before_request=before_ping,
-                    can_touch=lambda: not self._stopped,
+                    timeout_seconds=inputs.execution_plan.compaction_timeout_seconds,
+                    check_current=check_current,
                     clock=self.clock,
-                    on_usage=partial(self._notify_budget, config, payer),
+                    on_usage=partial(self._notify_budget, payer),
                 )
-            if refreshed:
-                count = pings_sent + 1
-                self._remember_ping(anchor, count)
-                updated_at, policy, now = current.session.updated_at, settings.policy, self.clock()
-                if count < ping_cap and (
-                    window := idle_keep_warm_window(updated_at, current_runs, policy=policy, now=now)
-                ):
-                    schedule(window[0], ping=True)
+            if refreshed and (next_action := plan(now=self.clock(), idle=None if checked else idle)) is not None:
+                schedule(next_action.due)
+            return False
 
-        async def compact(current: ScopeSessionContext, current_threshold: int | None) -> bool:
-            if current_threshold is None:
-                return False
-            dispatched = False
-
-            def on_dispatch() -> None:
-                nonlocal dispatched
-                dispatched = True
-                if anchor is not None:
-                    self._remember_ping(anchor, None)
-
-            fields = {**log_context, "kind": "idle_compaction"}
-            with bound_log_context(**fields), new_llm_request_log_context(**fields):
-                outcome = await compact_idle_scope(
-                    current,
-                    inputs,
-                    model,
-                    config,
-                    idle_threshold=current_threshold,
-                    before_request=before_request,
-                    on_dispatch=on_dispatch,
-                    clock=self.clock,
-                )
-            return dispatched or outcome is not None
-
-        if warm_expired():
-            return
-        before_request()
-        tool_context = tools.build_turn_context(target, user_id=user_id, active_model_name=model_name, turn_id=turn_id)
+        log_context = {**_idle_log_context(key, target, turn_id), "requester_id": payer}
         redactions = partial(bot.redacted_history_events_for_room, room)
-
-        async def dispatch(current: ScopeSessionContext, current_runs: list[AnyRunRecord]) -> None:
-            assert current.session is not None
-            removed = False
-            if threshold is not None:
-                removed = bool(await remove_history_of_redacted_events(current.storage, current.session, redactions))
-                current_runs = scope_visible_runs(current.session)
-            elif await redacted_scope_history_events(current.storage, current.session, redactions):
-                return
-            if warm_expired():
-                return
-            current_threshold = plan.compaction_threshold(inputs, settings.idle, current_runs, model_config)
-            with tool_runtime_context(tool_context):
-                if not await compact(current, current_threshold) and not removed and ping_due():
-                    await ping(current, current_runs)
-
-        async def blocked() -> bool:
-            return sync_blocked() or await journal_blocked() or sync_blocked()
-
-        with entity_ai_policy_scope(config, entity):
-            build_provider = provider_registry.abuild_model_provider
-            model = await build_provider(config, paths, model_name, execution_identity=identity, purpose="chat")
-            anchor_ids = run.run_id, answer.id
-            work = partial(_run_locked_idle, context, anchor_ids, blocked, before_request, warm_expired, dispatch)
-            ran, should_retry = await bot.try_run_locked(target, work)
-        if not ran or should_retry:
+        tool_context = tools.build_turn_context(target, user_id=payer, active_model_name=model_name, turn_id=turn_id)
+        with entity_ai_policy_scope(config, entity), tool_runtime_context(tool_context):
+            ran, blocked = await bot.try_run_locked(target, work)
+        if not ran or blocked:
             retry()

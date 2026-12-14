@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.llm.provider import ModelIdentity
-from mindroom.llm.request_identity import v2_digest
 from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, CODEX_GPT_ALIAS, CODEX_GPT_ENDPOINT
 from mindroom.providers.names import ENDPOINT_VARIABLES, ROUTE_PROVIDERS, provider_route
 
@@ -62,22 +61,6 @@ def resolve_base_url(
     return get_secret_from_env(variable, runtime_paths=runtime_paths) if variable else None
 
 
-# Unknown provider params may change the routed account or the cached input. Only drop known output/transport knobs.
-_NON_PARTITIONING_OPTIONS = frozenset(
-    {
-        "max_tokens",
-        "max_completion_tokens",
-        "max_output_tokens",
-        "temperature",
-        "top_p",
-        "top_k",
-        "stop",
-        "stop_sequences",
-        "timeout",
-    },
-)
-
-
 def session_warm_key(
     state_root: Path,
     entity: str,
@@ -86,12 +69,15 @@ def session_warm_key(
     *,
     runtime_paths: RuntimePaths,
     built_endpoint: str | None = None,
-) -> SessionWarmKey:
+) -> SessionWarmKey | None:
     """Partition warmth by store and effective route, without opening a provider or retaining raw options."""
     route = provider_route(model.provider)
-    options = model.model_dump(mode="json", include={"host", "api", "api_key", "extra_kwargs"}, fallback=str)
-    extra = options["extra_kwargs"] or {}
-    options["extra_kwargs"] = {key: value for key, value in extra.items() if key not in _NON_PARTITIONING_OPTIONS}
+    extra = model.extra_kwargs or {}
+    # Only project a hint for plain routes. Custom options can change the account; do not fingerprint secrets.
+    if set(extra) - {"base_url", "extended_cache_time", "client_params"} or set(extra.get("client_params", {})) - {
+        "base_url",
+    }:
+        return None
     endpoint = (built_endpoint if route == "anthropic" else None) or resolve_base_url(
         route,
         runtime_paths,
@@ -100,8 +86,7 @@ def session_warm_key(
     )
     if route == "anthropic":
         endpoint = (endpoint or ANTHROPIC_BASE_URL_DEFAULT).rstrip("/")
-    reasoning = model.reasoning.default if model.reasoning is not None else None
-    return state_root, entity, session, model_identity(model), v2_digest((options, endpoint, reasoning))
+    return state_root, entity, session, model_identity(model), endpoint
 
 
 __all__ = ["model_identity", "resolve_base_url", "session_warm_key"]

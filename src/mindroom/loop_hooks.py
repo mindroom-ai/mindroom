@@ -30,7 +30,7 @@ from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_
 from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.budgets.run_budget import current_run_cost_budget
-from mindroom.config.models import ModelTable
+from mindroom.config.models import ModelTable, resolve_prompt_cache_keep_warm
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
     child_steering_before_request_hook,
@@ -46,6 +46,7 @@ from mindroom.history.native_compaction_hook import native_compaction_after_turn
 from mindroom.history.run_checkpoint import checkpoint_hooks
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import HistoryScope
+from mindroom.history.warm_frames import remember_answer_frame, warm_frame_key
 from mindroom.hooks.context import ToolBatchCall, ToolBeforeBatchContext
 from mindroom.hooks.execution import emit_tool_before_batch
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
@@ -294,7 +295,7 @@ def _child_meter_limits(record: AnyRunRecord) -> ChildMeterLimits | None:
     )
 
 
-def _loop_hooks(
+def _loop_hooks(  # noqa: C901 - hook ordering is significant
     turn: HookTurn,
     *,
     model: ModelProvider,
@@ -395,6 +396,23 @@ def _loop_hooks(
         """Do not retry a cut-off wrap-up while a newer message waits."""
         return None if ai_runtime.told_to_pause(messages) else output_limit.retry_empty_output(messages)
 
+    async def remember_answer(state: LoopState, request: ModelRequest, message: Message) -> None:
+        live = live_runtime_config()
+        if live is not None and live is not turn.config:
+            return  # An already-running turn can finish under an older prompt and tool configuration.
+        assert storage is not None
+        assert storage.store is not None
+        key = warm_frame_key(storage.store.identity_key, scope, storage.session.session_id)
+        remember_answer_frame(key, state.record.run_id, request, message)
+
+    keep_warm = (
+        model.capabilities.prompt_cache_prewarm
+        and history_settings.replays_whole_history
+        and resolve_prompt_cache_keep_warm(turn.config, scope.scope_id).enabled
+        and storage is not None
+        and storage.store is not None
+        and storage.scope == scope
+    )
     return LoopHooks(
         on_run_start=carry_live_compaction_request,
         before_request=tuple(before_request),
@@ -410,6 +428,7 @@ def _loop_hooks(
                 model=model,
                 session_runs=(lambda: storage.session.runs) if storage is not None else (),
             ),
+            *((remember_answer,) if keep_warm else ()),
         ),
         answer_tool_calls=_answer_tool_calls(output_limit.answer_tool_calls),
         retry_empty_output=retry_empty_output,

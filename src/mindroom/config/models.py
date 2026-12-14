@@ -667,7 +667,7 @@ class PromptCacheKeepWarmConfig(BaseModel):
 
     enabled: bool = Field(default=True, description="Refresh proven warm prompt caches on eligible idle threads")
     min_tokens: int = Field(default=50_000, ge=1, description="Minimum cached input tokens reported by the last reply")
-    max_pings: int = Field(default=3, ge=0, description="Maximum refresh requests after a reply; zero disables them")
+    max_pings: int = Field(default=1, ge=0, description="Maximum refresh requests after a reply; zero disables them")
 
 
 def resolve_prompt_cache_keep_warm(config: Config, entity_name: str) -> PromptCacheKeepWarmConfig:

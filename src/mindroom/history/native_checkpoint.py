@@ -18,10 +18,11 @@ from mindroom.history.native_compaction_hook import native_transcript
 from mindroom.history.replay import current_summary_text, scope_visible_runs
 from mindroom.history.storage import latest_summary_row_id, persist_native_after_checkpoint, read_chunk_basis
 from mindroom.history.summary_call import CompactionSummaryIncompleteError, request_native_compaction
-from mindroom.history.summary_fork import SummaryFork, compaction_fork_request, pin_warm_dispatch
+from mindroom.history.summary_fork import SummaryFork, pin_warm_dispatch
 from mindroom.history.summary_message import is_scope_summary
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import CompactionOutcome, NativeCompactionAnchor, owner_scope
+from mindroom.history.warm_replay import compaction_fork_request
 from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
 from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger

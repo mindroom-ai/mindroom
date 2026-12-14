@@ -53,13 +53,7 @@ from mindroom.history.storage import (
 )
 from mindroom.history.summarizer import load_summarizer
 from mindroom.history.summary_call import is_summary_timeout
-from mindroom.history.summary_fork import (
-    build_scope_fork,
-    build_scope_replay_request,
-    lookup_fork_frame,
-    remember_fork_frame,
-    warm_frame_key,
-)
+from mindroom.history.summary_fork import build_scope_fork
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
     can_prune_tool_outputs,
@@ -84,6 +78,7 @@ from mindroom.history.types import (
     ResolvedHistoryExecutionPlan,
     owner_scope,
 )
+from mindroom.history.warm_frames import lookup_fork_frame, remember_fork_frame, warm_frame_key
 from mindroom.llm.prompt_cache import PromptCacheState, PromptCacheStatus
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -117,7 +112,6 @@ __all__ = [
     "prepare_scope_history",
     "run_scope_compaction_with_lifecycle",
     "scope_fork_from_warm_frame",
-    "scope_prewarm_request",
     "suppress_missing_window_compaction_warning",
     "try_tier1_prune",
 ]
@@ -853,7 +847,8 @@ async def scope_fork_from_warm_frame(
     session = context.session
     if session is None:
         return None
-    frame = lookup_fork_frame(warm_frame_key(context.storage.identity_key, context.scope, session.session_id))
+    key = warm_frame_key(context.storage.identity_key, context.scope, session.session_id)
+    frame = lookup_fork_frame(key)
     if frame is None:
         return None
     template, system_messages = frame
@@ -874,7 +869,7 @@ async def scope_fork_from_warm_frame(
                 inputs,
             )
     return await _build_scope_fork(
-        request_sizer(model, config, plan.active_model_name),
+        request_sizer(model, config, plan.active_model_name, frame_key=key),
         template,
         system_messages,
         plan,
@@ -882,27 +877,6 @@ async def scope_fork_from_warm_frame(
         runs,
         fork_only=fork_only,
         native_basis=native_basis,
-    )
-
-
-async def scope_prewarm_request(
-    context: ScopeSessionContext,
-    runs: Sequence[AnyRunRecord],
-) -> ModelRequest | None:
-    """Rebuild the last request's replay with its saved options, without sizing a new request."""
-    session = context.session
-    if session is None or not runs:
-        return None
-    frame = lookup_fork_frame(warm_frame_key(context.storage.identity_key, context.scope, session.session_id))
-    if frame is None:
-        return None
-    return await asyncio.to_thread(
-        build_scope_replay_request,
-        *frame,
-        owner_scope(session),
-        session.summary,
-        runs,
-        read_scope_state(session).pruned_tool_output_map(),
     )
 
 

@@ -47,19 +47,16 @@ from mindroom.history.summary_call import (
     _CompactionSummaryTimeoutError,
     request_compaction_summary,
 )
-from mindroom.history.summary_fork import (
-    SummaryFork,
+from mindroom.history.summary_fork import SummaryFork, build_scope_fork, holds_fold_basis, prepare_fork_request
+from mindroom.history.summary_message import compaction_summary_message, is_compaction_summary
+from mindroom.history.types import HistoryPreparationInputs, ScopeSummary
+from mindroom.history.warm_frames import (
     _clear_fork_frames,
-    build_scope_fork,
     has_fork_frame,
-    holds_fold_basis,
     lookup_fork_frame,
-    prepare_fork_request,
     remember_fork_frame,
     warm_frame_key,
 )
-from mindroom.history.summary_message import compaction_summary_message, is_compaction_summary
-from mindroom.history.types import HistoryPreparationInputs, ScopeSummary
 from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.errors import (
     MALFORMED_TOOL_CALL,
@@ -1459,9 +1456,9 @@ async def test_compact_scope_now_sizes_with_active_model_name_when_compaction_mo
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", SummaryCalls(summary="xml"))
     sizer_model_names: list[str] = []
 
-    def spy_sizer(model: Any, cfg: Any, model_name: str) -> RequestSizer:  # noqa: ANN401
+    def spy_sizer(model: Any, cfg: Any, model_name: str, **kwargs: Any) -> RequestSizer:  # noqa: ANN401
         sizer_model_names.append(model_name)
-        return request_sizer(model, cfg, model_name)
+        return request_sizer(model, cfg, model_name, **kwargs)
 
     monkeypatch.setattr("mindroom.history.runtime.request_sizer", spy_sizer)
     seed_session(storage, _session("sess-alias", runs=[_warm_run(active, template, 4_000, run_id="r-alias")]))

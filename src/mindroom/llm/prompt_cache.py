@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from dataclasses import dataclass
 from enum import StrEnum
 from math import isfinite
-from threading import Lock
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.request_context import has_bound_request_headers
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from mindroom.llm.messages import Message
@@ -32,9 +30,7 @@ __all__ = [
     "assess_idle_prompt_cache",
     "assess_request_prompt_cache",
     "carried_answered_audio",
-    "effective_activity_window",
-    "record_prompt_cache_refresh",
-    "session_warm_touch",
+    "prompt_activity_window",
 ]
 
 
@@ -124,7 +120,7 @@ class PromptCacheState:
         return not self.allows_prefix_mutation
 
 
-def _prompt_activity_window(message: Message) -> tuple[float, float] | None:
+def prompt_activity_window(message: Message) -> tuple[float, float] | None:
     """Bound when a completed turn could have touched the cache by its finish time and duration."""
     created_at = message.created_at
     if created_at is None or not isfinite(created_at):
@@ -138,84 +134,7 @@ def _prompt_activity_window(message: Message) -> tuple[float, float] | None:
     )
 
 
-type SessionWarmKey = tuple[Path, str, str, ModelIdentity, str]
-
-
-@dataclass(frozen=True, slots=True, eq=False)
-class _Refresh:
-    request_key: tuple[str, str]
-    session_key: SessionWarmKey | None
-    window: tuple[float, float]
-
-
-_REFRESH_LOCK = Lock()
-_MAX_REFRESHES = 512
-_REFRESHES: OrderedDict[_Refresh, None] = OrderedDict()
-_BY_REQUEST: dict[tuple[str, str], _Refresh] = {}
-_BY_SESSION: dict[SessionWarmKey, _Refresh] = {}
-
-
-def record_prompt_cache_refresh(
-    *,
-    request_identity: str,
-    cache_route_key: str,
-    started_at: float,
-    finished_at: float,
-    session_key: SessionWarmKey | None = None,
-) -> None:
-    """Index a confirmed hit by both its proof and its owning session, with one shared LRU."""
-    key, window = (request_identity, cache_route_key), (started_at, finished_at)
-    refresh = _Refresh(key, session_key, window)
-    with _REFRESH_LOCK:
-        prior = _BY_REQUEST.get(key)
-        touched = _BY_SESSION.get(session_key) if session_key is not None else None
-        replace_request = prior is None or window >= prior.window
-        replace_session = session_key is not None and (touched is None or finished_at >= touched.window[1])
-        if not (replace_request or replace_session):
-            return
-        _REFRESHES[refresh] = None
-        if replace_request:
-            _BY_REQUEST[key] = refresh
-        if replace_session and session_key is not None:
-            _BY_SESSION[session_key] = refresh
-        for old in (prior, touched):
-            if (
-                old is not None
-                and _BY_REQUEST.get(old.request_key) is not old
-                and (old.session_key is None or _BY_SESSION.get(old.session_key) is not old)
-            ):
-                _REFRESHES.pop(old, None)
-        if len(_REFRESHES) > _MAX_REFRESHES:
-            old, _ = _REFRESHES.popitem(last=False)
-            if _BY_REQUEST.get(old.request_key) is old:
-                del _BY_REQUEST[old.request_key]
-            if old.session_key is not None and _BY_SESSION.get(old.session_key) is old:
-                del _BY_SESSION[old.session_key]
-
-
-def effective_activity_window(message: Message, *, routing: str | None = None) -> tuple[float, float] | None:
-    """Prefer a newer refresh proven for the answer's wire prefix and cache partition."""
-    from mindroom.llm.request_identity import is_v2_stamp  # noqa: PLC0415 - keep llm.provider slim
-
-    base = _prompt_activity_window(message)
-    identity, route = message.meta.request_identity, routing or message.meta.cache_routing
-    if base is None or identity is None or route is None or not (is_v2_stamp(identity) and is_v2_stamp(route)):
-        return base
-    with _REFRESH_LOCK:
-        if (refresh := _BY_REQUEST.get((identity, route))) is not None:
-            _REFRESHES.move_to_end(refresh)
-            if refresh.window[0] >= base[0] and refresh.window[1] >= base[1]:
-                return refresh.window
-    return base
-
-
-def session_warm_touch(key: SessionWarmKey) -> float | None:
-    """Read the last keep-warm hit without loading the conversation store."""
-    with _REFRESH_LOCK:
-        if (refresh := _BY_SESSION.get(key)) is not None:
-            _REFRESHES.move_to_end(refresh)
-            return refresh.window[1]
-    return None
+type SessionWarmKey = tuple[Path, str, str, ModelIdentity, str | None]
 
 
 def assess_idle_prompt_cache(
@@ -300,7 +219,7 @@ def _assess_unanchored(
             policy=policy,
         )
     latest = max(
-        (window[1] for msg in candidates if (window := effective_activity_window(msg)) is not None),
+        (window[1] for msg in candidates if (window := prompt_activity_window(msg)) is not None),
         default=None,
     )
     idle = assess_idle_prompt_cache(policy, last_touched_at=latest, now=now)
@@ -316,6 +235,7 @@ def assess_request_prompt_cache(
     now: float,
     prefixes: Sequence[str | None] | None = None,
     boundary: int = -1,
+    activity: Callable[[Message], tuple[float, float] | None] = prompt_activity_window,
 ) -> PromptCacheState:
     """Use the newest replayed answer to prove warmth; don't mistake a rewritten prefix for idle expiry."""
     policy = model.capabilities.prompt_cache
@@ -347,7 +267,7 @@ def assess_request_prompt_cache(
         and not meta.attempt_rewritten
         and not answered_audio
     ):
-        earliest, latest = effective_activity_window(newest, routing=routing) or (None, None)
+        earliest, latest = activity(newest) or (None, None)
         return assess_idle_prompt_cache(policy, last_touched_at=latest, earliest_touched_at=earliest, now=now)
     reason: PromptCacheReason = (
         "prefix_mismatch"

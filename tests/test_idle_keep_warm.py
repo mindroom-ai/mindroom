@@ -11,26 +11,33 @@ import httpx
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.budgets.pricing import model_prices
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, PromptCacheKeepWarmConfig, resolve_prompt_cache_keep_warm
 from mindroom.file_locks import touch_file_version
-from mindroom.history import idle_keep_warm
+from mindroom.history.idle_policy import refresh_budget, supports_refresh
+from mindroom.history.types import HistoryScope
+from mindroom.history.warm_frames import (
+    _clear_fork_frames,
+    complete_warm_answer,
+    lookup_warm_lease,
+    remember_answer_frame,
+    session_warm_touch,
+    warm_activity_window,
+    warm_frame_key,
+)
 from mindroom.judgment.cold_cache import idle_seconds_before_turn
 from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
-    EXTENDED_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,
-    effective_activity_window,
-    record_prompt_cache_refresh,
-    session_warm_touch,
 )
 from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec, TurnCompleted
 from mindroom.llm.request_identity import v2_digest
-from mindroom.llm.runs import RunRecord
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL
 from mindroom.providers.identity import model_identity, session_warm_key
@@ -39,20 +46,27 @@ from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.fakes.scripted_model import usage
 from tests.providers.anthropic_family_support import claude_message, route_provider, sse_reply
 from tests.providers.golden_support import Wire, hide_provider_environment, pipeline_provider
 from tests.providers.openai_family_support import provider_runtime
 from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.history.warm_frames import WarmFrameKey
     from mindroom.llm.prompt_cache import SessionWarmKey
     from mindroom.llm.provider import PromptCacheTtl
 
 
-pytestmark = pytest.mark.usefixtures("isolated_prompt_cache_refreshes")
+@pytest.fixture(autouse=True)
+def _isolated_frames() -> Iterator[None]:
+    _clear_fork_frames()
+    yield
+    _clear_fork_frames()
 
 
 def test_inherited_limits_and_cost_cap() -> None:
@@ -81,114 +95,89 @@ def test_inherited_limits_and_cost_cap() -> None:
         id="claude-sonnet-5-5",
         pricing={"input": 5, "output": 25, "cache_write": 8, "cache_read": 1},
     )
-    settings = idle_keep_warm._IdleWorkSettings(None, EXTENDED_PROMPT_CACHE, team.min_tokens, team.max_pings)
-    answer = Message(role="assistant")
     config.models["priced"] = model
-    assert settings.ping_cap(answer, config, model) == 1
-    assert settings._replace(max_pings=5).ping_cap(answer, config, model) == 3
-    assert settings._replace(max_pings=3).ping_cap(answer, config, None) == 3
-    assert not idle_keep_warm._keep_warm_policy_eligible(FIXED_5M_PROMPT_CACHE)
-    assert not idle_keep_warm._keep_warm_policy_eligible(ELASTIC_PROMPT_CACHE)
+    answer = Message(role="assistant", metrics=usage(0, 1, cache_read_tokens=100_000))
+    priced = model_prices(config)[("Anthropic", model.id)]
+    budget = refresh_budget(answer, model, priced)
+    assert budget is not None
+    assert float(budget.allowance) == 0.35
+    assert float(budget.expected_cost) == 0.1
+    assert refresh_budget(answer, model, None) is None
+    assert not supports_refresh(FIXED_5M_PROMPT_CACHE)
+    assert not supports_refresh(ELASTIC_PROMPT_CACHE)
 
 
-@pytest.mark.parametrize(("read", "write"), [(2, 1), (2, 2), (0, 0)])
-def test_keep_warm_with_no_write_savings_has_zero_cap(read: int, write: int) -> None:
-    """A read must save money against a write for a priced route to ping."""
+@pytest.mark.parametrize(("read", "write"), [(2, 1), (2, 2), (0, 0), (1, None), (None, 8)])
+def test_keep_warm_requires_explicit_write_savings(read: int | None, write: int | None) -> None:
+    """Rates inferred from uncached input cannot authorize speculative spend."""
     model = ModelConfig(
         provider="anthropic",
         id="claude-sonnet-5-5",
         pricing={"input": 5, "output": 25, "cache_read": read, "cache_write": write},
     )
-    settings = idle_keep_warm._IdleWorkSettings(None, EXTENDED_PROMPT_CACHE, min_tokens=100, max_pings=3)
-    assert settings.ping_cap(Message(role="assistant"), Config(models={"priced": model}), model) == 0
+    priced = model_prices(Config(models={"priced": model}))[("Anthropic", model.id)]
+    answer = Message(role="assistant", metrics=usage(0, 1, cache_read_tokens=100_000))
+    assert refresh_budget(answer, model, priced) is None
 
 
 def _session_key(paths: RuntimePaths, session: str = "thread") -> SessionWarmKey:
     model = ModelConfig(provider="anthropic", id="claude-sonnet-5-5")
-    return session_warm_key(paths.storage_root, "agent", session, model, runtime_paths=paths)
+    key = session_warm_key(paths.storage_root, "agent", session, model, runtime_paths=paths)
+    assert key is not None
+    return key
 
 
-def test_refresh_window_is_scoped_and_does_not_move_backward(tmp_path: Path) -> None:
-    """Only a v2 refresh on this exact prefix and route advances the cache deadline."""
+def _confirm_test_refresh(answer: Message, key: SessionWarmKey, start: float, end: float) -> WarmFrameKey:
+    frame = warm_frame_key(key[0], HistoryScope("agent", key[1]), key[2])
+    run = RunRecord(run_id="run", status=RunStatus.completed, messages=[answer])
+    remember_answer_frame(frame, run.run_id, ModelRequest(messages=()), answer)
+    complete_warm_answer(frame, run)
+    lease = lookup_warm_lease(frame, answer)
+    assert lease is not None
+    lease.touch = start, end
+    lease.session_hint = key
+    return frame
+
+
+def _answer(n: object = "prefix") -> Message:
+    return Message(
+        role="assistant",
+        created_at=100,
+        meta=MessageMeta(request_identity=v2_digest(n), cache_routing=v2_digest("route")),
+    )
+
+
+def test_refresh_window_is_scoped_to_the_completed_answer(tmp_path: Path) -> None:
+    """Matching prefix text alone does not transfer a confirmed refresh."""
     paths = test_runtime_paths(tmp_path)
-    stamp, route = v2_digest("prefix"), v2_digest("route")
-    answer = Message(role="assistant", created_at=100, meta=MessageMeta(request_identity=stamp, cache_routing=route))
-    run = RunRecord(run_id="run", messages=[answer])
-    assert effective_activity_window(answer) == (100, 100)
-    record_prompt_cache_refresh(request_identity=stamp, cache_route_key=route, started_at=99, finished_at=105)
-    assert effective_activity_window(answer) == (100, 100)
-    record_prompt_cache_refresh(
-        request_identity=stamp,
-        cache_route_key=route,
-        started_at=3280,
-        finished_at=3282,
-        session_key=_session_key(paths),
-    )
-    record_prompt_cache_refresh(
-        request_identity=stamp,
-        cache_route_key=route,
-        started_at=130,
-        finished_at=131,
-        session_key=_session_key(paths),
-    )
-    assert effective_activity_window(answer) == (3280, 3282)
-    assert effective_activity_window(answer, routing=v2_digest("other-route")) == (100, 100)
-    assert effective_activity_window(replace(answer, meta=replace(answer.meta, request_identity="legacy"))) == (
-        100,
-        100,
-    )
-    assert idle_keep_warm.idle_keep_warm_window(100, [run], policy=EXTENDED_PROMPT_CACHE, now=3282) == (6460, 6580)
-    assert idle_keep_warm.idle_keep_warm_window(100, [run], policy=EXTENDED_PROMPT_CACHE, now=6580) is None
-    assert idle_keep_warm.idle_keep_warm_window(6560, [run], policy=EXTENDED_PROMPT_CACHE, now=6550) is None
-    assert session_warm_touch(_session_key(paths)) == 3282
-    assert session_warm_touch(_session_key(paths, "other")) is None
+    answer = _answer()
+    key = _confirm_test_refresh(answer, _session_key(paths), 3280, 3282)
+    assert warm_activity_window(key, answer) == (3280, 3282)
+    assert warm_activity_window(key, _answer()) == (100, 100)  # Exact prefix, different answer.
+    assert warm_activity_window((tmp_path / "other", *key[1:]), answer) == (100, 100)
+    assert warm_activity_window(key, replace(answer, meta=replace(answer.meta, cache_routing="other"))) == (100, 100)
     assert answer.created_at == 100
 
 
-def test_refresh_ledger_is_bounded_lru(tmp_path: Path) -> None:
-    """Reading an old entry keeps it around while an untouched entry is evicted."""
+def test_eviction_discards_both_exact_and_early_warmth(tmp_path: Path) -> None:
+    """Both lookup paths are views of the same bounded lease."""
     paths = test_runtime_paths(tmp_path)
-    route = v2_digest("route")
-
-    def add(i: int) -> None:
-        record_prompt_cache_refresh(
-            request_identity=v2_digest(i),
-            cache_route_key=route,
-            started_at=2,
-            finished_at=3,
-            session_key=_session_key(paths, str(i)),
-        )
-
-    def window(i: int) -> tuple[float, float] | None:
-        return effective_activity_window(
-            Message(
-                role="assistant",
-                created_at=1,
-                meta=MessageMeta(request_identity=v2_digest(i), cache_routing=route),
-            ),
-        )
-
-    for i in range(512):
-        add(i)
-    assert session_warm_touch(_session_key(paths, "0")) == 3
-    add(512)
-    assert window(0) == (2, 3)
-    assert session_warm_touch(_session_key(paths, "0")) == 3
-    assert window(1) == (1, 1)
-    assert session_warm_touch(_session_key(paths, "1")) is None
+    answer = _answer(0)
+    key = _confirm_test_refresh(answer, _session_key(paths, "0"), 3280, 3282)
+    for i in range(1, 257):
+        _confirm_test_refresh(_answer(i), _session_key(paths, str(i)), 3280, 3282)
+    assert warm_activity_window(key, answer) == (100, 100)
+    assert session_warm_touch(_session_key(paths, "0")) is None
+    assert session_warm_touch(_session_key(paths, "256")) == 3282
 
 
 @pytest.mark.parametrize(("touch", "idle"), [(0, 90), (10, 90), (85, 15), (101, 90)])
 def test_cold_cache_idle_uses_only_a_newer_non_future_touch(tmp_path: Path, touch: int, idle: int) -> None:
     """Cheap-model selection and planning see keep-warm before opening the stored session."""
     session_key = _session_key(test_runtime_paths(tmp_path))
-    record_prompt_cache_refresh(
-        request_identity=v2_digest("prefix"),
-        cache_route_key=v2_digest("route"),
-        started_at=touch,
-        finished_at=touch,
-        session_key=session_key,
-    )
+    hint = session_key
+    assert hint is not None
+    _confirm_test_refresh(_answer(), hint, touch, touch)
     reply = ResolvedVisibleMessage(
         "@agent:example.org",
         "reply",
@@ -442,7 +431,7 @@ def test_session_warmth_cannot_cross_model_or_private_requester(tmp_path: Path) 
     )
     paths = test_runtime_paths(tmp_path)
 
-    def key(requester: str, model: str) -> SessionWarmKey:
+    def key(requester: str, model: str) -> SessionWarmKey | None:
         identity = ToolExecutionIdentity(
             channel="matrix",
             agent_name="agent",
@@ -456,16 +445,12 @@ def test_session_warmth_cannot_cross_model_or_private_requester(tmp_path: Path) 
         return session_warm_key(storage.session_state_root, "agent", "thread", models[model], runtime_paths=paths)
 
     alice = key("@alice:example.org", "default")
-    record_prompt_cache_refresh(
-        request_identity=v2_digest("prefix"),
-        cache_route_key=v2_digest("route"),
-        started_at=90,
-        finished_at=91,
-        session_key=alice,
-    )
+    hint = alice
+    assert hint is not None
+    _confirm_test_refresh(_answer(), hint, 90, 91)
     reply = ResolvedVisibleMessage("@agent:example.org", "reply", 1000, "$x", {}, "$thread", "$x")
 
-    def idle(session: SessionWarmKey) -> float | None:
+    def idle(session: SessionWarmKey | None) -> float | None:
         return idle_seconds_before_turn(
             [reply],
             agent_user_id=reply.sender,
@@ -489,16 +474,12 @@ def test_session_warmth_survives_nondestination_model_reload(tmp_path: Path) -> 
     paths = test_runtime_paths(tmp_path)
     model = ModelConfig(provider="anthropic", id="claude-sonnet-5-5")
 
-    def key(config: ModelConfig) -> SessionWarmKey:
+    def key(config: ModelConfig) -> SessionWarmKey | None:
         return session_warm_key(paths.storage_root, "agent", "thread", config, runtime_paths=paths)
 
-    record_prompt_cache_refresh(
-        request_identity=v2_digest("prefix"),
-        cache_route_key=v2_digest("route"),
-        started_at=90,
-        finished_at=91,
-        session_key=key(model),
-    )
+    hint = key(model)
+    assert hint is not None
+    _confirm_test_refresh(_answer(), hint, 90, 91)
     updated = model.model_copy(
         update={
             "display_name": "Renamed Claude",
@@ -559,13 +540,9 @@ def test_session_warmth_tracks_the_endpoint_file(tmp_path: Path, override: str |
         runtime_paths=paths,
         built_endpoint=ANTHROPIC_BASE_URL_DEFAULT,
     )
-    record_prompt_cache_refresh(
-        request_identity=v2_digest("prefix"),
-        cache_route_key=v2_digest("route"),
-        started_at=90,
-        finished_at=91,
-        session_key=built,
-    )
+    hint = built
+    assert hint is not None
+    _confirm_test_refresh(_answer(), hint, 90, 91)
     assert built == original
     assert (current == original) == bool(override)
     assert session_warm_touch(original) == 91

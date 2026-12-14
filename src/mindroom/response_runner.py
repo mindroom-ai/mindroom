@@ -2948,7 +2948,7 @@ class ResponseRunner:
             return resolved_model
         settings, cheap_model = cold_cache_route
 
-        def resolve_session_key() -> SessionWarmKey:
+        def resolve_session_key() -> SessionWarmKey | None:
             paths = self.deps.runtime_paths
             storage = resolve_agent_storage(self.deps.agent_name, config, paths, execution_identity)
             return session_warm_key(
@@ -2959,7 +2959,7 @@ class ResponseRunner:
                 runtime_paths=paths,
             )
 
-        session_key = await asyncio.to_thread(resolve_session_key)
+        session_key = await asyncio.to_thread(resolve_session_key) if settings.idle_seconds is None else None
         selected = await select_cold_cache_model(
             settings,
             config=config,

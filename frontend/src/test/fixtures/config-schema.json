@@ -2048,7 +2048,7 @@
           "default": {
             "enabled": true,
             "min_tokens": 50000,
-            "max_pings": 3
+            "max_pings": 1
           },
           "description": "Refresh large prompt caches on supported idle threads"
         },
@@ -5752,7 +5752,7 @@
           "type": "integer"
         },
         "max_pings": {
-          "default": 3,
+          "default": 1,
           "description": "Maximum refresh requests after a reply; zero disables them",
           "minimum": 0,
           "title": "Max Pings",
@@ -7789,7 +7789,7 @@
         "mid_turn": null,
         "prompt_cache_keep_warm": {
           "enabled": true,
-          "max_pings": 3,
+          "max_pings": 1,
           "min_tokens": 50000
         },
         "cold_cache": null,
