@@ -211,7 +211,7 @@
         "prompt_cache_keep_warm": {
           "anyOf": [
             {
-              "$ref": "#/$defs/PromptCacheKeepWarmConfig"
+              "$ref": "#/$defs/PromptCacheKeepWarmOverrideConfig"
             },
             {
               "type": "null"
@@ -5762,6 +5762,55 @@
       "title": "PromptCacheKeepWarmConfig",
       "type": "object"
     },
+    "PromptCacheKeepWarmOverrideConfig": {
+      "additionalProperties": false,
+      "description": "Per-agent or team keep-warm settings; null fields inherit the defaults.",
+      "properties": {
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override whether to refresh eligible idle prompt caches",
+          "title": "Enabled"
+        },
+        "min_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override the minimum cached input tokens",
+          "title": "Min Tokens"
+        },
+        "max_pings": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override the maximum refresh requests per reply",
+          "title": "Max Pings"
+        }
+      },
+      "title": "PromptCacheKeepWarmOverrideConfig",
+      "type": "object"
+    },
     "PromptCurationAutomation": {
       "additionalProperties": false,
       "description": "Daily check that asks the agent to condense its always-loaded prompt files once they grow too large.",
@@ -6773,7 +6822,7 @@
         "prompt_cache_keep_warm": {
           "anyOf": [
             {
-              "$ref": "#/$defs/PromptCacheKeepWarmConfig"
+              "$ref": "#/$defs/PromptCacheKeepWarmOverrideConfig"
             },
             {
               "type": "null"

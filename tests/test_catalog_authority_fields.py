@@ -32,6 +32,7 @@ from mindroom.config.models import (
     DefaultsConfig,
     ModelConfig,
     PromptCacheKeepWarmConfig,
+    PromptCacheKeepWarmOverrideConfig,
     RouterConfig,
     ToolTracePreviewConfig,
 )
@@ -172,7 +173,7 @@ _NON_CATALOG_EDITS: dict[str, Callable[[Config], object]] = {
     "agent.prompt_cache_keep_warm": lambda c: setattr(
         c.agents["helper"],
         "prompt_cache_keep_warm",
-        PromptCacheKeepWarmConfig(enabled=False),
+        PromptCacheKeepWarmOverrideConfig(enabled=False),
     ),
     "agent.room_activity": lambda c: setattr(
         c.agents["helper"],

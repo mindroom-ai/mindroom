@@ -4108,6 +4108,7 @@ The default idle threshold is half the foreground trigger. Set either `threshold
 MindRoom can pay the cache-read price to extend a large, already-warm prompt cache without generating a reply or changing conversation history.
 This applies only to unresolved Matrix threads that replay all history on a supported one-hour Claude cache (direct Anthropic or OpenRouter Messages or Chat Completions), and only when idle compaction has not sent a request for that reply.
 Configure both `cache_read` and `cache_write` for the model and its applicable pricing tier; MindRoom does not pay to refresh without explicit rates that show a saving.
+Keep-warm skips API credentials supplied through `*_FILE` environment variables.
 Keep-warm does not reset configured inactivity timers for compaction or a [cold-cache model switch](https://docs.mindroom.chat/configuration/models/).
 
 Set `defaults.prompt_cache_keep_warm` globally, or override individual fields on an agent or team:
@@ -4118,10 +4119,10 @@ Set `defaults.prompt_cache_keep_warm` globally, or override individual fields on
 | `min_tokens` | int, >= 1 | `50000` | Minimum cached input tokens reported by the last reply |
 | `max_pings` | int, >= 0 | `1` | Upper limit on refresh requests after one reply; `0` disables them |
 
-For OpenRouter Messages and Chat Completions, automatic paid refresh requires `provider.only: [anthropic]` on the effective request body.
-For either API, add this to the model's configuration:
+For OpenRouter Messages or Chat Completions, use a supported Claude model ID with an `anthropic/` or `~anthropic/` prefix and pin the upstream to Anthropic with `provider.only: [anthropic]`:
 
 ```yaml
+id: anthropic/claude-opus-5-5
 extra_kwargs:
   request_params:
     extra_body:
@@ -8274,7 +8275,7 @@ Audio tokens count at the model's text prices.
 Internal work with no requester (`system:internal`) and usage without a date or requester are not charged.
 A completed agent or team reply's cost counts as soon as the reply finishes, in chat and on the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/).
 Composer edits (`composer_edit`) also count toward the requester's cap immediately when the provider reports usage, including on model refusals.
-Idle prompt-cache refresh pings (`prompt_cache_keep_warm`) count immediately when the provider reports usage, against the cap of the requester whose reply created the cache.
+[Idle prompt-cache refresh pings](https://docs.mindroom.chat/usage/#token-usage) count toward the cap immediately when their exact cost is known; otherwise MindRoom requests a recount.
 A reply that is stopped, fails, or finishes after a tool approval counts once spend is recounted from recorded usage, which such a reply starts soon after it ends.
 Other usage, such as delegated agents, voice calls, and other helper work, counts at the next recount: at startup, about every six hours, when the month starts, when budgets are turned on, and after a config change that adds or removes agents or teams, makes an agent private or shared, or changes model prices, bot accounts, the internal user, or bridge aliases.
 A reply that already started finishes on its model, so the reply that reaches the cap still uses its model and the user's next reply uses the fallback.

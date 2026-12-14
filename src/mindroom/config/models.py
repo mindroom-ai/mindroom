@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import PurePath, PureWindowsPath
-from typing import TYPE_CHECKING, Any, Literal, Self, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, cast
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -82,6 +82,7 @@ __all__ = [
     "ModelPricingTier",
     "ModelTable",
     "PromptCacheKeepWarmConfig",
+    "PromptCacheKeepWarmOverrideConfig",
     "ReasoningConfig",
     "RouterConfig",
     "StreamingConfig",
@@ -660,14 +661,37 @@ class CompactionConfig(BaseModel):
         return self
 
 
+_KeepWarmMinTokens = Annotated[int, Field(ge=1)]
+_KeepWarmMaxPings = Annotated[int, Field(ge=0)]
+
+
 class PromptCacheKeepWarmConfig(BaseModel):
     """Cost and size limits for refreshing a warm prompt cache in an idle thread."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     enabled: bool = Field(default=True, description="Refresh proven warm prompt caches on eligible idle threads")
-    min_tokens: int = Field(default=50_000, ge=1, description="Minimum cached input tokens reported by the last reply")
-    max_pings: int = Field(default=1, ge=0, description="Maximum refresh requests after a reply; zero disables them")
+    min_tokens: _KeepWarmMinTokens = Field(
+        default=50_000,
+        description="Minimum cached input tokens reported by the last reply",
+    )
+    max_pings: _KeepWarmMaxPings = Field(
+        default=1,
+        description="Maximum refresh requests after a reply; zero disables them",
+    )
+
+
+class PromptCacheKeepWarmOverrideConfig(BaseModel):
+    """Per-agent or team keep-warm settings; null fields inherit the defaults."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool | None = Field(default=None, description="Override whether to refresh eligible idle prompt caches")
+    min_tokens: _KeepWarmMinTokens | None = Field(default=None, description="Override the minimum cached input tokens")
+    max_pings: _KeepWarmMaxPings | None = Field(
+        default=None,
+        description="Override the maximum refresh requests per reply",
+    )
 
 
 def resolve_prompt_cache_keep_warm(config: Config, entity_name: str) -> PromptCacheKeepWarmConfig:
@@ -675,7 +699,7 @@ def resolve_prompt_cache_keep_warm(config: Config, entity_name: str) -> PromptCa
     defaults = config.defaults.prompt_cache_keep_warm
     entity = config.agents.get(entity_name) or config.teams.get(entity_name)
     override = entity.prompt_cache_keep_warm if entity is not None else None
-    return defaults if override is None else defaults.model_copy(update=override.model_dump(exclude_unset=True))
+    return defaults if override is None else defaults.model_copy(update=override.model_dump(exclude_none=True))
 
 
 class DefaultsConfig(BaseModel):

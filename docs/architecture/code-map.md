@@ -278,7 +278,7 @@ Matrix sync callback
 | `orchestration/server_state.py` | Each entity's runtime origin, worker computer, and role, published per room as state so MindRoom Chat finds its server and shows what the entity does |
 | `orchestration/services.py` | `RuntimeService` for syncing and stopping long-running services, and `RuntimeBinder` for binding and withdrawing capabilities tied to the active config and bots |
 | `orchestration/call_transcripts_runtime.py` | The call transcript service in the runtime: the steward it reads each room through and the poster it posts through, the loop that checks calls every 15 seconds (while call transcripts are off, only holding calls to the one-day limit), the service the API routes reach, and the agent call in a room, read through the agent answering calls there |
-| `orchestration/idle_compaction_runtime.py` | In-memory idle-compaction queue fed by finished Matrix turns, warm-frame lookup, foreground guards, and optimistic commit admission |
+| `orchestration/idle_compaction_runtime.py` | Shared idle compaction and keep-warm queue, with foreground guards, commit admission, and lease invalidation on reload |
 | `orchestration/tool_job_runtime.py` | Managed job lifecycle: recovery, revocation, published jobs state, follow-ups, and retention |
 | `orchestration/script_runtime.py` | Background script lifecycle: startup recovery of preserved runs, reload revocation, maintenance passes, the published worker lease, and when script tools are served |
 | `orchestration/workflow_runtime.py` | Builds the workflow store and engine on the script runtime, ties the engine's life to the orchestrator's, and follows each script-runtime pass by settling runs whose attempts ended, resuming interrupted ones with their owner's live context, and pruning runs past the script retention |
@@ -441,7 +441,7 @@ Matrix sync callback
 | `providers/key_checks.py` | The request that proves a provider API key valid, which `mindroom doctor` and the dashboard's provider setup send |
 | `providers/names.py` | `provider_route`, the route a configured provider value selects with aliases such as `gemini` resolved, which model dispatch and the wire adapters compare, and `ROUTE_PROVIDERS`, the provider name of each route the provider registry builds, whose routes config validation accepts as a model's `provider`, in a module that imports nothing |
 | `providers/prompt_cache_policy.py` | Choose the cache lifetime of a configured model without building its provider |
-| `providers/identity.py` | `model_identity`, a configured model's provider name and effective model ID read from its config alone, which every provider builder and pricing take |
+| `providers/identity.py` | Configured model identity (`model_identity`), runtime endpoint resolution (`resolve_base_url`), and session cache keys (`session_warm_key`) |
 | `providers/anthropic/messages.py` | The Claude adapter (`ModelProvider`) for the direct API, Vertex AI, and Bedrock Mantle routes, with their client factories, error mapping, and `build_provider` |
 | `providers/claude_code/` | Claude Code subscription adapter: lazy SDK loading, isolated prompts and MCP tools, and parked process continuation |
 | `providers/github_copilot/` | GitHub Copilot adapter: spawned SDK runtime, verified tool inventory, and external tool handoff |
@@ -516,7 +516,7 @@ Matrix sync callback
 | `history/idle_keep_warm.py` | Keeps large, proven warm cache prefixes alive on eligible idle threads without writing conversation history |
 | `history/idle_policy.py` | Pure choice of when to compact, refresh, or stop against the quiet clock and the cache clock |
 | `history/warm_frames.py` | Bounded manual-compaction frames and completed-answer refresh evidence |
-| `history/warm_replay.py` | Verifies exact live replay for an idle cache refresh |
+| `history/warm_replay.py` | Rebuilds and verifies exact live cache replay, prepares warm fork requests, and pins the cached reply at send time |
 | `history/summary_fork.py` | Cache-warm fork compaction eligibility, prompt construction, and fold-basis verification |
 | `history/summary_message.py` | The compaction summary as a user message: its text, its scope or run-local marker, and the marker that replays the scope's summary after a mid-turn compacted prompt |
 | `history/session_runs.py` | The follower background readers share: a conversation's Matrix turns in log order, read in one snapshot with what a redaction would cut, the due scan, backoff, and where a conversation never read starts |
@@ -526,7 +526,7 @@ Matrix sync callback
 | `llm/prompt_cache.py` | Decide when a cache is safe to reuse or its prefix safe to change, independently of reported token usage |
 | `history/request_size.py` | The one sizing rule of every model request: the latest answer's reported size when the request extends that answer's request, else the route's estimate; and the frame a reply's requests hold around its history |
 | `history/runtime.py` | Prepares a scope's history before a reply (replay plan and compaction check), runs live manual compaction, and coordinates compaction lifecycle reporting |
-| `history/idle_compaction.py` | Cache-aware quietness, replay threshold and gain checks, and compaction only through a warm fork of the conversation's model |
+| `history/idle_compaction.py` | Loads framed idle sessions, checks replay thresholds and gains, and compacts through a warm fork of the conversation's model |
 | `history/compaction.py` | Scoped compaction persistence, hook emission, and lifecycle orchestration for stored scopes and running turns |
 | `history/native_checkpoint.py` | On-demand provider compaction of a persisted prefix and guarded attachment of the result to its final answer |
 | `history/summarizer.py` | Pure compaction summarization engine: summary model loading, cache-warm fork attempt, lazy native-checkpoint scan, and XML chunking |

@@ -185,6 +185,7 @@ The default idle threshold is half the foreground trigger. Set either `threshold
 MindRoom can pay the cache-read price to extend a large, already-warm prompt cache without generating a reply or changing conversation history.
 This applies only to unresolved Matrix threads that replay all history on a supported one-hour Claude cache (direct Anthropic or OpenRouter Messages or Chat Completions), and only when idle compaction has not sent a request for that reply.
 Configure both `cache_read` and `cache_write` for the model and its applicable pricing tier; MindRoom does not pay to refresh without explicit rates that show a saving.
+Keep-warm skips API credentials supplied through `*_FILE` environment variables.
 Keep-warm does not reset configured inactivity timers for compaction or a [cold-cache model switch](models.md).
 
 Set `defaults.prompt_cache_keep_warm` globally, or override individual fields on an agent or team:
@@ -195,10 +196,10 @@ Set `defaults.prompt_cache_keep_warm` globally, or override individual fields on
 | `min_tokens` | int, >= 1 | `50000` | Minimum cached input tokens reported by the last reply |
 | `max_pings` | int, >= 0 | `1` | Upper limit on refresh requests after one reply; `0` disables them |
 
-For OpenRouter Messages and Chat Completions, automatic paid refresh requires `provider.only: [anthropic]` on the effective request body.
-For either API, add this to the model's configuration:
+For OpenRouter Messages or Chat Completions, use a supported Claude model ID with an `anthropic/` or `~anthropic/` prefix and pin the upstream to Anthropic with `provider.only: [anthropic]`:
 
 ```yaml
+id: anthropic/claude-opus-5-5
 extra_kwargs:
   request_params:
     extra_body:
