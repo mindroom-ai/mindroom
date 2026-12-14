@@ -471,11 +471,7 @@ async def fetch_room_thread_state(
     """Validate the listing cursor, then read room state for the mode and workflow labels."""
     _load_thread_cursor(page_token, room_id, client, workflow)
     try:
-        state = await (
-            client.room_get_state(room_id)
-            if event_types is None
-            else read_filtered_room_state(client, room_id, event_types)
-        )
+        state = await read_filtered_room_state(client, room_id, event_types)
     except (ClientError, TimeoutError) as exc:
         raise RoomThreadsPageError(response=f"{type(exc).__name__}: {exc}") from exc
     if not isinstance(state, nio.RoomGetStateResponse):

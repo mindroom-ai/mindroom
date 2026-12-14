@@ -122,7 +122,6 @@ async def invite_configured_user_to_managed_rooms(
             snapshot = await read_room_state(client, room_id, event_types=("m.room.member",))
             if snapshot is None:
                 continue
-            snapshot.require_fetched("m.room.member")
             membership = snapshot.events.get(("m.room.member", user_id), {}).get("membership")
             if membership not in {"join", "invite", "ban"} and not await invite_to_room(client, room_id, user_id):
                 logger.warning("room_invite_failed", room_id=room_id, user_id=user_id)

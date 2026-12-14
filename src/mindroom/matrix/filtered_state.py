@@ -23,9 +23,11 @@ AUTHORIZATION_STATE_TYPES: tuple[str, ...] = (
 async def read_filtered_room_state(
     client: nio.AsyncClient,
     room_id: str,
-    event_types: Collection[str],
+    event_types: Collection[str] | None,
 ) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
-    """Use the client's strict reader when implemented, otherwise read full state."""
+    """Read full state unless types are specified and the client has a strict reader."""
+    if event_types is None:
+        return await client.room_get_state(room_id)
     # Instance attribute lookup can manufacture this method on unspecced mocks.
     reader = getattr(type(client), "room_get_filtered_state", None)
     if callable(reader):

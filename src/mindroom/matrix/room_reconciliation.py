@@ -65,11 +65,7 @@ async def read_room_state(
     """Fetch full state or state for the specified types; unreadable state is not an empty room."""
     fetched_types = None if event_types is None else frozenset(event_types)
     try:
-        response = await (
-            client.room_get_state(room_id)
-            if event_types is None
-            else read_filtered_room_state(client, room_id, event_types)
-        )
+        response = await read_filtered_room_state(client, room_id, event_types)
     except (aiohttp.ClientError, TimeoutError, ValueError):
         logger.warning("room_reconciliation_state_read_failed", room_id=room_id, exc_info=True)
         return None

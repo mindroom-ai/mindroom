@@ -253,10 +253,10 @@ class MatrixRoomTools(Toolkit):
 
         error_extra: dict[str, object] = {"event_type": event_type} if event_type is not None else {}
         try:
-            response = await (
-                context.client.room_get_state(room_id)
-                if event_type is None
-                else read_filtered_room_state(context.client, room_id, (*AUTHORIZATION_STATE_TYPES, event_type))
+            response = await read_filtered_room_state(
+                context.client,
+                room_id,
+                None if event_type is None else (*AUTHORIZATION_STATE_TYPES, event_type),
             )
         except (ClientError, TimeoutError) as exc:
             return self._payload(

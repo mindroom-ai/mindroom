@@ -527,7 +527,6 @@ async def reconcile_managed_rooms(
                     )
                     if snapshot is None:
                         continue
-                    snapshot.require_fetched("m.room.member")
                     membership = snapshot.events.get(("m.room.member", client.user_id), {})
                     if membership.get("membership") != "join":
                         logger.warning("Managed room is not joined; skipping policy", room_id=room_id)
@@ -768,8 +767,6 @@ async def ensure_server_emoji_room(
         if room_id is not None
         else None
     )
-    if snapshot is not None:
-        snapshot.require_fetched(_POWER_LEVELS_EVENT_TYPE, "m.room.canonical_alias")
     levels = snapshot.events.get((_POWER_LEVELS_EVENT_TYPE, "")) if snapshot is not None else None
     if room_id is None or snapshot is None or levels is None:
         return None

@@ -85,7 +85,6 @@ async def matrix_room_policies(
             snapshot = await read_room_state(client, room_id, event_types=_POLICY_STATE_TYPES)
             if snapshot is None:
                 raise _policies_unavailable()
-            snapshot.require_fetched(*_POLICY_STATE_TYPES)
             events = snapshot.events
         rooms[room_key] = {
             "configured": room_key in configured,
