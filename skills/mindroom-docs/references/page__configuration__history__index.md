@@ -180,7 +180,8 @@ The default idle threshold is half the foreground trigger. Set either `threshold
 
 MindRoom can pay the cache-read price to extend a large, already-warm prompt cache without generating a reply or changing conversation history.
 This applies only to unresolved Matrix threads that replay all history on a supported one-hour Claude cache (direct Anthropic or OpenRouter Messages or Chat Completions), and only when idle compaction has not sent a request for that reply.
-Keep-warm stops on a miss, new conversation activity, or when it reaches its per-reply cap, which configured cache prices can lower further.
+Configure both `cache_read` and `cache_write` for the model and its applicable pricing tier; MindRoom does not pay to refresh without explicit rates that show a saving.
+Keep-warm does not reset configured inactivity timers for compaction or a [cold-cache model switch](https://docs.mindroom.chat/configuration/models/).
 
 Set `defaults.prompt_cache_keep_warm` globally, or override individual fields on an agent or team:
 
@@ -188,7 +189,7 @@ Set `defaults.prompt_cache_keep_warm` globally, or override individual fields on
 | --- | --- | --- | --- |
 | `enabled` | bool | `true` | Set `false` to opt out without disabling compaction |
 | `min_tokens` | int, >= 1 | `50000` | Minimum cached input tokens reported by the last reply |
-| `max_pings` | int, >= 0 | `3` | Upper limit on refresh requests after one reply; `0` disables them |
+| `max_pings` | int, >= 0 | `1` | Upper limit on refresh requests after one reply; `0` disables them |
 
 ### Manual compaction
 
