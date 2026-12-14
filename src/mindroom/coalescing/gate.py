@@ -662,15 +662,6 @@ class CoalescingGate:
         gate.queue.append(admission)
 
     @staticmethod
-    def _front_normal_run_length(
-        gate: _GateEntry,
-        *,
-        run_limit: int | None,
-        max_receipt_time: float | None = None,
-    ) -> int:
-        return CoalescingGate._normal_run_length(gate.queue, run_limit=run_limit, max_receipt_time=max_receipt_time)
-
-    @staticmethod
     def _normal_run_length(
         queued: Sequence[_QueuedEvent],
         start: int = 0,
@@ -688,15 +679,6 @@ class CoalescingGate:
                 break
             count += 1
         return count
-
-    @staticmethod
-    def _front_live_run_length(
-        gate: _GateEntry,
-        *,
-        run_limit: int | None,
-        max_receipt_time: float | None = None,
-    ) -> int:
-        return CoalescingGate._live_run_length(gate.queue, run_limit=run_limit, max_receipt_time=max_receipt_time)
 
     @staticmethod
     def _live_run_length(
@@ -730,7 +712,7 @@ class CoalescingGate:
         *,
         run_limit: int | None,
     ) -> bool:
-        normal_count = CoalescingGate._front_live_run_length(gate, run_limit=run_limit)
+        normal_count = CoalescingGate._live_run_length(gate.queue, run_limit=run_limit)
         return normal_count < len(gate.queue)
 
     def _turn_length(
@@ -752,7 +734,7 @@ class CoalescingGate:
 
     def _front_turn_complete(self, gate: _GateEntry, *, run_limit: int | None) -> bool:
         """Return whether the front turn is complete: another turn's event follows it, or it ends a submission or text."""
-        count = self._front_live_run_length(gate, run_limit=run_limit)
+        count = self._live_run_length(gate.queue, run_limit=run_limit)
         if self._turn_length(gate.queue, run_limit=run_limit) < count:
             return True
         if (submission := self._front_submission(gate, run_limit=run_limit)) is not None:
@@ -766,7 +748,7 @@ class CoalescingGate:
     def _front_debounce_seconds(self, gate: _GateEntry, *, run_limit: int | None) -> float:
         if (submission := self._front_submission(gate, run_limit=run_limit)) is not None and submission.more:
             return _SUBMISSION_WAIT_SECONDS
-        count = self._front_live_run_length(gate, run_limit=run_limit)
+        count = self._live_run_length(gate.queue, run_limit=run_limit)
         if count and pending_event_is_text(gate.queue[count - 1].pending_event):
             return max(gate.queue[count - 1].pending_event.text_debounce_seconds, 0.0)
         return max(self._debounce_seconds(), 0.0)
@@ -1143,7 +1125,7 @@ class CoalescingGate:
 
     async def _wait_for_front_split_reply(self, gate: _GateEntry) -> bool:
         """Wait while the split reply leading the queue misses segments, and return whether one leads it."""
-        split = self._front_split_reply(gate)
+        split = self._split_reply(gate.queue)
         if split is None:
             return False
         front = gate.queue[0]
@@ -1152,12 +1134,8 @@ class CoalescingGate:
             await self._wait_for_deadline(gate, split.until)
             if self._normal_front(gate) is not front:
                 break
-            split = self._front_split_reply(gate)
+            split = self._split_reply(gate.queue)
         return True
-
-    @staticmethod
-    def _front_split_reply(gate: _GateEntry) -> _FrontSplitReply | None:
-        return CoalescingGate._split_reply(gate.queue)
 
     @staticmethod
     def _split_reply(queued: Sequence[_QueuedEvent], start: int = 0) -> _FrontSplitReply | None:
@@ -1181,9 +1159,6 @@ class CoalescingGate:
         until = front.receipt_time + _SPLIT_REPLY_WAIT_SECONDS
         arrived = 1 + sum(continuations)
         return _FrontSplitReply(length=length, waits=arrived < first.count and time.monotonic() < until, until=until)
-
-    def _front_run_limit(self, key: CoalescingKey, gate: _GateEntry) -> int | None:
-        return self._run_limit(key, gate.queue)
 
     def _run_limit(
         self,
@@ -1445,7 +1420,7 @@ class CoalescingGate:
         # FIFO order, so any remaining lane work belongs to a later turn.
         # An open submission that reached its bound still waits for matching
         # in-flight lane work from the same submission, not unrelated later work.
-        run_limit = self._front_run_limit(key, gate)
+        run_limit = self._run_limit(key, gate.queue)
         front_submission = self._front_submission(gate, run_limit=run_limit)
         lane_key = ReceiptLaneKey.for_coalescing_owner(key.room_id, key.owner)
         if lane_key is not None and not (front_submission is not None and not front_submission.more):
@@ -1469,7 +1444,7 @@ class CoalescingGate:
 
         candidate_count = self._turn_length(
             gate.queue,
-            run_limit=self._front_run_limit(key, gate),
+            run_limit=self._run_limit(key, gate.queue),
             max_receipt_time=debounce_result.quiet_deadline,
         )
         if candidate_count == 0:
@@ -1481,10 +1456,6 @@ class CoalescingGate:
             await self._dispatch_claim(key, gate, claimed_admissions)
         if not gate.queue:
             gate.drain_all_requested = False
-
-    @staticmethod
-    def _front_same_run_identity_length(gate: _GateEntry, count: int) -> int:
-        return CoalescingGate._same_run_identity_length(gate.queue, count=count)
 
     @staticmethod
     def _same_run_identity_length(queued: Sequence[_QueuedEvent], start: int = 0, *, count: int) -> int:
@@ -1518,9 +1489,9 @@ class CoalescingGate:
         if self._queued_kind(front) is not QueueKind.NORMAL:
             return False
 
-        candidate_count = self._front_same_run_identity_length(
-            gate,
-            self._front_normal_run_length(gate, run_limit=None),
+        candidate_count = self._same_run_identity_length(
+            gate.queue,
+            count=self._normal_run_length(gate.queue, run_limit=None),
         )
         if candidate_count == 0:
             return False
@@ -1550,7 +1521,7 @@ class CoalescingGate:
 
         debounce_result = await self._wait_for_debounce(
             gate,
-            run_limit=lambda key=key, entry=gate: self._front_run_limit(key, entry),
+            run_limit=lambda key=key, entry=gate: self._run_limit(key, entry.queue),
         )
         # A promotion can replace the front while either debounce wait is suspended.
         if not gate.queue or gate.queue[0] is not front:
