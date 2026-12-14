@@ -347,7 +347,7 @@ def _pause_detached_adoption(monkeypatch: pytest.MonkeyPatch, adoption: str) -> 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("adoption", ["success", "failed_open", "cancel"])
+@pytest.mark.parametrize("adoption", ["success", "failed_open", "cancel", "close_namespace", "kill_pending"])
 async def test_detached_child_survives_only_successful_adoption(
     tmp_path: Path,
     registry: ProcessRegistry,
@@ -365,7 +365,7 @@ async def test_detached_child_survives_only_successful_adoption(
         launch = asyncio.create_task(
             registry.spawn_background(
                 namespace="test",
-                handle=handle,
+                handle=None if adoption == "kill_pending" else handle,
                 argv=["bash", "-c", "read -r; nohup bash -c 'read -r -u 2 && echo alive >&2' </dev/null >/dev/null &"],
                 env=_MINIMAL_ENV,
                 cwd=None,
@@ -391,15 +391,22 @@ async def test_detached_child_survives_only_successful_adoption(
                     assert not launch.done()
                 if adoption == "cancel":
                     launch.cancel()
+                closing_namespace = adoption == "close_namespace" and asyncio.create_task(
+                    registry.close_namespace("test"),
+                )
+                if closing_namespace:
+                    await asyncio.sleep(0)
+                    assert registry.get_process("test", handle) is None
                 pause.release.set()
-                if adoption == "success":
-                    # No loop turn between releasing close and shutdown: finished status is still pending.
+                if adoption in {"success", "kill_pending"}:
+                    # No loop turn between releasing the log and synchronous shutdown.
                     registry.kill_all()
-                elif adoption == "cancel":
+                if adoption == "cancel":
                     with pytest.raises(asyncio.CancelledError):
                         await launch
-                else:
+                elif adoption != "success":
                     assert (await launch).background_rejected
+                    assert not closing_namespace or await closing_namespace == 1
                 loop = asyncio.get_running_loop()
                 probe.setblocking(False)
                 reply = b""
