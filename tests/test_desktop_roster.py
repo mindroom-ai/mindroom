@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -364,6 +366,42 @@ def test_concurrent_confirms_and_targeted_disconnect_do_not_lose_updates(tmp_pat
     state = desktop_configuration_state(load_desktop_credentials(manager, **_SCOPE))
     assert {row.pin.device_id for row in state.devices} == {"TWO", "THREE"}
     assert not state.legacy_untargeted_ok
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shell", [False, True], ids=["desktop_read", "run_desktop_shell"])
+async def test_desktop_configuration_scan_does_not_block_event_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    shell: bool,
+) -> None:
+    """The event loop can run a heartbeat while a synthetic scoped roster scan is stalled."""
+    manager = get_runtime_credentials_manager(test_runtime_paths(tmp_path))
+    seed_desktop_document(manager, _FLAT, **_SCOPE)
+    scope_stat = manager.for_primary_runtime_scope(**_SCOPE).base_path.stat()
+    desktop = DesktopTools(credentials_manager=manager)
+    loop = asyncio.get_running_loop()
+    heartbeat = Event()
+    scandir = os.scandir
+
+    def delayed_scandir(path: int | str = ".") -> os.ScandirIterator[str]:
+        if isinstance(path, int) and os.path.samestat(os.fstat(path), scope_stat):
+            loop.call_soon_threadsafe(heartbeat.set)
+            assert heartbeat.wait(timeout=3), "Event loop is blocked during the Desktop configuration scan"
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", delayed_scandir)
+    # Reject an unknown selector before either tool can dispatch a command.
+    with tool_runtime_context(Mock(spec=ToolRuntimeContext, **_SCOPE, client=object())):
+        if shell:
+            result = await desktop.run_desktop_shell("pwd", computer="missing")
+            assert isinstance(result, str)
+            assert "computer_not_found" in result
+        else:
+            read_result = await desktop.desktop_read("status", computer="missing")
+            assert json.loads(read_result.content)["code"] == "computer_not_found"
+    assert heartbeat.is_set()
 
 
 @pytest.mark.asyncio
