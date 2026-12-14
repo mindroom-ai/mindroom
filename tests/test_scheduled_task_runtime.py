@@ -16,7 +16,7 @@ from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPES
+from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPES
 from mindroom.orchestration.entity_fleet import _FleetShutdown
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.scheduling import runtime as scheduling_runtime
@@ -424,6 +424,47 @@ async def test_removed_agent_alone_in_its_room_stores_its_own_tasks_failure_whil
 
 
 @pytest.mark.asyncio
+async def test_removed_agent_can_settle_its_slot_through_a_steward_removed_in_the_same_batch(tmp_path: Path) -> None:
+    """A departing steward can settle another departing bot's slot without taking over its task or notice."""
+    config, runtime_paths, ids = _config_and_ids(tmp_path, "general", "helper")
+    room = _SharedRoom({ids["general"]: 50, ids["helper"]: 100})
+    room._put(
+        "m.room.power_levels",
+        "",
+        {"users": room.members, "state_default": 50, "events": {SCHEDULED_SLOT_EVENT_TYPE: 100}},
+        ids["helper"],
+    )
+    owner = scheduling_bot(room.client(ids["general"]), agent_name="general")
+    steward = scheduling_bot(room.client(ids["helper"]), agent_name="helper")
+    runtime = _runtime(runtime_paths, config, {"general": owner, "helper": steward})
+    await persist_scheduled_task_state(
+        owner.client,
+        ROOM_ID,
+        _SLOT_ID,
+        _workflow(due=False),
+        config=config,
+        owner_id=ids["general"],
+        writers=runtime,
+    )
+    assert room.task(_SLOT_ID)["sender"] == ids["helper"]
+
+    with patch("mindroom.scheduling.executor.send_scheduled_failure_notice", new=AsyncMock()) as notice:
+        assert await runtime.restore_room(owner, ROOM_ID) == 1
+        await runtime.release({"general", "helper"})
+        await runtime.fail_removed({"general", "helper"})
+
+    with runtime.lend_client(ROOM_ID) as writer:
+        assert writer is None
+    stored = room.task(_SLOT_ID)
+    assert stored["content"]["status"] == "failed"
+    assert stored["content"]["owner"] == ids["general"]
+    assert stored["sender"] == ids["helper"]
+    notice.assert_awaited_once()
+    assert notice.await_args.args[0] is owner.client
+    assert f"Task ID: `{_SLOT_ID}`" in notice.await_args.args[2]
+
+
+@pytest.mark.asyncio
 async def test_removal_settles_every_task_within_one_bound_however_many_the_agent_runs(tmp_path: Path) -> None:
     """Ordinary homeserver latency per task must not leave a removed agent's later tasks pending without a notice."""
     config, runtime_paths, ids = _config_and_ids(tmp_path)
@@ -609,6 +650,10 @@ class _SharedRoom:
             )
 
         async def put_state(*, room_id: str, event_type: str, content: dict[str, Any], state_key: str) -> object:
+            levels = self.events["m.room.power_levels", ""]["content"]
+            required = levels.get("events", {}).get(event_type, levels.get("state_default", 50))
+            if self.members[user_id] < required:
+                return nio.RoomPutStateError("forbidden", "M_FORBIDDEN")
             self._put(event_type, state_key, dict(content), user_id)
             return nio.RoomPutStateResponse(f"${state_key}", room_id)
 

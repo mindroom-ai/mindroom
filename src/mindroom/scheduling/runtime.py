@@ -257,7 +257,7 @@ class ScheduledTaskRuntime:
         return self._start_runner(owner, task.task_id, workflow, handoff=handoff)
 
     async def fail_removed(self, entity_names: set[str]) -> None:
-        """Fail the running tasks of entities removed from the config, while their bots still have their clients.
+        """Fail tasks for the successfully prepared removal batch, while its bots still have their clients.
 
         A removed entity's tasks are never handed to another bot: each of its
         runners ends, and its task is marked failed while the removed bot says
@@ -271,18 +271,20 @@ class ScheduledTaskRuntime:
         for task in cancelled:
             task.cancel()
         await asyncio.gather(*cancelled, return_exceptions=True)
-        bots = self.bots()
+        prepared = {name: bot for name, bot in self.bots().items() if name in entity_names}
         settling = []
         for runner in removed:
-            bot = bots.get(runner.owner)
-            if bot is None or bot.client is None:
+            bot = prepared.get(runner.owner)
+            if bot is None or not bot.running or bot.client is None:
                 logger.warning(
                     "scheduled_task_of_removed_owner_left_pending",
                     owner=runner.owner,
                     task_id=runner.task_id,
                 )
                 continue
-            settling.append(self._fail_owner_removed_task(bot, runner.room_id, runner.task_id, runner.owner))
+            settling.append(
+                self._fail_owner_removed_task(bot, runner.room_id, runner.task_id, runner.owner, prepared=prepared),
+            )
         try:
             async with asyncio.timeout(SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS):
                 await asyncio.gather(*settling)
@@ -293,7 +295,15 @@ class ScheduledTaskRuntime:
                 timeout_seconds=SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS,
             )
 
-    async def _fail_owner_removed_task(self, bot: AgentBot, room_id: str, task_id: str, owner: str) -> None:
+    async def _fail_owner_removed_task(
+        self,
+        bot: AgentBot,
+        room_id: str,
+        task_id: str,
+        owner: str,
+        *,
+        prepared: Mapping[str, AgentBot] | None = None,
+    ) -> None:
         """Mark one pending task failed because its owner was removed, and say so where it posts; log any failure."""
         client = bot.client
         assert client is not None
@@ -304,7 +314,10 @@ class ScheduledTaskRuntime:
                     return
                 if task.workflow.pre_approved_call:
                     await withdraw_scheduled_call(task_id, reason=_OWNER_REMOVED_REASON)
-                await _save_task_status(client, task, "failed", writers=self)
+                # Admit the prepared steward alongside non-fenced bots for this write alone.
+                steward = room_steward(prepared, room_id) if prepared is not None else None
+                prepared_client = steward.client if steward is not None else None
+                await _save_task_status(prepared_client or client, task, "failed", writers=self)
             logger.warning("scheduled_task_failed_owner_removed", room_id=room_id, task_id=task_id, owner=owner)
             await scheduling_executor.send_scheduled_failure_notice(
                 client,
@@ -370,8 +383,8 @@ class ScheduledTaskRuntime:
 
         The steward reads and writes the room's schedule state for the bots and the schedule API.
         The loan counts as that bot's operation in flight, so its stop waits for it within the stop's bound.
-        A stopping bot is lent only to itself, as the bot whose ``own`` client asks: a removed bot stores its tasks'
-        failure this way.
+        A stopping bot is eligible only when it is the bot whose ``own`` client asks. Removal settlement can pass
+        its batch's prepared steward as that client for one state write.
         None is lent where no such bot runs.
         """
         bots = {name: bot for name, bot in self.bots().items() if bot not in self._fenced or bot.client is own}
