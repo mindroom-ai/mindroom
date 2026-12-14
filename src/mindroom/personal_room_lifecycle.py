@@ -163,17 +163,20 @@ class PersonalRoomLifecycle:
         settings = self.runtime.config.personal_rooms
         return settings is not None and room_id in resolve_room_aliases(settings.onboarding_rooms, self.runtime_paths)
 
-    def config_changed(self) -> None:
-        """Revisit existing records and optional backfill after a configuration reload."""
+    def config_changed(self, *, reconcile: bool = False) -> None:
+        """Invalidate old results and hand grant-blocked work to the current configuration."""
+        reconcile |= bool(self._pending_grants)
         self._config_revision += 1
         self._reconciled = False
         self._completed_candidates.clear()
         self._candidate_backoff.clear()
         self._pending_grants.clear()
         self._membership_changed.clear()
+        self._next_reconciliation_at = 0.0
         if self.runtime.config.personal_rooms is None:
             self._retry_candidates.clear()
-        self._next_reconciliation_at = 0.0
+        elif reconcile:
+            self._reconcile_now()
 
     def target_ready(self) -> None:
         """Reconcile at once because a user's own agent has just finished its first sync."""
@@ -181,8 +184,7 @@ class PersonalRoomLifecycle:
 
     def root_space_ready(self) -> None:
         """Revisit records that may have reconciled before room setup made the root Space available."""
-        self.config_changed()
-        self._reconcile_now()
+        self.config_changed(reconcile=True)
 
     def membership_changed(self, room_id: str, event_id: str) -> None:
         """Retry at once each requester whose personal room is this room and failed its imported-roster check.
@@ -206,12 +208,17 @@ class PersonalRoomLifecycle:
         self._retry_at_once(ready)
 
     def _track_pending_grant(self, candidate: tuple[str, str], error: Exception, revision: int) -> None:
-        if isinstance(error, PersonalRoomMembershipPendingError) and revision == self._config_revision:
+        if not isinstance(error, PersonalRoomMembershipPendingError):
+            return
+        if revision != self._config_revision:
+            # A reload overtook the failure. Recheck current policy without saving the old target's callback.
+            if self.onboards_from(candidate[1]):
+                self._reconcile_now()
+        elif error.resolved():
             # Publication may have happened while the failed attempt unwound (e.g. releasing its room lock).
-            if error.resolved():
-                self._retry_at_once({candidate})
-            else:
-                self._pending_grants[candidate] = error.resolved
+            self._retry_at_once({candidate})
+        else:
+            self._pending_grants[candidate] = error.resolved
 
     def _retry_at_once(self, candidates: set[tuple[str, str]]) -> None:
         """Mark candidates to retry without their delay, starting a pass only for ones not marked yet."""

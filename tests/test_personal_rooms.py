@@ -1994,8 +1994,11 @@ async def test_genuine_rejoin_reinvites_existing_personal_room(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("trigger", ["live_first", "live_rejoin", "sweep", "publication_in_flight", "disable"])
-async def test_membership_publication_wakes_only_grant_blocked_onboarding(  # noqa: PLR0915 - one ordered lifecycle
+@pytest.mark.parametrize(
+    "trigger",
+    ["live_first", "live_rejoin", "sweep", "publication_in_flight", "live_reload", "live_reload_in_flight", "disable"],
+)
+async def test_membership_publication_wakes_only_grant_blocked_onboarding(  # noqa: C901, PLR0915 - one ordered lifecycle
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     trigger: str,
@@ -2004,13 +2007,14 @@ async def test_membership_publication_wakes_only_grant_blocked_onboarding(  # no
     alice, bob, lobby, personal = "@alice:localhost", "@bob:localhost", "!lobby:localhost", "!personal1:localhost"
     server = MatrixServer()
     live = trigger.startswith("live") or trigger == "disable"
-    rejoin = trigger == "live_rejoin"
+    rejoin = trigger in {"live_rejoin", "live_reload"}
+    publication_in_flight = trigger in {"publication_in_flight", "live_reload_in_flight"}
     router, target = bots(tmp_path, server, monkeypatch, backfill=not live)
     runtime = router.orchestrator
     lifecycle = router._personal_room_lifecycle
     clock = 1000.0
     monkeypatch.setattr("mindroom.personal_room_lifecycle.monotonic", lambda: clock)
-    runtime.config.rooms["unavailable"] = runtime.config.rooms["lobby"]
+    runtime.config.rooms["unavailable"] = runtime.config.rooms["lobby"].model_copy()
     runtime.config.agents["helper"].access = ResponderAccessConfig(
         users=[bob],
         members_of_rooms=["lobby", "unavailable"],
@@ -2027,6 +2031,13 @@ async def test_membership_publication_wakes_only_grant_blocked_onboarding(  # no
     async def publish(rooms: list[str]) -> None:
         joined.return_value = nio.JoinedRoomsResponse(rooms)
         assert await runtime.refresh_agent_reply_memberships() == "read_failed"  # Another grant is still unresolved.
+
+    def reload_topic() -> None:
+        config = runtime.config.model_copy(deep=True)
+        config.rooms["lobby"].description = "Updated lobby topic"
+        runtime.config = config
+        router.apply_published_config()
+        target.apply_published_config()
 
     await publish([lobby])
     if rejoin:
@@ -2051,10 +2062,12 @@ async def test_membership_publication_wakes_only_grant_blocked_onboarding(  # no
         try:
             return await ensure(*args, **kwargs)
         except ReplyMembershipPendingError:
+            if trigger == "live_reload_in_flight":
+                reload_topic()
             await publish([lobby])
             raise
 
-    attempts = AsyncMock(side_effect=ensure_with_publication if trigger == "publication_in_flight" else ensure)
+    attempts = AsyncMock(side_effect=ensure_with_publication if publication_in_flight else ensure)
     monkeypatch.setattr(target.personal_rooms, "ensure", attempts)
     monkeypatch.setattr(server, "room_get_state", lose_observer)
     if live:
@@ -2063,7 +2076,7 @@ async def test_membership_publication_wakes_only_grant_blocked_onboarding(  # no
         lifecycle.schedule_reconciliation()
         await drain()
         assert server.membership("!personal2:localhost", bob) == "invite"  # A ready candidate was not held.
-    if trigger != "publication_in_flight":
+    if not publication_in_flight:
         before = attempts.await_count
         await publish([])
         await publish([])
@@ -2079,8 +2092,13 @@ async def test_membership_publication_wakes_only_grant_blocked_onboarding(  # no
             assert attempts.await_count == before
             invite.assert_not_awaited()
             return
+        if trigger == "live_reload":
+            reload_topic()
+            # Let a new-revision pass run before the reload's room setup publishes the grant.
+            await drain()
+            invite.assert_not_awaited()
         await publish([lobby])
-        await drain()
+    await drain()
 
     assert invite.await_count == (1 if live else 2)
     assert server.membership(personal, alice) == ("leave" if rejoin else None)
