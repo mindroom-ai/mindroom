@@ -46,22 +46,28 @@ class _ThreadSummaryBaselines:
         default_factory=lambda: defaultdict(asyncio.Lock),
         init=False,
     )
-    _provisional_titles: set[tuple[str, str, frozenset[str]]] = field(default_factory=set, init=False)
+    _provisional_titles: dict[tuple[str, str], set[frozenset[str]]] = field(default_factory=dict, init=False)
     _superseded_provisional_titles: set[tuple[str, str]] = field(default_factory=set, init=False)
     _retry_after: dict[tuple[str, str], float] = field(default_factory=dict, init=False)
     _finalized: set[tuple[str, str]] = field(default_factory=set, init=False)
 
     def claim_provisional_title(self, room_id: str, thread_id: str, prompt_event_ids: Collection[str]) -> bool:
         """Claim one attempt per prompt set, leaving a larger split opening eligible if the earlier set was stale."""
-        key = (room_id, thread_id, frozenset(prompt_event_ids))
-        if key in self._provisional_titles:
+        key = (room_id, thread_id)
+        if key in self._superseded_provisional_titles:
             return False
-        self._provisional_titles.add(key)
+        claimed_prompt_sets = self._provisional_titles.setdefault(key, set())
+        prompt_set = frozenset(prompt_event_ids)
+        if prompt_set in claimed_prompt_sets:
+            return False
+        claimed_prompt_sets.add(prompt_set)
         return True
 
     def supersede_provisional_title(self, room_id: str, thread_id: str) -> None:
         """Block further prompt-only titles after delivering a reply or sending a provisional title."""
-        self._superseded_provisional_titles.add((room_id, thread_id))
+        key = (room_id, thread_id)
+        self._provisional_titles.pop(key, None)
+        self._superseded_provisional_titles.add(key)
 
     def provisional_title_superseded(self, room_id: str, thread_id: str) -> bool:
         """Return whether a delivered reply or a sent provisional title rules out further prompt-only titles."""

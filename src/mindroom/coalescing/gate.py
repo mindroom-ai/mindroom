@@ -646,7 +646,7 @@ class CoalescingGate:
         run_limit: int | None,
         max_receipt_time: float | None = None,
     ) -> int:
-        """Keep later adaptive text behind an already complete live utterance."""
+        """Keep later adaptive text or open submissions behind an already complete live utterance."""
         normal_count = CoalescingGate._front_normal_run_length(
             gate,
             run_limit=run_limit,
@@ -655,12 +655,13 @@ class CoalescingGate:
         immediate_count = 0
         for count, queued in enumerate(islice(gate.queue, normal_count), start=1):
             pending = queued.pending_event
-            if pending_event_is_text(pending):
-                if pending.text_debounce_seconds > 0:
-                    if immediate_count:
-                        return immediate_count
-                else:
-                    immediate_count = count
+            is_text = pending_event_is_text(pending)
+            marker = submission_marker(pending)
+            if (marker is not None and marker.more) or (is_text and pending.text_debounce_seconds > 0):
+                if immediate_count:
+                    return immediate_count
+            elif is_text:
+                immediate_count = count
         return normal_count
 
     @staticmethod

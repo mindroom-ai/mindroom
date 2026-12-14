@@ -1893,6 +1893,34 @@ async def test_text_dispatches_immediately_while_the_senders_other_submission_is
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("upload", [False, True], ids=["text", "upload"])
+async def test_later_open_submission_does_not_delay_immediate_text(*, upload: bool) -> None:
+    """The complete text turn dispatches before the next submission's final event arrives."""
+    gate, batches = _recording_gate(60.0)
+    key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
+    first_id, open_id, final_id = "$text:localhost", "$open:localhost", "$final:localhost"
+    opening = (
+        _image_pending(open_id, 1_000_100, submission=_open())
+        if upload
+        else _pending(_text_event(open_id, "more to come", 1_000_100, submission=_open()))
+    )
+
+    try:
+        # Queue both events before the drain first inspects the run.
+        await _admit_ready(gate, key, _pending(_text_event(first_id, "hello", 1_000_000)))
+        await _admit_ready(gate, key, opening)
+        await _wait_for(lambda: bool(batches), deadline_seconds=1.0)
+        assert [batch.handled_turn.source_event_ids for batch in batches] == [(first_id,)]
+        assert gate.has_pending_source_event(open_id)
+
+        await _admit_ready(gate, key, _pending(_text_event(final_id, "caption", 1_000_200, submission=_final())))
+        await _wait_for(lambda: len(batches) == 2, deadline_seconds=1.0)
+        assert batches[1].handled_turn.source_event_ids == (open_id, final_id)
+    finally:
+        await gate.drain_all()
+
+
+@pytest.mark.asyncio
 async def test_an_edited_queued_caption_stays_in_its_submission() -> None:
     """Editing a submission's queued caption keeps it with its upload, at room level across a wide origin gap."""
     gate, batches = _recording_gate(0.05)

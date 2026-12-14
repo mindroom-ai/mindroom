@@ -644,6 +644,18 @@ class TestBaselineCounts:
 
         assert thread_summary_baselines.count("!a:x:b", "$c") == 0
 
+    def test_superseding_title_discards_claims(self, thread_summary_baselines: _ThreadSummaryBaselines) -> None:
+        """A superseded thread retains neither earlier prompt sets nor rejected new ones."""
+        baselines = thread_summary_baselines
+        assert baselines.claim_provisional_title(_ROOM, _THREAD, ("$first",))
+        assert baselines.claim_provisional_title(_ROOM, _THREAD, ("$first", "$second"))
+
+        baselines.supersede_provisional_title(_ROOM, _THREAD)
+
+        assert not baselines._provisional_titles
+        assert not baselines.claim_provisional_title(_ROOM, _THREAD, ("$later",))
+        assert not baselines._provisional_titles
+
 
 # -- the state one history records --
 
