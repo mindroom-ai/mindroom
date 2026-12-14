@@ -1569,23 +1569,25 @@ async def test_mid_turn_scoped_and_run_local_fork_compaction(tmp_path: Path, mon
     env = _fork_config(tmp_path, reserve_tokens=500, replay_window_tokens=2_500)
     storage = env[2]
 
-    # 1. Scoped mid-turn: Fold 1 and Fold 2 both exceed replay limit (2k) while fitting 100k -> both fork cache-warm.
-    xml_calls = SummaryCalls()
+    # 1. The first scoped fold can use a warm fork. The second excludes the ephemeral handoff from the
+    # working model's prefix, so it uses XML instead of replaying that handoff to obtain a warm fork.
+    xml_calls = SummaryCalls(summary="## Goal\nFold 2 XML summary")
     scoped_turns = [
         [*calls(tool_call("_probe_tool", "c1"), metrics=usage(1_800, 20))],
         summary_steps("## Goal\nFold 1 forked summary"),
         [*calls(tool_call("_probe_tool", "c2"), metrics=usage(1_800, 20))],
-        summary_steps("## Goal\nFold 2 forked summary"),
         [*answer("All finished", metrics=usage(400, 10))],
     ]
     model = ScriptedModel(scoped_turns)
-    record = await _run_mid_turn(monkeypatch, env, model, "sess-mid-scoped", scoped=True, xml_calls=xml_calls)
-    assert (record.content, xml_calls.inputs, len(model.requests)) == ("All finished", [], 5)
-    for idx in (1, 3):
-        assert model.requests[idx].tools
-        assert is_transient_context(model.requests[idx].messages[-1].content)
+    with capture_logs() as logs:
+        record = await _run_mid_turn(monkeypatch, env, model, "sess-mid-scoped", scoped=True, xml_calls=xml_calls)
+    assert (record.content, len(xml_calls.inputs), len(model.requests)) == ("All finished", 1, 4)
+    assert model.requests[1].tools
+    assert is_transient_context(model.requests[1].messages[-1].content)
+    assert any(entry.get("fork_skip_reason") == "prefix_not_anchored" for entry in logs)
+    assert "untrusted_tool_results" not in xml_calls.inputs[0]
     rows = [r.summary for r in summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-mid-scoped")]
-    assert rows == ["## Goal\nFold 1 forked summary", "## Goal\nFold 2 forked summary"]
+    assert rows == ["## Goal\nFold 1 forked summary", "## Goal\nFold 2 XML summary"]
     assert lookup_fork_frame((storage.path, TEST_AGENT_SCOPE.key, "sess-mid-scoped")) is not None
 
     # 2. Scoped basis mismatch: concurrent run lands in storage during tool call -> skips fork, falls back to XML.

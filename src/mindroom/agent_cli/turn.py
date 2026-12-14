@@ -287,6 +287,15 @@ class LiveTurnTools(TurnToolBridge):
         """Whether this owner's shell reaches CLI routes via the isolated gateway listener."""
         return self.shell_env is not None and self.shell_env.gateway_only
 
+    @property
+    def can_call_through_bash(self) -> bool:
+        """Whether this attempt can admit a new Bash call and one inner CLI call."""
+        return (
+            self.shell_env is not None
+            and not (self._revoked or self._binding_retired or self.control_calls)
+            and self.catalog.can_admit_calls(2)
+        )
+
     def window_parent(self, window: str) -> str | None:
         """Return the logical parent call ID of an open window without exposing its secret."""
         return entry.parent_bash_call_id if (entry := self._windows.get(window)) is not None else None

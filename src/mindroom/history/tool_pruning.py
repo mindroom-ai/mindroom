@@ -150,8 +150,7 @@ def _output_envelope(text: str, *, allow_literal: bool) -> dict[str, object] | N
     return envelope if isinstance(envelope, dict) else None
 
 
-def _saved_output(text: str) -> tuple[str, int, dict[str, object]] | None:
-    envelope = _output_envelope(text, allow_literal=_looks_like_saved_output(text))
+def _saved_output_fields(envelope: dict[str, object] | None) -> tuple[str, int, dict[str, object]] | None:
     if envelope is not None and envelope.get("status") == "saved_to_file":
         path, size = envelope.get("path"), envelope.get("bytes")
         if isinstance(path, str) and path.strip() and type(size) is int and size >= 0:
@@ -162,7 +161,7 @@ def _saved_output(text: str) -> tuple[str, int, dict[str, object]] | None:
 def _tool_output_source(
     text: str,
 ) -> tuple[str, int, dict[str, object]] | re.Match[str] | Literal["inline", "verbatim"]:
-    if saved := _saved_output(text):
+    if saved := _saved_output_fields(_output_envelope(text, allow_literal=_looks_like_saved_output(text))):
         return saved
     if spill := _LEGACY_SPILL.match(text):
         return spill
@@ -171,21 +170,24 @@ def _tool_output_source(
 
 def tool_output_recovery_receipt(text: str) -> dict[str, object] | None:
     """Describe a saved or rejected capture without mistaking a rejection receipt for the original payload."""
-    if saved := _saved_output(text):
-        _, _, envelope = saved
-        keys = ("status", "path", "bytes", "exit_code", "timed_out", "truncated_at_bytes", "notices", "handoff")
-        return {key: envelope[key] for key in keys if key in envelope}
     if spill := _LEGACY_SPILL.match(text):
         return {"status": "saved_to_file", "receipt": f"{spill['header']}{spill['saved_clause']}"}
-    # A plain job notice can follow an error receipt. Unlike the rejected payload, that notice does exist.
+    # The job hook appends plain text to receipts that don't accept a structured note, e.g. a nested CLI outcome.
     notice = ""
     envelope = _output_envelope(text, allow_literal=True)
     if envelope is None:
         head, _, notice = text.lstrip().partition("\n\n")
         envelope = _output_envelope(head, allow_literal=True) if notice else None
-    if envelope is not None and envelope.get("status") == "error" and isinstance(envelope.get("error"), str):
-        notes = {key: envelope[key] for key in ("notices", "handoff") if key in envelope}
-        return {"status": "original_not_captured", **notes, **({"appended_notice": notice} if notice else {})}
+    if envelope is None:
+        return None
+    notes = {key: envelope[key] for key in ("notices", "handoff") if key in envelope}
+    if notice:
+        notes["appended_notice"] = notice
+    if _saved_output_fields(envelope) is not None:
+        keys = ("status", "path", "bytes", "exit_code", "timed_out", "truncated_at_bytes")
+        return {**{key: envelope[key] for key in keys if key in envelope}, **notes}
+    if envelope.get("status") == "error" and isinstance(envelope.get("error"), str):
+        return {"status": "original_not_captured", **notes}
     return None
 
 

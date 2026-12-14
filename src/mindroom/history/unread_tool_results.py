@@ -113,7 +113,8 @@ class UnreadToolResults:
             records[index] = compact[index]
             trial = size(self._render(records, media=False))
             if trial[1] <= target:
-                return trial
+                with_media = size(self._render(records, media=True)) if self.media else trial
+                return with_media if with_media[1] <= target else trial
             if trial[1] < best[1]:
                 best = trial
             else:

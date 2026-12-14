@@ -615,7 +615,7 @@ def test_mid_turn_reload_preserves_unknown_reply_window(tmp_path: Path) -> None:
         turn_recorder=None,
         allow_tool_output_pruning=False,
         pruned_tool_output_version=0,
-        allow_unread_tool_output_lookup=False,
+        unread_tool_output_lookup_allowed=None,
     )
     reloaded = config.model_copy(deep=True)
     reloaded.models["default"] = ModelConfig(provider="openai", id="smaller-reply", context_window=8_000)

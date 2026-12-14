@@ -11,8 +11,8 @@ likewise has the hook that publishes a delegated child's usage, which does nothi
 (``mindroom.delegation.lifecycle.child_usage_hook``).
 
 The loop lets a hook's exception fail the run, so a mistake in a hook the run depends on surfaces. A hook whose
-work a reply can do without catches and logs that work's failures itself: mid-turn compaction sends the request
-uncompacted when its summary or storage fails, and the queued-message and job notices carry on without a judgment,
+work a reply can do without catches and logs that work's failures itself: mid-turn compaction can send a request that
+fits uncompacted if its summary or storage fails, and the queued-message and job notices carry on without a judgment,
 a Matrix reaction, or a job acknowledgement that failed.
 """
 
@@ -24,6 +24,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from mindroom import ai_runtime
+from mindroom.agent_cli.lifetime import cli_can_call_through_bash
 from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHook
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
@@ -182,6 +183,7 @@ def agent_loop_hooks(
         turn,
         model=build.spec.model,
         allow_unread_tool_output_lookup=offered_tool_output_version(build.spec) == PRUNED_TOOL_OUTPUT_VERSION,
+        lookup_via_cli=build.surface.mode == "minimal" and build.surface.worker_sandbox is None,
         scope=HistoryScope(kind="agent", scope_id=agent_name),
         history_settings=build.history_settings,
         deferred_tools=build.request_template.deferred_tools,
@@ -305,6 +307,7 @@ def _loop_hooks(
     scope: HistoryScope,
     history_settings: ResolvedHistorySettings,
     deferred_tools: DeferredTools,
+    lookup_via_cli: bool = False,
     show_tool_limit: bool = True,
     tool_middleware: tuple[ToolMiddleware, ...],
     participation: ParticipationGate | None,
@@ -359,6 +362,7 @@ def _loop_hooks(
     control = turn.loop_control
     if control is not None:
         before_request.append(control.before_compaction)
+
     before_request.append(
         mid_turn_compaction_hook(
             config=turn.config,
@@ -376,7 +380,11 @@ def _loop_hooks(
             inputs=turn.history_inputs,
             allow_tool_output_pruning=turn.allow_tool_output_pruning,
             pruned_tool_output_version=turn.pruned_tool_output_version,
-            allow_unread_tool_output_lookup=allow_unread_tool_output_lookup,
+            unread_tool_output_lookup_allowed=(
+                (lambda state: not lookup_via_cli or cli_can_call_through_bash(state.record.run_id))
+                if allow_unread_tool_output_lookup
+                else None
+            ),
             on_handoff_folded=clear_turn_start_job_notes,
             show_tool_limit=show_tool_limit,
             child_limits=_child_meter_limits,

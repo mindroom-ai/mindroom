@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-__all__ = ["CliTurnLifetime", "cli_control_calls", "current_cli_lifetime", "response_cli_lifetime"]
+__all__ = [
+    "CliTurnLifetime",
+    "cli_can_call_through_bash",
+    "cli_control_calls",
+    "current_cli_lifetime",
+    "response_cli_lifetime",
+]
 
 import asyncio
 from contextlib import asynccontextmanager, contextmanager
@@ -93,10 +99,19 @@ async def response_cli_lifetime() -> AsyncIterator[CliTurnLifetime]:
             await lifetime.close()
 
 
-def cli_control_calls(run_id: str) -> tuple[ReportedCall, ...]:
-    """Read trusted attempt controls only for the catalog of run ``run_id``."""
+def _attempt_owner(run_id: str) -> LiveTurnTools | None:
     lifetime = current_cli_lifetime()
     owner = lifetime.owner if lifetime is not None else None
-    if owner is None or owner.catalog.run.run_id != run_id:
-        return ()
-    return tuple(owner.control_calls)
+    return owner if owner is not None and owner.catalog.run.run_id == run_id else None
+
+
+def cli_control_calls(run_id: str) -> tuple[ReportedCall, ...]:
+    """Read trusted attempt controls only for the catalog of run ``run_id``."""
+    owner = _attempt_owner(run_id)
+    return tuple(owner.control_calls) if owner is not None else ()
+
+
+def cli_can_call_through_bash(run_id: str) -> bool:
+    """Use the live CLI catalog's admission budget, not the provider-facing loop's Bash count."""
+    owner = _attempt_owner(run_id)
+    return owner is not None and owner.can_call_through_bash

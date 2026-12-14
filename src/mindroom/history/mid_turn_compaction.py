@@ -140,7 +140,7 @@ class _MidTurnCompaction:
     turn_recorder: TurnRecorder | None
     allow_tool_output_pruning: bool
     pruned_tool_output_version: int
-    allow_unread_tool_output_lookup: bool
+    unread_tool_output_lookup_allowed: Callable[[LoopState], bool] | None
     execution_identity: ToolExecutionIdentity | None = None
     on_handoff_folded: Callable[[], None] | None = None
     show_tool_limit: bool = True
@@ -337,7 +337,7 @@ def mid_turn_compaction_hook(
     inputs: HistoryPreparationInputs | None = None,
     allow_tool_output_pruning: bool = True,
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
-    allow_unread_tool_output_lookup: bool = False,
+    unread_tool_output_lookup_allowed: Callable[[LoopState], bool] | None = None,
     on_handoff_folded: Callable[[], None] | None = None,
     show_tool_limit: bool = True,
     child_limits: Callable[[AnyRunRecord], ChildMeterLimits | None] | None = None,
@@ -367,7 +367,7 @@ def mid_turn_compaction_hook(
         turn_recorder=turn_recorder,
         allow_tool_output_pruning=allow_tool_output_pruning,
         pruned_tool_output_version=pruned_tool_output_version,
-        allow_unread_tool_output_lookup=allow_unread_tool_output_lookup,
+        unread_tool_output_lookup_allowed=unread_tool_output_lookup_allowed,
         execution_identity=execution_identity,
         on_handoff_folded=on_handoff_folded,
         show_tool_limit=show_tool_limit,
@@ -645,11 +645,12 @@ def _unread_results(
             if message.id not in queued or message.content != MID_TURN_COMPACTION_QUEUED_TEXT
         ),
         layout.unread_media,
-        compaction.allow_unread_tool_output_lookup
-        and state.run.tool_output_reader is not None
+        state.run.tool_output_reader is not None
         and not state.no_tools
         and state.request_template.tool_choice != "none"
-        and state.has_tool_budget,
+        and state.has_tool_budget
+        and compaction.unread_tool_output_lookup_allowed is not None
+        and compaction.unread_tool_output_lookup_allowed(state),
         frozenset(queued),
     )
 
@@ -788,7 +789,7 @@ def _mid_turn_fork(policy: _Policy, live_request: ModelRequest, *, prompt_kept: 
     )
 
 
-async def _summarize(
+async def _summarize(  # noqa: C901, PLR0915 - run-local and scoped folds share the same pre-commit sizing
     compaction: _MidTurnCompaction,
     policy: _Policy,
     layout: _Layout,
@@ -814,16 +815,20 @@ async def _summarize(
     inputs = replace(policy.inputs, history_settings=settings)
     plan = inputs.execution_plan
     limit = plan.limit_tokens
+    hard_limit = plan.fit_limit_tokens
+    over_hard_limit = hard_limit is not None and request_tokens > hard_limit
+    budget_failure: HistorySummaryBudgetError | SummaryBudgetExceededError | None = None
+
+    def note_budget_failure(error: HistorySummaryBudgetError | SummaryBudgetExceededError) -> None:
+        nonlocal budget_failure
+        budget_failure = error
+
     try:
         # What the fold keeps is this reply's static prompt, so the summary gets the history budget left beside it.
         kept_tokens = await asyncio.to_thread(size_request, [*messages[: layout.leading], *layout.kept])
         kept_limit = limit if scope_fold is not None else plan.fit_limit_tokens
         if kept_limit is not None and kept_tokens >= kept_limit and (scope_fold is not None or hook_mode == "manual"):
-            if (
-                (unread.results or unread.media)
-                and plan.fit_limit_tokens is not None
-                and request_tokens > plan.fit_limit_tokens
-            ):
+            if (unread.results or unread.media) and over_hard_limit:
                 msg = "Non-history turn content leaves no room to recover unread tool results."
                 raise SummaryBudgetExceededError(msg)  # noqa: TRY301 - budget failures propagate past this fold
             logger.warning("Request exceeds its window without history; not compacting", run_id=record.run_id)
@@ -837,7 +842,11 @@ async def _summarize(
         def prepare_rewrite(summary_message: Message) -> tuple[list[Message], int]:
             # A run-local summary without a handoff can still fill the actual model window as before.
             target = budget_limit if minimum or scope_fold is not None else plan.fit_limit_tokens
-            return _select_rewrite(policy, messages, layout, summary_message, unread, size_request, target)
+            try:
+                return _select_rewrite(policy, messages, layout, summary_message, unread, size_request, target)
+            except HistorySummaryBudgetError as error:
+                note_budget_failure(error)
+                raise
 
         if scope_fold is None:
             # Without a stored session to append a summary row to, replayed history is summarized with the turn's
@@ -920,7 +929,7 @@ async def _summarize(
 
             return _Fold(rewritten_tokens, commit=commit_run_local)
         store, session = scope_fold
-        return await _compact_scope(
+        result = await _compact_scope(
             compaction,
             policy,
             inputs,
@@ -933,7 +942,7 @@ async def _summarize(
             store=store,
             session=session,
             max_summary_tokens=max_summary_tokens,
-            protects_unread=bool(minimum),
+            on_budget_failure=note_budget_failure if minimum else None,
             on_committed=on_committed,
             hook_mode=hook_mode,
             focus=focus,
@@ -941,8 +950,13 @@ async def _summarize(
     except (ConversationChangedError, HistorySummaryBudgetError, SummaryBudgetExceededError):
         raise
     except Exception as error:
-        logger.exception("Mid-turn compaction failed; continuing without it", run_id=record.run_id)
-        return compaction_failure_reason(error)
+        logger.exception("Mid-turn compaction failed", run_id=record.run_id)
+        result = compaction_failure_reason(error)
+    # Fallback errors and scoped lifecycle reporting can hide a sizing rejection. If no fold committed,
+    # propagate the rejection rather than dispatching the measured over-hard-limit original.
+    if isinstance(result, str) and over_hard_limit and budget_failure is not None:
+        raise budget_failure
+    return result
 
 
 async def _select_scope_fold_fork(
@@ -993,7 +1007,7 @@ async def _compact_scope(  # noqa: C901 - scoped fold and lifecycle settlement
     store: ConversationStore,
     session: ConversationSession,
     max_summary_tokens: int | None,
-    protects_unread: bool,
+    on_budget_failure: Callable[[HistorySummaryBudgetError | SummaryBudgetExceededError], None] | None,
     on_committed: Callable[[], object],
     hook_mode: CompactionMode = "auto",
     focus: str | None = None,
@@ -1041,14 +1055,13 @@ async def _compact_scope(  # noqa: C901 - scoped fold and lifecycle settlement
     snapshots = _snapshots(record, layout, inputs)
 
     conversation_changed = False
-    budget_failure: HistorySummaryBudgetError | SummaryBudgetExceededError | None = None
 
     async def compact(
         _progress: Callable[[CompactionLifecycleProgress], Awaitable[None]] | None,
         complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
         on_model_attempt: Callable[[str], None],
     ) -> CompactionOutcome:
-        nonlocal conversation_changed, budget_failure
+        nonlocal conversation_changed
         # One fold writes one row, so there is no per-chunk progress to report.
         try:
             return await compact_running_turn(
@@ -1095,9 +1108,8 @@ async def _compact_scope(  # noqa: C901 - scoped fold and lifecycle settlement
             conversation_changed = True
             raise
         except (HistorySummaryBudgetError, SummaryBudgetExceededError) as error:
-            hard_limit = plan.fit_limit_tokens
-            if protects_unread and hard_limit is not None and request_tokens > hard_limit:
-                budget_failure = error
+            if on_budget_failure is not None:
+                on_budget_failure(error)
             raise
 
     # Tool-triggered folds report "manual" to hooks (hook_mode) while reply notices always track them as "auto".
@@ -1115,8 +1127,6 @@ async def _compact_scope(  # noqa: C901 - scoped fold and lifecycle settlement
     )
     if conversation_changed:
         raise ConversationChangedError
-    if budget_failure is not None:
-        raise budget_failure  # The lifecycle reported failure, but the original request cannot be dispatched either.
     if result.outcome is None:
         return result.failure_reason or "no summary was committed"
     return _Fold(result.outcome.after_tokens)

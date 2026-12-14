@@ -365,6 +365,7 @@ visibility = [
     "mindroom.response_turn",
     "mindroom.agent_cli.cli_shell_agent",
     "mindroom.agent_cli.cli_shell_window",
+    "mindroom.loop_hooks",
 ]
 
 [[interfaces]]
@@ -372,6 +373,7 @@ from = ["mindroom.agent_cli.lifetime"]
 expose = [
     "CliTurnLifetime",
     "cli_control_calls",
+    "cli_can_call_through_bash",
     "current_cli_lifetime",
     "response_cli_lifetime",
 ]
@@ -1837,6 +1839,7 @@ visibility = ["mindroom.ai", "mindroom.approval.execution", "mindroom.delegation
 path = "mindroom.loop_hooks"
 depends_on = [
     "mindroom.workflow_runs.peer_delivery",
+    "mindroom.agent_cli.lifetime",
     "mindroom.ai_policy",
     "mindroom.agent_loop",
     "mindroom.ai_runtime",

@@ -10,7 +10,6 @@ import sqlite3
 import threading
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from html import unescape
 from typing import TYPE_CHECKING, Any, Never
 from uuid import uuid4
 
@@ -159,6 +158,7 @@ from tests.history_helpers import (
     seed_summary,
     seeded_storage,
     summary_rows_of,
+    unread_tool_results_data,
 )
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
@@ -174,6 +174,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.types import CompactionLifecycle
+    from mindroom.llm.provider import ModelProvider
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import AdaptedToolkit
@@ -295,6 +296,8 @@ async def _run(
     )
     settings = agent.config.resolve_scope("test_agent").history_settings
     history = prompt_visible_history(session, settings) if agent.replays_history else []
+    agent_spec = agent.spec()
+    allow_lookup = offered_tool_output_version(agent_spec) == PRUNED_TOOL_OUTPUT_VERSION
     compaction_hook = mid_turn_compaction_hook(
         config=agent.config,
         runtime_paths=agent.runtime_paths,
@@ -309,7 +312,7 @@ async def _run(
         prompt_id=turn.prompt.id,
         lifecycle=agent.lifecycle,
         turn_recorder=agent.turn_recorder,
-        allow_unread_tool_output_lookup=offered_tool_output_version(agent.spec()) == PRUNED_TOOL_OUTPUT_VERSION,
+        unread_tool_output_lookup_allowed=lambda _state: allow_lookup,
     )
     store_persist = persist_to(store, session) if store is not None else None
 
@@ -319,7 +322,7 @@ async def _run(
             await store_persist(record)
 
     events = run_agent(
-        agent.spec(),
+        agent_spec,
         build_request(
             summary=session.summary if agent.replays_history else None,
             history=history,
@@ -445,15 +448,6 @@ async def test_run_local_tool_loop_compacts_and_finishes(
     assert stored_roles.count("tool") < 5
 
 
-def _unread_data(messages: Sequence[Message]) -> dict[str, Any]:
-    [packet] = [m for m in messages if m.ephemeral and 'key="untrusted_tool_results"' in m.get_content_string()]
-    assert packet.role == "user"
-    assert packet.meta.runtime_event == "notice"
-    text = packet.get_content_string()
-    data = text.split('cache_policy="volatile">\n', 1)[1].split("\n</item>", 1)[0]
-    return json.loads(unescape(data))
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("access", ["lookup", "filtered", "at-limit", "no-tools"])
 async def test_mixed_fold_preserves_small_results_and_supplies_only_callable_recovery(
@@ -528,7 +522,7 @@ async def test_mixed_fold_preserves_small_results_and_supplies_only_callable_rec
     assert all(m.role not in ("assistant", "tool") for m in request.messages)
     assert request.messages[-3] is steering
     assert request.messages[-1] is queued
-    data = _unread_data(request.messages)
+    data = unread_tool_results_data(request.messages)
     first, large, last = data["results"]
     assert [entry["ordinal"] for entry in (first, large, last)] == [1, 3, 4]
     assert [entry["tool_call_id"] for entry in (first, large, last)] == ["first", "large", "last"]
@@ -607,16 +601,37 @@ def test_handoff_fits_at_the_provider_boundary_and_keeps_media_batch_atomic() ->
     assert full[1].images == image.images
     reduced, _ = unread.fit(size, boundary - 1)
     assert len(reduced) == 1
-    data = _unread_data(reduced)
+    data = unread_tool_results_data(reduced)
     assert data["media"] == "omitted_not_recallable"
     assert [entry["content"] for entry in data["results"]] == [a.content, "caption"]
     minimal, _ = unread.fit(size, 1)
-    first, second = _unread_data(minimal)["results"]
+    first, second = unread_tool_results_data(minimal)["results"]
     assert first["status"] == "unavailable"
     assert "reader" not in first
     assert first["tool_call_id"] == second["tool_call_id"]
     assert first["message_id"] != second["message_id"]
     assert second["content"] == "caption"
+
+
+def test_handoff_restores_atomic_media_when_text_compaction_frees_room() -> None:
+    report = Message(role="tool", tool_name="scan", id="scan-result", tool_call_id="scan", content="sample " * 2_000)
+    caption = Message(role="tool", tool_name="plot", content="Two sample plots.")
+    media = tuple(Message(role="user", images=[Image(id=f"plot-{i}", content=b"png")]) for i in range(2))
+    unread = UnreadToolResults(((1, report), (2, caption)), media, lookup=True, keep_verbatim=frozenset())
+
+    def size(messages: list[Message]) -> tuple[list[Message], int]:
+        return messages, sum(len(m.get_content_string()) + 500 * bool(m.images) for m in messages)
+
+    restored, tokens = unread.fit(size, 2_000)
+    assert tokens <= 2_000
+    assert [m.images for m in restored[1:]] == [m.images for m in media]
+    data = unread_tool_results_data(restored)
+    assert "media" not in data
+    assert data["results"][0]["status"] == "available"
+    assert data["results"][1]["content"] == caption.content
+    omitted, _ = unread.fit(size, tokens - 1)
+    assert len(omitted) == 1
+    assert unread_tool_results_data(omitted) == {**data, "media": "omitted_not_recallable"}
 
 
 @pytest.mark.asyncio
@@ -644,10 +659,10 @@ async def test_oversized_batches_survive_empty_retry_then_drop_on_next_committed
     assert record.content == "Done"
     assert invoked == ["red ", "new "]
     _, folded, retry, latest = model.requests
-    [first] = _unread_data(folded.messages)["results"]
+    [first] = unread_tool_results_data(folded.messages)["results"]
     assert first["status"] == "unavailable"
-    assert _unread_data(retry.messages) == _unread_data(folded.messages)
-    [second] = _unread_data(latest.messages)["results"]
+    assert unread_tool_results_data(retry.messages) == unread_tool_results_data(folded.messages)
+    [second] = unread_tool_results_data(latest.messages)["results"]
     assert second["tool_call_id"] == "second"
     assert second["status"] == "unavailable"
     assert len(summary_calls.inputs) == 2
@@ -2806,7 +2821,7 @@ async def test_cancellation_after_the_commit_keeps_the_fold_and_its_effects(tmp_
     request = live_lists[-1]
     assert any(is_compaction_summary(message) for message in request)
     assert not any(message.role == "tool" for message in request)
-    assert _unread_data(request)["results"][0]["content"] == TOOL_RESULT
+    assert unread_tool_results_data(request)["results"][0]["content"] == TOOL_RESULT
     assert all(not message.ephemeral for message in agent.records[-1].messages)
     # The fold stays: a restarted attempt replays its summary instead of the runs it covered.
     assert [fold.run_id for fold in folds_of(storage, TEST_AGENT_SCOPE.key)] == [run_ids[-1]]
@@ -4321,6 +4336,64 @@ async def test_run_local_mid_turn_budget_error_does_not_mutate_messages_or_recor
     assert state.record.metadata == before_metadata
     assert not any(is_compaction_summary(m) for m in state.messages)
     assert COMPACTED_REQUESTS_METADATA_KEY not in (state.record.metadata or {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True], ids=["run-local", "scoped"])
+async def test_failed_summary_fallback_cannot_hide_a_rewrite_budget_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scoped: bool,
+) -> None:
+    config, paths = _config(tmp_path, context_window=10_000, replay_window_tokens=4_000)
+    primary = summary_model()
+    install_model_providers(monkeypatch, {"summary": primary})
+    model = ScriptedModel([calls(tool_call("survey", "sample")), answer("Unexpected dispatch")])
+    size_request = model.request_tokens
+    attempts: list[str] = []
+
+    def survey() -> str:
+        """Return a report larger than the working model's hard limit."""
+        return "report " * 8_000
+
+    def reject_rewritten_request(request: ModelRequest, *, start: int = 0) -> int:
+        if any(is_compaction_summary(m) for m in request.messages) and len(request.messages) > 1:
+            attempts.append("sizing rejected")
+            return 10_000
+        return size_request(request, start=start)
+
+    async def summarize(*, model: ModelProvider, **_kwargs: object) -> str:
+        if model is primary:
+            return "Short report summary."
+        attempts.append("fallback failed")
+        msg = "Fallback summary provider unavailable"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(model, "request_tokens", reject_rewritten_request)
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summarize)
+    hook_context, observed = _observed_compaction_hooks(config, paths)
+    lifecycle = RecordingCompactionLifecycle()
+    store = seeded_storage(config, paths) if scoped else None
+    agent = _Agent(
+        model,
+        config,
+        paths,
+        tools=[survey],
+        store=store,
+        folds_into_scope=scoped,
+        lifecycle=lifecycle,
+    )
+
+    with tool_runtime_context(hook_context), pytest.raises(HistorySummaryBudgetError):
+        await _run(agent, "Review the sample report.")
+
+    assert attempts[0] == "sizing rejected"
+    assert attempts[-1] == "fallback failed"
+    assert len(model.requests) == 1  # The over-hard-limit original was never dispatched.
+    assert observed == []
+    if store is not None:
+        assert folds_of(store, TEST_AGENT_SCOPE.key) == []
+        assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionLifecycleFailure]
 
 
 @pytest.mark.asyncio

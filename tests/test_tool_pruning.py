@@ -744,3 +744,22 @@ def test_capture_rejection_is_not_a_recovery_reference(serializer: Callable[[obj
         "status": "original_not_captured",
         "appended_notice": "A sample job finished.",
     }
+
+
+@pytest.mark.parametrize("serializer", [json.dumps, repr])
+def test_nested_saved_receipt_preserves_appended_job_notice(serializer: Callable[[object], str]) -> None:
+    """The compact handoff retains references and notes, without changing v1/v2 replay."""
+    saved = {
+        "status": "saved_to_file",
+        "path": "outputs/sample report.txt",
+        "bytes": 4096,
+        "truncated_at_bytes": 4096,
+        "exit_code": 1,
+        "notices": "Earlier sample job finished.",
+    }
+    notice = "A sample job finished.\n\nAnother sample job finished."
+    content = serializer({"outcome": {"mindroom_tool_output": {**saved, "preview": "sample " * 500}}})
+    raw = _result("shell", f"{content}\n\n{notice}")
+    assert tool_output_recovery_receipt(raw.get_content_string()) == {**saved, "appended_notice": notice}
+    for version in (1, 2):
+        assert apply_pruned_tool_outputs([raw], {raw.id: version}) == [raw]
