@@ -161,8 +161,9 @@ def test_a_failed_member_shows_its_redacted_reason_in_the_team_document(source: 
     )
     apply_team_event(presentation, TextDelta("Unchecked."))
 
-    attempt.show_failure_reasons(
+    attempt.reconcile_handovers(
         TeamRunRecord(run_id="team-run", content="Unchecked.", ended_member_runs=[checker], team_id=None),
+        failures_only=True,
     )
     document = presentation.text_without_tool_markers(finished=True)
     assert document == f"**Checker**: {reason}\n\n\n**Team Consensus**:\n\nUnchecked."

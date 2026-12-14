@@ -27,7 +27,10 @@ A silent wake posts no chat message and shows no typing or streaming progress.
 As with [silent scheduled delivery](scheduling.md#silent-delivery), a successful run suppresses its reply if the final response is empty or whitespace-only, or ends with `NO_REPLY` in any case alone on its last non-blank line.
 The run instead leaves a collapsed Matrix audit card readable by room members, except in contact rooms.
 Findings, approval prompts, and explicit tool output (for example, from `matrix_message`) still post normally.
-Without `silent=True`, `NO_REPLY` does not suppress the reply.
+For a visible reactive or direct trigger (including a callback), the wake stays in the conversation, but a successful response consisting solely of `NO_REPLY` (any case) leaves the same audit instead of a reply.
+If the wake paused for [tool approval](tool-approval.md), a no-report response instead finishes the approval message in place.
+For those wakes, the agent still shows typing and approval prompts, but normal reports arrive whole rather than streaming.
+There is no per-reply Stop button before an approval prompt or report appears.
 
 `silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default. Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread. The wake itself does not reopen an existing thread; a visible report or approval can reopen it. A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
 

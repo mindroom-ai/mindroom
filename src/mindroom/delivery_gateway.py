@@ -470,6 +470,7 @@ class ResponseIdentity:
     participating_agent_names: tuple[str, ...] = ()
     # Set for a contact turn, whose answer is never shown.
     contact_turn: bool = False
+    # Audit attribution; only a genuinely silent wake also carries it on any visible reply.
     silent_schedule: dict[str, str] | None = None
     _memory_exposures: list[MemoryExposure] = field(default_factory=list, compare=False, hash=False, repr=False)
 
@@ -2034,13 +2035,13 @@ class DeliveryGateway:
         suppression: Suppression,
         snapshot: _SilentRunSnapshot,
     ) -> tuple[str, dict[str, Any]] | None:
-        """Build a fitted audit for an unshown silent wake; the enqueue rechecks the locked reply."""
-        source = handle.silent_schedule
+        """Build a fitted audit for an unshown reply; the enqueue rechecks the locked reply."""
+        source = request.identity.silent_schedule
+        silent = request.identity.response_envelope.origin.silent
         if (
             source is None
-            or not request.identity.response_envelope.origin.silent
             or request.identity.contact_turn
-            or suppression not in (Suppression.SILENT_NO_REPORT, Suppression.HOOK)
+            or not (suppression is Suppression.SILENT_NO_REPORT or (silent and suppression is Suppression.HOOK))
             or reply is None
             or reply.event_id is not None
             or reply.unapplied_stop
@@ -2075,8 +2076,9 @@ class DeliveryGateway:
             SOURCE_KIND_KEY: request.identity.response_envelope.source_kind,
             content_keys.SILENT_SCHEDULE_RUN_CONTENT_KEY: metadata,
             **ai_run_content,
-            **await _silent_run_trace(handle, captured_trace),
         }
+        if silent or handle.base.show_tool_calls:
+            content.update(await _silent_run_trace(handle, captured_trace))
         if thread_id := source.get("thread_id"):
             content["m.relates_to"] = {"rel_type": "m.reference", "event_id": thread_id}
         client = self._ready_client()
@@ -2163,7 +2165,9 @@ class DeliveryGateway:
         if handle is None or handle.exited:
             return _refused_reply_outcome(None, request, request.tool_trace, request.extra_content)
         handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
-        handle.silent_schedule = request.identity.silent_schedule
+        handle.silent_schedule = request.identity.response_envelope.origin.silent_reply_metadata(
+            request.identity.silent_schedule,
+        )
         streamed_answer = stream if stream is not None and (stream.span.text.strip() or handle.base.segments) else None
         if streamed_answer is not None:
             answer = await self._prepare_streamed_answer(request, handle, streamed_answer)
@@ -2342,9 +2346,10 @@ class DeliveryGateway:
             entity_name=self.deps.agent_name,
             config=self.deps.runtime.config,
             runtime_paths=self.deps.runtime_paths,
+            run_succeeded=request.run_succeeded is True,
         )
         if suppression_reason is Suppression.SILENT_NO_REPORT and edited_event_id is not None:
-            # A silent schedule's answer that reports nothing completes the message its reply already shows, the one
+            # A no-report answer completes the message its reply already shows, the one
             # its approval pause showed, without the no-report token, so its approval finishes, resumed or approved in
             # place; with nothing left to show it ends with the nothing-to-show note's text, never its placeholder.
             # Redacting the message would cut the run from history.
@@ -2451,9 +2456,12 @@ class DeliveryGateway:
     ) -> FinalDeliveryOutcome:
         """A before-response hook raised for a reply span."""
         reply = await self.deps.outbox.replies.load(handle.reply_id)
-        silent = request.identity.response_envelope.origin.silent
-        if silent and reply is not None and (reply.event_id is None or reply.placeholder_only):
-            # A silent wake reports its failure durably.
+        identity = request.identity
+        automation = identity.response_envelope.origin.silent or (
+            identity.silent_schedule is not None and not identity.contact_turn
+        )
+        if automation and reply is not None and (reply.event_id is None or reply.placeholder_only):
+            # A collected wake may not have a placeholder, but still reports its failure durably.
             note = note_segment(NoteKind.ERROR, _BEFORE_RESPONSE_HOOK_FAILURE_TEXT)
             return await self._end_reply_span_with_note(
                 handle,

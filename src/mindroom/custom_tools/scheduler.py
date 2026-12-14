@@ -79,7 +79,7 @@ class SchedulerTools(Toolkit):
     ) -> str:
         """Create, edit, list, or cancel one-time or recurring cron tasks in this room/thread.
 
-        - `create`: needs `message`, `new_thread`, and one timing field (`execute_at`/`delay_seconds`/`cron`). Supports `@agent`/`@team`, fresh threads, silent monitors (`NO_REPLY`), and per-run `model`.
+        - `create`: needs `message`, `new_thread`, and one timing field (`execute_at`/`delay_seconds`/`cron`). Supports `@agent`/`@team`, fresh threads, and per-run `model`. A standalone `NO_REPLY` skips the reply to a direct wake even if the wake is visible.
         - `edit`: patch by `task_id` (omitted unchanged; no one-time <-> cron switch; <=1 timing field; `new_thread` immutable; empty `model` resets; `clear_history_limit=True` restores unlimited history).
         - `list` / `cancel`: list pending tasks or cancel by `task_id` (no other params).
 
