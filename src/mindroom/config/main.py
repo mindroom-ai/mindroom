@@ -31,7 +31,6 @@ from mindroom.agent_policy import (
     resolve_agent_policy_index,
     unsupported_team_agent_message,
 )
-from mindroom.budgets.pricing import is_priced_model
 from mindroom.config.access import OwnerPlaceholderUserIds, RoomDefaultsConfig
 from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig  # noqa: TC001
 from mindroom.config.ai_policy import AIPolicyConfig  # noqa: TC001 - Pydantic needs the runtime model
@@ -138,6 +137,7 @@ from mindroom.matrix_identifiers import (
 from mindroom.mcp.config import MCPServerConfig, normalize_mcp_server_id
 from mindroom.prompt_templates import render_prompt_template, validate_prompt_template_fields
 from mindroom.prompts import PROMPT_DEFAULT_NAMES, PROMPT_DEFAULTS
+from mindroom.providers.identity import configured_model_prices, model_identity
 from mindroom.room_settings import REPLY_MODE, THREAD_MODE, resolve_room_setting
 from mindroom.tool_system.worker_routing import unsupported_shared_only_integration_names
 from mindroom.workspaces import runs_in_sandbox_runner, validate_workspace_template_dir
@@ -608,11 +608,12 @@ class Config(BaseModel):
         # Substitution starts a new chain. Check it only for named routes the budget can actually substitute.
         destination = self.models[fallback]
         chain = (destination, *(self.models[ref] for ref in fallback_references(self.models, fallback)))
+        priced = {identity for identity, _, _ in configured_model_prices(self.models)}
         if destination.codex_connection is not None or any(
             model.codex_connection is not None
             and any(not allows_connection_fallback(model, candidate) for candidate in chain)
-            and is_priced_model(self, name)
-            for name, model in self.models.items()
+            and model_identity(model) in priced
+            for model in self.models.values()
         ):
             msg = "budgets.fallback_model and its fallbacks cannot switch Codex connections"
             raise ValueError(msg)

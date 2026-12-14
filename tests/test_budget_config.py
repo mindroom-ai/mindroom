@@ -61,7 +61,7 @@ def test_adding_unpriced_named_codex_preserves_legacy_budget_fallback(via_api: b
         "shared": ModelConfig(provider="codex", id="same-upstream"),
         "work": ModelConfig(
             provider="codex",
-            id="same-upstream",
+            id="openai-codex/same-upstream",
             extra_kwargs={"auth_scope": "user", "connection": "work"},
         ),
     }

@@ -344,6 +344,7 @@ class ProviderCall:
     ``cost_usd`` prices this attempt alone; ``cost_unknown`` marks incomplete spend. ``node_name`` identifies
     its workflow node when applicable. ``request_tokens`` holds known billable requests within a dispatch whose
     adapter may bundle several. Any remaining tokens are aggregate usage; None means no breakdown was recorded.
+    ``codex_usage_scope`` is optional, opaque retained attribution, not a requester or account ID.
     """
 
     provider_attempt_id: str

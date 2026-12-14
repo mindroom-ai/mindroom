@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import provider_reports_cache_tokens_outside_input
-from mindroom.providers.identity import model_identity
+from mindroom.providers.identity import configured_model_prices, model_identity
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -116,17 +116,13 @@ def _price_table(config: Config) -> dict[tuple[str, str], PricedModel]:
     configured ID (for example by a CLI login's prefix), so entries that share an identity share one price.
     """
     table: dict[tuple[str, str], PricedModel] = {}
-    for model_name in sorted(config.models):
-        model_config = config.models[model_name]
-        if model_config.pricing is None:
-            continue
-        identity = model_identity(model_config)
+    for identity, provider, pricing in configured_model_prices(config.models):
         key = (identity.provider, identity.id)
         priced = PricedModel(
-            pricing=model_config.pricing,
+            pricing=pricing,
             input_includes_cache=not provider_reports_cache_tokens_outside_input(
                 provider=key[0],
-                configured_provider=model_config.provider,
+                configured_provider=provider,
                 model_id=identity.id,
             ),
         )
