@@ -2079,6 +2079,8 @@ async def test_baseline_join_ahead_of_grant_observer(
     if publication == "denied":
         config.agents["helper"].access = ResponderAccessConfig(users=[_BOB])
     case.server.lobby_members.clear()
+    # Keep background replay from settling the join this test dispatches manually.
+    case.runtime.not_ready.add(case.router.agent_name)
     assert await case.publish(_LOBBY) == "published"
     case.server.lobby_members.add(_ALICE)
     source = RouterAccount(case.server, _LOBBY)
