@@ -105,6 +105,7 @@ from mindroom.reply_presentation import (
     restart_note,
     with_display_body,
     with_trailing_note,
+    without_no_reply_prefix_in_answer,
 )
 from mindroom.reply_scope import (
     ReplyWrite,
@@ -123,7 +124,7 @@ from mindroom.reply_scope import (
     terminal_write,
 )
 from mindroom.requester_identity import is_access_checked_requester_id
-from mindroom.response_lifecycle import answer_suppression, standalone_no_report
+from mindroom.response_lifecycle import answer_suppression
 from mindroom.response_shutdown_diagnostics import ResponseShutdownPhase, response_shutdown_phase
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
 from mindroom.stop import send_stop_button
@@ -132,6 +133,7 @@ from mindroom.tool_system.events import (
     build_tool_trace_content,
     strip_matching_visible_tool_markers,
     tool_markers_in_text,
+    without_no_reply_prefix,
 )
 
 if TYPE_CHECKING:
@@ -2184,8 +2186,8 @@ class DeliveryGateway:
         if stream is not None and request.identity.silent_schedule is not None:
             streamed_text, trace = stream.span.text, stream.span.tool_trace
             text = streamed_text if strip_matching_visible_tool_markers(streamed_text, trace).strip() else text
-            if standalone_no_report(text, trace, request.identity, run_succeeded=request.run_succeeded is True):
-                streamed_answer = None  # The marker was withheld from progress; whole-answer hooks still own it.
+            if without_no_reply_prefix(text, trace) != text:
+                streamed_answer = None  # Withheld text still belongs to whole-answer hooks.
         if streamed_answer is not None:
             answer = await self._prepare_streamed_answer(request, handle, streamed_answer)
         elif stream is None or text or stream.canonical_final_body_candidate is not None or request.empty_reply_text:
@@ -2811,8 +2813,8 @@ class DeliveryGateway:
     ) -> AbstractAsyncContextManager[ProgressStream]:
         """Stream live progress into an existing reply whose terminal delivery the caller owns.
 
-        Publications contain only the span-local answer. The streamer combines
-        it with the handle's base to render the whole reply.
+        Publications contain only the span-local answer. Project the base too:
+        progress without new text can still show the paused answer it resumes.
         """
         handle = current_span()
         assert handle is not None, "progress streams into the reply of the span that runs it"
@@ -2825,7 +2827,11 @@ class DeliveryGateway:
             self.deps.runtime.config,
             self.deps.runtime_paths,
             event_id=event_id,
-            base_presentation=handle.base,
+            base_presentation=(
+                without_no_reply_prefix_in_answer(handle.base, handle.span_id)
+                if identity.silent_schedule is not None
+                else handle.base
+            ),
             span_id=handle.span_id,
             show_tool_calls=show_tool_calls,
             hold_no_reply=identity.silent_schedule is not None,

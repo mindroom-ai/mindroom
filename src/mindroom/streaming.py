@@ -1273,15 +1273,15 @@ class _StreamingResponse:
             raise RuntimeError(msg)
 
     def committed_presentation(self) -> StreamingPresentation:
-        """Return the text and trace carried by the latest successful update."""
+        """Return the canonical text and trace behind the latest successful update, with its projected wire body."""
         ack = self._acknowledged_progress
         if ack is None:
             return StreamingPresentation(response_text="")
-        response_text = self._visible_span(ack.span).text.rstrip()
-        # Keep a placeholder that withheld raw text; an empty one can give way to the approval wait message.
+        # An empty placeholder can give way to the approval wait message.
+        has_body = ack.visible_body_state == "visible_body" or bool(self._visible_span(ack.span).text.rstrip())
         return StreamingPresentation(
-            response_text=response_text,
-            acknowledged_body=ack.rendered_body if ack.visible_body_state == "visible_body" or response_text else None,
+            response_text=ack.span.text.rstrip(),
+            acknowledged_body=ack.rendered_body if has_body else None,
             tool_trace=deepcopy(ack.span.tool_trace),
             state=self._committed_team_state(ack),
         )

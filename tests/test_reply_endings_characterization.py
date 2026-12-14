@@ -1272,10 +1272,19 @@ async def test_a_silent_schedule_that_reports_nothing_shows_nothing(
     assert not await turn.pending()
 
 
-def _auditable_schedule(request: ResponseRequest) -> ResponseRequest:
+def _auditable_schedule(request: ResponseRequest, *, visible: bool = False) -> ResponseRequest:
     thread_id = request.response_envelope.target.source_thread_id
     task = {"task_id": "poll", "description": "Check for changes", "trigger_event_id": _SOURCE}
-    return replace(_silent_schedule(request), silent_schedule=task | ({"thread_id": thread_id} if thread_id else {}))
+    scheduled = _silent_schedule(request)
+    if visible:
+        scheduled = replace(
+            scheduled,
+            response_envelope=replace(
+                scheduled.response_envelope,
+                origin=message_origin(sender_id=_REQUESTER, requester_id=_REQUESTER, source_kind=SCHEDULED_SOURCE_KIND),
+            ),
+        )
+    return replace(scheduled, silent_schedule=task | ({"thread_id": thread_id} if thread_id else {}))
 
 
 @pytest.mark.parametrize(
@@ -1704,8 +1713,25 @@ async def test_visible_automation_no_reply_excludes_reports_and_non_automation( 
     assert not await turn.pending()
 
 
+async def test_visible_automation_runs_before_response_for_a_withheld_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A final `No` is an answer, but it was not shown in progress and the before hook can rewrite it."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": [answer("No")]})
+    turn.hooks.rewrite = "No changes needed."
+
+    assert await turn.runner.generate_response(_auditable_schedule(_plain_request(_target()), visible=True)) == Owned()
+
+    assert turn.hooks.names == ["before", "after"]
+    assert turn.hooks.payload("before")["text"] == "No"
+    assert turn.homeserver.bodies[-1] == "No changes needed."
+    assert "No" not in turn.homeserver.bodies[:-1]
+    assert not turn.homeserver.audits
+
+
 @pytest.mark.usefixtures("echo_tool")
-@pytest.mark.parametrize("early_marker", [None, "no_"], ids=["after-approval", "before-and-after-approval"])
+@pytest.mark.parametrize("early_marker", [None, "no_REPLY"], ids=["after-approval", "before-approval"])
 async def test_visible_automation_no_reply_completes_its_approval_in_place(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1719,7 +1745,7 @@ async def test_visible_automation_no_reply_completes_its_approval_in_place(
         streaming=True,
         seed_source=False,
         tools=[_ECHO_TOOL],
-        scripts={"default": [proposal, answer("NO_REPLY")]},
+        scripts={"default": [proposal, answer("" if early_marker else "NO_REPLY")]},
     )
     _require_echo_approval(turn)
     sender = turn.bot.matrix_id.full_id
@@ -2039,15 +2065,7 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
         tools=[_ECHO_TOOL],
         scripts={"default": [before, *([] if visible else [[_blocks(running)]]), after, answer("NO_REPLY")]},
     )
-    request = _auditable_schedule(_plain_request(_target()))
-    if visible:
-        request = replace(
-            request,
-            response_envelope=replace(
-                request.response_envelope,
-                origin=message_origin(sender_id=_REQUESTER, requester_id=_REQUESTER, source_kind=SCHEDULED_SOURCE_KIND),
-            ),
-        )
+    request = _auditable_schedule(_plain_request(_target()), visible=visible)
     response = asyncio.create_task(turn.runner.generate_response(request))
     try:
         await asyncio.wait_for(running.wait(), timeout=10)
@@ -2727,6 +2745,62 @@ async def test_a_silent_schedule_s_resumed_finding_that_streamed_no_text_is_show
 
 
 @pytest.mark.usefixtures("echo_tool")
+async def test_visible_automation_approval_preserves_a_withheld_prefix_in_a_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prefix hidden at a pause is still part of the answer if approval leads to a report."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        show_tool_calls=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [calls(tool_call("echo", "first", text="sample"), content="No"), answer("Disk full.")]},
+    )
+
+    await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target()), visible=True))
+
+    assert "No" not in turn.homeserver.bodies[:-1]
+    assert turn.homeserver.bodies[-1].startswith("No")
+    assert turn.homeserver.bodies[-1].endswith("Disk full.")
+    assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+    assert not await turn.pending()
+
+
+@pytest.mark.usefixtures("echo_tool")
+async def test_visible_automation_chained_approval_keeps_marker_off_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The durable edit for a second approval must not reveal a marker already hidden in live progress."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        tools=[_ECHO_TOOL],
+        scripts={
+            "default": [
+                calls(tool_call("echo", "first", text="sample")),
+                calls(tool_call("echo", "second", text="again"), content="NO_REPLY"),
+                answer(""),
+            ],
+        },
+    )
+
+    await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target()), visible=True))
+
+    assert any(
+        status == "pending" and "[2] ⏳" in body
+        for status, body in zip(turn.homeserver.statuses, turn.homeserver.bodies, strict=True)
+    )
+    assert all("NO_REPLY" not in body for body in turn.homeserver.bodies)
+    assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+    assert not turn.homeserver.audits
+    assert not await turn.pending()
+
+
+@pytest.mark.usefixtures("echo_tool")
 async def test_an_approval_resume_runs_before_response_after_streaming_progress(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2885,9 +2959,15 @@ async def test_an_empty_prompt_ends_without_running_the_model(
     assert not await turn.pending()
 
 
-async def _shut_down_after_showing(turn: _Turn, running: asyncio.Event, text: str) -> None:
+async def _shut_down_after_showing(
+    turn: _Turn,
+    running: asyncio.Event,
+    text: str,
+    *,
+    request: ResponseRequest | None = None,
+) -> None:
     """Drain a stopped attempt with its last progress visible and its source pending for replay."""
-    response = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
+    response = asyncio.create_task(turn.runner.generate_response(request or _plain_request(_target())))
     await asyncio.wait_for(running.wait(), timeout=10)
     await _wait_shown(turn, text)
     request_task_cancel(response, process_shutdown=True)
@@ -2934,6 +3014,49 @@ async def _restart_reply_runtime(turn: _Turn) -> None:
     runtime = turn.runner.deps.replies
     runtime.generation += "-restarted"
     assert _SOURCE in await runtime.start()
+
+
+@pytest.mark.parametrize("replay", [True, False], ids=["replay", "queued-compaction"])
+async def test_visible_automation_settles_preparation_failure_without_a_new_placeholder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replay: bool,
+) -> None:
+    """An admitted turn must settle the failure even if it did not send a fresh placeholder."""
+    running = asyncio.Event()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        scripts={"default": [_streams_then_blocks("Earlier work.", running)] if replay else []},
+    )
+    request = _auditable_schedule(_plain_request(_target()), visible=True)
+    prior_event_id = None
+    if replay:
+        await _shut_down_after_showing(turn, running, "Earlier work.", request=request)
+        prior_event_id = (await turn.reply()).event_id
+        assert prior_event_id is not None
+        await _restart_reply_runtime(turn)
+    else:
+        monkeypatch.setattr(turn.runner, "_has_queued_forced_compaction", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        turn.runner.deps.request_preparer,
+        "with_system_enrichment",
+        AsyncMock(side_effect=RuntimeError("Enrichment unavailable")),
+    )
+
+    assert await turn.runner.generate_response(request) == Owned()
+
+    reply = await turn.reply()
+    assert reply.state is rl.ReplyState.FAILED
+    assert reply.event_id is not None
+    assert "Enrichment unavailable" in turn.homeserver.bodies[-1]
+    if replay:
+        assert reply.event_id == prior_event_id
+        assert "Earlier work." in turn.homeserver.bodies[-1]
+    else:
+        assert len(turn.homeserver.writes) == 1
+    assert not await turn.pending()
 
 
 async def test_a_transformed_final_only_replay_freezes_display_but_keeps_structured_work(

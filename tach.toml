@@ -13210,7 +13210,7 @@ visibility = [
 [[interfaces]]
 expose = ["without_no_reply_prefix"]
 from = ["mindroom.tool_system.events"]
-visibility = ["mindroom.streaming", "mindroom.teams.presentation"]
+visibility = ["mindroom.delivery_gateway", "mindroom.reply_presentation", "mindroom.streaming", "mindroom.teams.presentation"]
 
 [[interfaces]]
 expose = ["StreamInputChunk"]

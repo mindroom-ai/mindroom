@@ -227,7 +227,7 @@ def _paused_with_committed_presentation(
     *,
     show_tool_calls: bool,
 ) -> PausedAttempt:
-    """Attach only the response state acknowledged before the stream suspended."""
+    """Attach the canonical state of the last acknowledged update and the body that was shown."""
     if error.presentation is None:
         return error.paused
     if show_tool_calls:
@@ -1993,8 +1993,8 @@ class ResponseRunner:
     ) -> _LockedTurn | SourceFate:
         """Admit and prepare one turn: what its generation and settlement read, or what became of its sources.
 
-        Once its placeholder is in the room, a preparation failure is the reply's dispatch failure, which its records
-        show and settle; before that, the failure releases the reply for a retry.
+        With a placeholder or a direct visible automation, a terminal preparation failure is a dispatch failure the
+        reply records show and settle; otherwise a failure can release the reply for a retry.
         """
         target = request.response_envelope.target
         execution_identity = self.deps.tool_runtime.build_execution_identity(target=target, user_id=request.user_id)
@@ -2159,6 +2159,7 @@ class ResponseRunner:
                     error,
                     retry_selection_history=request.selection_thread_id is not None,
                     show_on_reply=new_placeholder_event_id is not None
+                    or (request.silent_schedule is not None and not request.quiet and request.participation is None)
                     or (
                         handle is not None
                         and request.interactive_span_id == handle.span_id

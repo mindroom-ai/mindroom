@@ -28,6 +28,7 @@ from mindroom.tool_system.events import (
     deserialize_tool_trace,
     remap_visible_tool_marker_indices,
     serialize_tool_trace,
+    without_no_reply_prefix,
 )
 from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, parse_turn_restrictions
 
@@ -61,6 +62,7 @@ __all__ = [
     "with_answer",
     "with_display_body",
     "with_trailing_note",
+    "without_no_reply_prefix_in_answer",
 ]
 
 PROGRESS_PLACEHOLDER = "Thinking..."
@@ -386,6 +388,14 @@ def current_answer(presentation: Presentation, span_id: str | None) -> Segment |
         if span_id is None or last.span_id == span_id:
             return last
     return None
+
+
+def without_no_reply_prefix_in_answer(presentation: Presentation, span_id: str) -> Presentation:
+    """Project the current answer for progress while leaving earlier answers intact."""
+    answer = current_answer(presentation, span_id)
+    if answer is None or (text := without_no_reply_prefix(answer.text, answer.tool_trace)) == answer.text:
+        return presentation
+    return replace(presentation, segments=(*presentation.segments[:-1], replace(answer, text=text)))
 
 
 def continued_by(presentation: Presentation, span_id: str) -> Presentation:

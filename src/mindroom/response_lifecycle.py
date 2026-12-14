@@ -86,7 +86,6 @@ __all__ = [
     "ResponseLifecycleDeps",
     "answer_suppression",
     "response_lifecycle_reservation_context",
-    "standalone_no_report",
 ]
 
 logger = get_logger(__name__)
@@ -1133,7 +1132,7 @@ def _turn_end_for(ending: TurnEnding, *, run_succeeded: bool) -> TurnOutcome | L
             return TurnOutcome.COMPLETED
 
 
-def standalone_no_report(
+def _standalone_no_report(
     text: str,
     trace: Sequence[ToolTraceEntry],
     identity: ResponseIdentity,
@@ -1170,7 +1169,7 @@ async def answer_suppression(
         if (
             is_silent_schedule_no_report_response(strip_matching_visible_tool_markers(draft.response_text, trace))
             if silent
-            else standalone_no_report(draft.response_text, trace, identity, run_succeeded=run_succeeded)
+            else _standalone_no_report(draft.response_text, trace, identity, run_succeeded=run_succeeded)
         ):
             suppression = Suppression.SILENT_NO_REPORT
     if suppression is None and identity.contact_turn:
