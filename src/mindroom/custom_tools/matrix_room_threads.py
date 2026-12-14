@@ -27,7 +27,6 @@ from mindroom.matrix.client_visible_messages import (
     trusted_visible_sender_ids,
 )
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
-from mindroom.matrix.filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.matrix.room_thread_pages import (
     MAX_FILTERED_THREADS_PAGES,
     RoomThreadsPageError,
@@ -45,6 +44,7 @@ from mindroom.matrix_content_keys import (
     SCHEDULED_TASK_EVENT_TYPE,
     THREAD_SUMMARY_CONTENT_KEY,
 )
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_summary.state import current_thread_summary
 from mindroom.thread_tags import (

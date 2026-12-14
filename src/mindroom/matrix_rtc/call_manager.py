@@ -41,12 +41,12 @@ from mindroom.matrix.event_types import (
     CALL_MEMBER_EVENT_TYPE,
     RTC_NOTIFICATION_EVENT_TYPE,
 )
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.olm_to_device import authenticated_sender_is_current
 from mindroom.matrix.personal_room_store import personal_room_ids
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.room_membership import cached_joined_member_ids
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.matrix_rtc.audio_process import ProcessLiveVoiceBridge, prewarm_call_audio_process
 from mindroom.matrix_rtc.call_backends import fetch_sfu_grant, resolve_livekit_service, resolve_voice_backend
 from mindroom.matrix_rtc.call_origin import (

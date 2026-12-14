@@ -11,8 +11,8 @@ import nio
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.room_settings import seed_room_settings
 from mindroom.room_steward import room_poster, room_steward

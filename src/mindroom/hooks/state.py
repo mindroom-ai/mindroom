@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.matrix.filtered_state import read_filtered_room_state
+from mindroom.matrix_filtered_state import read_filtered_room_state
 
 from .types import RoomStateEvent
 

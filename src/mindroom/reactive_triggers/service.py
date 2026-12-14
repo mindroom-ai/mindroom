@@ -26,9 +26,9 @@ from mindroom.hooks.execution import judgment_observation
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.conversation_reads import projected_visible_messages
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_state
 from mindroom.matrix.transport_progress import is_unfinished_reply
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.reactive_triggers.dispatch import (
     DispatchResult,
     RoomOwnerAccess,

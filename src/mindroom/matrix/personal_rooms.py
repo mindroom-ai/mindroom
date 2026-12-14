@@ -38,7 +38,6 @@ from mindroom.matrix.client_room_admin import (
     invite_to_room,
 )
 from mindroom.matrix.client_session import single_attempt_transport
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.personal_room_store import (
     PersonalRoomRecord,
@@ -52,6 +51,7 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.room_power import privileged_creators, user_power_level
 from mindroom.matrix.state import matrix_state_for_runtime, resolve_room_aliases
 from mindroom.matrix.state_failures import StateFailure, state_failure
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.matrix_identifiers import managed_room_alias
 from mindroom.requester_identity import (
     is_human_requester_id,

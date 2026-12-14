@@ -23,8 +23,8 @@ import nio
 from mindroom.constants import tracking_dir
 from mindroom.durable_write import write_json_file_durable
 from mindroom.logging_config import get_logger
-from mindroom.matrix.filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 from mindroom.matrix.history_visibility import RoomHistoryState, is_valid_history_timestamp, read_event_timestamp
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 from mindroom.thread_tags import (
     AUTOMATIC_THREAD_TAG_EXCLUSIONS,
     COERCED_TAG_MAX_LENGTH,

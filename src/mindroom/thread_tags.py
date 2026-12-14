@@ -16,7 +16,6 @@ import nio
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from mindroom.logging_config import get_logger
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.history_visibility import filter_event_ids
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.room_power import state_power_level, user_power_level
@@ -25,6 +24,7 @@ from mindroom.matrix.room_thread_pages import room_thread_mode_from_state_events
 from mindroom.matrix.room_thread_reads import enumerate_room_thread_root_ids
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.turn_restrictions import draft_reopen_tombstone, is_draft_reopen_tombstone
 
 if TYPE_CHECKING:

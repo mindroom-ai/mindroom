@@ -22,8 +22,8 @@ from mindroom.custom_tools.room_read_history import (
 )
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.matrix.client_visible_messages import message_preview
-from mindroom.matrix.filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 from mindroom.matrix.joined_members import read_joined_members
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 from mindroom.tool_system.authoring import Toolkit
 
 if TYPE_CHECKING:

@@ -25,7 +25,6 @@ from mindroom.contacts.store import contact_room_ids, is_contact_room, remove_ke
 from mindroom.managed_room_notice import managed_room_join_notice
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, edit_message_outcome
 from mindroom.matrix.client_room_admin import get_joined_rooms, names_canonical_parent
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.invited_rooms_store import (
     forget_invited_room,
     invited_rooms_path,
@@ -42,6 +41,7 @@ from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.rooms import leave_non_dm_rooms
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
 from mindroom.thread_summary.notices import send_welcome_thread_summary

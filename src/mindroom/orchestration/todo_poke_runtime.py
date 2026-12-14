@@ -31,9 +31,9 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_room_admin import get_joined_rooms
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE, TODO_POKE_CONTENT_KEY, is_member_notification
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.requester_identity import is_human_requester_id, mindroom_user_id
 from mindroom.scheduling.tasks import pending_schedule_thread_ids_from_state
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE

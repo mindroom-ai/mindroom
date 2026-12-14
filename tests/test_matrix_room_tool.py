@@ -36,10 +36,10 @@ from mindroom.interactive_models import InteractivePrompt, interactive_prompt_co
 from mindroom.matrix import room_thread_reads
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse, ResolvedVisibleMessage, latest_visible_sources
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
-from mindroom.matrix.filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPE
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE

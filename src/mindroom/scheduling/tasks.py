@@ -36,11 +36,11 @@ from mindroom.config.resolution import entity_timezone
 from mindroom.config.validation import validate_timezone_name
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.logging_config import get_logger
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.scheduling.errors import (
     ScheduledTaskNotFoundError,
     ScheduledTaskStateReadError,

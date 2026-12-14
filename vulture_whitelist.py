@@ -39,7 +39,6 @@ _.require_origin  # Pydantic field validator (src/mindroom/config/email_invites.
 _.require_user_ids  # Pydantic field validator (src/mindroom/config/email_invites.py)
 _.claimed_at  # store column kept on the row (src/mindroom/email_invites/store.py)
 _.from_state_events  # Public RoomPower constructor (src/mindroom/plugin_http.py)
-_.room_get_authorization_state  # Retained client API wrapper (src/mindroom/matrix/client_session.py)
 _.unique_services  # Pydantic field validator (src/mindroom/tool_system/google_workspaces.py)
 _.normalize_domains  # Pydantic field validator (src/mindroom/tool_system/google_workspaces.py)
 _.canonical_site_url  # Pydantic field validator (src/mindroom/tool_system/atlassian_connections.py)

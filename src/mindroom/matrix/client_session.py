@@ -31,10 +31,10 @@ from mindroom.constants import (
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
-from mindroom.matrix.filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.matrix.history_visibility import is_valid_history_state
 from mindroom.matrix.http_protocol import HTTP_HELLO_REQUEST_TYPE, HTTP_REQUEST_TYPE
 from mindroom.matrix.server_features import homeserver_supports_strict_filtered_state
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
 
@@ -190,6 +190,22 @@ class _RoomStateResponse(nio.RoomGetStateResponse):
         return response
 
 
+def _strict_filtered_state_error(
+    response: _RoomStateResponse | nio.RoomGetStateError,
+    room_id: str,
+    reason: str,
+) -> nio.RoomGetStateError:
+    transport = cast("aiohttp.ClientResponse | None", response.transport_response)
+    error = nio.RoomGetStateError(
+        message=f"Invalid strict filtered state: {reason}",
+        status_code="M_UNKNOWN",
+        room_id=room_id,
+        http_status=transport.status if transport is not None else None,
+    )
+    error.transport_response = response.transport_response
+    return error
+
+
 def _validate_strict_filtered_state(
     response: _RoomStateResponse | nio.RoomGetStateError,
     room_id: str,
@@ -209,8 +225,7 @@ def _validate_strict_filtered_state(
     ):
         reason = "mismatched room ID"
     elif (
-        response.has_invalid_history_state
-        or response.has_invalid_encryption_state
+        response.has_invalid_encryption_state
         or response.has_dropped_untyped_state_event
         or response.dropped_state_event_types
     ):
@@ -221,14 +236,7 @@ def _validate_strict_filtered_state(
         reason = "missing room creation event"
     else:
         return response
-    error = nio.RoomGetStateError(
-        message=f"Invalid strict filtered state: {reason}",
-        status_code="M_UNKNOWN",
-        room_id=room_id,
-        http_status=transport.status if transport is not None else None,
-    )
-    error.transport_response = response.transport_response
-    return error
+    return _strict_filtered_state_error(response, room_id, reason)
 
 
 @contextmanager
@@ -627,7 +635,14 @@ class MindRoomAsyncClient(nio.AsyncClient):
 
     async def room_get_authorization_state(self, room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
         """Read the state needed for room history authorization."""
-        return await self.room_get_filtered_state(room_id, AUTHORIZATION_STATE_TYPES)
+        response = await self.room_get_filtered_state(room_id, AUTHORIZATION_STATE_TYPES)
+        if (
+            isinstance(response, _RoomStateResponse)
+            and response.is_strict_filtered_state
+            and response.has_invalid_history_state
+        ):
+            return _strict_filtered_state_error(response, room_id, "invalid history state")
+        return response
 
     @logged_in_async
     async def room_get_filtered_state(

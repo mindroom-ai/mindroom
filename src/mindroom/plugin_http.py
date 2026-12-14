@@ -49,7 +49,6 @@ from mindroom.event_sources import (
 )
 from mindroom.hooks.types import format_hook_source
 from mindroom.logging_config import get_logger
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.history_visibility import RoomHistory
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.matrix.reserved_content import validate_plugin_content_keys
@@ -64,6 +63,7 @@ from mindroom.matrix.room_power import (
 from mindroom.matrix.room_reconciliation import room_state_snapshot_from_events
 from mindroom.matrix.room_thread_mode import reconcile_room_thread_mode
 from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY, is_member_notification
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.oauth.service import current_oauth_access_token, oauth_provider_service_account_configured

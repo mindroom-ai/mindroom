@@ -23,7 +23,6 @@ from mindroom.matrix.event_types import (
     MINDROOM_ACCOUNTS_EVENT_TYPE,
     MINDROOM_SERVER_EVENT_TYPE,
 )
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.room_power import ROOM_ADMIN_POWER_LEVEL, has_privileged_creators, user_power_level
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_creators, read_state_event
@@ -34,6 +33,7 @@ from mindroom.matrix.state_failures import (
     response_http_status,
     state_failure,
 )
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 
 if TYPE_CHECKING:

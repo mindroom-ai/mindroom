@@ -276,6 +276,9 @@ async def test_shared_authorization_reader_uses_only_full_state_on_mock_clients(
         client.homeserver = "https://matrix.example.org"
         client.room_get_state = AsyncMock(return_value=response)
         client.room_get_filtered_state = AsyncMock(side_effect=AssertionError("instance-only strict reader"))
+        client.room_get_authorization_state = AsyncMock(
+            side_effect=AssertionError("instance-only authorization reader"),
+        )
         assert await read_authorization_room_state(client, room_id) is response
         client.room_get_state.assert_awaited_once_with(room_id)
     probe.assert_not_awaited()

@@ -20,10 +20,10 @@ from mindroom.hooks.state import (
     build_hook_room_state_snapshot_querier,
 )
 from mindroom.matrix.client_session import MindRoomAsyncClient
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.history_visibility import read_authorization_room_state
 from mindroom.matrix.room_reconciliation import read_room_member_joined
 from mindroom.matrix.server_features import STRICT_FILTERED_STATE_FEATURE
+from mindroom.matrix_filtered_state import read_filtered_room_state
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -157,6 +157,42 @@ async def test_filtered_state_deduplicates_types_and_uses_create_as_a_witness(*,
         if requested_create
         else [["com.example.tag", "m.room.name", "m.room.create"]]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+async def test_invalid_create_predecessor_only_rejects_strict_authorization_reads() -> None:
+    """Malformed upgrade metadata does not invalidate an unrelated exact-type read."""
+    create = {**_CREATE, "content": {"predecessor": []}}
+    tag = _state_event("tag")
+    queries: list[dict[str, str]] = []
+
+    async def versions(_request: web.Request) -> web.Response:
+        return web.json_response({"unstable_features": {STRICT_FILTERED_STATE_FEATURE: True}})
+
+    async def state(request: web.Request) -> web.Response:
+        queries.append(dict(request.query))
+        wire_types = json.loads(request.query["io.mindroom.types"])
+        return web.json_response([event for event in (create, tag) if event["type"] in wire_types])
+
+    async with authorization_state_client(versions, state) as client:
+        response = await read_filtered_room_state(client, _ROOM, ("com.example.tag",))
+        assert isinstance(response, nio.RoomGetStateResponse)
+        assert response.events == [tag]
+        for error in (
+            await read_authorization_room_state(client, _ROOM),
+            await client.room_get_authorization_state(_ROOM),
+        ):
+            assert isinstance(error, nio.RoomGetStateError)
+            assert error.message == "Invalid strict filtered state: invalid history state"
+            assert (error.room_id, error.http_status) == (_ROOM, 200)
+            assert isinstance(error.transport_response, aiohttp.ClientResponse)
+
+    assert queries == [
+        {"io.mindroom.types": '["com.example.tag","m.room.create"]'},
+        {"io.mindroom.types": _TYPES_JSON},
+        {"io.mindroom.types": _TYPES_JSON},
+    ]
 
 
 @pytest.mark.asyncio

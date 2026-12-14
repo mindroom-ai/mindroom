@@ -18,7 +18,6 @@ from nio.api import RelationshipType
 from nio.responses import RoomThreadsResponse
 
 from mindroom.logging_config import get_logger
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.room_thread_pages import (
     MAX_FILTERED_THREADS_PAGES,
     RoomThreadsPageError,
@@ -33,6 +32,7 @@ from mindroom.matrix.room_thread_pages import (
     room_threads_page,
     thread_root_ids_page,
 )
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 
 if TYPE_CHECKING:

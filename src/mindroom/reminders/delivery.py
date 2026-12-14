@@ -13,8 +13,8 @@ import nio
 from aiohttp import ClientError, ClientResponse
 
 from mindroom.constants import EXACT_MENTIONS_KEY, ROUTER_AGENT_NAME, WAKE_MENTIONED_KEY
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.reminders.models import DeliveryError
 from mindroom.room_steward import room_poster
 

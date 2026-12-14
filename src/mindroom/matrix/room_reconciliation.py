@@ -10,9 +10,9 @@ import aiohttp
 import nio
 
 from mindroom.logging_config import get_logger
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.room_power import create_content_room_version, has_privileged_creators, privileged_creators
 from mindroom.matrix.state_failures import StateFailure, state_failure
+from mindroom.matrix_filtered_state import read_filtered_room_state
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Sequence

@@ -14,7 +14,6 @@ from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.conversation_reads import complete_thread_history
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
-from mindroom.matrix.filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 from mindroom.matrix.history_visibility import (
     RoomHistoryState,
     filter_event_ids,
@@ -25,6 +24,7 @@ from mindroom.matrix.history_visibility import (
 )
 from mindroom.matrix.thread_forks import thread_fork_reference
 from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id, is_persisted_managed_entity_id
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, parse_thread_tag_state_key
 

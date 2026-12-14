@@ -11,8 +11,8 @@ from weakref import WeakKeyDictionary
 
 import nio
 
-from mindroom.matrix.filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -273,6 +273,10 @@ async def read_authorization_room_state(
     room_id: str,
 ) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
     """Fetch authorization state using the client's strict reader, when implemented."""
+    # Instance attribute lookup can manufacture this method on unspecced mocks.
+    reader = getattr(type(client), "room_get_authorization_state", None)
+    if callable(reader):
+        return await reader(client, room_id)
     return await read_filtered_room_state(client, room_id, AUTHORIZATION_STATE_TYPES)
 
 

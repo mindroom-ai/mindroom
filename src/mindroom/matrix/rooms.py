@@ -32,10 +32,10 @@ from mindroom.matrix.client_room_admin import (
     join_room,
     leave_room,
 )
-from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_state
 from mindroom.matrix.state import update_matrix_state
 from mindroom.matrix.users import INTERNAL_USER_AGENT_NAME, load_agent_user, login_agent_http_client
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.matrix_identifiers import (
     extract_server_name_from_homeserver,
     managed_room_alias,
