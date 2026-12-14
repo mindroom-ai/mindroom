@@ -862,11 +862,35 @@ async def test_pending_live_rejoin_nudges_reconciliation(
 
 
 @pytest.mark.asyncio
+async def test_ready_candidate_onboards_before_pending_grant_refresh(coordination: Coordination) -> None:
+    """A candidate with a ready grant is not held behind another's fleet refresh."""
+    lifecycle = coordination.lifecycle
+    lifecycle.runtime.config.personal_rooms.backfill = True
+    set_lobby_members(lifecycle, "@alice:localhost", "@bob:localhost")
+    events: list[str] = []
+
+    async def ensure(user_id: str, *_args: object, **_kwargs: object) -> None:
+        if user_id == "@alice:localhost" and "refresh" not in events:
+            raise ReplyMembershipPendingError
+        events.append(user_id)
+
+    async def refresh() -> None:
+        events.append("refresh")
+
+    coordination.owner.ensure.side_effect = ensure
+    coordination.refresh.side_effect = refresh
+    await lifecycle._reconcile()
+
+    assert events == ["@bob:localhost", "refresh", "@alice:localhost"]
+    assert lifecycle._reconciled
+
+
+@pytest.mark.asyncio
 async def test_persistent_pending_grants_use_one_refresh_per_pass_and_back_off(
     coordination: Coordination,
     clock: Clock,
 ) -> None:
-    """Both candidates stay pending, but only the first gets an immediate refresh and retry."""
+    """Both pending candidates retry after one shared refresh, then wait out their failure backoff."""
     lifecycle = coordination.lifecycle
     refresh = coordination.refresh
     record_intent(lifecycle, "bob")
@@ -875,8 +899,9 @@ async def test_persistent_pending_grants_use_one_refresh_per_pass_and_back_off(
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.runtime)
     refresh.assert_awaited_once()
     assert [attempt.args[0] for attempt in coordination.owner.ensure.await_args_list] == [
+        "@alice:localhost",  # Live join.
         "@alice:localhost",
-        "@alice:localhost",
+        "@bob:localhost",
         "@alice:localhost",
         "@bob:localhost",
     ]
@@ -885,12 +910,12 @@ async def test_persistent_pending_grants_use_one_refresh_per_pass_and_back_off(
     clock.now += 29
     lifecycle.schedule_reconciliation()
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.runtime)
-    assert coordination.owner.ensure.await_count == 4
+    assert coordination.owner.ensure.await_count == 5
     clock.now += 1
     lifecycle.schedule_reconciliation()
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.runtime)
     assert refresh.await_count == 2
-    assert coordination.owner.ensure.await_count == 7
+    assert coordination.owner.ensure.await_count == 9
 
 
 @pytest.mark.asyncio
@@ -898,6 +923,8 @@ async def test_persistent_pending_grants_use_one_refresh_per_pass_and_back_off(
 async def test_reload_during_grant_refresh_leaves_onboarding_for_fresh_pass(coordination: Coordination) -> None:
     """A reload while resolving grants leaves the re-invite intent for a pass with the new configuration."""
     lifecycle = coordination.lifecycle
+    lifecycle.runtime.config.personal_rooms.backfill = True
+    set_lobby_members(lifecycle, "@alice:localhost", "@bob:localhost")
     coordination.owner.ensure.side_effect = ReplyMembershipPendingError
     new_owner = Mock(spec=PersonalRoomService)
 
@@ -912,13 +939,14 @@ async def test_reload_during_grant_refresh_leaves_onboarding_for_fresh_pass(coor
     await lifecycle.member_event(LOBBY, lobby_rejoin())
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.runtime)
     new_owner.ensure.assert_not_awaited()
-    assert coordination.owner.ensure.await_count == 2
+    assert coordination.owner.ensure.await_count == 3
 
     lifecycle.schedule_reconciliation()
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.runtime)
     coordination.lookup.assert_called_with("new_helper")
     assert new_owner.ensure.await_args_list == [
         _ensured("@alice:localhost", LOBBY.room_id, lifecycle.runtime.client, reinvite=True),
+        _ensured("@bob:localhost", LOBBY.room_id, lifecycle.runtime.client),
     ]
 
 

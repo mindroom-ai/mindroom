@@ -398,12 +398,12 @@ class PersonalRoomLifecycle:
             await self._onboard(user_id, source_room_id, reinvite_departed_owner=reinvite_departed_owner)
         except _TargetNotReadyError:
             raise
-        except _TargetPendingError:
-            logger.info("Personal agent is starting", user_id=user_id, room_id=source_room_id)
-            self._queue_retry(candidate, reinvite_departed_owner=reinvite_departed_owner)
         except ReplyMembershipPendingError:
             self._queue_retry(candidate, reinvite_departed_owner=reinvite_departed_owner)
             self._retry_at_once({candidate})
+        except _TargetPendingError:
+            logger.info("Personal agent is starting", user_id=user_id, room_id=source_room_id)
+            self._queue_retry(candidate, reinvite_departed_owner=reinvite_departed_owner)
         except PersonalRoomValidationError as error:
             logger.warning(
                 "Personal-room validation failed for an onboarding trigger",
@@ -602,48 +602,44 @@ class PersonalRoomLifecycle:
             self._roster_mismatches = {key: seen for key, seen in self._roster_mismatches.items() if key in candidates}
             self._failure_streaks = {key: seen for key, seen in self._failure_streaks.items() if key in candidates}
             self._retry_without_delay &= candidates
-        onboard = self._onboard_attempt_for_pass(revision)
+        pending_grants: list[tuple[str, str]] = []
         for candidate in sorted(candidates - self._completed_candidates):
             if revision != self._config_revision:
                 return
-            if not await self._reconcile_candidate(candidate, revision, onboard):
+            if not await self._reconcile_candidate(candidate, revision, pending_grants=pending_grants):
                 failed = True
+        if pending_grants and revision == self._config_revision:
+            failed |= not await self._retry_pending_grants(pending_grants, revision)
         # A live trigger that failed during this pass is still owed a retry, and a pass for retries alone read no lobby.
         stewarded &= self._held_through_pass
         if stewarded and not failed and not self._retry_candidates and revision == self._config_revision:
             self._reconciled, self._reconciled_rooms = True, stewarded
 
-    def _onboard_attempt_for_pass(self, revision: int) -> Callable[[str, str, bool], Awaitable[bool]]:
-        """Share one grant refresh across the pass; return False if a reload cuts an attempt short."""
-        refresh_spent = False
-
-        async def onboard(user_id: str, room_id: str, reinvite_departed_owner: bool) -> bool:
-            nonlocal refresh_spent
-            try:
-                await self._onboard(user_id, room_id, reinvite_departed_owner=reinvite_departed_owner)
-            except ReplyMembershipPendingError:
-                if revision != self._config_revision:
-                    return False
-                if refresh_spent:
-                    raise
-                refresh_spent = True
-                await self.refresh_reply_memberships()
-                if revision != self._config_revision:
-                    return False
-                await self._onboard(user_id, room_id, reinvite_departed_owner=reinvite_departed_owner)
-            return True
-
-        return onboard
+    async def _retry_pending_grants(self, candidates: list[tuple[str, str]], revision: int) -> bool:
+        """Refresh once, then retry the deferred candidates unless the configuration reloads."""
+        try:
+            await self.refresh_reply_memberships()
+        except Exception:
+            logger.exception("Personal-room reply membership refresh failed")
+        settled = True
+        for candidate in candidates:
+            if revision != self._config_revision:
+                return False
+            settled &= await self._reconcile_candidate(candidate, revision)
+        return settled
 
     async def _reconcile_candidate(
         self,
         candidate: tuple[str, str],
         revision: int,
-        onboard: Callable[[str, str, bool], Awaitable[bool]],
+        *,
+        pending_grants: list[tuple[str, str]] | None = None,
     ) -> bool:
-        """Retry one candidate when due or nudged; False leaves it pending."""
+        """Try a candidate, deferring pending grants until after the first sweep when given a list."""
         previous = self._candidate_backoff.get(candidate)
-        if previous is not None and monotonic() < previous.retry_at and candidate not in self._retry_without_delay:
+        in_backoff = previous is not None and monotonic() < previous.retry_at
+        # After the refresh, retry without delay: the first sweep may have consumed a live nudge.
+        if pending_grants is not None and in_backoff and candidate not in self._retry_without_delay:
             return False
         # A change during this attempt may come after the state it reads, so it marks the candidate again.
         self._retry_without_delay.discard(candidate)
@@ -652,12 +648,14 @@ class PersonalRoomLifecycle:
         changed: set[str] = set()
         self._changes_during_attempt = changed
         try:
-            if not await onboard(user_id, room_id, reinvite_departed_owner):
-                return False
+            await self._onboard(user_id, room_id, reinvite_departed_owner=reinvite_departed_owner)
         except _TargetPendingError:
             # The user's own agent is starting; its first sync asks for the next pass.
             return False
         except Exception as error:
+            if isinstance(error, ReplyMembershipPendingError) and pending_grants is not None:
+                pending_grants.append(candidate)
+                return True  # The post-refresh attempt will decide whether this candidate settled.
             backoff = _next_backoff(previous)
             if revision == self._config_revision:
                 self._candidate_backoff[candidate] = backoff
