@@ -1336,10 +1336,7 @@ class _MultiAgentOrchestrator:
     async def handle_bot_ready(self, bot: AgentBot) -> None:
         """Handle bot-ready notifications through the public runtime protocol."""
         self._desktop_shares_changed.set()
-        settings = self.config.personal_rooms
-        instance = self.config.personal_agent_instance(bot.agent_name)
-        target = bot.agent_name if instance is None else instance.template
-        if settings is not None and settings.agent == target:
+        if self.config.personal_room_settings_for(bot.agent_name) is not None:
             for observer in self.agent_bots.values():
                 observer.personal_room_target_ready()
         self.turn_recovery.schedule()
@@ -1357,7 +1354,7 @@ class _MultiAgentOrchestrator:
         outcome = await self.agent_reply_memberships.refresh(config, self.runtime_paths, observers)
         if outcome != "voided":
             self.turn_recovery.schedule()
-        await self.agent_reply_membership_sync.apply_grant_change(published=outcome != "voided")
+        await self.agent_reply_membership_sync.apply_grant_change(refresh_outcome=outcome)
         return outcome
 
     async def refresh_agent_reply_memberships_when_needed(self) -> None:

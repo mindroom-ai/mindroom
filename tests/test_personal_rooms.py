@@ -7,6 +7,7 @@ import asyncio
 import json
 import threading
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -17,14 +18,14 @@ import pytest
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
-from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex, RefreshOutcome
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.bot import AgentBot
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
-from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -63,7 +64,7 @@ from tests.bot_helpers import make_test_agent_bot
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
 from tests.matrix_state_helpers import save_matrix_state
-from tests.runtime_fakes import ready_runtime
+from tests.runtime_fakes import ReadyRuntime, ready_runtime
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
 from tests.support.config_reload import swap_fleet_bot
@@ -1997,212 +1998,191 @@ async def test_genuine_rejoin_reinvites_existing_personal_room(tmp_path: Path, m
     assert server.create_count == 1
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "trigger",
-    ["live_first", "live_rejoin", "sweep", "publication_in_flight", "live_reload", "live_reload_in_flight", "disable"],
-)
-async def test_membership_publication_wakes_only_grant_blocked_onboarding(  # noqa: C901, PLR0915 - one ordered lifecycle
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    trigger: str,
-) -> None:
-    """A partial publication can unblock an invite, even before its pending exception reaches the scheduler."""
-    alice, bob, lobby, personal = "@alice:localhost", "@bob:localhost", "!lobby:localhost", "!personal1:localhost"
+_ALICE, _BOB, _LOBBY = "@alice:localhost", "@bob:localhost", "!lobby:localhost"
+
+
+@dataclass
+class _GrantOnboarding:
+    server: MatrixServer
+    router: AgentBot
+    target: AgentBot
+    runtime: ReadyRuntime
+    joined_rooms: AsyncMock
+    now: float = 1000.0
+
+    @property
+    def lifecycle(self) -> PersonalRoomLifecycle:
+        return self.router._personal_room_lifecycle
+
+    async def publish(self, *rooms: str) -> RefreshOutcome:
+        self.joined_rooms.return_value = nio.JoinedRoomsResponse(list(rooms))
+        return await self.runtime.refresh_agent_reply_memberships()
+
+    async def join(self) -> None:
+        await self.lifecycle.member_event(nio.MatrixRoom(_LOBBY, self.router.agent_user.user_id), _room_member_event())
+
+    async def departed_owner(self) -> str:
+        assert await self.publish(_LOBBY) == "published"
+        room = await self.target.personal_rooms.ensure(_ALICE, _LOBBY, self.server)
+        assert room is not None
+        self.server.set_member(room, _ALICE, "leave")
+        sync = self.runtime.agent_reply_membership_sync
+        observer = self.target.matrix_id.full_id
+        sync.observer_loop_started(self.runtime.config, observer)  # The old grant cannot authorize the re-invite.
+        sync.observer_frame_settled(observer)
+        return room
+
+    async def drain(self) -> None:
+        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=self.router._runtime_view)
+
+    def reload(self, config: Config) -> None:
+        runtime = self.runtime
+        plan = build_config_update_plan(current_config=runtime.config, new_config=config, bots=runtime.agent_bots)
+        runtime._publish_config(plan, staged=None)
+
+
+@pytest.fixture
+def grant_onboarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _GrantOnboarding:
+    """Run onboarding and membership refresh through real bots on one test homeserver."""
     server = MatrixServer()
-    live = trigger.startswith("live") or trigger == "disable"
-    rejoin = trigger in {"live_rejoin", "live_reload"}
-    publication_in_flight = trigger in {"publication_in_flight", "live_reload_in_flight"}
-    router, target = bots(tmp_path, server, monkeypatch, backfill=not live)
+    router, target = bots(tmp_path, server, monkeypatch)
     runtime = router.orchestrator
-    lifecycle = router._personal_room_lifecycle
-    clock = 1000.0
-    monkeypatch.setattr("mindroom.personal_room_lifecycle.monotonic", lambda: clock)
-    runtime.config.rooms["unavailable"] = runtime.config.rooms["lobby"].model_copy()
-    runtime.config.agents["helper"].access = ResponderAccessConfig(
-        users=[bob],
-        members_of_rooms=["lobby", "unavailable"],
-    )
-    joined = AsyncMock(return_value=nio.JoinedRoomsResponse([lobby]))
+    runtime.config.agents["helper"].access = ResponderAccessConfig(members_of_rooms=["lobby"])
+    joined = AsyncMock()
     monkeypatch.setattr(server, "joined_rooms", joined, raising=False)
     sync = runtime.agent_reply_membership_sync
     sync.observer_loop_started(runtime.config, target.matrix_id.full_id)
     sync.observer_frame_settled(target.matrix_id.full_id)
+    case = _GrantOnboarding(server, router, target, runtime, joined)
+    monkeypatch.setattr("mindroom.personal_room_lifecycle.monotonic", lambda: case.now)
+    return case
 
-    async def drain() -> None:
-        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=router._runtime_view)
 
-    async def publish(rooms: list[str]) -> None:
-        joined.return_value = nio.JoinedRoomsResponse(rooms)
-        assert await runtime.refresh_agent_reply_memberships() == "read_failed"  # Another grant is still unresolved.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backfill", [False, True], ids=["live", "backfill"])
+async def test_partial_publication_wakes_pending_onboarding_without_counting_a_failure(
+    grant_onboarding: _GrantOnboarding,
+    monkeypatch: pytest.MonkeyPatch,
+    backfill: bool,
+) -> None:
+    """An unrelated failed read holds neither a ready user nor a pending user whose grant has now resolved."""
+    case = grant_onboarding
+    config = case.runtime.config
+    assert config.personal_rooms is not None
+    config.personal_rooms.backfill = backfill
+    config.rooms["unavailable"] = config.rooms["lobby"].model_copy()
+    config.agents["helper"].access = ResponderAccessConfig(users=[_BOB], members_of_rooms=["lobby", "unavailable"])
+    attempt = AsyncMock(wraps=case.target.personal_rooms.ensure)
+    monkeypatch.setattr(case.target.personal_rooms, "ensure", attempt)
+    with capture_logs() as logs:
+        if backfill:
+            case.lifecycle.schedule_reconciliation()
+            await case.drain()
+            assert case.server.membership("!personal1:localhost", _BOB) == "invite"
+        else:
+            await case.join()
+        before = attempt.await_count
+        assert await case.publish() == "read_failed"
+        await case.drain()
+        assert attempt.await_count == before
+    assert not any(entry.get("user_id") == _ALICE and entry["log_level"] in {"warning", "error"} for entry in logs)
 
-    def reload_topic() -> None:
-        config = runtime.config.model_copy(deep=True)
-        config.rooms["lobby"].description = "Updated lobby topic"
-        runtime.config = config
-        router.apply_published_config()
-        target.apply_published_config()
+    case.server.refused_invites.add(_ALICE)
+    with capture_logs() as logs:
+        assert await case.publish(_LOBBY) == "read_failed"
+        await case.drain()
+    personal = f"!personal{2 if backfill else 1}:localhost"
+    assert case.server.membership(personal, _ALICE) is None
+    assert [entry["attempt"] for entry in logs if entry["event"] == "Personal-room reconciliation failed"] == [1]
 
-    await publish([lobby])
-    if rejoin:
-        await lifecycle._onboard(alice, lobby)
-        server.set_member(personal, alice, "leave")
+    case.server.refused_invites.clear()
+    assert await case.publish(_LOBBY) == "read_failed"
+    case.lifecycle.schedule_reconciliation()
+    await case.drain()
+    assert case.server.membership(personal, _ALICE) is None
+    case.now += 30
+    case.lifecycle.schedule_reconciliation()
+    await case.drain()
+    assert case.server.membership(personal, _ALICE) == "invite"
 
-    read_state, ensure = server.room_get_state, target.personal_rooms.ensure
-    invite = AsyncMock(wraps=server.room_invite)
-    monkeypatch.setattr(server, "room_invite", invite)
-    server.refused_invites.add(alice)
 
-    async def lose_observer(room_id: str) -> object:
-        assert room_id == personal  # The first validation follows Alice's room creation (or finds her old room).
-        monkeypatch.setattr(server, "room_get_state", read_state)
-        joined.return_value = nio.JoinedRoomsResponse([])
-        sync.observer_closed(runtime.config, target.matrix_id.full_id, reason="test_gap")
-        sync.observer_loop_started(runtime.config, target.matrix_id.full_id)
-        sync.observer_frame_settled(target.matrix_id.full_id)
-        return await read_state(room_id)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", [False, True], ids=["same-config", "reloaded"])
+async def test_publication_while_pending_onboarding_unwinds(
+    grant_onboarding: _GrantOnboarding,
+    monkeypatch: pytest.MonkeyPatch,
+    reload: bool,
+) -> None:
+    """Publication before the lifecycle records the wait still wakes an immediate retry."""
+    case = grant_onboarding
+    ensure = case.target.personal_rooms.ensure
 
-    async def ensure_with_publication(*args: Any, **kwargs: Any) -> str | None:
+    async def publish_before_retry(*args: Any, **kwargs: Any) -> str | None:
         try:
             return await ensure(*args, **kwargs)
         except ReplyMembershipPendingError:
-            if trigger == "live_reload_in_flight":
-                reload_topic()
-            await publish([lobby])
+            if reload:
+                config = case.runtime.config.model_copy(deep=True)
+                config.rooms["lobby"].description = "Updated lobby topic"
+                case.reload(config)
+            assert await case.publish(_LOBBY) == "published"
             raise
 
-    attempts = AsyncMock(side_effect=ensure_with_publication if publication_in_flight else ensure)
-    monkeypatch.setattr(target.personal_rooms, "ensure", attempts)
-    monkeypatch.setattr(server, "room_get_state", lose_observer)
-    if live:
-        # Drive the lifecycle once; grant refresh also drains any unsettled journal fixtures.
-        await lifecycle.member_event(nio.MatrixRoom(lobby, router.agent_user.user_id), _room_member_event())
-    else:
-        lifecycle.schedule_reconciliation()
-        await drain()
-        assert server.membership("!personal2:localhost", bob) == "invite"  # A ready candidate was not held.
-    if not publication_in_flight:
-        before = attempts.await_count
-        await publish([])
-        await publish([])
-        await drain()
-        assert attempts.await_count == before  # Publishing without answering Alice's grant did not wake the pass.
-        assert invite.await_count == (0 if live else 1)
-        if trigger == "disable":
-            runtime.config.personal_rooms = None
-            router.apply_published_config()
-            target.apply_published_config()
-            await publish([lobby])
-            await drain()
-            assert attempts.await_count == before
-            invite.assert_not_awaited()
-            return
-        if trigger == "live_reload":
-            reload_topic()
-            # Let a new-revision pass run before the reload's room setup publishes the grant.
-            await drain()
-            invite.assert_not_awaited()
-        await publish([lobby])
-    await drain()
-
-    assert invite.await_count == (1 if live else 2)
-    assert server.membership(personal, alice) == ("leave" if rejoin else None)
-    server.refused_invites.clear()
-    await publish([lobby])
-    lifecycle.schedule_reconciliation()
-    await drain()
-    assert server.membership(personal, alice) == ("leave" if rejoin else None)  # Real invite failure still backs off.
-    clock += 60
-    lifecycle.schedule_reconciliation()
-    await drain()
-    assert server.membership(personal, alice) == "invite"
-    assert server.create_count == (1 if live else 2)
+    monkeypatch.setattr(case.target.personal_rooms, "ensure", publish_before_retry)
+    await case.join()
+    await case.drain()
+    assert case.server.membership("!personal1:localhost", _ALICE) == "invite"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("enabled", [True, False], ids=["topic-only", "disabled"])
-async def test_room_reload_during_grant_wakeup(
-    tmp_path: Path,
+@pytest.mark.parametrize("change", ["topic", "disable", "revoke"])
+async def test_policy_change_during_grant_wakeup(
+    grant_onboarding: _GrantOnboarding,
     monkeypatch: pytest.MonkeyPatch,
-    enabled: bool,
+    change: str,
 ) -> None:
-    """A reload interrupts a publication-triggered pass without dropping a still-enabled re-invite."""
-    alice, lobby = "@alice:localhost", "!lobby:localhost"
-    server = MatrixServer()
-    router, target = bots(tmp_path, server, monkeypatch)
-    runtime = router.orchestrator
-    runtime.config.agents["helper"].access = ResponderAccessConfig(members_of_rooms=["lobby"])
-    monkeypatch.setattr(server, "joined_rooms", AsyncMock(return_value=nio.JoinedRoomsResponse([lobby])), raising=False)
-    sync = runtime.agent_reply_membership_sync
-    observer = target.matrix_id.full_id
-    sync.observer_loop_started(runtime.config, observer)
-    sync.observer_frame_settled(observer)
-    assert await runtime.refresh_agent_reply_memberships() == "published"
-    personal = await target.personal_rooms.ensure(alice, lobby, server)
-    assert personal is not None
-    server.set_member(personal, alice, "leave")
-
-    sync.observer_loop_started(runtime.config, observer)  # The old grant cannot authorize the re-invite.
-    sync.observer_frame_settled(observer)
-    lifecycle = router._personal_room_lifecycle
-    await lifecycle.member_event(nio.MatrixRoom(lobby, router.agent_user.user_id), _room_member_event())
-    assert server.membership(personal, alice) == "leave"
-
-    read_intent = lifecycle._recorded_intent
+    """Reload cannot drop a still-enabled re-invite or let a queued retry use a stale grant."""
+    case = grant_onboarding
+    personal = await case.departed_owner()
+    await case.join()
+    assert case.server.membership(personal, _ALICE) == "leave"
     reading, release = threading.Event(), threading.Event()
 
-    def pause_read(settings: PersonalRoomsConfig) -> tuple[set[tuple[str, str]], bool]:
+    def pause_read(path: Path) -> PersonalRoomRecord | None:
         reading.set()
         assert release.wait(timeout=SETTLE_TIMEOUT_SECONDS)
-        return read_intent(settings)
+        return read_personal_room(path)
 
-    monkeypatch.setattr(lifecycle, "_recorded_intent", pause_read)
+    monkeypatch.setattr("mindroom.personal_room_lifecycle.read_personal_room", pause_read)
     try:
-        assert await runtime.refresh_agent_reply_memberships() == "published"
+        assert await case.publish(_LOBBY) == "published"
         assert await asyncio.to_thread(reading.wait, SETTLE_TIMEOUT_SECONDS)
-        config = runtime.config.model_copy(deep=True)
+        config = case.runtime.config.model_copy(deep=True)
         config.rooms["lobby"].description = "Updated lobby topic"
-        if not enabled:
+        if change == "disable":
             config.personal_rooms = None
-        runtime.config = config
-        router.apply_published_config()
-        target.apply_published_config()
-        assert await runtime.refresh_agent_reply_memberships() == "published"
+        elif change == "revoke":
+            config.agents["helper"].access = ResponderAccessConfig(users=[_BOB])
+        case.reload(config)
+        assert await case.publish(_LOBBY) == "published"
     finally:
         release.set()
-        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=router._runtime_view)
-
-    assert server.membership(personal, alice) == ("invite" if enabled else "leave")
-    assert server.create_count == 1
+        await case.drain()
+    assert case.server.membership(personal, _ALICE) == ("invite" if change == "topic" else "leave")
+    assert case.server.create_count == 1
 
 
 @pytest.mark.asyncio
-async def test_static_target_restart_wakes_grant_blocked_reinvite(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The replacement target's first sync unblocks a pending re-invite on the surviving lobby observer."""
-    alice, lobby = "@alice:localhost", "!lobby:localhost"
-    server = MatrixServer()
-    router, target = bots(tmp_path, server, monkeypatch)
-    runtime = router.orchestrator
-    runtime.config.agents["helper"].access = ResponderAccessConfig(members_of_rooms=["lobby"])
-    monkeypatch.setattr(server, "joined_rooms", AsyncMock(return_value=nio.JoinedRoomsResponse([lobby])), raising=False)
+async def test_static_target_restart_wakes_grant_blocked_reinvite(grant_onboarding: _GrantOnboarding) -> None:
+    """The replacement target's first sync lets the surviving lobby observer retry its re-invite."""
+    case = grant_onboarding
+    personal = await case.departed_owner()
+    runtime = case.runtime
     sync = runtime.agent_reply_membership_sync
-    observer = target.matrix_id.full_id
-    sync.observer_loop_started(runtime.config, observer)
-    sync.observer_frame_settled(observer)
-    assert await runtime.refresh_agent_reply_memberships() == "published"
-    personal = await target.personal_rooms.ensure(alice, lobby, server)
-    assert personal is not None
-    server.set_member(personal, alice, "leave")
-
+    observer = case.target.matrix_id.full_id
     sync.observer_closed(runtime.config, observer, reason="test_restart")
-    await router._personal_room_lifecycle.member_event(
-        nio.MatrixRoom(lobby, router.agent_user.user_id),
-        _room_member_event(),
-    )
-    assert server.membership(personal, alice) == "leave"
+    await case.join()
+    assert case.server.membership(personal, _ALICE) == "leave"
 
     config = runtime.config.model_copy(deep=True)
     config.agents["helper"].display_name = "New Helper"
@@ -2210,16 +2190,14 @@ async def test_static_target_restart_wakes_grant_blocked_reinvite(
     assert plan.restart == {"helper"}
     swap_fleet_bot(runtime, "helper", None)
     runtime._publish_config(plan, staged=None)
-    replacement = make_test_agent_bot(target.agent_user, orchestrator=runtime)
+    replacement = make_test_agent_bot(case.target.agent_user, orchestrator=runtime)
     install_runtime_journal_support(replacement)
-    replacement.client = server
+    replacement.client = case.server
     sync.observer_loop_started(runtime.config, observer)
     await replacement._on_ingestion_frame_completion(receipt_new=True)
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
-
-    assert runtime.agent_reply_memberships.is_allowed(alice, ["lobby"], runtime.config, router.runtime_paths)
-    assert server.membership(personal, alice) == "invite"
-    assert server.create_count == 1
+    assert case.server.membership(personal, _ALICE) == "invite"
+    assert case.server.create_count == 1
 
 
 @pytest.mark.asyncio

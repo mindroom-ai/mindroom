@@ -167,13 +167,7 @@ class PersonalRoomService:
 
     def _settings(self) -> PersonalRoomsConfig | None:
         """Return the settings this agent serves, directly or as one user's agent from the named template."""
-        config = self.runtime.config
-        settings = config.personal_rooms
-        if settings is None:
-            return None
-        instance = config.personal_agent_instance(self.agent_name)
-        served = self.agent_name if instance is None else instance.template
-        return settings if settings.agent == served else None
+        return self.runtime.config.personal_room_settings_for(self.agent_name)
 
     def _client(self) -> nio.AsyncClient:
         client = self.runtime.client
@@ -191,11 +185,12 @@ class PersonalRoomService:
 
     def _reply_membership_resolved(self, user_id: str, room_id: str) -> bool:
         """Wake whether the grant now allows or denies; let the retry handle any other error."""
-        with suppress(Exception):
-            try:
-                self._reply_allowed(user_id, room_id)
-            except ReplyMembershipPendingError:
-                return False
+        try:
+            self._reply_allowed(user_id, room_id)
+        except ReplyMembershipPendingError:
+            return False
+        except Exception:
+            return True  # Let ordinary reconciliation report the error.
         return True
 
     def _reply_allowed(self, user_id: str, room_id: str) -> bool:
