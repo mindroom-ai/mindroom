@@ -85,6 +85,7 @@ class LaneSlot:
     closed: bool = False
     released: bool = False
     delivery: LaneDelivery | None = None
+    submission_id: str | None = None
     loaded: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
     settled: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
 
@@ -134,7 +135,12 @@ class IngressLanes:
         self._settling_slots: dict[int, LaneSlot] = {}
 
     @staticmethod
-    def closed_slot(lane_key: ReceiptLaneKey, *, receipt_time: float | None = None) -> LaneSlot:
+    def closed_slot(
+        lane_key: ReceiptLaneKey,
+        *,
+        receipt_time: float | None = None,
+        submission_id: str | None = None,
+    ) -> LaneSlot:
         """Return a pre-closed slot for ingress arriving during a bounded drain."""
         slot = LaneSlot(
             room_id=lane_key.room_id,
@@ -142,17 +148,25 @@ class IngressLanes:
             receipt_time=receipt_time if receipt_time is not None else time.monotonic(),
             closed=True,
             released=True,
+            submission_id=submission_id,
         )
         slot.loaded.set()
         slot.settled.set()
         return slot
 
-    def enter(self, lane_key: ReceiptLaneKey, *, receipt_time: float | None = None) -> LaneSlot:
+    def enter(
+        self,
+        lane_key: ReceiptLaneKey,
+        *,
+        receipt_time: float | None = None,
+        submission_id: str | None = None,
+    ) -> LaneSlot:
         """Reserve the next receipt-order position in one receipt lane."""
         slot = LaneSlot(
             room_id=lane_key.room_id,
             sender_id=lane_key.sender_id,
             receipt_time=receipt_time if receipt_time is not None else time.monotonic(),
+            submission_id=submission_id,
         )
         self._lanes.setdefault(lane_key, deque()).append(slot)
         self._ensure_worker(lane_key)
@@ -185,7 +199,7 @@ class IngressLanes:
             received_at=time.time(),
             busy_at_submit=busy_at_submit,
             claim=claim,
-            submission_id=submission_id,
+            submission_id=submission_id if submission_id is not None else slot.submission_id,
         )
         slot.loaded.set()
         self._ensure_worker(slot._lane_key)
@@ -214,7 +228,10 @@ class IngressLanes:
             and not slot.settled.is_set()
             and slot.receipt_time <= before_or_at_receipt_time
             and (exclude_slot_ids is None or id(slot) not in exclude_slot_ids)
-            and (submission_id is None or (slot.delivery is not None and slot.delivery.submission_id == submission_id))
+            and (
+                submission_id is None
+                or (slot.delivery.submission_id if slot.delivery is not None else slot.submission_id) == submission_id
+            )
         ]
 
     def unsettled_slots(self) -> list[LaneSlot]:

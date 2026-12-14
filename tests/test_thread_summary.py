@@ -644,6 +644,18 @@ class TestBaselineCounts:
 
         assert thread_summary_baselines.count("!a:x:b", "$c") == 0
 
+    def test_superseding_title_discards_claims(self, thread_summary_baselines: _ThreadSummaryBaselines) -> None:
+        """A superseded thread retains neither earlier prompt sets nor rejected new ones."""
+        baselines = thread_summary_baselines
+        assert baselines.claim_provisional_title(_ROOM, _THREAD, ("$first",))
+        assert baselines.claim_provisional_title(_ROOM, _THREAD, ("$first", "$second"))
+
+        baselines.supersede_provisional_title(_ROOM, _THREAD)
+
+        assert not baselines._provisional_titles
+        assert not baselines.claim_provisional_title(_ROOM, _THREAD, ("$later",))
+        assert not baselines._provisional_titles
+
 
 # -- the state one history records --
 
@@ -2090,6 +2102,41 @@ class TestMaybeGenerateThreadSummary:
 
         assert len(model.requests) == 1
         assert len(_sent_summaries(self.client)) == 1
+
+    @pytest.mark.parametrize("first_delivered", [False, True], ids=["split-before-title", "already-titled"])
+    async def test_split_opening_can_title_the_complete_prompt_only_if_batch_one_did_not(
+        self,
+        *,
+        first_delivered: bool,
+    ) -> None:
+        """A stale subset's claim does not block a larger set, but a sent notice wins even without a sync echo."""
+        expected_title = "First title" if first_delivered else "Complete title"
+        model = self._summarizer(_title(expected_title))
+        split_history = _make_thread_history(2)
+        self._history(_make_thread_history(1) if first_delivered else split_history)
+
+        await self._provisional("First prompt")
+        assert len(model.requests) == int(first_delivered)
+        assert len(_sent_summaries(self.client)) == int(first_delivered)
+        self._history(split_history)
+        await self._provisional("First prompt\nFollow-up", prompt_event_ids=("$event0", "$event1"))
+
+        [request] = model.requests
+        assert ("Follow-up" in _prompt(request)) is not first_delivered
+        (notice,) = _sent_summaries(self.client)
+        assert notice["summary"] == expected_title
+
+    async def test_provisional_title_claim_deduplicates_the_same_set_even_without_delivery(self) -> None:
+        """Different event order does not let another responder retry the same claimed set."""
+        model = self._summarizer(_title("Extra attempt"))
+        self._history(_make_thread_history(3))
+        await self._provisional(prompt_event_ids=("$event0", "$event1"))
+
+        self._history(_make_thread_history(2))
+        await self._provisional(prompt_event_ids=("$event1", "$event0"))
+
+        assert not model.requests
+        assert not _sent_summaries(self.client)
 
     async def test_pinned_thread_skips_generation_and_advances_baseline(self) -> None:
         """A pinned thread past the threshold must not call the LLM, and bailing advances the baseline.

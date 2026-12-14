@@ -239,9 +239,10 @@ class TestAgentBot(AgentBotTestBase):
             lane_key: ReceiptLaneKey,
             *,
             receipt_time: float | None = None,
+            submission_id: str | None = None,
         ) -> LaneSlot:
             call_order.append("reserve")
-            return original_enter_lane(lane_key, receipt_time=receipt_time)
+            return original_enter_lane(lane_key, receipt_time=receipt_time, submission_id=submission_id)
 
         def record_submit(
             slot: LaneSlot,

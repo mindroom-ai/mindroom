@@ -367,14 +367,15 @@ class CoalescingGate:
         lane_key: ReceiptLaneKey,
         *,
         receipt_time: float | None = None,
+        submission_id: str | None = None,
     ) -> LaneSlot:
         """Reserve receipt order in one sender lane before resolution can finish."""
         drain_context = self._active_drain_context
         if self._is_bounded_drain(drain_context):
             assert drain_context is not None
             drain_context.result.released_reservation_count += 1
-            return IngressLanes.closed_slot(lane_key, receipt_time=receipt_time)
-        return self._lanes.enter(lane_key, receipt_time=receipt_time)
+            return IngressLanes.closed_slot(lane_key, receipt_time=receipt_time, submission_id=submission_id)
+        return self._lanes.enter(lane_key, receipt_time=receipt_time, submission_id=submission_id)
 
     def submit_lane_slot(
         self,
@@ -688,7 +689,7 @@ class CoalescingGate:
         run_limit: int | None,
         max_receipt_time: float | None = None,
     ) -> int:
-        """Keep later adaptive text behind an already complete live utterance."""
+        """Keep later adaptive text or open submissions behind an already complete live utterance."""
         normal_count = CoalescingGate._normal_run_length(
             queued,
             start,
@@ -698,12 +699,13 @@ class CoalescingGate:
         immediate_count = 0
         for count, item in enumerate(islice(_iter_queued_from(queued, start), normal_count), start=1):
             pending = item.pending_event
-            if pending_event_is_text(pending):
-                if pending.text_debounce_seconds > 0:
-                    if immediate_count:
-                        return immediate_count
-                else:
-                    immediate_count = count
+            is_text = pending_event_is_text(pending)
+            marker = submission_marker(pending)
+            if (marker is not None and marker.more) or (is_text and pending.text_debounce_seconds > 0):
+                if immediate_count:
+                    return immediate_count
+            elif is_text:
+                immediate_count = count
         return normal_count
 
     @staticmethod
@@ -929,13 +931,29 @@ class CoalescingGate:
             timing_scope=event_timing_scope(pending_event.event.event_id),
         )
 
+    def _has_queued_submission(self, key: CoalescingKey, sender: str, submission_id: str) -> bool:
+        return any(
+            queued.event.sender == sender
+            and (marker := submission_marker(queued)) is not None
+            and marker.submission_id == submission_id
+            for queued in self._queued_pending_events(key)
+        )
+
     def _busy_conversation_key(self, key: CoalescingKey, ready_result: ReadyPendingEvent) -> CoalescingKey:
-        """Reroute one admission to its conversation's follow-up queue while a response runs."""
-        if is_active_follow_up_coalescing_key(key) or not self._conversation_is_busy(key):
+        """Keep queued submissions together; otherwise route busy ingress to the follow-up queue."""
+        if is_active_follow_up_coalescing_key(key):
             return key
         pending_event = ready_result.pending_event
         event = pending_event.event
+        marker = submission_marker(pending_event)
+        if marker is not None and self._has_queued_submission(key, event.sender, marker.submission_id):
+            return key
         follow_up_key = active_follow_up_coalescing_key(key.room_id, key.thread_id)
+        # An idle notification wakes the follow-up drain, but it may not have claimed its queue yet.
+        if not self._conversation_is_busy(key) and (
+            marker is None or not self._has_queued_submission(follow_up_key, event.sender, marker.submission_id)
+        ):
+            return key
         if (
             pending_event.facts.origin.blocks_unmentioned_managed_sender
             and event.raw_event is None

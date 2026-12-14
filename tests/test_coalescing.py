@@ -1033,7 +1033,7 @@ async def test_thread_caption_promotes_only_the_pending_room_media_burst() -> No
 
 @pytest.mark.asyncio
 async def test_thread_caption_promotes_only_the_upload_burst_it_started() -> None:
-    """Skip earlier barriers and bursts, leaving the rest of the room queue in receipt order."""
+    """Skip earlier barriers and complete turns, even inside the same send burst as the upload."""
     gate, batches = _recording_gate(1.0)
     owner = RequesterCoalescingOwner("@user:localhost")
     room_key = CoalescingKey("!room:localhost", None, owner)
@@ -1042,6 +1042,7 @@ async def test_thread_caption_promotes_only_the_upload_burst_it_started() -> Non
     await _admit_ready(gate, room_key, _pending(_text_event("$bypass:localhost", "/goal", 900_000)))
     await _admit_ready(gate, room_key, _image_pending("$earlier:localhost", 910_000))
     await _admit_ready(gate, room_key, _image_pending("$earlier-extra:localhost", 910_100))
+    await _admit_ready(gate, room_key, _pending(_text_event("$immediate:localhost", "room text", 999_900)))
     await _admit_ready(gate, room_key, _image_pending("$first:localhost", 1_000_000, submission=_open()))
     await _admit_ready(gate, room_key, _image_pending("$second:localhost", 1_000_100))
     await _admit_ready(gate, room_key, _image_pending("$third:localhost", 1_040_000))
@@ -1055,10 +1056,10 @@ async def test_thread_caption_promotes_only_the_upload_burst_it_started() -> Non
     )
 
     assert room_queue is gate._gates[room_key].queue
-    assert all(actual is expected for actual, expected in zip(room_queue, queued[:3] + queued[5:], strict=True))
+    assert all(actual is expected for actual, expected in zip(room_queue, queued[:4] + queued[6:], strict=True))
     thread_queue = gate._gates[thread_key].queue
-    assert thread_queue[0] is queued[3]
-    assert thread_queue[1] is queued[4]
+    assert thread_queue[0] is queued[4]
+    assert thread_queue[1] is queued[5]
     await gate.drain_all()
 
     assert [batch.handled_turn.source_event_ids for batch in batches if batch.coalescing_key == thread_key] == [
@@ -1067,6 +1068,7 @@ async def test_thread_caption_promotes_only_the_upload_burst_it_started() -> Non
     assert [batch.handled_turn.source_event_ids for batch in batches if batch.coalescing_key == room_key] == [
         ("$bypass:localhost",),
         ("$earlier:localhost", "$earlier-extra:localhost"),
+        ("$immediate:localhost",),
         ("$third:localhost", "$fourth:localhost"),
     ]
 
@@ -2093,6 +2095,133 @@ async def test_text_dispatches_immediately_while_the_senders_other_submission_is
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("upload", [False, True], ids=["text", "upload"])
+async def test_later_open_submission_does_not_delay_immediate_text(*, upload: bool) -> None:
+    """The complete text turn dispatches before the next submission's final event arrives."""
+    gate, batches = _recording_gate(60.0)
+    key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
+    first_id, open_id, final_id = "$text:localhost", "$open:localhost", "$final:localhost"
+    opening = (
+        _image_pending(open_id, 1_000_100, submission=_open())
+        if upload
+        else _pending(_text_event(open_id, "more to come", 1_000_100, submission=_open()))
+    )
+
+    try:
+        # Queue both events before the drain first inspects the run.
+        await _admit_ready(gate, key, _pending(_text_event(first_id, "hello", 1_000_000)))
+        await _admit_ready(gate, key, opening)
+        await _wait_for(lambda: bool(batches), deadline_seconds=1.0)
+        assert [batch.handled_turn.source_event_ids for batch in batches] == [(first_id,)]
+        assert gate.has_pending_source_event(open_id)
+
+        await _admit_ready(gate, key, _pending(_text_event(final_id, "caption", 1_000_200, submission=_final())))
+        await _wait_for(lambda: len(batches) == 2, deadline_seconds=1.0)
+        assert batches[1].handled_turn.source_event_ids == (open_id, final_id)
+    finally:
+        await gate.drain_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("upload", [False, True], ids=["text", "upload"])
+@pytest.mark.parametrize("with_follow_up", [False, True], ids=["submission-only", "with-unrelated"])
+async def test_open_submission_stays_together_behind_an_in_flight_reply(*, upload: bool, with_follow_up: bool) -> None:
+    """A running reply must not send the queued submission's caption to a different gate."""
+    idle = asyncio.Event()
+    idle.set()
+    release_reply = asyncio.Event()
+    batches: list[PreparedTurn] = []
+    key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
+    first_id, open_id, final_id = "$text:localhost", "$open:localhost", "$final:localhost"
+    unrelated_id = "$unrelated:localhost"
+    opening = (
+        _image_pending(open_id, 1_000_100, submission=_open())
+        if upload
+        else _pending(_text_event(open_id, "more to come", 1_000_100, submission=_open()))
+    )
+
+    async def dispatch_batch(batch: PreparedTurn) -> None:
+        batches.append(batch)
+        if batch.handled_turn.source_event_ids == (first_id,):
+            idle.clear()
+            await release_reply.wait()
+            idle.set()
+
+    async def wait_for_idle(_room_id: str, _thread_id: str | None) -> None:
+        await idle.wait()
+
+    gate = CoalescingGate(
+        dispatch_turn=dispatch_batch,
+        debounce_seconds=lambda: 60.0,
+        is_shutting_down=lambda: False,
+        wait_for_thread_response_idle=wait_for_idle,
+        active_thread_ids_for_room=lambda _room_id: frozenset() if idle.is_set() else frozenset({key.thread_id}),
+    )
+
+    try:
+        await _admit_ready(gate, key, _pending(_text_event(first_id, "hello", 1_000_000)))
+        await _admit_ready(gate, key, opening)
+        await _wait_for(lambda: not idle.is_set(), deadline_seconds=1.0)
+        assert [batch.handled_turn.source_event_ids for batch in batches] == [(first_id,)]
+
+        if with_follow_up:
+            await _admit_ready(gate, key, _pending(_text_event(unrelated_id, "unrelated", 1_000_200)))
+        await _admit_ready(gate, key, _pending(_text_event(final_id, "caption", 1_000_300, submission=_final())))
+        release_reply.set()
+        expected_count = 3 if with_follow_up else 2
+        await _wait_for(lambda: len(batches) >= expected_count, deadline_seconds=1.0)
+    finally:
+        release_reply.set()
+        await gate.drain_all()
+
+    expected = [((open_id, final_id), False)]
+    if with_follow_up:
+        expected.append(((unrelated_id,), True))
+    assert sorted((batch.handled_turn.source_event_ids, batch.active_follow_up) for batch in batches[1:]) == expected
+
+
+@pytest.mark.asyncio
+async def test_submission_continuation_joins_a_follow_up_still_queued_at_idle() -> None:
+    """An idle notification can wake the follow-up drain after the next admission has already arrived."""
+    idle = asyncio.Event()
+    waiting_for_idle = asyncio.Event()
+    batches: list[PreparedTurn] = []
+    key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
+    open_id, final_id = "$open:localhost", "$final:localhost"
+
+    async def dispatch_batch(batch: PreparedTurn) -> None:
+        batches.append(batch)
+
+    async def wait_for_idle(_room_id: str, _thread_id: str | None) -> None:
+        waiting_for_idle.set()
+        await idle.wait()
+
+    gate = CoalescingGate(
+        dispatch_turn=dispatch_batch,
+        debounce_seconds=lambda: 60.0,
+        is_shutting_down=lambda: False,
+        wait_for_thread_response_idle=wait_for_idle,
+        active_thread_ids_for_room=lambda _room_id: frozenset() if idle.is_set() else frozenset({key.thread_id}),
+    )
+
+    try:
+        await _admit_ready(gate, key, _image_pending(open_id, 1_000_000, submission=_open()))
+        await asyncio.wait_for(waiting_for_idle.wait(), timeout=1)
+        assert not batches
+
+        idle.set()
+        # Admission is synchronous: admit the caption before the woken drain can claim the opening.
+        await _admit_ready(gate, key, _pending(_text_event(final_id, "caption", 1_000_100, submission=_final())))
+        await _wait_for(lambda: _dispatched_source_count(batches) == 2, deadline_seconds=1.0)
+    finally:
+        idle.set()
+        await gate.drain_all()
+
+    assert [batch.handled_turn.source_event_ids for batch in batches] == [(open_id, final_id)]
+    assert batches[0].active_follow_up
+
+
+@pytest.mark.asyncio
 async def test_an_edited_queued_caption_stays_in_its_submission() -> None:
     """Editing a submission's queued caption keeps it with its upload, at room level across a wide origin gap."""
     gate, batches = _recording_gate(0.05)
@@ -2198,7 +2327,7 @@ async def test_edit_cannot_give_an_opening_model_pick_a_replacement_relation() -
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("later_thread_id", "later_submission_id"),
-    [(None, None), ("$other-thread:localhost", None), ("$other-thread:localhost", "upload-2")],
+    [(None, None), (None, "upload-2"), ("$other-thread:localhost", None), ("$other-thread:localhost", "upload-2")],
 )
 async def test_an_expired_submission_does_not_wait_for_later_lane_work(
     monkeypatch: pytest.MonkeyPatch,
@@ -2215,7 +2344,10 @@ async def test_an_expired_submission_does_not_wait_for_later_lane_work(
     with capture_logs() as logs:
         await _admit_ready(gate, key, _image_pending("$upload:localhost", 1_000_000, submission=_open()))
         await asyncio.sleep(0.02)
-        later_slot = gate.enter_lane(ReceiptLaneKey(room_id=key.room_id, sender_id=owner.requester_user_id))
+        later_slot = gate.enter_lane(
+            ReceiptLaneKey(room_id=key.room_id, sender_id=owner.requester_user_id),
+            submission_id=later_submission_id,
+        )
         if later_thread_id is not None:
             sub = _final(later_submission_id) if later_submission_id is not None else None
             later = _image_pending("$later:localhost", 1_000_020, submission=sub)
@@ -2237,6 +2369,48 @@ async def test_an_expired_submission_does_not_wait_for_later_lane_work(
         gate.release_lane_slot(later_slot)
     release.set()
     await gate.drain_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release_slot", [False, True], ids=["admit", "release"])
+async def test_expired_submission_waits_for_unloaded_same_submission_slot(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    release_slot: bool,
+) -> None:
+    """A final event resolving its conversation holds the batch past the bound, unless released."""
+    monkeypatch.setattr(gate_module, "_SUBMISSION_WAIT_SECONDS", 0.05)
+    gate, batches = _recording_gate(60.0)
+    key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
+    lane = ReceiptLaneKey(room_id=key.room_id, sender_id="@user:localhost")
+    receipt_time = time.monotonic() - 1.0  # Already past the quiet deadline, without sleeping for it.
+    wait = AsyncMock(wraps=gate._wait_for_lane_slots)
+    monkeypatch.setattr(gate, "_wait_for_lane_slots", wait)
+    root_id, final_id = "$upload:localhost", "$caption:localhost"
+
+    with capture_logs() as logs:
+        await _admit_ready(gate, key, _image_pending(root_id, 1_000_000, submission=_open()), receipt_time=receipt_time)
+        slot = gate.enter_lane(lane, receipt_time=receipt_time + 0.01, submission_id="upload-1")
+        try:
+            await _wait_for(lambda: wait.await_count > 0 or bool(batches))
+            assert batches == []
+            assert slot.delivery is None
+
+            if release_slot:
+                gate.release_lane_slot(slot)
+            else:
+                final = _pending(_text_event(final_id, "caption", 1_000_010, submission=_final()))
+                gate.submit_lane_slot(slot, key=key, source_event_id=final_id, ready_result=ReadyPendingEvent(final))
+            await _wait_for(lambda: bool(batches))
+        finally:
+            gate.release_lane_slot(slot)
+            await gate.drain_all()
+
+    expected_ids = (root_id,) if release_slot else (root_id, final_id)
+    assert [batch.handled_turn.source_event_ids for batch in batches] == [expected_ids]
+    assert [log["submission_id"] for log in logs if log["event"] == "coalescing_gate_submission_timed_out"] == (
+        ["upload-1"] if release_slot else []
+    )
 
 
 @pytest.mark.asyncio
@@ -2269,7 +2443,7 @@ async def test_open_submission_waits_past_bound_for_in_flight_same_submission_sl
             CoalescingKey("!room:localhost", upload_thread_id, owner),
             _image_pending("$upload:localhost", 1_000_000, submission=_open()),
         )
-        slot = gate.enter_lane(lane_key)
+        slot = gate.enter_lane(lane_key, submission_id=None if via_ready_caption else "upload-1")
         if via_ready_caption:
             gate.submit_lane_slot(
                 slot,
@@ -2294,8 +2468,9 @@ async def test_open_submission_waits_past_bound_for_in_flight_same_submission_sl
                 key=follow_key,
                 source_event_id="$follow:localhost",
                 ready_task=asyncio.create_task(_ready_after(release, voice)),
-                submission_id="upload-1",
             )
+            assert slot.delivery is not None
+            assert slot.delivery.submission_id == "upload-1"
         await asyncio.sleep(0.12)
         assert batches == []
         assert not [log for log in logs if log["event"] == "coalescing_gate_submission_timed_out"]

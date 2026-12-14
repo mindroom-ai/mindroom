@@ -55,9 +55,15 @@ from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES, ConversationReadError
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.thread_diagnostics import THREAD_HISTORY_DEGRADED_DIAGNOSTIC
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
-from mindroom.matrix_content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
+from mindroom.matrix_content_keys import (
+    COMPACTION_NOTICE_CONTENT_KEY,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage
 from mindroom.reply_turn.locked_turn import LockedTurns
@@ -3038,6 +3044,148 @@ class TestAgentBot(AgentBotTestBase):
 
         apply_plan.assert_awaited_once()
         summary.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "voice",
+            "batch",
+            "other-human",
+            "prior-reply",
+            "edit",
+            "command",
+            "trailing",
+            "degraded",
+            "partial",
+            "fork",
+            "raw-audio",
+            "no-tools",
+            "managed",
+            "summary",
+            "other-room-root",
+        ],
+    )
+    async def test_prompt_title_on_an_answering_split_opening_turn(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+        case: str,
+    ) -> None:
+        """Title only an unanswered, same-sender opening, with or without the current prompts in the snapshot."""
+        config = self._config_for_storage(tmp_path)
+        config.defaults.thread_summary_first_threshold = 1
+        paths = runtime_paths_for(config)
+        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=paths)
+        _wrap_extracted_collaborators(bot)
+        bot.client = _make_matrix_client_mock()
+        room = _matrix_room()
+        agent = entity_ids(config, paths)[ROUTER_AGENT_NAME].full_id
+        sender = agent if case == "managed" else "@user:localhost"
+        root = ResolvedVisibleMessage.synthetic(
+            sender=sender,
+            body="Plan a trip",
+            event_id="$root",
+            room_id="!other:localhost" if case == "other-room-root" else room.room_id,
+            content={FORK_CONTENT_KEY: {"thread_id": "$parent", "event_id": "$point"}} if case == "fork" else None,
+        )
+        earlier = _visible_message(
+            sender={"other-human": "@other:localhost", "prior-reply": agent}.get(case, sender),
+            body="A week in June",
+            event_id="$earlier",
+            content={THREAD_SUMMARY_CONTENT_KEY: {"summary": "Existing title"}} if case == "summary" else None,
+        )
+        earlier.latest_event_id = "$edit" if case == "edit" else earlier.event_id
+        history = [root, earlier]
+
+        body = f"{VOICE_PREFIX}Find trains" if case == "voice" else "Find trains"
+        event = PreparedIngress(sender, "$prompt", body, {"content": {"body": body, "msgtype": "m.text"}})
+        record = None
+        if case in {"batch", "trailing"}:
+            meta = _visible_message(
+                sender=agent,
+                body="Notice",
+                event_id="$meta",
+                content={COMPACTION_NOTICE_CONTENT_KEY: {}},
+            )
+            history.extend(
+                [
+                    meta,
+                    _visible_message(sender=sender, body="File as shown", event_id="$file"),
+                    _visible_message(sender=sender, body=body, event_id=event.event_id),
+                ],
+            )
+            record = TurnRecord.create(
+                ["$file", event.event_id],
+                completed=False,
+                source_event_prompts={"$file": "[Attached PDF]", event.event_id: body},
+            )
+        if case == "trailing":
+            history.append(
+                _visible_message(
+                    sender=sender,
+                    body="A new request",
+                    event_id="$later",
+                    content={COMPACTION_NOTICE_CONTENT_KEY: {}},
+                ),
+            )
+        target = MessageTarget.resolve(room_id=room.room_id, thread_id=root.event_id, reply_to_event_id=event.event_id)
+        facts = make_ingress_facts(sender, sender_entity_name=ROUTER_AGENT_NAME if case == "managed" else None)
+        envelope = _hook_envelope(body=body, source_event_id=event.event_id, target=target)
+        if case == "no-tools":
+            origin = replace(facts.origin, restrictions=replace(UNRESTRICTED, no_tools=True))
+            envelope = replace(envelope, origin=origin)
+        dispatch = PreparedDispatch(
+            requester_user_id=sender,
+            context=MessageContext(
+                am_i_mentioned=True,
+                is_thread=True,
+                thread_id=root.event_id,
+                thread_history=thread_history_result(
+                    history,
+                    is_full_history=case != "partial",
+                    diagnostics={THREAD_HISTORY_DEGRADED_DIAGNOSTIC: case == "degraded"},
+                ),
+                mentioned_agents=[],
+                has_non_agent_mentions=False,
+                command_event_ids=frozenset({earlier.event_id}) if case == "command" else frozenset(),
+            ),
+            target=target,
+            correlation_id=event.event_id,
+            envelope=envelope,
+        )
+        plan = DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
+        replace_turn_deps(bot, turn_policy=MagicMock(spec=TurnPolicy, plan_turn=AsyncMock(return_value=plan)))
+        with (
+            patch.object(bot._turn_dispatcher, "_prepare_dispatch", new=AsyncMock(return_value=dispatch)),
+            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock()) as apply_plan,
+            patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as summary,
+        ):
+            await dispatch_test_turn(
+                bot._turn_dispatcher,
+                room,
+                event,
+                facts=facts,
+                handled_turn=record,
+                payload_metadata=DispatchPayloadMetadata(
+                    voice_transcript=case == "voice",
+                    raw_audio_fallback=case == "raw-audio",
+                ),
+                coalescing_key=requester_coalescing_key(room.room_id, root.event_id, sender),
+            )
+
+        apply_plan.assert_awaited_once()
+        if case in {"voice", "batch"}:
+            summary.assert_called_once()
+            expected_ids = (
+                ("$root", "$earlier", "$file", "$prompt") if case == "batch" else ("$root", "$earlier", "$prompt")
+            )
+            assert summary.call_args.kwargs["prompt_event_ids"] == expected_ids
+            file_text = "[Attached PDF]\n" if case == "batch" else ""
+            assert summary.call_args.kwargs["prompt"] == f"Plan a trip\nA week in June\n{file_text}Find trains"
+            assert summary.call_args.kwargs["prompt_as_shown"] is False
+        else:
+            summary.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("voice_in_batch", [False, True])
