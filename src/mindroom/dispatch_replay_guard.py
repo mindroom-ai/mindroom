@@ -119,7 +119,8 @@ async def has_newer_answered_thread_turn(
     agent_name: str,
     room_id: str,
     thread_id: str | None,
-    event: PreparedIngress,
+    event_id: str,
+    source_timestamp_ms: float | None,
     run_identity: RunIdentity,
     exclude_event_ids: tuple[str, ...],
     pending_turns: PendingTurnView | None,
@@ -129,12 +130,12 @@ async def has_newer_answered_thread_turn(
     routed_event_id: str | None = None,
     routed_revision: SourceEventRevision | None = None,
 ) -> bool:
-    """Find a newer requester prompt this agent durably answered, using only local evidence."""
+    """Find a durably answered requester prompt newer than the sources it would supersede."""
     if thread_id is None or pending_turns is None:
         return False
-    excluded = tuple(dict.fromkeys((event.event_id, *exclude_event_ids)))
+    excluded = tuple(dict.fromkeys((event_id, *exclude_event_ids)))
     try:
-        event_ts = event.server_timestamp
+        event_ts = source_timestamp_ms
         if routed_event_id is not None:
             event_ts = await _routed_prompt_timestamp(
                 pending_turns,
@@ -145,7 +146,7 @@ async def has_newer_answered_thread_turn(
                 classify=classify,
             )
         if event_ts is None:
-            logger.debug("No authored timestamp proof for replay", event_id=event.event_id)
+            logger.debug("No authored timestamp proof for replay", event_id=event_id)
             return False
         candidates = await pending_turns.answered_thread_turn_sources_after(
             agent_name=agent_name,
@@ -174,13 +175,13 @@ async def has_newer_answered_thread_turn(
                 continue
             logger.info(
                 "Newer answered thread turn may supersede older message",
-                older_event_id=event.event_id,
+                older_event_id=event_id,
                 newer_event_id=candidate.event_id,
                 thread_id=thread_id,
             )
             return True
     except Exception:
-        logger.exception("Failed to verify newer answered thread turns", event_id=event.event_id, thread_id=thread_id)
+        logger.exception("Failed to verify newer answered thread turns", event_id=event_id, thread_id=thread_id)
     return False
 
 

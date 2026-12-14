@@ -508,7 +508,8 @@ async def test_answered_thread_turn_supersession(journal_store: EventJournalStor
         agent_name="general",
         room_id=ROOM,
         thread_id=THREAD,
-        event=_older_turn(),
+        event_id=OLDER,
+        source_timestamp_ms=1_000,
         run_identity=(ALICE, None),
         exclude_event_ids=(NEWER,) if case == "own-source" else (),
         pending_turns=AsyncMock(

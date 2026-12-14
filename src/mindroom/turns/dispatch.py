@@ -879,12 +879,26 @@ class TurnDispatcher:
         """Settle a replay a newer answered turn made stale, unless its own reply still needs it."""
         target = prepared.dispatch.target
         record = prepared.handled_turn
+        event = prepared.turn.event
+        source_timestamp_ms = event.server_timestamp
+        if record.is_coalesced:
+            # The primary event follows receipt order; the answer must be newer than every source it settles.
+            metadata = record.source_event_metadata or {}
+            timestamps = []
+            for source_id in record.source_event_ids:
+                source = metadata.get(source_id)
+                if source is None or source.timestamp_ms is None:
+                    return False
+                timestamps.append(source.timestamp_ms)
+            source_timestamp_ms = max(timestamps)
+
         route = prepared.turn.facts.routed_event_id
         if not await has_newer_answered_thread_turn(
             agent_name=self.deps.agent_name,
             room_id=target.room_id,
             thread_id=target.resolved_thread_id,
-            event=prepared.turn.event,
+            event_id=event.event_id,
+            source_timestamp_ms=source_timestamp_ms,
             run_identity=prepared.turn.facts.run_identity,
             exclude_event_ids=record.indexed_event_ids,
             pending_turns=self.deps.pending_turns,

@@ -1528,6 +1528,78 @@ async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("answer_before_plan", [True, False], ids=["before-plan", "before-claim"])
+@pytest.mark.parametrize(
+    ("answer_ts", "first_ts_known", "superseded"),
+    [(2_000, True, False), (3_000, True, False), (3_001, True, True), (3_001, False, False)],
+    ids=["between-sources", "same-time-as-newest", "after-both", "unknown-source-time"],
+)
+async def test_answered_turn_must_be_newer_than_every_coalesced_source(
+    config: Config,
+    tmp_path: Path,
+    *,
+    answer_before_plan: bool,
+    answer_ts: int,
+    first_ts_known: bool,
+    superseded: bool,
+) -> None:
+    """Receipt order need not match authored order; both replay checks must protect the whole batch."""
+    harness = _build_harness(config, tmp_path)
+    harness.runner.answers = False
+    room = _room_with_members(config, "general")
+    first = _text_event("newer prompt", event_id="$first:localhost", thread_id=_THREAD_ROOT, origin_server_ts=3_000)
+    last = _text_event("older prompt", event_id="$last:localhost", thread_id=_THREAD_ROOT, origin_server_ts=1_000)
+    pending = [
+        make_pending_event(
+            event,
+            room,
+            source_kind=MESSAGE_SOURCE_KIND,
+            facts=harness.ingress.deps.ingress.classify(event, room_id=_ROOM_ID),
+        )
+        for event in (first, last)
+    ]
+    if not first_ts_known:
+        pending[0].event = replace(pending[0].event, server_timestamp=None)
+    turn = build_prepared_turn(
+        CoalescingKey(_ROOM_ID, _THREAD_ROOT, RequesterCoalescingOwner(_SENDER)),
+        pending,
+        queues_other_run=lambda _identity: True,
+    )
+    answered = _text_event(
+        "answered prompt",
+        event_id="$answered:localhost",
+        thread_id=_THREAD_ROOT,
+        origin_server_ts=answer_ts,
+    )
+
+    async def record_answer() -> None:
+        await harness.journal_principal.admit(
+            _inbound_event(_ROOM_ID, answered, EventKind.MESSAGE, EventClass.ACTIONABLE),
+            _projected_event(_ROOM_ID, answered, EventKind.MESSAGE, self_sender=room.own_user_id),
+        )
+        await answer_journal_source(
+            harness.journal_principal,
+            harness.journal_store.turn_records("general"),
+            event_id=answered.event_id,
+            room_id=_ROOM_ID,
+            thread_id=_THREAD_ROOT,
+            requester_id=_SENDER,
+        )
+
+    if answer_before_plan:
+        await record_answer()
+    assert await harness.dispatcher.dispatch_turn(turn)
+    await harness.runner.settle_inbox_responses()
+
+    if not answer_before_plan:
+        [request] = harness.runner.requests
+        assert request.try_supersede_before_claim is not None
+        await record_answer()
+        assert await request.try_supersede_before_claim() is superseded
+    assert harness.ignored_dispatch_sources == ([(first.event_id, last.event_id)] if superseded else [])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("history_degraded", [False, True])
 @pytest.mark.parametrize(
     ("newer", "answered"),
