@@ -426,49 +426,53 @@ class IdleCompactionService:
                 active_model_name=model_name,
                 active_context_window=turn_model.context_window,
             )
-            threshold = None
-            if action.kind == "compact" and idle is not None:
-                threshold = resolve_idle_compaction_threshold(inputs.execution_plan, idle)
-                if threshold is not None and fast_below_idle_threshold(
-                    current_runs,
-                    model_config=model_config,
-                    idle_threshold=threshold,
-                ):
-                    threshold = None
-            removed = False
-            if threshold is not None:
-                removed = bool(await remove_history_of_redacted_events(current.storage, current.session, redactions))
-                if removed:
-                    current_runs = scope_visible_runs(current.session)
-            elif await redacted_scope_history_events(current.storage, current.session, redactions):
-                return False
-            check_current()
-            model = await provider_registry.abuild_model_provider(
+            build_model = partial(
+                provider_registry.abuild_model_provider,
                 config,
                 paths,
                 model_name,
                 execution_identity=identity,
                 purpose="chat",
             )
-            if action.kind == "compact":
+            model = None
+            if action.kind == "compact" and idle is not None:
                 checked = True
-            if threshold is not None and await self._dispatch_compaction(
-                current,
-                inputs,
-                model,
-                config,
-                threshold,
-                check_current,
-                lease,
-                log_context,
-            ):
-                return False
-            follow = None if removed else plan(now=self.clock(), idle=None)
+                threshold = resolve_idle_compaction_threshold(inputs.execution_plan, idle)
+                if threshold is not None and not fast_below_idle_threshold(
+                    current_runs,
+                    model_config=model_config,
+                    idle_threshold=threshold,
+                ):
+                    removed = bool(
+                        await remove_history_of_redacted_events(current.storage, current.session, redactions),
+                    )
+                    check_current()
+                    model = await build_model()
+                    if (
+                        await self._dispatch_compaction(
+                            current,
+                            inputs,
+                            model,
+                            config,
+                            threshold,
+                            check_current,
+                            lease,
+                            log_context,
+                        )
+                        or removed
+                    ):
+                        return False
+            follow = plan(now=self.clock(), idle=None)
             if follow is None:
                 return False
             if follow.due > self.clock():
                 schedule(follow.due)
                 return False
+            if model is None:
+                if await redacted_scope_history_events(current.storage, current.session, redactions):
+                    return False
+                check_current()
+                model = await build_model()
             assert lease is not None
             assert budget is not None
             owner = latest_idle_anchor(current_runs)

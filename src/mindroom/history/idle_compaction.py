@@ -153,25 +153,17 @@ async def reload_anchored_idle_session(
     return replace(context, session=session), runs
 
 
-def _latest_answer_window(
-    visible_runs: Sequence[AnyRunRecord],
-    key: WarmFrameKey | None = None,
-) -> tuple[float, float] | None:
-    """Return the idle anchor's cache activity, including confirmed keep-warm hits."""
-    anchor = latest_idle_anchor(visible_runs)
-    return warm_activity_window(key, anchor[1]) if anchor is not None else None
-
-
 def _idle_timing(
     updated_at: float,
     visible_runs: Sequence[AnyRunRecord],
     now: float,
     key: WarmFrameKey,
 ) -> tuple[float | None, float | None]:
-    if (window := _latest_answer_window(visible_runs, key)) is None:
+    if (anchor := latest_idle_anchor(visible_runs)) is None or (activity := prompt_activity_window(anchor[1])) is None:
         return None, None
-    earliest, latest = window
-    return round(max(0.0, now - max(float(updated_at), latest)), 1), round(max(0.0, now - earliest), 1)
+    cache_start, _ = warm_activity_window(key, anchor[1]) or activity
+    idle_since = max(updated_at, activity[1])
+    return round(max(0.0, now - idle_since), 1), round(max(0.0, now - cache_start), 1)
 
 
 def idle_policy_eligible(policy: PromptCachePolicy | None, idle_seconds_override: int | None) -> bool:

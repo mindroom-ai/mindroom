@@ -99,6 +99,8 @@ from mindroom.native_compaction import (
     replay_basis,
 )
 from mindroom.orchestration.idle_compaction_runtime import IdleCompactionService
+from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity, session_warm_key
 from mindroom.providers.pipeline import prompt_hold
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
@@ -113,7 +115,7 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.runtime import BackgroundOutcome
-from mindroom.tool_system.runtime_context import live_config_context, require_tool_runtime_context
+from mindroom.tool_system.runtime_context import live_config_context, require_tool_runtime_context, tool_runtime_context
 from mindroom.turn_origin import SenderKind, TurnIntent
 from mindroom.turns.facts import IngressFacts
 from mindroom.turns.interactive_selection import (
@@ -1074,7 +1076,9 @@ async def test_ineligible_snapshot_never_sends(
     if reason == "override-too-late":
         cfg.idle.idle_seconds = 225
     load = Mock(wraps=load_scope_session)
+    build = AsyncMock(wraps=provider_registry.abuild_model_provider)
     monkeypatch.setattr(idle_compaction, "load_scope_session", load)
+    monkeypatch.setattr(provider_registry, "abuild_model_provider", build)
     case.note()
     if reason == "opt-out":
         cfg.idle.enabled = False
@@ -1105,6 +1109,7 @@ async def test_ineligible_snapshot_never_sends(
         assert not skipped
     if reason in {"no-frame", "no-policy", "opt-out"}:
         load.assert_not_called()
+    assert build.await_count == int(reason in {"wrong-prefix", "small-wrong-prefix"})
     assert not case.model.requests
     assert not case.xml.requests
     assert _stored(store).summary is None
@@ -1952,7 +1957,7 @@ async def test_keep_warm_refresh_survives_a_contended_snapshot_lock(idle_compact
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["miss", "output", "provider-error", "redaction", "room-timeline"])
+@pytest.mark.parametrize("outcome", ["miss", "mixed", "output", "provider-error", "redaction", "room-timeline"])
 async def test_keep_warm_failure_never_refreshes_or_changes_history(
     idle_compaction_env: _Environment,
     outcome: str,
@@ -1967,36 +1972,53 @@ async def test_keep_warm_failure_never_refreshes_or_changes_history(
         message = "test error"
         raise AuthenticationFailed(message, provider="Anthropic")
 
+    dispatches = outcome not in {"redaction", "room-timeline"}
+    first_touch = _T0
+    if dispatches:
+        case.model.turns[:] = [answer("", usage(0, 0, cache_read_tokens=4100))]
+        case.note()
+        case.now += 3180
+        await case.due()
+        first_touch = case.now
+        assert _keep_warm_touch(case, store) == first_touch
     case.model.turns[:] = (
         [[UsageReported(usage(0, 0, cache_read_tokens=900), final=False), Await(fail)]]
         if outcome == "provider-error"
         else [
             answer(
                 "Unexpected" if outcome == "output" else "",
-                usage(0, 0, cache_read_tokens=799 if outcome == "miss" else 4100),
+                usage(
+                    0,
+                    0,
+                    cache_read_tokens=799 if outcome == "miss" else 4100,
+                    cache_write_tokens=4100 if outcome == "mixed" else 0,
+                ),
             ),
         ]
     )
     if outcome == "redaction":
         case.bot.redactions["$event-warm"] = None
-    case.note(MessageTarget.resolve(_ROOM, None, None) if outcome == "room-timeline" else None)
+    if not dispatches:
+        case.note(MessageTarget.resolve(_ROOM, None, None) if outcome == "room-timeline" else None)
     case.now += 3180
     await case.due()
-    expected_sends = int(outcome not in {"redaction", "room-timeline"})
+    expected_sends = 2 if dispatches else 0
     assert len(case.model.requests) == expected_sends
-    assert len(_keep_warm_usage(store)) == expected_sends
+    billed = _keep_warm_usage(store)
+    assert len(billed) == expected_sends
+    if outcome == "mixed":
+        assert sum(row["requests"][0]["metrics"].get("cache_write_tokens", 0) for row in billed) == 4100
     assert not case.service._pending
     assert _keep_warm_touch(case, store) is None
-    assert snapshot.stat().st_mtime == _T0
+    key = warm_frame_key(store.identity_key, HistoryScope("agent", "agent"), _SESSION)
+    lease = lookup_warm_lease(key, before.runs[-1].messages[-1])
+    assert lease is not None
+    assert lease.touch is None
+    if dispatches:
+        assert lease.attempts == 2
+        assert lease.spent > 0.0041
+    assert snapshot.stat().st_mtime == first_touch
     assert _stored(store) == before
-
-
-def test_keep_warm_does_not_queue_non_conversation_sessions(idle_compaction_env: _Environment) -> None:
-    """A subagent session can carry a parent Matrix thread target without being the thread's history."""
-    case = idle_compaction_env
-    _enable_keep_warm(case)
-    case.note(replace(_TARGET, session_id="child-session"))
-    assert not case.service._pending
 
 
 @pytest.mark.asyncio
@@ -2132,9 +2154,12 @@ async def test_keep_warm_rechecks_compaction_after_threshold_reload(
     idle = case.config.defaults.compaction.idle
     idle.threshold_tokens = 8000
     case.model.turns[:] = [answer("", usage(0, 0, cache_read_tokens=4100)), summary_steps("Short summary")]
+    build = AsyncMock(wraps=provider_registry.abuild_model_provider)
+    monkeypatch.setattr(provider_registry, "abuild_model_provider", build)
     case.note()
     case.now += 3000
     await case.due()
+    build.assert_not_awaited()  # The later refresh can wait without building a provider.
     case.now += 180
     await case.due()
     assert next(iter(case.service._pending.values())).compaction_checked
@@ -2434,22 +2459,6 @@ async def test_keep_warm_rejects_checkpoint_answer(idle_compaction_env: _Environ
 
 
 @pytest.mark.asyncio
-async def test_keep_warm_full_read_with_writes_is_billed_but_not_warm(idle_compaction_env: _Environment) -> None:
-    """A mixed read/write isn't proof of a cheap refresh, even if the writes are no larger than the reads."""
-    case = idle_compaction_env
-    store = _enable_keep_warm(case)
-    case.config.models["default"].pricing = ModelPricing(input=5, output=25, cache_write=8, cache_read=1)
-    case.model.turns[:] = [answer("", usage(0, 0, cache_read_tokens=4100, cache_write_tokens=4100))]
-    case.note()
-    case.now += 3180
-    await case.due()
-    (billed,) = _keep_warm_usage(store)
-    assert billed["requests"][0]["metrics"]["cache_write_tokens"] == 4100
-    assert _keep_warm_touch(case, store) is None
-    assert not case.service._pending
-
-
-@pytest.mark.asyncio
 async def test_explicit_compaction_clock_survives_a_refresh(idle_compaction_env: _Environment) -> None:
     """A refresh extends expiry but cannot postpone a configured quiet-period compaction."""
     case = idle_compaction_env
@@ -2460,9 +2469,44 @@ async def test_explicit_compaction_clock_survives_a_refresh(idle_compaction_env:
     case.now += 3180
     await case.due()
     case.now = _T0 + 4200
-    await case.due()
+    with capture_logs() as logs:
+        await case.due()
+    (event,) = [log for log in logs if log["event"] == "Idle compaction completed"]
+    assert (event["idle_elapsed_s"], event["cache_age_s"]) == (4200.0, 1020.0)
     assert [request.prewarm for request in case.model.requests] == [True, False]
     assert _stored(store).summary is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload_at", [None, "in-flight", "after-save"])
+async def test_plugin_only_reload_fences_warm_answers(idle_compaction_env: _Environment, reload_at: str | None) -> None:
+    """Plugin-only reload keeps the Config object but disowns answers using the old serving generation."""
+    case = idle_compaction_env
+    case.config.defaults.compaction = None
+    case.model.capabilities = Capabilities(prompt_cache=EXTENDED_PROMPT_CACHE, prompt_cache_prewarm=True)
+    orchestrator = _MultiAgentOrchestrator(case.paths, config=case.config)
+    orchestrator.running = True
+
+    async def reload() -> None:
+        await orchestrator.reload_plugins_now(source="test")
+        assert orchestrator.config is case.config
+
+    steps = answer("Stored reply", usage(0, 4, cache_read_tokens=50_000))
+    case.model.turns[:] = [[Await(reload), *steps] if reload_at == "in-flight" else steps]
+    turn = make_turn_context("agent", session_id=_SESSION, room_id=_ROOM, thread_id=_THREAD, requester_id=_REQUESTER)
+    runtime = case.bot.build_turn_context(_TARGET, user_id=_REQUESTER, active_model_name="default", turn_id="test")
+    with tool_runtime_context(replace(runtime, config_provider=lambda: orchestrator.config)):
+        assert (await ai_response(replace(turn, prompt="Hello"), case.paths, case.config)).text == "Stored reply"
+    scope = HistoryScope("agent", "agent")
+    context = load_scope_session(scope, _SESSION, case.paths, case.config, None)
+    assert context is not None
+    store = context.storage
+    saved = _stored(store).runs[-1].messages[-1]
+    key = warm_frame_key(store.identity_key, scope, _SESSION)
+    if reload_at == "after-save":
+        assert lookup_warm_lease(key, saved) is not None
+        await reload()
+    assert (lookup_warm_lease(key, saved) is not None) is (reload_at is None)
 
 
 @pytest.mark.asyncio

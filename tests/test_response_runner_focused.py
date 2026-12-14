@@ -8080,6 +8080,7 @@ async def _cold_cache_reply_model(
     cold_cache_enabled: bool = True,
     thread_id: str | None = "$event",
     replies: int = 1,
+    null_client_params: bool = False,
 ) -> tuple[list[str | None], list[dict[str, object]]]:
     """Run replies for a cold-cache agent and return the models they used and the selector calls."""
     bot = _bot(tmp_path)
@@ -8087,6 +8088,8 @@ async def _cold_cache_reply_model(
     config = coordinator.deps.runtime.config
     config.models["cheap"] = ModelConfig(provider="openai", id="cheap-model")
     config.models["cheap2"] = ModelConfig(provider="openai", id="cheap2-model")
+    if null_client_params:
+        config.models["default"].extra_kwargs = {"client_params": None}
     config.agents["general"] = config.agents["general"].model_copy(
         update={"cheap_model": None if inherit_cheap_model else "cheap"},
     )
@@ -8141,9 +8144,10 @@ async def _cold_cache_reply_model(
 
 
 @pytest.mark.asyncio
-async def test_cold_cache_model_used_for_reply(tmp_path: Path) -> None:
+@pytest.mark.parametrize("null_client_params", [False, True])
+async def test_cold_cache_model_used_for_reply(tmp_path: Path, *, null_client_params: bool) -> None:
     """An accepted cold-cache judgment replies with the smaller model, judged on this thread and prompt."""
-    active_models, selector_calls = await _cold_cache_reply_model(tmp_path)
+    active_models, selector_calls = await _cold_cache_reply_model(tmp_path, null_client_params=null_client_params)
     assert active_models == ["cheap"]
     assert len(selector_calls) == 1
     call = selector_calls[0]

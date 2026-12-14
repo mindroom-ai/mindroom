@@ -58,7 +58,8 @@ from mindroom.providers import registry as provider_registry
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
-from mindroom.tool_system.runtime_context import live_runtime_config
+from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import current_plugins, live_runtime_config
 from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
 from mindroom.workflow_runs.peer_delivery import peer_mail_hooks
@@ -396,15 +397,6 @@ def _loop_hooks(  # noqa: C901 - hook ordering is significant
         """Do not retry a cut-off wrap-up while a newer message waits."""
         return None if ai_runtime.told_to_pause(messages) else output_limit.retry_empty_output(messages)
 
-    async def remember_answer(state: LoopState, request: ModelRequest, message: Message) -> None:
-        live = live_runtime_config()
-        if live is not None and live is not turn.config:
-            return  # An already-running turn can finish under an older prompt and tool configuration.
-        assert storage is not None
-        assert storage.store is not None
-        key = warm_frame_key(storage.store.identity_key, scope, storage.session.session_id)
-        remember_answer_frame(key, state.record.run_id, request, message)
-
     keep_warm = (
         model.capabilities.prompt_cache_prewarm
         and history_settings.replays_whole_history
@@ -413,6 +405,19 @@ def _loop_hooks(  # noqa: C901 - hook ordering is significant
         and storage.store is not None
         and storage.scope == scope
     )
+    plugins = current_plugins(turn.config, turn.runtime_paths).generation if keep_warm else None
+
+    async def remember_answer(state: LoopState, request: ModelRequest, message: Message) -> None:
+        live = live_runtime_config()
+        if (live is not None and live is not turn.config) or (
+            config_plugins(turn.config, turn.runtime_paths).generation is not plugins
+        ):
+            return  # An already-running turn can finish under an older prompt and tool configuration.
+        assert storage is not None
+        assert storage.store is not None
+        key = warm_frame_key(storage.store.identity_key, scope, storage.session.session_id)
+        remember_answer_frame(key, state.record.run_id, request, message)
+
     return LoopHooks(
         on_run_start=carry_live_compaction_request,
         before_request=tuple(before_request),

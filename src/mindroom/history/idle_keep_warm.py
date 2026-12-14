@@ -77,6 +77,7 @@ async def keep_warm_idle_scope(  # noqa: C901 - settle every dispatch before acc
             raise WarmCacheUnavailableError(msg)
         lease.attempts += 1
         lease.stopped = True
+        lease.touch = lease.session_hint = None
         started_at = clock()
 
     calls: list[ProviderCall] = []

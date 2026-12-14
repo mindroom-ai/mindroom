@@ -213,6 +213,7 @@ async def test_a_plan_changes_only_this_turn_and_reports_namespaced_metadata(
     """The proposed model runs, the cold-cache selector cannot pin over it, and opaque metadata never reaches chat."""
     turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"chosen": [answer("New reply.")]})
     bot = turn.bot
+    bot.config.models["default"].extra_kwargs = {"client_params": None}
     bot.config.models["chosen"] = ModelConfig(provider="openai", id="alternative")
     target = _target(thread_id="$root")
     plans: list[TurnPlanContext] = []
