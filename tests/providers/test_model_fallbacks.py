@@ -531,6 +531,20 @@ async def test_allow_fallbacks_false_bypasses_cooldown_and_selection() -> None:
 
 
 @pytest.mark.asyncio
+async def test_standalone_prewarm_does_not_clear_primary_cooldown() -> None:
+    until = time.monotonic() + 3_600
+    fallback_stage._COOLDOWN_UNTIL["primary"] = until
+    primary = _Model("primary", [_answer("primary", "Pinned prewarm")])
+    backup = _Model("fallback", [_answer("fallback")])
+    request = _request(prewarm=True)
+    assert request.overrides.allow_fallbacks
+    assert _text(await drain(_with_fallbacks(primary, backup), request)) == "Pinned prewarm"
+    assert primary.requests == [request]
+    assert not backup.requests
+    assert {"primary": until} == fallback_stage._COOLDOWN_UNTIL
+
+
+@pytest.mark.asyncio
 async def test_allow_fallbacks_false_keeps_replay_portable_after_a_fallback_answer() -> None:
     primary = _Model("primary", [_answer("primary")])
     fallback = _Model("fallback", [_answer("fallback")])

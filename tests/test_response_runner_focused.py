@@ -13,6 +13,7 @@ import gc
 import html
 import inspect
 import json
+import threading
 import time
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
@@ -125,6 +126,7 @@ from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.identity import session_warm_key
 from mindroom.providers.pipeline import retry
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
@@ -165,6 +167,7 @@ from mindroom.run_metadata_keys import (
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
     TURN_INTENT_RUN_METADATA_KEY,
 )
+from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.runtime_shutdown import (
     ENTITY_REMOVED_SHUTDOWN,
     ORDERLY_SHUTDOWN,
@@ -8229,6 +8232,16 @@ async def test_cold_cache_skips_regenerations_and_drafts(tmp_path: Path, reason:
         update={"cheap_model": "cheap", "cold_cache": ColdCacheConfig()},
     )
     select = AsyncMock(return_value="cheap")
+    loop_thread = threading.get_ident()
+    worker_threads: list[int] = []
+
+    def track_call(function: Callable[..., object]) -> Callable[..., object]:
+        def track(*args: object, **kwargs: object) -> object:
+            worker_threads.append(threading.get_ident())
+            return function(*args, **kwargs)
+
+        return track
+
     request = _plain_request(_target(thread_id="$event"))
     envelope = request.response_envelope
     request = replace(
@@ -8242,6 +8255,10 @@ async def test_cold_cache_skips_regenerations_and_drafts(tmp_path: Path, reason:
     with (
         patch("mindroom.response_runner.select_cold_cache_model", new=select),
         patch("mindroom.response_runner.set_thread_model_override") as save,
+        patch_response_runner_module(
+            resolve_agent_storage=track_call(resolve_agent_storage),
+            session_warm_key=track_call(session_warm_key),
+        ),
     ):
         chosen = await coordinator._cold_cache_model(
             request,
@@ -8260,6 +8277,12 @@ async def test_cold_cache_skips_regenerations_and_drafts(tmp_path: Path, reason:
     assert (chosen, select.await_count, save.call_count) == (
         ("cheap", 1, 1) if reason == "ordinary" else ("default", 0, 0)
     )
+
+    if reason == "ordinary":
+        storage_thread, warm_key_thread = worker_threads
+        assert storage_thread == warm_key_thread != loop_thread
+    else:
+        assert not worker_threads
 
 
 @pytest.mark.asyncio

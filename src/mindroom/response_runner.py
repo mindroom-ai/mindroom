@@ -200,6 +200,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import CompactionLifecycle, HistoryScope
     from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.search import AgentKnowledge
+    from mindroom.llm.prompt_cache import SessionWarmKey
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps
@@ -2946,15 +2947,19 @@ class ResponseRunner:
         if cold_cache_route is None:
             return resolved_model
         settings, cheap_model = cold_cache_route
-        storage = resolve_agent_storage(self.deps.agent_name, config, self.deps.runtime_paths, execution_identity)
-        session_key = await asyncio.to_thread(
-            session_warm_key,
-            storage.session_state_root,
-            self.deps.agent_name,
-            request.response_envelope.target.session_id,
-            config.models[resolved_model],
-            runtime_paths=self.deps.runtime_paths,
-        )
+
+        def resolve_session_key() -> SessionWarmKey:
+            paths = self.deps.runtime_paths
+            storage = resolve_agent_storage(self.deps.agent_name, config, paths, execution_identity)
+            return session_warm_key(
+                storage.session_state_root,
+                self.deps.agent_name,
+                request.response_envelope.target.session_id,
+                config.models[resolved_model],
+                runtime_paths=paths,
+            )
+
+        session_key = await asyncio.to_thread(resolve_session_key)
         selected = await select_cold_cache_model(
             settings,
             config=config,

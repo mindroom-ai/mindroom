@@ -82,8 +82,9 @@ from mindroom.llm.prompt_cache import (
     session_warm_touch,
 )
 from mindroom.llm.provider import Capabilities, ModelRequest, NativeCompactionReplay, TurnCompleted, UsageReported
-from mindroom.llm.request_context import current_llm_request_log_context
+from mindroom.llm.request_context import bind_llm_request_log_context, current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.logging_config import bound_log_context
 from mindroom.matrix.event_types import ACTIVE_RUNS_EVENT_TYPE
 from mindroom.memory.entrypoint_snapshots import entrypoint_snapshot_path
 from mindroom.message_target import MessageTarget
@@ -93,7 +94,6 @@ from mindroom.native_compaction import (
     after_checkpoint_state,
     replay_basis,
 )
-from mindroom.orchestration import idle_compaction_runtime
 from mindroom.orchestration.idle_compaction_runtime import IdleCompactionService
 from mindroom.providers.identity import model_identity, session_warm_key
 from mindroom.providers.pipeline import prompt_hold
@@ -282,8 +282,10 @@ class _Environment:
         cached_tokens: int = 0,
         request_model: ModelProvider | None = None,
         native_compaction: NativeCompactionReplay | None = None,
+        requester_id: str | None = _REQUESTER,
     ) -> ConversationStore:
         run = _run("warm", text, at=_T0)
+        run.user_id = requester_id
         run.model, run.model_provider = self.model.identity.id, self.model.identity.provider
         reply = run.messages[-1]
         if report_usage:
@@ -369,10 +371,12 @@ def warm_idle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> _WarmIdle:
-    """Seed a cache-warm answer on a text or native compaction route."""
+    """Seed a warm cache for idle compaction or keep-warm."""
     case = idle_compaction_env
     if request.param == "text":
         return case, case.seed(), case.model, None
+    if request.param == "keep-warm":
+        return case, _enable_keep_warm(case), case.model, None
 
     wire = Wire(httpx.Response(200, json=claude_message([_SIGNED_CHECKPOINT], stop_reason="compaction")))
     model = route_provider("anthropic", tmp_path, wire, extra_kwargs={"extended_cache_time": False})
@@ -1064,7 +1068,7 @@ async def test_ineligible_snapshot_never_sends(
     if reason == "override-too-late":
         cfg.idle.idle_seconds = 225
     load = Mock(wraps=load_scope_session)
-    monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", load)
+    monkeypatch.setattr(idle_compaction, "load_scope_session", load)
     case.note()
     if reason == "opt-out":
         cfg.idle.enabled = False
@@ -1676,32 +1680,56 @@ async def test_try_run_locked_non_waiting_refusal_and_replacement_drain(idle_com
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("warm_idle", ["text", "native"], indirect=True)
+@pytest.mark.parametrize("warm_idle", ["text", "native", "keep-warm"], indirect=True)
 async def test_idle_timeout_cap_bounds_lock_hold_and_releases_resources(
     warm_idle: _WarmIdle,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Idle compaction caps provider timeout at <=60s and releases conversation lock + admission gate on timeout."""
+    """A stalled idle summary or ping times out at the shared provider cap, not the turn's 600 seconds."""
     case, store, model, route = warm_idle
-    assert idle_compaction._IDLE_COMPACTION_MAX_TIMEOUT_SECONDS <= 60.0
-    monkeypatch.setattr(idle_compaction, "_IDLE_COMPACTION_MAX_TIMEOUT_SECONDS", 0.05)
+    keep_warm = case.config.defaults.compaction is None
+    plan = resolve_history_preparation_inputs(
+        config=case.config,
+        history_settings=case.config.resolve_scope("agent").history_settings,
+        active_model_name="default",
+    ).execution_plan
+    assert plan.compaction_timeout_seconds == 600
+    assert idle_compaction.IDLE_PROVIDER_MAX_TIMEOUT_SECONDS == 60.0
+    monkeypatch.setattr(idle_compaction, "IDLE_PROVIDER_MAX_TIMEOUT_SECONDS", 0.05)
+    cancelled = asyncio.Event()
+    conversation_lock = case.bot.lifecycle._conversation_for(_TARGET).lock
 
-    async def stalled_stream(_self: object, _request: ModelRequest) -> AsyncIterator[Any]:
-        await asyncio.Future()
-        yield  # pragma: no cover
+    async def stall() -> None:
+        assert conversation_lock.locked()
+        assert case.bot.response_admission_gate.in_flight_response_count == 1
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
 
-    monkeypatch.setattr(type(model), "stream", stalled_stream)
+    if keep_warm:
+        case.model.turns[:] = [[Await(stall)]]  # Stall after the ping's send gate.
+    else:
+
+        async def stalled_stream(_self: object, _request: ModelRequest) -> AsyncIterator[Any]:
+            await stall()
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(type(model), "stream", stalled_stream)
     case.note()
-    case.now += 204
-    async with asyncio.timeout(2):
+    case.now += 3180 if keep_warm else 204
+    async with asyncio.timeout(5):
         await case.due()
-
+        await cancelled.wait()  # Compaction cancels its separate provider task without waiting for its cleanup.
+    if keep_warm:
+        assert [sent.prewarm for sent in case.model.requests] == [True]
     session = _stored(store)
     if route is None:
         assert session.summary is None
     else:
         assert not after_checkpoint_items(session.runs[-1].messages[-1], route)
     assert not case.bot.lifecycle.is_conversation_busy(_ROOM, _THREAD)
+    assert not conversation_lock.locked()
     assert case.bot.response_admission_gate.close_if_idle()
 
 
@@ -1762,7 +1790,7 @@ async def test_elastic_route_requires_explicit_idle_seconds(
     assert settings.idle is not None
     settings.idle.idle_seconds = idle_seconds
     load = Mock(wraps=load_scope_session)
-    monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", load)
+    monkeypatch.setattr(idle_compaction, "load_scope_session", load)
     case.note()
     if idle_seconds is not None:
         case.now += idle_seconds - 1
@@ -1800,6 +1828,7 @@ def _enable_keep_warm(
     *,
     compaction: bool = False,
     native_compaction: NativeCompactionReplay | None = None,
+    requester_id: str | None = _REQUESTER,
 ) -> ConversationStore:
     case.config.defaults.prompt_cache_keep_warm = PromptCacheKeepWarmConfig(min_tokens=800, max_pings=2)
     case.config.models["default"].extra_kwargs = {"extended_cache_time": True}
@@ -1808,7 +1837,12 @@ def _enable_keep_warm(
     install_model_providers(case.monkeypatch, {"default": model})
     if not compaction:
         case.config.defaults.compaction = None
-    return case.seed(cached_tokens=1600, request_model=model, native_compaction=native_compaction)
+    return case.seed(
+        cached_tokens=1600,
+        request_model=model,
+        native_compaction=native_compaction,
+        requester_id=requester_id,
+    )
 
 
 def _keep_warm_usage(store: ConversationStore) -> list[dict[str, Any]]:
@@ -2100,25 +2134,72 @@ async def test_keep_warm_rechecks_compaction_after_threshold_reload(
 
 
 @pytest.mark.asyncio
-async def test_fixed_reply_cannot_move_keep_warm_spend_to_its_requester(idle_compaction_env: _Environment) -> None:
-    """A fixed reply by Bob may requeue the thread, but only the stored model answer owner pays."""
+@pytest.mark.parametrize("payer", [_REQUESTER, None], ids=["known-requester", "unattributed"])
+async def test_fixed_reply_cannot_move_keep_warm_spend_to_its_requester(
+    idle_compaction_env: _Environment,
+    payer: str | None,
+) -> None:
+    """Bob's fixed reply can queue the ping but cannot claim its bill or appear in its request log."""
     case = idle_compaction_env
-    store = _enable_keep_warm(case)
+    store = _enable_keep_warm(case, requester_id=payer)
     case.config.models["default"].pricing = ModelPricing(input=5, output=25, cache_write=8, cache_read=1)
-    case.model.turns[:] = [answer("", usage(0, 0, cache_read_tokens=1000))]
+    bob = "@bob:example.org"
+
+    async def verify_request_log() -> None:
+        expected = {
+            "agent_id": "agent",
+            "session_id": _SESSION,
+            "room_id": _ROOM,
+            "thread_id": _THREAD,
+            "correlation_id": require_tool_runtime_context().turn_id,
+            "kind": "prompt_cache_keep_warm",
+        }
+        assert current_llm_request_log_context() == (expected if payer is None else {**expected, "requester_id": payer})
+        context = get_contextvars()
+        assert expected.items() <= context.items()
+        assert context.get("requester_id") == payer
+
+    case.model.turns[:] = [[Await(verify_request_log), *answer("", usage(0, 0, cache_read_tokens=1000))]]
     monitor = Mock(spec=BudgetMonitor)
 
     def verify_post_commit(*_args: object) -> None:
         (row,) = _keep_warm_usage(store)
-        assert row["user_id"] == _REQUESTER
+        assert row["user_id"] == payer
 
     monitor.response_finished.side_effect = verify_post_commit
     case.service.budget_monitor = monitor
-    case.note()  # The stored cacheable reply was for _REQUESTER.
-    case.service.note_turn_finished("agent", _TARGET, "@bob:example.org")  # No run for the fixed reply.
+    case.note()
+    case.service.note_turn_finished("agent", _TARGET, bob)  # No run for the fixed reply.
+    case.now += 3180
+    with bound_log_context(requester_id=bob), bind_llm_request_log_context(requester_id=bob):
+        await case.due()
+        assert current_llm_request_log_context()["requester_id"] == bob
+    monitor.response_finished.assert_called_once_with(payer, 0.001, datetime.fromtimestamp(case.now, tz=UTC))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [0, 1], ids=["no-write-savings", "anchor-in-upper-tier"])
+async def test_keep_warm_uses_shared_price_for_unpriced_alias(idle_compaction_env: _Environment, cap: int) -> None:
+    """An unpriced active alias cannot bypass the cap of a priced alias on the same route."""
+    case = idle_compaction_env
+    store = _enable_keep_warm(case)
+    active = case.config.models["default"]
+    assert active.pricing is None
+    tier = ModelPricingTier(above_input_tokens=4000, input=10, output=50, cache_write=10, cache_read=3)
+    pricing = (
+        ModelPricing(input=5, output=25, cache_write=8, cache_read=1, tiers=[tier])
+        if cap
+        else ModelPricing(input=5, output=25, cache_write=1, cache_read=1)
+    )
+    # With the tiered tariff, the base allows two pings (configured max), but the stored 4,100-token reply allows one.
+    case.config.models["priced-sibling"] = active.model_copy(update={"pricing": pricing})
+    case.model.turns[:] = [answer("", usage(0, 0, cache_read_tokens=1000))]
+    case.note()
     case.now += 3180
     await case.due()
-    monitor.response_finished.assert_called_once_with(_REQUESTER, 0.001, datetime.fromtimestamp(case.now, tz=UTC))
+    assert [sent.prewarm for sent in case.model.requests] == [True] * cap
+    assert len(_keep_warm_usage(store)) == cap
+    assert not case.service._pending
 
 
 @pytest.mark.asyncio

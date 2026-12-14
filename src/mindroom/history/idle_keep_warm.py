@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, NamedTuple, TypeGuard
 from uuid import uuid4
 
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.budgets.pricing import model_prices
 from mindroom.file_locks import touch_file_version
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
 from mindroom.history import idle_compaction
@@ -24,7 +25,7 @@ from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import message_context_tokens
 from mindroom.native_compaction import recorded_native_settings
-from mindroom.providers.identity import session_warm_key
+from mindroom.providers.identity import model_identity, session_warm_key
 from mindroom.providers.pipeline.prompt_hold import resolve_pinned_prompt_hold
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
@@ -118,9 +119,13 @@ class _IdleWorkSettings(NamedTuple):
         """Whether either kind of idle work can run on this route."""
         return self.idle is not None or self.max_pings > 0
 
-    def ping_cap(self, answer: Message, model_config: ModelConfig | None) -> int:
+    def ping_cap(self, answer: Message, config: Config, model_config: ModelConfig | None) -> int:
         """Spend no more than half the difference between a cache write and a cache read."""
-        if model_config is None or (pricing := model_config.pricing) is None or not self.max_pings:
+        if model_config is None or not self.max_pings:
+            return self.max_pings
+        identity = model_identity(model_config)
+        priced = model_prices(config).get((identity.provider, identity.id))
+        if priced is None:
             return self.max_pings
         stamp = answer.meta.model
         context = message_context_tokens(
@@ -129,7 +134,7 @@ class _IdleWorkSettings(NamedTuple):
             configured_provider=model_config.provider,
             model_id=model_config.id,
         )
-        rates = pricing.rates_for_input_tokens(context.tokens if context is not None else 0)
+        rates = priced.pricing.rates_for_input_tokens(context.tokens if context is not None else 0)
         read, write = rates.cache_read_price, rates.cache_write_price
         if write <= read:
             return 0
@@ -289,12 +294,10 @@ async def keep_warm_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915
     )
     completed = None
     reported = ReportedUsage()
+    timeout = min(inputs.execution_plan.compaction_timeout_seconds, idle_compaction.IDLE_PROVIDER_MAX_TIMEOUT_SECONDS)
     try:
         events = model.stream(request)
-        async with (
-            asyncio.timeout(inputs.execution_plan.compaction_timeout_seconds),
-            closing_async_stream(events),
-        ):
+        async with asyncio.timeout(timeout), closing_async_stream(events):
             async for event in events:
                 reported.observe(event)
                 if isinstance(event, TurnCompleted):

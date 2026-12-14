@@ -9,6 +9,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
 from mindroom.history.native_checkpoint import (
     compact_native_scope,
@@ -17,8 +18,10 @@ from mindroom.history.native_checkpoint import (
 )
 from mindroom.history.replay import estimate_prompt_visible_history_tokens, estimate_summary_tokens, scope_visible_runs
 from mindroom.history.runtime import history_budget_for_runs, scope_fork_from_warm_frame
+from mindroom.history.session_context import load_scope_session, scope_session_storage_identity
 from mindroom.history.storage import read_scope_state, set_pending_idle_compaction
 from mindroom.history.summarizer import Summarizer, SummaryModel
+from mindroom.history.summary_fork import has_fork_frame, warm_frame_key
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import PendingIdleCompaction, owner_scope
 from mindroom.llm.prompt_cache import effective_activity_window
@@ -37,9 +40,15 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.config.models import IdleCompactionConfig, ModelConfig
+    from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.summary_fork import SummaryFork
-    from mindroom.history.types import CompactionOutcome, HistoryPreparationInputs, ResolvedHistoryExecutionPlan
+    from mindroom.history.types import (
+        CompactionOutcome,
+        HistoryPreparationInputs,
+        HistoryScope,
+        ResolvedHistoryExecutionPlan,
+    )
     from mindroom.llm.messages import Message
     from mindroom.llm.prompt_cache import PromptCachePolicy
     from mindroom.llm.provider import ModelIdentity, ModelProvider
@@ -47,8 +56,10 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import MessageMetrics, ProviderCall
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
+    "IDLE_PROVIDER_MAX_TIMEOUT_SECONDS",
     "compact_idle_scope",
     "fast_below_idle_threshold",
     "idle_compaction_window",
@@ -56,13 +67,15 @@ __all__ = [
     "idle_session_blocked",
     "latest_answer_window",
     "latest_idle_anchor",
+    "load_framed_idle_session",
+    "reload_anchored_idle_session",
     "resolve_idle_compaction_threshold",
     "resolve_idle_prompt_cache_policy",
 ]
 
 logger = get_logger(__name__)
 _PLAIN_ANSWER_WRAPPER_BYTES = 128  # Heuristic allowance for the serialized reply envelope.
-_IDLE_COMPACTION_MAX_TIMEOUT_SECONDS = 60.0
+IDLE_PROVIDER_MAX_TIMEOUT_SECONDS = 60.0
 
 
 def idle_session_blocked(session: ConversationSession) -> bool:
@@ -104,6 +117,40 @@ def latest_idle_anchor(visible_runs: Sequence[AnyRunRecord]) -> tuple[AnyRunReco
         ),
         None,
     )
+
+
+def load_framed_idle_session(
+    scope: HistoryScope,
+    session_id: str,
+    runtime_paths: RuntimePaths,
+    config: Config,
+    identity: ToolExecutionIdentity,
+) -> ScopeSessionContext | None:
+    """Open history only when the exact store and scope still have an in-memory replay frame."""
+    storage = scope_session_storage_identity(
+        scope=scope,
+        config=config,
+        runtime_paths=runtime_paths,
+        execution_identity=identity,
+    )
+    if storage is None or not has_fork_frame(warm_frame_key(storage, scope, session_id)):
+        return None
+    return load_scope_session(scope, session_id, runtime_paths, config, identity)
+
+
+async def reload_anchored_idle_session(
+    context: ScopeSessionContext,
+    anchor_ids: tuple[str, str],
+) -> tuple[ScopeSessionContext, list[AnyRunRecord]] | None:
+    """Reload under the conversation lock; a different anchor must never spend for the old requester."""
+    session = await run_blocking_until_complete(context.storage.load_session, context.session_id)
+    if session is None or idle_session_blocked(session):
+        return None
+    runs = scope_visible_runs(session)
+    latest = latest_idle_anchor(runs)
+    if latest is None or (latest[0].run_id, latest[1].id) != anchor_ids:
+        return None
+    return replace(context, session=session), runs
 
 
 def latest_answer_window(visible_runs: Sequence[AnyRunRecord]) -> tuple[float, float] | None:
@@ -403,7 +450,7 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
         )
         return outcome
 
-    timeout = min(plan.compaction_timeout_seconds, _IDLE_COMPACTION_MAX_TIMEOUT_SECONDS)
+    timeout = min(plan.compaction_timeout_seconds, IDLE_PROVIDER_MAX_TIMEOUT_SECONDS)
     native = fork.request.native_compaction is not None and model.capabilities.native_compaction_on_demand
     if native:
         outcome = await compact_native_scope(

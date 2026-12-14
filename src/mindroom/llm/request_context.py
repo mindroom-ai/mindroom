@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
+    from contextlib import AbstractContextManager
 
 __all__ = [
     "REQUEST_ATTRIBUTION_FIELDS",
@@ -26,6 +27,7 @@ __all__ = [
     "current_llm_request_log_context",
     "has_bound_request_headers",
     "json_safe",
+    "new_llm_request_log_context",
 ]
 
 type _JSONScalar = str | int | float | bool | None
@@ -83,11 +85,21 @@ def current_llm_request_log_context() -> dict[str, JSONValue]:
     return cast("dict[str, JSONValue]", json_safe(_REQUEST_CONTEXT.get() or {}))
 
 
-@contextmanager
-def bind_llm_request_log_context(**context: object) -> Iterator[None]:
+def bind_llm_request_log_context(**context: object) -> AbstractContextManager[None]:
     """Bind per-run request metadata so log entries can be attributed later; None values are left out."""
+    return _request_log_scope(context, inherit=True)
+
+
+def new_llm_request_log_context(**context: object) -> AbstractContextManager[None]:
+    """Log a new operation without inheriting another request's metadata."""
+    return _request_log_scope(context, inherit=False)
+
+
+@contextmanager
+def _request_log_scope(context: dict[str, object], *, inherit: bool) -> Iterator[None]:
     bound = {key: json_safe(value) for key, value in context.items() if value is not None}
-    token = _REQUEST_CONTEXT.set({**(_REQUEST_CONTEXT.get() or {}), **bound} or None)
+    outer = (_REQUEST_CONTEXT.get() or {}) if inherit else {}
+    token = _REQUEST_CONTEXT.set({**outer, **bound} or None)
     try:
         yield
     finally:

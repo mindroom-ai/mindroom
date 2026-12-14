@@ -83,9 +83,10 @@ def test_inherited_limits_and_cost_cap() -> None:
     )
     settings = idle_keep_warm._IdleWorkSettings(None, EXTENDED_PROMPT_CACHE, team.min_tokens, team.max_pings)
     answer = Message(role="assistant")
-    assert settings.ping_cap(answer, model) == 1
-    assert settings._replace(max_pings=5).ping_cap(answer, model) == 3
-    assert settings._replace(max_pings=3).ping_cap(answer, None) == 3
+    config.models["priced"] = model
+    assert settings.ping_cap(answer, config, model) == 1
+    assert settings._replace(max_pings=5).ping_cap(answer, config, model) == 3
+    assert settings._replace(max_pings=3).ping_cap(answer, config, None) == 3
     assert not idle_keep_warm._keep_warm_policy_eligible(FIXED_5M_PROMPT_CACHE)
     assert not idle_keep_warm._keep_warm_policy_eligible(ELASTIC_PROMPT_CACHE)
 
@@ -99,7 +100,7 @@ def test_keep_warm_with_no_write_savings_has_zero_cap(read: int, write: int) -> 
         pricing={"input": 5, "output": 25, "cache_read": read, "cache_write": write},
     )
     settings = idle_keep_warm._IdleWorkSettings(None, EXTENDED_PROMPT_CACHE, min_tokens=100, max_pings=3)
-    assert settings.ping_cap(Message(role="assistant"), model) == 0
+    assert settings.ping_cap(Message(role="assistant"), Config(models={"priced": model}), model) == 0
 
 
 def _session_key(paths: RuntimePaths, session: str = "thread") -> SessionWarmKey:
