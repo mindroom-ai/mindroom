@@ -1002,7 +1002,13 @@ async def test_room_message_poll_end_to_end_triage_once_and_cursor_persistence(t
     snapshot_a = _room_state_snapshot(_ROOM_A, [_OWNER, _OTHER])
     snapshot_b = _room_state_snapshot(_ROOM_B, [_OWNER])
 
-    async def _fake_read_room_state(_client: object, room_id: str) -> RoomStateSnapshot:
+    async def _fake_read_room_state(
+        _client: object,
+        room_id: str,
+        *,
+        event_types: tuple[str, ...] | None = None,
+    ) -> RoomStateSnapshot:
+        assert event_types == ("m.room.member",)
         return snapshot_a if room_id == _ROOM_A else snapshot_b
 
     with (

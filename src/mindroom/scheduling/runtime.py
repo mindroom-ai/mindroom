@@ -22,6 +22,7 @@ from mindroom.approval import manager as approval_manager
 from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import bound_log_context, get_logger
+from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
 from mindroom.message_target import MessageTarget
@@ -157,7 +158,11 @@ class ScheduledTaskRuntime:
         return restored
 
     async def _restore_room(self, bot: AgentBot, client: nio.AsyncClient, room_id: str) -> int:
-        response = await client.room_get_state(room_id)
+        response = await read_filtered_room_state(
+            client,
+            room_id,
+            ("m.room.create", "m.room.member", "m.room.power_levels", "m.room.encryption", SCHEDULED_TASK_EVENT_TYPE),
+        )
         if not isinstance(response, nio.RoomGetStateResponse):
             logger.warning("scheduled_task_room_state_unread", room_id=room_id, error=str(response))
             return 0

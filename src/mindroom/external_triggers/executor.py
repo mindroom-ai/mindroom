@@ -240,9 +240,10 @@ async def is_external_trigger_owner_joined_target_room(
 
     Return None when authoritative state is unreadable so callers can retry safely.
     """
-    room_state = await read_room_state(client, snapshot.resolved_room_id)
+    room_state = await read_room_state(client, snapshot.resolved_room_id, event_types=("m.room.member",))
     if room_state is None:
         return None
+    room_state.require_fetched("m.room.member")
     return any(
         room_state.events.get(("m.room.member", user_id), {}).get("membership") == "join"
         for user_id in equivalent_requester_ids(snapshot.owner_user_id, config, runtime_paths)

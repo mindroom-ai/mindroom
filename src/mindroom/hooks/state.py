@@ -5,6 +5,8 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.matrix.filtered_state import read_filtered_room_state
+
 from .types import RoomStateEvent
 
 if TYPE_CHECKING:
@@ -31,11 +33,11 @@ __all__ = [
 ]
 
 
-async def _fetch_room_state(client: nio.AsyncClient, room_id: str) -> list[dict[str, Any]] | None:
+async def _fetch_room_state(client: nio.AsyncClient, room_id: str, event_type: str) -> list[dict[str, Any]] | None:
     """Return the room's raw state events, or None on a Matrix error response."""
     import nio  # noqa: PLC0415 - keep nio out of the plugin API import chain
 
-    resp = await client.room_get_state(room_id)
+    resp = await read_filtered_room_state(client, room_id, (event_type,))
     return None if isinstance(resp, nio.RoomGetStateError) else resp.events
 
 
@@ -45,7 +47,7 @@ async def _query_hook_room_state_events(
     event_type: str,
 ) -> dict[str, RoomStateEvent] | None:
     """Read matching state events and keep metadata separate from plugin-writable content."""
-    raw_events = await _fetch_room_state(client, room_id)
+    raw_events = await _fetch_room_state(client, room_id, event_type)
     if raw_events is None:
         return None
     events = {}
@@ -102,7 +104,7 @@ async def _query_hook_room_state_snapshot(
     """Read selected types together, rejecting ambiguous or incomplete snapshots rather than skipping entries."""
     from nio import RoomGetStateError  # noqa: PLC0415 - keep nio out of the plugin API import chain
 
-    resp = await client.room_get_state(room_id)
+    resp = await read_filtered_room_state(client, room_id, event_types)
     if isinstance(resp, RoomGetStateError) or not isinstance(resp.events, list):
         return None
     grouped: dict[str, dict[str, RoomStateEvent]] = {event_type: {} for event_type in event_types}
@@ -158,7 +160,7 @@ async def _query_hook_room_state(
             return None
         return resp.content
 
-    events = await _fetch_room_state(client, room_id)
+    events = await _fetch_room_state(client, room_id, event_type)
     if events is None:
         return None
     return {ev["state_key"]: ev["content"] for ev in events if ev.get("type") == event_type}

@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 from uuid import uuid4
 
 import aiohttp
@@ -31,14 +31,15 @@ from mindroom.constants import (
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
-from mindroom.matrix.history_visibility import AUTHORIZATION_STATE_TYPES, is_valid_history_state
+from mindroom.matrix.filtered_state import AUTHORIZATION_STATE_TYPES
+from mindroom.matrix.history_visibility import is_valid_history_state
 from mindroom.matrix.http_protocol import HTTP_HELLO_REQUEST_TYPE, HTTP_REQUEST_TYPE
 from mindroom.matrix.server_features import homeserver_supports_strict_filtered_state
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Iterator, Mapping
     from pathlib import Path
 
     from nio.client.async_client import AsyncDataT
@@ -134,8 +135,7 @@ class _AsyncRequestHeaders(Protocol):
 
 
 _STATE_EVENT_STRING_FIELDS = ("type", "state_key", "sender", "event_id")
-_AUTHORIZATION_STATE_FILTER = "io.mindroom.types"
-_AUTHORIZATION_STATE_TYPES_JSON = json.dumps(list(AUTHORIZATION_STATE_TYPES), separators=(",", ":"))
+_FILTERED_STATE_QUERY_PARAM = "io.mindroom.types"
 
 
 def _is_state_event(event: object) -> bool:
@@ -157,6 +157,7 @@ class _RoomStateResponse(nio.RoomGetStateResponse):
     required fields is dropped. Track drops so snapshot readers can reject incomplete state for their event types.
     """
 
+    is_strict_filtered_state: bool = False
     has_invalid_history_state: bool = False
     has_invalid_encryption_state: bool = False
     has_dropped_untyped_state_event: bool = False
@@ -189,15 +190,19 @@ class _RoomStateResponse(nio.RoomGetStateResponse):
         return response
 
 
-def _validate_strict_authorization_state(
+def _validate_strict_filtered_state(
     response: _RoomStateResponse | nio.RoomGetStateError,
     room_id: str,
-) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
-    if isinstance(response, nio.RoomGetStateError):
-        return response
-    # nio's async client attaches an aiohttp response and can decode arrays even on non-200 responses.
+    wire_type_set: frozenset[str],
+) -> _RoomStateResponse | nio.RoomGetStateError:
+    # nio can decode arrays on non-200 responses and Matrix error objects on 200s or redirects.
     transport = cast("aiohttp.ClientResponse | None", response.transport_response)
-    if transport is not None and (transport.status != 200 or transport.history):
+    if isinstance(response, nio.RoomGetStateError):
+        # Preserve HTTP error responses such as an explicit homeserver denial, never one from a redirect.
+        if transport is not None and 400 <= transport.status < 600 and not transport.history:
+            return response
+        reason = "unexpected error response"
+    elif transport is None or transport.status != 200 or transport.history:
         reason = "unexpected HTTP status or redirect"
     elif response.room_id != room_id or any(
         "room_id" in event and event["room_id"] != room_id for event in response.events
@@ -210,12 +215,14 @@ def _validate_strict_authorization_state(
         or response.dropped_state_event_types
     ):
         reason = "invalid or dropped state events"
+    elif any(event.get("type") not in wire_type_set for event in response.events):
+        reason = "unexpected state event type"
     elif not any(event.get("type") == "m.room.create" and event.get("state_key") == "" for event in response.events):
         reason = "missing room creation event"
     else:
         return response
     error = nio.RoomGetStateError(
-        message=f"Invalid strict authorization state: {reason}",
+        message=f"Invalid strict filtered state: {reason}",
         status_code="M_UNKNOWN",
         room_id=room_id,
         http_status=transport.status if transport is not None else None,
@@ -456,9 +463,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         self._assert_transport_open()
         # aiohttp can replay custom headers and request bodies on cross-origin redirects.
         # Do not let either aiohttp or our manual redirect policy leave the strict state endpoint.
-        reject_redirects = (
-            method.upper() == "GET" and tx_id == "state" and query.startswith(f"{_AUTHORIZATION_STATE_FILTER}=")
-        )
+        reject_redirects = bool(query) and _FILTERED_STATE_QUERY_PARAM in parse_qs(query, keep_blank_values=True)
         allow_redirects = not (
             custom_headers
             or self.same_origin_redirects_only
@@ -620,9 +625,26 @@ class MindRoomAsyncClient(nio.AsyncClient):
         method, path = nio.Api.room_get_state(self.access_token, room_id)
         return await self._send(_RoomStateResponse, method, path, response_data=(room_id,))
 
-    @logged_in_async
     async def room_get_authorization_state(self, room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
-        """Use strict filtered state only when the homeserver advertises fail-closed reads."""
+        """Read the state needed for room history authorization."""
+        return await self.room_get_filtered_state(room_id, AUTHORIZATION_STATE_TYPES)
+
+    @logged_in_async
+    async def room_get_filtered_state(
+        self,
+        room_id: str,
+        event_types: Collection[str],
+    ) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
+        """Use strict exact-type filtering only when the homeserver advertises fail-closed reads."""
+        if any(not isinstance(event_type, str) for event_type in event_types):
+            msg = "Room state event types must be strings"
+            raise TypeError(msg)
+        requested_types = tuple(dict.fromkeys(event_types))
+        # The server treats '*' as a wildcard; don't turn a literal request into a pattern.
+        if not requested_types or any(not event_type or "*" in event_type for event_type in requested_types):
+            return await self.room_get_state(room_id)
+        requested_create = "m.room.create" in requested_types
+        wire_types = requested_types if requested_create else (*requested_types, "m.room.create")
         if not isinstance(self.homeserver, str) or not self.homeserver.startswith(("http://", "https://")):
             return await self.room_get_state(room_id)
         self._assert_transport_open()
@@ -646,10 +668,15 @@ class MindRoomAsyncClient(nio.AsyncClient):
             return await self.room_get_state(room_id)
         path = nio.Api._build_path(
             ["rooms", room_id, "state"],
-            {_AUTHORIZATION_STATE_FILTER: _AUTHORIZATION_STATE_TYPES_JSON},
+            {_FILTERED_STATE_QUERY_PARAM: json.dumps(list(wire_types), separators=(",", ":"))},
         )
         response = await self._send(_RoomStateResponse, "GET", path, response_data=(room_id,))
-        return _validate_strict_authorization_state(response, room_id)
+        response = _validate_strict_filtered_state(response, room_id, frozenset(wire_types))
+        if isinstance(response, _RoomStateResponse):
+            response.is_strict_filtered_state = True
+            if not requested_create:
+                response.events = [event for event in response.events if event.get("type") != "m.room.create"]
+        return response
 
     def _log_transport_failure(self, error: BaseException) -> None:
         """Warn once per outage with the real cause; repeats stay at debug until the homeserver answers."""

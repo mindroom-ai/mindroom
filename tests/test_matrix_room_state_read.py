@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 from urllib.parse import quote
 
 import aiohttp
@@ -12,7 +14,13 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from mindroom.hooks.state import (
+    build_hook_room_state_events_querier,
+    build_hook_room_state_querier,
+    build_hook_room_state_snapshot_querier,
+)
 from mindroom.matrix.client_session import MindRoomAsyncClient
+from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.history_visibility import read_authorization_room_state
 from mindroom.matrix.room_reconciliation import read_room_member_joined
 from mindroom.matrix.server_features import STRICT_FILTERED_STATE_FEATURE
@@ -122,6 +130,92 @@ async def test_authorization_state_wire_filter_and_fresh_snapshots(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+@pytest.mark.parametrize("requested_create", [False, True])
+async def test_filtered_state_deduplicates_types_and_uses_create_as_a_witness(*, requested_create: bool) -> None:
+    """Send exact types in caller order and only expose creation state when requested."""
+    queries: list[list[str]] = []
+    tag = _state_event("tag")
+
+    async def versions(_request: web.Request) -> web.Response:
+        return web.json_response({"unstable_features": {STRICT_FILTERED_STATE_FEATURE: True}})
+
+    async def state(request: web.Request) -> web.Response:
+        queries.append(json.loads(request.query["io.mindroom.types"]))
+        return web.json_response([_CREATE, tag])
+
+    other_types = ("com.example.tag", "m.room.name", "com.example.tag")
+    requested = ("m.room.create", *other_types, "m.room.create") if requested_create else other_types
+    async with authorization_state_client(versions, state) as client:
+        response = await read_filtered_room_state(client, _ROOM, requested)
+
+    assert isinstance(response, nio.RoomGetStateResponse)
+    assert response.room_id == _ROOM
+    assert isinstance(response.transport_response, aiohttp.ClientResponse)
+    assert response.events == ([_CREATE, tag] if requested_create else [tag])
+    assert queries == (
+        [["m.room.create", "com.example.tag", "m.room.name"]]
+        if requested_create
+        else [["com.example.tag", "m.room.name", "m.room.create"]]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+@pytest.mark.parametrize("event_types", [(), ("",), ("*",), ("m.room.member", "com.example.*"), ("", [])])
+async def test_filtered_state_checks_types_before_discovery(event_types: tuple[str, ...]) -> None:
+    """Empty and pattern-like requests stay unfiltered; non-string types raise before any request."""
+    versions = AsyncMock(side_effect=AssertionError("must not probe capabilities"))
+
+    async def state(request: web.Request) -> web.Response:
+        assert not request.query
+        return web.json_response([_CREATE])
+
+    async with authorization_state_client(versions, state) as client:
+        if any(not isinstance(event_type, str) for event_type in event_types):
+            with pytest.raises(TypeError, match="must be strings"):
+                await client.room_get_filtered_state(_ROOM, event_types)
+        else:
+            response = await client.room_get_filtered_state(_ROOM, event_types)
+            assert isinstance(response, nio.RoomGetStateResponse)
+            assert response.events == [_CREATE]
+    versions.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+async def test_hook_state_queries_send_only_the_types_the_hook_reads() -> None:
+    """Content, event and snapshot hook readers all filter, except an empty snapshot request."""
+    queries: list[list[str] | None] = []
+    tag = _state_event("tag")
+
+    async def versions(_request: web.Request) -> web.Response:
+        return web.json_response({"unstable_features": {STRICT_FILTERED_STATE_FEATURE: True}})
+
+    async def state(request: web.Request) -> web.Response:
+        wire = request.query.get("io.mindroom.types")
+        queries.append(None if wire is None else json.loads(wire))
+        return web.json_response([_CREATE, tag])
+
+    async with authorization_state_client(versions, state) as client:
+        kind = "com.example.tag"
+        assert await build_hook_room_state_querier(client)(_ROOM, kind, None) == {"tag": {"value": "tag"}}
+        events = await build_hook_room_state_events_querier(client)(_ROOM, kind)
+        assert events is not None
+        assert events["tag"].event_id == "$event-tag"
+        snapshot = build_hook_room_state_snapshot_querier(client)
+        assert await snapshot(_ROOM, (kind, "m.room.name")) == {kind: events, "m.room.name": {}}
+        assert await snapshot(_ROOM, ()) == {}
+
+    assert queries == [
+        [kind, "m.room.create"],
+        [kind, "m.room.create"],
+        [kind, "m.room.name", "m.room.create"],
+        None,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
 @pytest.mark.parametrize(
     ("status", "body", "with_custom_headers"),
     [
@@ -131,9 +225,13 @@ async def test_authorization_state_wire_filter_and_fresh_snapshots(
         pytest.param(400, {"errcode": "M_INVALID_PARAM", "error": "Bad filter"}, True, id="bad-filter"),
         pytest.param(302, [_CREATE], True, id="redirect-with-custom-headers"),
         pytest.param(302, [_CREATE], False, id="redirect-without-custom-headers"),
+        pytest.param(302, {"errcode": "M_FORBIDDEN"}, True, id="redirect-with-error-body"),
         pytest.param(200, None, True, id="malformed-json"),
         pytest.param(200, {"events": [_CREATE]}, True, id="non-array"),
         pytest.param(200, [{**_CREATE, "room_id": "!other:localhost"}], True, id="wrong-event-room"),
+        pytest.param(200, [], True, id="missing-create"),
+        pytest.param(200, [{**_CREATE, "state_key": "other"}], True, id="missing-empty-key-create"),
+        pytest.param(200, [_CREATE, _state_event("unexpected")], True, id="unexpected-event-type"),
         pytest.param(200, [_CREATE, _without("type")], True, id="untyped-drop"),
         pytest.param(200, [_CREATE, _without("event_id")], True, id="typed-drop"),
         pytest.param(200, [_CREATE, {**_without("event_id"), "type": "m.room.encryption"}], True, id="encryption-drop"),
@@ -181,6 +279,8 @@ async def test_strict_state_failure_does_not_retry_full_state_or_downgrade(
             assert isinstance(failed, nio.RoomGetStateError)
             assert failed.room_id == _ROOM
             assert failed.http_status == status
+            if status in {200, 302}:
+                assert failed.status_code == "M_UNKNOWN"
             assert isinstance(failed.transport_response, aiohttp.ClientResponse)
         recovered = True
         assert isinstance(await client.room_get_authorization_state(_ROOM), nio.RoomGetStateResponse)

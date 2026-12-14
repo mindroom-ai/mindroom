@@ -22,6 +22,7 @@ from mindroom.custom_tools.room_read_history import (
 )
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.matrix.client_visible_messages import message_preview
+from mindroom.matrix.filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.tool_system.authoring import Toolkit
 
@@ -252,7 +253,11 @@ class MatrixRoomTools(Toolkit):
 
         error_extra: dict[str, object] = {"event_type": event_type} if event_type is not None else {}
         try:
-            response = await context.client.room_get_state(room_id)
+            response = await (
+                context.client.room_get_state(room_id)
+                if event_type is None
+                else read_filtered_room_state(context.client, room_id, (*AUTHORIZATION_STATE_TYPES, event_type))
+            )
         except (ClientError, TimeoutError) as exc:
             return self._payload(
                 "error",

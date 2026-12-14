@@ -36,6 +36,7 @@ from mindroom.config.resolution import entity_timezone
 from mindroom.config.validation import validate_timezone_name
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.logging_config import get_logger
+from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix.state_failures import StateFailure, state_failure
@@ -624,7 +625,7 @@ def task_records(
 async def _room_state_for_tasks(client: nio.AsyncClient, room_id: str) -> nio.RoomGetStateResponse:
     """Read a room's full state to list or cancel its tasks, or raise that its tasks cannot be retrieved."""
     try:
-        response = await client.room_get_state(room_id)
+        response = await read_filtered_room_state(client, room_id, (SCHEDULED_TASK_EVENT_TYPE,))
     except (aiohttp.ClientError, nio.LocalProtocolError) as exc:
         # nio raises a response that broke off, or a read through a lent client its bot closed since.
         msg = f"Unable to retrieve scheduled tasks: {type(exc).__name__}: {exc}"

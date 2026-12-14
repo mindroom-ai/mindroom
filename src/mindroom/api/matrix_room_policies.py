@@ -26,6 +26,7 @@ router = APIRouter(prefix="/api/matrix", tags=["matrix"])
 logger = get_logger(__name__)
 _ROOM_KEY = re.compile(r"[a-zA-Z0-9._=-]+")
 _NO_STORE = {"Cache-Control": "no-store"}
+_POLICY_STATE_TYPES = ("m.room.join_rules", "m.room.history_visibility")
 
 
 def _policies_unavailable() -> HTTPException:
@@ -81,9 +82,10 @@ async def matrix_room_policies(
         # Only a confirmed alias miss yields None. A failed state read is not absence.
         events = {}
         if room_id is not None:
-            snapshot = await read_room_state(client, room_id)
+            snapshot = await read_room_state(client, room_id, event_types=_POLICY_STATE_TYPES)
             if snapshot is None:
                 raise _policies_unavailable()
+            snapshot.require_fetched(*_POLICY_STATE_TYPES)
             events = snapshot.events
         rooms[room_key] = {
             "configured": room_key in configured,

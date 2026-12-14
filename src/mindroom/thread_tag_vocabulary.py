@@ -23,8 +23,14 @@ import nio
 from mindroom.constants import tracking_dir
 from mindroom.durable_write import write_json_file_durable
 from mindroom.logging_config import get_logger
+from mindroom.matrix.filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 from mindroom.matrix.history_visibility import RoomHistoryState, is_valid_history_timestamp, read_event_timestamp
-from mindroom.thread_tags import AUTOMATIC_THREAD_TAG_EXCLUSIONS, COERCED_TAG_MAX_LENGTH, list_tagged_threads
+from mindroom.thread_tags import (
+    AUTOMATIC_THREAD_TAG_EXCLUSIONS,
+    COERCED_TAG_MAX_LENGTH,
+    THREAD_TAGS_EVENT_TYPE,
+    list_tagged_threads,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -234,7 +240,7 @@ def _release_rebuild_claim(scope_key: _VocabularyScopeKey, boundary: datetime) -
 async def _public_room_state(client: nio.AsyncClient, room_id: str) -> nio.RoomGetStateResponse | None:
     """Read the state needed to publish a room-wide vocabulary, failing closed on transport errors."""
     try:
-        response = await client.room_get_state(room_id)
+        response = await read_filtered_room_state(client, room_id, (*AUTHORIZATION_STATE_TYPES, THREAD_TAGS_EVENT_TYPE))
     except Exception:
         return None
     return response if isinstance(response, nio.RoomGetStateResponse) else None

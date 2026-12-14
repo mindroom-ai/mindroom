@@ -38,6 +38,7 @@ from mindroom.matrix.client_room_admin import (
     invite_to_room,
 )
 from mindroom.matrix.client_session import single_attempt_transport
+from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.personal_room_store import (
     PersonalRoomRecord,
@@ -543,7 +544,18 @@ class PersonalRoomService:
 
     async def _validate_room(self, record: PersonalRoomRecord) -> dict[str, str]:
         assert record.room_id is not None
-        response = await self._client().room_get_state(record.room_id)
+        response = await read_filtered_room_state(
+            self._client(),
+            record.room_id,
+            (
+                "m.room.create",
+                _OWNERSHIP_EVENT,
+                "m.room.member",
+                "m.room.power_levels",
+                "m.room.join_rules",
+                "m.room.history_visibility",
+            ),
+        )
         if not isinstance(response, nio.RoomGetStateResponse):
             # A room this agent cannot read, such as one another account bound
             # to the alias, stays unreadable; other failures are transient.

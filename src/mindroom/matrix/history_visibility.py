@@ -11,6 +11,7 @@ from weakref import WeakKeyDictionary
 
 import nio
 
+from mindroom.matrix.filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 
 if TYPE_CHECKING:
@@ -28,14 +29,6 @@ __all__ = [
     "read_event_timestamp_result",
     "read_room_history",
 ]
-
-AUTHORIZATION_STATE_TYPES: tuple[str, ...] = (
-    "m.room.create",
-    "m.room.encryption",
-    "m.room.history_visibility",
-    "m.room.tombstone",
-    "m.room.member",
-)
 
 # Matrix's history visibilities from the least strict; a value Matrix does not define counts as `joined`.
 _STRICTNESS = {"world_readable": 0, "shared": 1, "invited": 2, "joined": 3}
@@ -280,11 +273,7 @@ async def read_authorization_room_state(
     room_id: str,
 ) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
     """Fetch authorization state using the client's strict reader, when implemented."""
-    # Instance attribute lookup can manufacture this method on unspecced mocks.
-    reader = getattr(type(client), "room_get_authorization_state", None)
-    if callable(reader):
-        return await reader(client, room_id)
-    return await client.room_get_state(room_id)
+    return await read_filtered_room_state(client, room_id, AUTHORIZATION_STATE_TYPES)
 
 
 async def read_room_history(client: nio.AsyncClient, room_id: str, user_id: str) -> RoomHistory | None:

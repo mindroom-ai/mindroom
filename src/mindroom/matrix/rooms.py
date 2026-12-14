@@ -32,6 +32,7 @@ from mindroom.matrix.client_room_admin import (
     join_room,
     leave_room,
 )
+from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_state
 from mindroom.matrix.state import update_matrix_state
 from mindroom.matrix.users import INTERNAL_USER_AGENT_NAME, load_agent_user, login_agent_http_client
@@ -46,7 +47,7 @@ from mindroom.matrix_identifiers import (
 from mindroom.topic_generator import configured_room_topic, ensure_room_has_topic, generate_room_topic_ai
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Sequence
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -245,10 +246,11 @@ async def _get_room_state(
     client: nio.AsyncClient,
     room_id: str,
     room_alias: str,
+    event_types: Collection[str],
 ) -> nio.RoomGetStateResponse | nio.RoomGetStateError | None:
-    """Read full room state with event senders, returning a denial as is and None after a transient failure."""
+    """Read selected room state with event senders, returning a denial as is and None after a transient failure."""
     try:
-        response = await client.room_get_state(room_id)
+        response = await read_filtered_room_state(client, room_id, event_types)
     except (aiohttp.ClientError, TimeoutError, ValueError):
         logger.warning("managed_alias_room_state_unreadable", room_alias=room_alias, room_id=room_id, exc_info=True)
         return None
@@ -264,7 +266,7 @@ async def _verify_alias_target(
     room_alias: str,
 ) -> str | _AliasResolution:
     """Return an unrecorded alias target when the owner account created it for this alias, or how to proceed instead."""
-    response = await _get_room_state(client, room_id, room_alias)
+    response = await _get_room_state(client, room_id, room_alias, ("m.room.create", "m.room.canonical_alias"))
     if response is None:
         return _AliasResolution.RETRY_LATER
     if isinstance(response, nio.RoomGetStateError):
@@ -286,7 +288,7 @@ async def _verify_alias_target(
 
 async def _republish_missing_alias(client: nio.AsyncClient, room_alias: str, room_id: str) -> bool:
     """Point a deleted managed alias back at its recorded room; False only when the owner account lost the room."""
-    response = await _get_room_state(client, room_id, room_alias)
+    response = await _get_room_state(client, room_id, room_alias, ("m.room.create", "m.room.member"))
     if isinstance(response, nio.RoomGetStateError):
         return False
     if response is None:
@@ -510,9 +512,22 @@ async def reconcile_managed_rooms(
         for room_key, room_id in pending:
             try:
                 async with locks.setdefault(room_id, asyncio.Lock()):
-                    snapshot = await read_room_state(client, room_id)
+                    snapshot = await read_room_state(
+                        client,
+                        room_id,
+                        event_types=(
+                            "m.room.create",
+                            "m.room.member",
+                            "m.room.name",
+                            "m.room.topic",
+                            _POWER_LEVELS_EVENT_TYPE,
+                            "m.room.encryption",
+                            "m.room.join_rules",
+                        ),
+                    )
                     if snapshot is None:
                         continue
+                    snapshot.require_fetched("m.room.member")
                     membership = snapshot.events.get(("m.room.member", client.user_id), {})
                     if membership.get("membership") != "join":
                         logger.warning("Managed room is not joined; skipping policy", room_id=room_id)
@@ -598,7 +613,15 @@ async def ensure_root_space(
         return None
 
     root_space_id = await _ensure_root_space_exists(client, config, runtime_paths)
-    snapshot = await read_room_state(client, root_space_id) if root_space_id is not None else None
+    snapshot = (
+        await read_room_state(
+            client,
+            root_space_id,
+            event_types=("m.room.create", "m.room.name", _POWER_LEVELS_EVENT_TYPE, "m.space.child"),
+        )
+        if root_space_id is not None
+        else None
+    )
     if root_space_id is None or snapshot is None:
         return None
     if not await ensure_room_name(client, root_space_id, config.matrix_space.name, snapshot=snapshot):
@@ -636,7 +659,7 @@ async def ensure_root_space(
 
 async def _is_server_emoji_room(client: nio.AsyncClient, room_id: str, room_alias: str) -> bool:
     """Return whether a room the owner account made for the alias is a server emoji room, not one made for another use."""
-    response = await _get_room_state(client, room_id, room_alias)
+    response = await _get_room_state(client, room_id, room_alias, ("m.room.create",))
     if not isinstance(response, nio.RoomGetStateResponse):
         return False
     state = {(event["type"], event["state_key"]): event["content"] for event in response.events}
@@ -736,7 +759,17 @@ async def ensure_server_emoji_room(
     alias_localpart = server_emoji_alias_localpart(runtime_paths)
     full_alias = f"#{alias_localpart}:{server_name}"
     room_id = await _ensure_server_emoji_room_exists(client, config, runtime_paths, alias_localpart, full_alias)
-    snapshot = await read_room_state(client, room_id) if room_id is not None else None
+    snapshot = (
+        await read_room_state(
+            client,
+            room_id,
+            event_types=("m.room.create", _POWER_LEVELS_EVENT_TYPE, "m.room.canonical_alias"),
+        )
+        if room_id is not None
+        else None
+    )
+    if snapshot is not None:
+        snapshot.require_fetched(_POWER_LEVELS_EVENT_TYPE, "m.room.canonical_alias")
     levels = snapshot.events.get((_POWER_LEVELS_EVENT_TYPE, "")) if snapshot is not None else None
     if room_id is None or snapshot is None or levels is None:
         return None
@@ -927,7 +960,7 @@ async def is_dm_room(client: nio.AsyncClient, room_id: str) -> bool | None:
         return True
 
     # Get the room state events, specifically member events.
-    response = await client.room_get_state(room_id)
+    response = await read_filtered_room_state(client, room_id, ("m.room.member",))
     if not isinstance(response, nio.RoomGetStateResponse):
         return None
 

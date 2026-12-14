@@ -14,7 +14,9 @@ from mindroom.custom_tools.attachment_helpers import (
 )
 from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
+from mindroom.matrix.filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError
+from mindroom.matrix_content_keys import ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     SNOOZED_THREAD_TAG,
@@ -430,7 +432,11 @@ class ThreadTagsTools(Toolkit):
             thread_id=thread_id,
             allow_context_fallback=requested_room_id is None and not include_untagged and not has_tag_filter,
         )
-        response = await context.client.room_get_state(resolved_room_id)
+        response = await read_filtered_room_state(
+            context.client,
+            resolved_room_id,
+            (*AUTHORIZATION_STATE_TYPES, THREAD_TAGS_EVENT_TYPE, ROOM_THREAD_MODE_EVENT_TYPE),
+        )
         if not isinstance(response, nio.RoomGetStateResponse):
             target = (
                 {"include_untagged": include_untagged}

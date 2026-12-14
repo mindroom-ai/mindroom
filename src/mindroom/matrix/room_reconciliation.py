@@ -10,11 +10,12 @@ import aiohttp
 import nio
 
 from mindroom.logging_config import get_logger
+from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.room_power import create_content_room_version, has_privileged_creators, privileged_creators
 from mindroom.matrix.state_failures import StateFailure, state_failure
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Collection, Iterable, Sequence
 
 __all__ = [
     "RoomStateSnapshot",
@@ -32,15 +33,23 @@ _VALID_MEMBERSHIPS = frozenset({"join", "invite", "leave", "ban", "knock"})
 
 @dataclass(frozen=True)
 class RoomStateSnapshot:
-    """One complete remote state read; never persisted or inferred from sync defaults."""
+    """One remote state read with explicit type coverage; never persisted or inferred from sync defaults."""
 
     room_id: str
     events: dict[tuple[str, str], dict[str, Any]]
     # Users the room version gives unlimited power: room version 12 creators, which power levels never list.
     creators: frozenset[str]
+    fetched_types: frozenset[str] | None = None  # None means full coverage.
+
+    def require_fetched(self, *event_types: str) -> None:
+        """Raise when this snapshot cannot attest presence or absence of a requested type."""
+        if self.fetched_types is not None and (missing := set(event_types) - self.fetched_types):
+            msg = f"Room state snapshot did not fetch event types: {', '.join(sorted(missing))}"
+            raise ValueError(msg)
 
     def present_user_ids(self) -> set[str]:
         """Return joined or invited users, both of which already satisfy invitation."""
+        self.require_fetched("m.room.member")
         return {
             state_key
             for (event_type, state_key), content in self.events.items()
@@ -48,17 +57,26 @@ class RoomStateSnapshot:
         }
 
 
-async def read_room_state(client: nio.AsyncClient, room_id: str) -> RoomStateSnapshot | None:
-    """Fetch complete state; unreadable state is not an empty room."""
+async def read_room_state(
+    client: nio.AsyncClient,
+    room_id: str,
+    event_types: Collection[str] | None = None,
+) -> RoomStateSnapshot | None:
+    """Fetch full state or state for the specified types; unreadable state is not an empty room."""
+    fetched_types = None if event_types is None else frozenset(event_types)
     try:
-        response = await client.room_get_state(room_id)
+        response = await (
+            client.room_get_state(room_id)
+            if event_types is None
+            else read_filtered_room_state(client, room_id, event_types)
+        )
     except (aiohttp.ClientError, TimeoutError, ValueError):
         logger.warning("room_reconciliation_state_read_failed", room_id=room_id, exc_info=True)
         return None
     if not isinstance(response, nio.RoomGetStateResponse) or response.room_id != room_id:
         logger.warning("room_reconciliation_state_unavailable", room_id=room_id, error=str(response))
         return None
-    return room_state_snapshot_from_events(room_id, response.events)
+    return room_state_snapshot_from_events(room_id, response.events, fetched_types=fetched_types)
 
 
 async def read_room_member_joined(client: nio.AsyncClient, room_id: str, user_ids: Iterable[str]) -> bool | None:
@@ -86,8 +104,12 @@ async def read_room_member_joined(client: nio.AsyncClient, room_id: str, user_id
     return False
 
 
-def room_state_snapshot_from_events(room_id: str, events: Sequence[Mapping[str, Any]]) -> RoomStateSnapshot | None:
-    """Build a snapshot from a complete state response, rejecting malformed events."""
+def room_state_snapshot_from_events(
+    room_id: str,
+    events: Sequence[Mapping[str, Any]],
+    fetched_types: frozenset[str] | None = None,
+) -> RoomStateSnapshot | None:
+    """Build a snapshot from state events, rejecting malformed entries."""
     state: dict[tuple[str, str], dict[str, Any]] = {}
     create_event: Mapping[str, Any] = {}
     for event in events:
@@ -102,7 +124,7 @@ def room_state_snapshot_from_events(room_id: str, events: Sequence[Mapping[str, 
         state[event_type, state_key] = dict(content)
         if event_type == "m.room.create" and not create_event:
             create_event = event
-    return RoomStateSnapshot(room_id, state, privileged_creators(create_event))
+    return RoomStateSnapshot(room_id, state, privileged_creators(create_event), fetched_types)
 
 
 async def read_room_creators(
@@ -113,22 +135,24 @@ async def read_room_creators(
 ) -> frozenset[str] | None:
     """Return the users the room's version gives unlimited power, or None when the room state is unreadable.
 
-    Only the full create event names its sender, so a standalone read of a version 12 room reads full state.
+    Only the full create event names its sender, so a standalone read of a version 12 room fetches that event.
     """
-    if snapshot is not None:
-        return snapshot.creators
-    try:
-        create = await client.room_get_state_event(room_id, "m.room.create")
-    except (aiohttp.ClientError, TimeoutError, ValueError):
-        logger.warning("room_creators_unreadable", room_id=room_id, exc_info=True)
-        return None
-    if not isinstance(create, nio.RoomGetStateEventResponse) or not isinstance(create.content, dict):
-        logger.warning("room_creators_unreadable", room_id=room_id, error=str(create))
-        return None
-    if not has_privileged_creators(create_content_room_version(create.content)):
-        return frozenset()
-    full_state = await read_room_state(client, room_id)
-    return None if full_state is None else full_state.creators
+    if snapshot is None:
+        try:
+            create = await client.room_get_state_event(room_id, "m.room.create")
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            logger.warning("room_creators_unreadable", room_id=room_id, exc_info=True)
+            return None
+        if not isinstance(create, nio.RoomGetStateEventResponse) or not isinstance(create.content, dict):
+            logger.warning("room_creators_unreadable", room_id=room_id, error=str(create))
+            return None
+        if not has_privileged_creators(create_content_room_version(create.content)):
+            return frozenset()
+        snapshot = await read_room_state(client, room_id, event_types=("m.room.create",))
+        if snapshot is None:
+            return None
+    snapshot.require_fetched("m.room.create")
+    return snapshot.creators
 
 
 async def read_state_event(
@@ -139,12 +163,13 @@ async def read_state_event(
     *,
     snapshot: RoomStateSnapshot | None = None,
 ) -> nio.RoomGetStateEventResponse | nio.RoomGetStateEventError:
-    """Read from an explicit complete snapshot or fetch for a standalone caller."""
+    """Read from an explicit snapshot or fetch for a standalone caller."""
     if snapshot is None:
         return await client.room_get_state_event(room_id, event_type, state_key)
     if snapshot.room_id != room_id:
         message = "Room state snapshot belongs to another room"
         raise ValueError(message)
+    snapshot.require_fetched(event_type)
     content = snapshot.events.get((event_type, state_key))
     if content is None:
         return nio.RoomGetStateEventError("State event absent", "M_NOT_FOUND", room_id=room_id)

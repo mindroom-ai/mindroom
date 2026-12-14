@@ -23,6 +23,7 @@ from mindroom.matrix.event_types import (
     MINDROOM_ACCOUNTS_EVENT_TYPE,
     MINDROOM_SERVER_EVENT_TYPE,
 )
+from mindroom.matrix.filtered_state import read_filtered_room_state
 from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.room_power import ROOM_ADMIN_POWER_LEVEL, has_privileged_creators, user_power_level
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_creators, read_state_event
@@ -941,7 +942,7 @@ async def get_room_name(client: nio.AsyncClient, room_id: str) -> str:
     if isinstance(response, nio.RoomGetStateEventResponse) and response.content.get("name"):
         return str(response.content["name"])
 
-    response = await client.room_get_state(room_id)
+    response = await read_filtered_room_state(client, room_id, ("m.room.name", "m.room.member"))
     if not isinstance(response, nio.RoomGetStateResponse):
         return "Unnamed Room"
 

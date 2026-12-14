@@ -588,7 +588,7 @@ def plugin_api_app(tmp_path: Path) -> FastAPI:
     state = ensure_app_state(api_app)
     state.room_members = room_members
     # Binding a reader requires these callbacks, but creating it must not read more than membership.
-    state.room_state = state.room_direct = state.room_history = AsyncMock(side_effect=AssertionError)
+    state.room_power_state = state.room_direct = state.room_history = AsyncMock(side_effect=AssertionError)
     return api_app
 
 
