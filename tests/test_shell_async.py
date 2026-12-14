@@ -27,7 +27,7 @@ from mindroom.constants import (
 )
 from mindroom.path_confinement import MAX_READ_BYTES, sweep_generated_output
 from mindroom.redaction import REDACTED
-from mindroom.shell.background_log import BackgroundLogPolicy, open_background_log
+from mindroom.shell.background_log import BackgroundLogPolicy, BackgroundLogWriter
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.environment import _workspace_home_contract_env_from_process_env, shell_subprocess_env
 from mindroom.shell.output import (
@@ -1611,23 +1611,25 @@ async def test_background_log_size_cap_writes_truncation_notice_and_exit_trailer
         await registry.close_namespace("cap-test")
 
 
-def test_background_log_exact_limit_does_not_truncate_until_overflow(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overflow", [False, True])
+async def test_background_log_exact_limit_does_not_truncate_until_overflow(tmp_path: Path, overflow: bool) -> None:
     """Writing exactly max_bytes does not emit a truncation notice until extra bytes actually overflow."""
     policy = BackgroundLogPolicy(log_dir=str(tmp_path / "exact-limit"), max_bytes=10)
-    exact = open_background_log(policy, pid=100, handle="11111111", active_paths=set())
-    exact.write("0123456789")
-    exact.finish("\n[MindRoom: exited with code 0]\n")
-    exact_text = exact.path.read_text(encoding="utf-8")
-    assert exact_text == "0123456789\n[MindRoom: exited with code 0]\n"
-
-    overflow = open_background_log(policy, pid=101, handle="22222222", active_paths=set())
-    overflow.write("0123456789")
-    overflow.write("X")
-    overflow.finish("\n[MindRoom: exited with code 0]\n")
-    overflow_text = overflow.path.read_text(encoding="utf-8")
-    assert overflow_text.startswith("0123456789\n[Log truncated at 10 bytes limit;")
-    assert "X" not in overflow_text
-    assert overflow_text.endswith("\n[MindRoom: exited with code 0]\n")
+    log = BackgroundLogWriter(
+        policy,
+        pid=100,
+        handle="11111111",
+        active_paths=set(),
+        stdout_buf=ShellOutputBuffer(),
+        stderr_buf=ShellOutputBuffer(),
+    )
+    log.write("0123456789")
+    if overflow:
+        log.write("X")
+    log.finish("\n[MindRoom: exited with code 0]\n")
+    notice = "\n[Log truncated at 10 bytes limit; command output continues without being logged.]\n" if overflow else ""
+    assert log.path.read_text(encoding="utf-8") == f"0123456789{notice}\n[MindRoom: exited with code 0]\n"
 
 
 @pytest.mark.asyncio
