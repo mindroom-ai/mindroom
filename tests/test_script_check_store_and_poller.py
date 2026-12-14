@@ -21,6 +21,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.main import Config
 from mindroom.config.triggers import TriggersConfig
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
+from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.reactive_triggers.models import (
     GitHubPRCheckpoint,
@@ -270,7 +271,6 @@ def test_validate_source_state_and_normalize_event() -> None:
         {"x": float("inf")},
         {"big": "z" * (65 * 1024)},
         {"title": 123, "data": {}},
-        {"title": "ok", "data": [1]},
     ):
         with pytest.raises(ValueError, match=r"result|JSON|object|string|bytes|NaN|Infinity"):
             normalize_script_check_event("sc_1", "run-x", bad_res, now=1.0)
@@ -291,6 +291,48 @@ def test_validate_source_state_and_normalize_event() -> None:
         "last_error_message": None,
         "last_run_at": 50.0,
     }
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"event": "terminal", "data": {"code": 0}},
+        {"status": "done", "data": [1, 2]},
+        {"status": "done", "data": None},
+    ],
+    ids=["dict-data", "list-data", "null-data"],
+)
+def test_normalize_event_preserves_plain_dict_with_data(payload: dict[str, Any]) -> None:
+    """Keep data as an ordinary field when another non-envelope key is present."""
+    event = normalize_script_check_event("sc_1", "run-1", payload, now=1234.0)
+    assert event is not None
+    assert event.data == payload
+
+
+def test_normalize_event_extracts_envelope_strings_with_extra_data() -> None:
+    """Extract envelope strings without dropping fields from the mixed payload."""
+    payload = {"title": "Job finished", "dedupe_key": "job-1", "event": "terminal", "data": {"code": 0}}
+    event = normalize_script_check_event("sc_1", "run-1", payload, now=1234.0)
+    assert event is not None
+    assert event.title == "Job finished"
+    assert event.event_id.startswith("sc:key:")
+    assert event.data == {"event": "terminal", "data": {"code": 0}}
+
+
+@pytest.mark.parametrize("payload", [{"title": "ok", "data": [1]}, {"data": [1]}])
+def test_normalize_event_rejects_pure_envelope_with_non_dict_data(payload: dict[str, Any]) -> None:
+    """Require a dict or None when data is the explicit envelope payload."""
+    with pytest.raises(ValueError, match=r"^script_check result field 'data' must be a dict$"):
+        normalize_script_check_event("sc_1", "run-1", payload, now=1234.0)
+
+
+def test_triggers_write_documents_watch_script_envelope() -> None:
+    """Describe the optional return fields in the watch_script tool instructions."""
+    doc = TriggersTools.triggers_write.__doc__
+    assert doc is not None
+    watch_script = doc.partition("- `watch_script`")[2].partition("- `subscribe_event`")[0]
+    for field in ("title", "summary", "text", "actor", "dedupe_key", "data"):
+        assert f"`{field}`" in watch_script
 
 
 @pytest.mark.parametrize(

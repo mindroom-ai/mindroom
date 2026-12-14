@@ -390,14 +390,12 @@ def _extract_envelope_strings(payload: dict[str, Any]) -> dict[str, str | None]:
 
 
 def _extract_event_data(payload: dict[str, Any]) -> dict[str, Any]:
-    extra = {k: v for k, v in payload.items() if k not in _ENVELOPE_KEYS}
-    if "data" not in payload:
-        return extra
+    extra = payload.keys() - _ENVELOPE_KEYS
+    if extra or "data" not in payload:
+        return {k: v for k, v in payload.items() if k not in _ENVELOPE_STR_LIMITS}
     raw_data = payload["data"]
     if raw_data is not None and not isinstance(raw_data, dict):
         _reject("script_check result field 'data' must be a dict")
-    if extra:
-        _reject(f"script_check result cannot combine 'data' with extra top-level keys: {', '.join(sorted(extra))}")
     return {} if raw_data is None else raw_data
 
 
