@@ -28,6 +28,7 @@ As with [silent scheduled delivery](scheduling.md#silent-delivery), a successful
 The run instead leaves a collapsed Matrix audit card readable by room members, except in contact rooms.
 Findings, approval prompts, and explicit tool output (for example, from `matrix_message`) still post normally.
 For a visible reactive or direct trigger (including a callback), the wake stays in the conversation, but a successful response consisting solely of `NO_REPLY` (any case) leaves the same audit instead of a reply.
+If the wake paused for [tool approval](tool-approval.md), a no-report response instead finishes the approval message in place.
 For those wakes, the agent still shows typing and approval prompts, but normal reports arrive whole rather than streaming.
 There is no per-reply Stop button before an approval prompt or report appears.
 

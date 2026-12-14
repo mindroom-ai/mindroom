@@ -1625,6 +1625,7 @@ async def test_visible_automation_no_reply_completes_its_approval_in_place(
 
 
 _CHECKER_OUTPUT = "```text\nCheck output:\nNO_REPLY\n```"
+_VISIBLE_LEADER_REPORT = "All clear.\n\nNO_REPLY"
 
 
 @pytest.mark.usefixtures("echo_tool")
@@ -1636,7 +1637,7 @@ _CHECKER_OUTPUT = "```text\nCheck output:\nNO_REPLY\n```"
         pytest.param("NO_REPLY", "Disk full.\n\nNO_REPLY", "NO_REPLY", "Disk full.\n\nNO_REPLY", id="writer-report"),
         pytest.param("NO_REPLY", "NO_REPLY", _CHECKER_OUTPUT, _CHECKER_OUTPUT, id="checker-report"),
         pytest.param("NO_REPLY", None, "NO_REPLY", "No team response generated.", id="failed-member"),
-        pytest.param("All clear.\n\nNO_REPLY", "NO_REPLY", "NO_REPLY", "All clear.", id="leader-report"),
+        pytest.param(_VISIBLE_LEADER_REPORT, "NO_REPLY", "NO_REPLY", _VISIBLE_LEADER_REPORT, id="leader-report"),
     ],
 )
 async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
@@ -1723,8 +1724,7 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
         [final] = turn.homeserver.bodies
         assert report in final
         assert not turn.homeserver.audits
-    if leader_answer.strip().upper() == "NO_REPLY":
-        assert all("NO_REPLY" not in body.replace(report or "", "").upper() for body in turn.homeserver.bodies)
+    assert all("NO_REPLY" not in body.replace(report or "", "").upper() for body in turn.homeserver.bodies)
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "lost-ack", "shutdown", "replaced-device"])

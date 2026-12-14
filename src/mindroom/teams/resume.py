@@ -295,9 +295,7 @@ def settle_team_no_report(
     """
     answer = (record.handover_content or "").strip()
     matches = is_silent_schedule_no_report_response if quiet else is_standalone_no_reply
-    leader_no_report = matches(answer)
-    if not quiet and (record.status is not RunStatus.completed or not leader_no_report):
-        return None
+    leader_no_report = (quiet or record.status is RunStatus.completed) and matches(answer)
     if leader_no_report and all(
         (quiet or run.status is RunStatus.completed)
         and (not (text := (run.handover_content or "").strip()) or matches(text))
