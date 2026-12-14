@@ -8108,6 +8108,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.desktop.share_publication"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.constants",
     "mindroom.desktop.configuration",
     "mindroom.logging_config",
