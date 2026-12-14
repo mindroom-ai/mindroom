@@ -2203,6 +2203,22 @@ async def test_keep_warm_uses_shared_price_for_unpriced_alias(idle_compaction_en
 
 
 @pytest.mark.asyncio
+async def test_unpriced_keep_warm_notifies_budget_with_zero_cost(idle_compaction_env: _Environment) -> None:
+    """A billed attempt on a known, unpriced model doesn't need a budget recount."""
+    case = idle_compaction_env
+    store = _enable_keep_warm(case)
+    assert case.config.models["default"].pricing is None
+    case.model.turns[:] = [answer("", usage(0, 0, cache_read_tokens=1000))]
+    monitor = Mock(spec=BudgetMonitor)
+    case.service.budget_monitor = monitor
+    case.note()
+    case.now += 3180
+    await case.due()
+    assert len(_keep_warm_usage(store)) == 1
+    monitor.response_finished.assert_called_once_with(_REQUESTER, 0.0, datetime.fromtimestamp(case.now, tz=UTC))
+
+
+@pytest.mark.asyncio
 async def test_keep_warm_uses_tiered_rates_even_if_the_ledger_write_fails(
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,

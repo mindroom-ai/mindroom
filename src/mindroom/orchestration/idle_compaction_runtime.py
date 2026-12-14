@@ -252,16 +252,18 @@ class IdleCompactionService:
     def _notify_budget(self, config: Config, payer: str | None, usage: HelperUsage) -> None:
         if self.budget_monitor is None:
             return
-        amount, unknown, _ = price_run_usage(
+        amount, unknown, calls = price_run_usage(
             usage.metrics,
             usage.provider_calls,
             model_provider=usage.provider,
             model_id=usage.model,
             prices=model_prices(config),
             requests=usage.requests,
+            unpriced_as_zero=True,
         )
+        cost = 0.0 if amount is None and calls and not unknown else (None if unknown else amount)
         finished_at = datetime.fromtimestamp(usage.created_at, tz=UTC)
-        self.budget_monitor.response_finished(payer, None if unknown else amount, finished_at)
+        self.budget_monitor.response_finished(payer, cost, finished_at)
 
     async def _attempt(self, key: _CandidateKey, candidate: _PendingCandidate, turn_id: str) -> None:  # noqa: C901, PLR0911, PLR0912, PLR0915 - keep the send gates and reschedule callbacks tied to the same candidate
         entity = key.entity_name
