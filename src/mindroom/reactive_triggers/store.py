@@ -773,7 +773,7 @@ class ReactiveTriggerStore:
             return int(conn.execute(sql, (now, now, *ids)).rowcount)
 
     def nudge_idle_webhook_github_pr_checkpoints(self, *, now: float) -> int:
-        """Schedule catch-up for idle or healthy suite-gated webhook watches without replacing due polls or backoff."""
+        """Catch up idle webhook watches or healthy CI follow-ups marked by ``github_pr._next_poll_at``."""
         with self._write_transaction() as conn:
             cursor = conn.execute(
                 """

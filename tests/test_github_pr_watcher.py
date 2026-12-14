@@ -805,6 +805,7 @@ async def test_poller_etag_304_timeline_pagination_and_grouped_review_comments(
     poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
     t0 = time.time() + 1_000
     assert await poller.poll_due_once(now=t0) == 1
+    assert "checks_etag" not in _cp(store, "pr-10").state
     items = store.list_firings(trigger_id="pr-10")[0].event.data["items"]
     assert [it["type"] for it in items] == ["review", "labeled", "comment", "review_comment", "review_comments"]
     grouped = next(it for it in items if it["type"] == "review_comments")
@@ -814,6 +815,47 @@ async def test_poller_etag_304_timeline_pagination_and_grouped_review_comments(
     assert await poller.poll_due_once(now=t0 + 10_000) == 1
     assert any(f.event.summary == "Comment by dave: page 13" for f in store.list_firings(trigger_id="pr-10"))
     assert (_cp(store, "pr-10").state["timeline_page"], _cp(store, "pr-10").state["timeline_etag"]) == (13, '"tl13"')
+
+
+@pytest.mark.parametrize(
+    ("overrides", "blocker", "attempts"),
+    [
+        pytest.param({"mergeability_gated": True, "attempts": 8}, "mergeability", 8, id="mergeability-capped"),
+        pytest.param({"pending_suite": True, "suites_truncated": True}, "pending_suite", 4, id="pending-suite"),
+        pytest.param({"suites_truncated": True}, "truncated_suites", 0, id="truncated-suites"),
+        pytest.param({}, "settle", 0, id="settle"),
+        pytest.param({"settle_until": None}, None, 0, id="unblocked"),
+        pytest.param({"overall": "failing", "mergeability_gated": True}, None, 0, id="failure-not-gated"),
+    ],
+)
+def test_ci_passing_verdict(overrides: dict[str, Any], blocker: str | None, attempts: int) -> None:
+    """Only genuine passing blockers downgrade the verdict and drop its ETag."""
+    clear = {"mergeability_gated": False, "pending_suite": False, "suites_truncated": False}
+    snapshot = {"overall": "passing", "settle_until": 120.0, "attempts": 3}
+    inputs = clear | snapshot | overrides
+    etag = '"checks"'
+    actual_blocker, overall, checks_etag, retry_attempts, poll_at = github_pr._ci_passing_verdict(etag=etag, **inputs)
+    assert (actual_blocker, retry_attempts) == (blocker, attempts)
+    assert (overall, checks_etag) == (("pending", None) if blocker else (inputs["overall"], etag))
+    assert poll_at == (120.0 if blocker == "settle" else None)
+
+
+@pytest.mark.asyncio
+async def test_check_runs_304_only_updates_etag() -> None:
+    """An unchanged check-runs snapshot must not consume the suite retry state."""
+    state = {
+        "ci_head_sha": "sha1",
+        "ci_head_seen_at": 100.0,
+        "ci_suite_gate_attempts": 3,
+        "last_ci_overall": "pending",
+        "seen_check_suite_ids": ["20", "10"],
+        "checks_etag": '"old"',
+    }
+    before = dict(state)
+    fetch = AsyncMock(return_value=ghc.GitHubGetResult(304, '"refreshed"', None, {}, False, None))
+    await github_pr._poll_check_runs("ext/repo", "sha1", state, fetch, [], seed_only=False, now=105.0, min_poll=60.0)
+    fetch.assert_awaited_once_with("/repos/ext/repo/commits/sha1/check-runs?per_page=100&page=1", '"old"')
+    assert state == before | {"checks_etag": '"refreshed"'}
 
 
 @pytest.mark.asyncio
@@ -1227,6 +1269,43 @@ async def test_ci_passing_waits_for_mergeability(  # noqa: PLR0915 - exercise th
         assert [(item["type"], item["sha"]) for item in firing.event.data["items"]] == [("ci_passing", sha)]
         assert store.claim_firing(firing.id, now=now) == "claimed"
         assert _rule(store, tid).disabled_reason == "once_consumed"
+
+
+@pytest.mark.asyncio
+async def test_mergeability_clear_resets_suite_backoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pending check suite starts its own backoff when unknown mergeability clears."""
+    repo, tid = "ext/repo", "mergeability-suite-backoff"
+    pr_path = f"/repos/{repo}/pulls/5"
+    commit = f"/repos/{repo}/commits/sha1"
+    fake = _FakeGitHub()
+    fake.seed_open(repo, 5)
+    fake.set_json(pr_path, _pr(repo, 5) | {"mergeable": None, "mergeable_state": "unknown"})
+    fake.set_json(f"{commit}/check-runs?per_page=100&page=1", {"check_runs": [_chk(1, "unit", "success", suite=10)]})
+    src = _gh_source([repo], allowed_events=["pull_request", "check_run"])
+    cfg, paths = _config(tmp_path, event_sources={"gh": src}, github_pr_polling_enabled=False)
+    store = ReactiveTriggerStore(paths)
+    async with _patch_github(monkeypatch, fake) as http:
+        with tool_runtime_context(_tool_ctx(cfg, paths)):
+            watch = await _watch(TriggersTools(), repo=repo, number=5, events=["ci"], trigger_id=tid)
+        assert (watch["status"], watch["delivery_mode"]) == ("ok", "webhook"), watch
+        poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
+        seed = _cp(store, tid)
+        assert seed.state["ci_suite_gate_attempts"] == 1
+        now = seed.updated_at + 60
+        assert await poller.poll_due_once(now=now) == 0
+        gated = _cp(store, tid)
+        assert gated.state["pr_mergeability"] == "unknown"
+        assert gated.state["ci_suite_gate_attempts"] == 2
+        assert gated.next_poll_at == now + 120
+
+        now += 120
+        fake.set_json(pr_path, _pr(repo, 5) | {"mergeable": True})
+        fake.set_json(f"{commit}/check-suites?per_page=100&page=1", {"check_suites": [_suite(20, "in_progress", 0)]})
+        assert await poller.poll_due_once(now=now) == 0
+        pending = _cp(store, tid)
+        assert pending.state["pr_mergeability"] == "clear"
+        assert pending.state["ci_suite_gate_attempts"] == 1
+        assert pending.next_poll_at == pending.state["ci_suite_gate_poll_at"] == now + 60
 
 
 @pytest.mark.asyncio
@@ -1717,6 +1796,39 @@ async def test_poller_rate_limit_buckets_adaptive_backoff_and_unreadable_pat(
     raised_poller = GitHubPRPoller(store=store, config_provider=lambda: raised_cfg, runtime_paths=paths, client=http)
     assert await raised_poller.poll_due_once(now=2000.0) == 0
     assert _cp(store, "r-anon").next_poll_at == 2240.0
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_backoff_matching_ci_follow_up_survives_startup_nudge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A webhook can nudge early, then hit a rate limit that resumes at the original CI deadline."""
+    repo, tid = "ext/repo", "rate-limit-ci"
+    fake = _FakeGitHub()
+    fake.seed_open(repo, 5)
+    pr_path = f"/repos/{repo}/pulls/5"
+    checks = f"/repos/{repo}/commits/sha1/check-runs?per_page=100&page=1"
+    fake.set_json(pr_path, _pr(repo, 5) | {"mergeable": None})
+    fake.set_json(checks, {"check_runs": [_chk(1, "unit", "success")]})
+    cfg, paths = _config(tmp_path, event_sources={"gh": _gh_source([repo])}, github_pr_polling_enabled=False)
+    store = ReactiveTriggerStore(paths)
+    async with _patch_github(monkeypatch, fake) as http:
+        with tool_runtime_context(_tool_ctx(cfg, paths)):
+            watch = await _watch(TriggersTools(), repo=repo, number=5, events=["ci"], trigger_id=tid)
+        assert (watch["status"], watch["delivery_mode"]) == ("ok", "webhook")
+        gated = _cp(store, tid)
+        now, resume_at = gated.updated_at + 1, gated.updated_at + 60
+        assert gated.next_poll_at == gated.state["ci_suite_gate_poll_at"] == resume_at
+        assert store.nudge_github_pr_checkpoints([tid], now=now) == 1
+
+        fake.set_json(pr_path, {}, status=429, headers={"Retry-After": "59"})
+        poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
+        assert await poller.poll_due_once(now=now) == 0
+        assert store.nudge_idle_webhook_github_pr_checkpoints(now=now + 1) == 0
+        backed_off = _cp(store, tid)
+        assert backed_off.next_poll_at == resume_at
+        assert "ci_suite_gate_poll_at" not in backed_off.state
 
 
 @pytest.mark.asyncio
