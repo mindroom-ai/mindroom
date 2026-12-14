@@ -583,6 +583,7 @@ class TestAgentBot(AgentBotTestBase):
         with _mock_interactive_claim(bot, selection):
             await _dispatch_reaction(bot, room, event)
 
+        await bot._coalescing_gate.drain_all()
         await bot._response_runner.inbox.drain_inbox_responses()
         assert seen == []
         assert event.event_id not in bot._journal_dispatcher._deferred_reaction_ids
@@ -752,10 +753,12 @@ class TestAgentBot(AgentBotTestBase):
         execute = AsyncMock(side_effect=(OSError("pending write failed"), None))
         with patch.object(bot._interactive_selections, "_execute_admitted_interactive_selection", new=execute):
             await _dispatch_reaction(bot, room, event)
+            await bot._coalescing_gate.drain_all()
             await bot._response_runner.inbox.drain_inbox_responses()
             assert event.event_id in await bot._journal_dispatcher.unsettled_event_ids()
 
             await bot._journal_dispatcher.drain_once()
+            await bot._coalescing_gate.drain_all()
             await bot._response_runner.inbox.drain_inbox_responses()
             bot._journal_dispatcher.start()
             try:
@@ -809,6 +812,7 @@ class TestAgentBot(AgentBotTestBase):
             new=AsyncMock(side_effect=OSError("pending write failed")),
         ):
             await _dispatch_reaction(bot, room, event)
+            await bot._coalescing_gate.drain_all()
             await bot._response_runner.inbox.drain_inbox_responses()
 
         await admit_room_membership(bot.journal_principal(), room.room_id, "leave", source=DepartureSource.LOCAL)
@@ -2529,6 +2533,7 @@ class TestAgentBot(AgentBotTestBase):
         unexpected_hooks = _install_reaction_recorder(restarted)
         replace_interactive_selection_handlers(restarted, handle=AsyncMock(return_value=False))
         await restarted._journal_dispatcher.drain_once()
+        await restarted._coalescing_gate.drain_all()
         await restarted._response_runner.inbox.drain_inbox_responses()
 
         assert unexpected_hooks == []

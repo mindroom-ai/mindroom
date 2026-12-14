@@ -1344,17 +1344,27 @@ class CoalescingGate:
         self,
         key: CoalescingKey,
         gate: _GateEntry,
-        front_kind: QueueKind,
+        front: _QueuedEvent,
     ) -> bool:
-        if front_kind is not QueueKind.BYPASS:
+        if self._queued_kind(front) is not QueueKind.BYPASS:
             return False
-        earlier = [task for task, (root_key, _) in self._root_dispatches.items() if root_key == key]
-        if earlier:
-            await asyncio.wait(earlier)
-            if not gate.queue or self._queued_kind(gate.queue[0]) is not QueueKind.BYPASS:
-                return False
+        # A silent wake with no thread targets the shared room timeline, not a new thread.
+        parallel_root = self._allows_parallel_root_preparation(key) and not front.pending_event.facts.silent
+        if parallel_root:
+            if not await self._wait_for_root_preparation_capacity(gate, front):
+                return True
+        else:
+            earlier = [task for task, (root_key, _) in self._root_dispatches.items() if root_key == key]
+            if earlier:
+                await asyncio.wait(earlier)
+        # A lane can insert an earlier event, or an edit can change the front's kind.
+        if not gate.queue or gate.queue[0] is not front or self._queued_kind(front) is not QueueKind.BYPASS:
+            return True
         claimed_admissions = self._claim_front_events(gate, 1)
-        await self._dispatch_claim(key, gate, claimed_admissions)
+        if parallel_root:
+            self._start_root_dispatch(key, gate, claimed_admissions)
+        else:
+            await self._dispatch_claim(key, gate, claimed_admissions)
         return True
 
     def _allows_parallel_root_preparation(self, key: CoalescingKey) -> bool:
@@ -1398,7 +1408,7 @@ class CoalescingGate:
         task.add_done_callback(self._finish_root_dispatch)
 
     async def _wait_for_root_preparation_capacity(self, gate: _GateEntry, front_before_wait: _QueuedEvent) -> bool:
-        """Wait for capacity only while the debounced front still leads the queue."""
+        """Wait for capacity only while the same front still leads the queue."""
         while len(self._root_dispatches) >= _MAX_ROOT_PREPARATIONS:
             await asyncio.wait(self._root_dispatches, return_when=asyncio.FIRST_COMPLETED)
             if not gate.queue or gate.queue[0] is not front_before_wait:
@@ -1513,7 +1523,7 @@ class CoalescingGate:
             return
 
         front = gate.queue[0]
-        if await self._dispatch_front_barrier(key, gate, self._queued_kind(front)):
+        if await self._dispatch_front_barrier(key, gate, front):
             return
 
         if await self._dispatch_active_follow_up_backlog(key, gate):

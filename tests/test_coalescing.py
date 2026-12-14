@@ -1115,9 +1115,20 @@ async def test_room_media_promotion_does_not_rescan_a_text_only_burst(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("already_claimed", [False, True])
-async def test_thread_caption_promotes_only_unclaimed_media_during_room_dispatch(already_claimed: bool) -> None:
-    """Only queued media can join a caption while an earlier dispatch owns the room gate."""
+@pytest.mark.parametrize(
+    ("single_conversation", "already_claimed"),
+    [
+        pytest.param(True, False, id="serial-promotion"),
+        pytest.param(False, False, id="detached-bypass-promotion"),
+        pytest.param(True, True, id="claimed-media"),
+    ],
+)
+async def test_thread_caption_promotes_only_unclaimed_media_during_room_dispatch(
+    *,
+    single_conversation: bool,
+    already_claimed: bool,
+) -> None:
+    """A caption can promote queued media behind either kind of dispatch, but cannot steal claimed media."""
     started = asyncio.Event()
     release = asyncio.Event()
     batches: list[PreparedTurn] = []
@@ -1134,19 +1145,18 @@ async def test_thread_caption_promotes_only_unclaimed_media_during_room_dispatch
         dispatch_turn=dispatch,
         debounce_seconds=lambda: 1.0,
         is_shutting_down=lambda: False,
-        room_scope_is_single_conversation=lambda _room: already_claimed,
+        room_scope_is_single_conversation=lambda _room: single_conversation,
     )
     upload = _image_pending("$upload:localhost", 1_000_000, submission=_final() if already_claimed else _open())
     upload.facts = replace(upload.facts, source_kind=MEDIA_SOURCE_KIND)
     earlier = _pending(_text_event("$earlier:localhost", "/goal", 900_000))
+    claimed, queued = (upload, earlier) if already_claimed else (earlier, upload)
+    claimed_id = claimed.event.event_id
     try:
-        await _admit_ready(gate, room_key, upload if already_claimed else earlier)
+        await _admit_ready(gate, room_key, claimed)
         await asyncio.wait_for(started.wait(), timeout=1)
-        room_gate = gate._gates[room_key]
-        assert room_gate.phase is gate_module._GatePhase.IN_FLIGHT
-        claimed = room_gate.claimed_admissions
-        assert len(claimed) == 1
-        await _admit_ready(gate, room_key, earlier if already_claimed else upload)
+        assert gate.has_pending_source_event(claimed_id)
+        await _admit_ready(gate, room_key, queued)
 
         unmatched = (
             thread_key if already_claimed else CoalescingKey(room_key.room_id, "$unmatched:localhost", room_key.owner)
@@ -1160,11 +1170,11 @@ async def test_thread_caption_promotes_only_unclaimed_media_during_room_dispatch
         expected_sources = ("$caption:localhost",) if already_claimed else ("$upload:localhost", "$caption:localhost")
         assert batches[1].coalescing_key == thread_key
         assert batches[1].handled_turn.source_event_ids == expected_sources
-        assert room_gate.claimed_admissions is claimed
-        assert [item.pending_event for item in claimed] == [upload if already_claimed else earlier]
+        assert gate.has_pending_source_event(claimed_id)
     finally:
         release.set()
         await gate.drain_all()
+    assert not gate.has_pending_source_event(claimed_id)
 
 
 @pytest.mark.asyncio
