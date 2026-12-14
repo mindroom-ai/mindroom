@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, fields, replace
 from functools import partial
 from types import SimpleNamespace
@@ -668,6 +668,21 @@ def _conversation_reader(thread_history: ThreadHistoryResult | None = None) -> C
 
 
 _VOICE_READINESS_FIELDS = frozenset({"normalizer", "turn_store", "logger"})
+
+
+async def _cleanup_failed_task(task: asyncio.Task[object]) -> None:
+    """Cancel a child without replacing the original failure or waiting indefinitely."""
+
+    def retrieve_result(finished: asyncio.Task[object]) -> None:
+        with suppress(BaseException):
+            finished.result()
+
+    # Keep retrieving exceptions even if the task outlasts the cancellation deadline.
+    task.add_done_callback(retrieve_result)
+    if not task.done():
+        task.cancel()
+    with suppress(BaseException):
+        await asyncio.wait({task}, timeout=SETTLE_TIMEOUT_SECONDS)
 
 
 def _observe_admission_wait(harness: _Harness, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
@@ -4976,10 +4991,13 @@ async def test_policy_planning_waits_for_config_replacement_before_authorizing(
         await asyncio.wait_for(gate_wait_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         assert not plan_started.is_set()
         harness.runtime.orchestrator.config = new_config
-    finally:
+    except BaseException:
         admission_gate.reopen()
-        await delivery_task
+        await _cleanup_failed_task(delivery_task)
+        raise
 
+    admission_gate.reopen()
+    await asyncio.wait_for(delivery_task, timeout=SETTLE_TIMEOUT_SECONDS)
     assert harness.policy.plan_turn_calls == 0
     assert harness.runner.requests == []
 
@@ -5026,10 +5044,13 @@ async def test_ingress_denial_waits_for_config_replacement_before_settling(
         await asyncio.wait_for(gate_wait_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         assert not delivery_task.done()
         harness.runtime.orchestrator.config = new_config
-    finally:
+    except BaseException:
         admission_gate.reopen()
-        await delivery_task
+        await _cleanup_failed_task(delivery_task)
+        raise
 
+    admission_gate.reopen()
+    await asyncio.wait_for(delivery_task, timeout=SETTLE_TIMEOUT_SECONDS)
     assert len(harness.runner.requests) == 1
     assert harness.ignored_dispatch_sources == []
 
@@ -5068,10 +5089,13 @@ async def test_command_waits_for_config_replacement_and_rechecks_authorization(
         await asyncio.wait_for(gate_wait_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         assert harness.gateway.sent == []
         harness.runtime.orchestrator.config = new_config
-    finally:
+    except BaseException:
         admission_gate.reopen()
-        await delivery_task
+        await _cleanup_failed_task(delivery_task)
+        raise
 
+    admission_gate.reopen()
+    await asyncio.wait_for(delivery_task, timeout=SETTLE_TIMEOUT_SECONDS)
     assert harness.gateway.sent == []
     assert harness.ignored_dispatch_sources == []
     assert await harness.turn_store.is_handled(_ROOM_ID, event.event_id)
@@ -5220,12 +5244,15 @@ async def test_policy_decision_reserves_config_until_response_handoff(
         await asyncio.wait_for(pending_write_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         reload_closed_gate = admission_gate.close_if_idle()
         assert not reload_closed_gate
-    finally:
+    except BaseException:
         if reload_closed_gate:
             admission_gate.reopen()
         continue_pending_write.set()
-        await delivery_task
+        await _cleanup_failed_task(delivery_task)
+        raise
 
+    continue_pending_write.set()
+    await asyncio.wait_for(delivery_task, timeout=SETTLE_TIMEOUT_SECONDS)
     assert len(harness.runner.requests) == 1
 
 
@@ -7595,10 +7622,13 @@ async def test_interactive_selection_waits_for_reload_and_rechecks_authorization
         await asyncio.wait_for(gate_wait_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         assert harness.gateway.sent == []
         harness.runtime.orchestrator.config = new_config
-    finally:
+    except BaseException:
         admission_gate.reopen()
-        await selection_task
+        await _cleanup_failed_task(selection_task)
+        raise
 
+    admission_gate.reopen()
+    await asyncio.wait_for(selection_task, timeout=SETTLE_TIMEOUT_SECONDS)
     assert harness.gateway.sent == []
     assert harness.runner.requests == []
     assert harness.ignored_dispatch_sources == [(source_event_id,)]
