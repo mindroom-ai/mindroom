@@ -15425,6 +15425,7 @@ depends_on = [
     "mindroom.desktop.local_browser_runtime",
     "mindroom.desktop.local_dashboard",
     "mindroom.desktop.login_method",
+    "mindroom.desktop.macos_capture",
     "mindroom.desktop.native_config",
     "mindroom.desktop.native_host_slots",
     "mindroom.desktop.native_messaging_framing",

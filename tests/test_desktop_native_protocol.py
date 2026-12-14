@@ -45,6 +45,19 @@ def test_parse_native_request_accepts_browser_extension_inspection() -> None:
     assert parse_native_request(_request(action="inspect_browser_extension")).action == "inspect_browser_extension"
 
 
+def test_parse_native_request_accepts_direct_capture_check() -> None:
+    request = parse_native_request(_request(action="check_direct_capture"))
+    assert (request.action, request.parameters) == ("check_direct_capture", {})
+
+
+@pytest.mark.parametrize("parameters", [None, []])
+def test_direct_capture_check_rejects_non_object_parameters(parameters: object) -> None:
+    request_id = str(uuid4())
+    with pytest.raises(NativeProtocolError) as caught:
+        parse_native_request(_request(action="check_direct_capture", parameters=parameters, request_id=request_id))
+    assert (caught.value.code, caught.value.request_id) == ("invalid_request", request_id)
+
+
 def test_parse_native_request_accepts_app_selection_update() -> None:
     request = parse_native_request(
         _request(action="set_allowed_apps", parameters={"expected_revision": 1, "allowed_app_ids": []}),
