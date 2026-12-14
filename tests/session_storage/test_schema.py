@@ -22,6 +22,7 @@ from mindroom.session_storage.schema import (
     quote_identifier,
     table_names,
 )
+from mindroom.session_storage.store import connect_conversation_database
 from tests.session_storage.goldens import golden_stores
 
 if TYPE_CHECKING:
@@ -305,7 +306,7 @@ def test_checkpoint_uses_folded_index(tmp_path: Path, preparation: str, monkeypa
         if preparation == "startup":
             _prepare_at_startup(path, names, _OWNER, None, defer=True)
             db.execute("BEGIN IMMEDIATE")  # A writer can make startup skip this current store.
-            connect_nowait = partial(agent_storage.connect_conversation_database, timeout=0)
+            connect_nowait = partial(connect_conversation_database, timeout=0)
             monkeypatch.setattr(agent_storage, "connect_conversation_database", connect_nowait)
             assert agent_storage.create_agent_state_storage("code", tmp_path).has_session("s")
             assert db.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (index,)).fetchone() is None
