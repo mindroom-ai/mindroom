@@ -4119,10 +4119,11 @@ Set `defaults.prompt_cache_keep_warm` globally, or override individual fields on
 | `min_tokens` | int, >= 1 | `50000` | Minimum cached input tokens reported by the last reply |
 | `max_pings` | int, >= 0 | `1` | Upper limit on refresh requests after one reply; `0` disables them |
 
-For OpenRouter Messages or Chat Completions, use a supported Claude model ID with an `anthropic/` or `~anthropic/` prefix and pin the upstream to Anthropic with `provider.only: [anthropic]`:
+For OpenRouter Chat Completions, use a supported Claude slug such as `anthropic/claude-opus-5.5`.
+On OpenRouter Messages, keep-warm requires the sent Claude model ID to start with `anthropic/` or `~anthropic/`, so ordinary bare IDs such as `claude-opus-5-5` are not eligible.
+For either endpoint, add this Anthropic-only pin to the model configuration:
 
 ```yaml
-id: anthropic/claude-opus-5-5
 extra_kwargs:
   request_params:
     extra_body:
