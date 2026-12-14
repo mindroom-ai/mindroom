@@ -138,7 +138,7 @@ mindroom-agent tools call website website_read_url '{"url": "https://example.org
 ```
 
 Inside a background script, `mindroom-agent` offers only `tools call`, which waits until the call finishes and does not accept `--call-id` or `--timeout`.
-It prints the toolkit, function, status, and outcome: `completed` exits `0`, `failed` exits `1`, and `indeterminate` exits `4`, so a script must not repeat that call automatically.
+It prints the supplied toolkit (`null` for an exact function name alone), function, status, and outcome: `completed` exits `0`, `failed` exits `1`, and `indeterminate` exits `4`, so a script must not repeat that call automatically.
 A call is `failed` when MindRoom recorded it as failed or refused it before recording it, as for a tool outside the run's grants.
 When the CLI cannot read the final receipt of a call MindRoom may have accepted, for example because the gateway refused the lookup, it reports `indeterminate`.
 Inside a script the CLI cannot look a call up again, so check the tool's effect before repeating an `indeterminate` call.

@@ -72,7 +72,7 @@ def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     search.add_argument("--limit", type=int, default=20)
     for action in ("describe", "call"):
         command = tools.add_parser(action)
-        command.add_argument("toolkit", help="toolkit name, or TOOLKIT.FUNCTION")
+        command.add_argument("toolkit", help="toolkit, exact function name, or TOOLKIT.FUNCTION")
         command.add_argument("function", nargs="?")
         if action == "call":
             command.add_argument("json_argument", nargs="?", metavar="JSON", help="tool arguments, same as --json")

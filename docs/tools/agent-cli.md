@@ -102,7 +102,8 @@ mindroom-agent workers run NAME -- COMMAND
 
 Tool names are qualified by toolkit, and `TOOLKIT.FUNCTION` works anywhere `TOOLKIT FUNCTION` does.
 `tools describe TOOLKIT` returns one descriptor for a single-function toolkit or a `functions` list for a toolkit with multiple functions.
-`tools call` can omit `FUNCTION` only for single-function toolkits; background scripts always require `TOOLKIT FUNCTION` or `TOOLKIT.FUNCTION`.
+`tools call` accepts the exact function name alone when unambiguous, including in background scripts.
+Outside background scripts, an unambiguous single-function toolkit name also works.
 A toolkit keeps its own tool name when a preset or another tool brings it in, so with `matrix_message` or `openclaw_compat` configured, attachments are listed with `attachments.attachment` (`{"action": "list"}`).
 Discovery and calls use the current agent's permissions and requester context.
 Use command-specific `--help` for arguments and options.

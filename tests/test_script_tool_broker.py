@@ -14,9 +14,13 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 import mindroom.tools  # noqa: F401
+from mindroom.api.script_gateway import bind_script_tool_broker
+from mindroom.api.script_gateway import router as script_gateway_router
 from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
@@ -55,6 +59,7 @@ from mindroom.script_runs.models import (
     ScriptRunState,
     ScriptToolGrant,
 )
+from mindroom.script_runs.policy import resolve_script_launch_grants
 from mindroom.script_runs.store import (
     ScriptCallConflictError,
     ScriptCallNotFoundError,
@@ -2667,6 +2672,23 @@ async def test_exact_script_function_claims_one_grant_and_does_not_rebind_after_
     events: list[str] = []
     broker, token = _broker(tmp_path, events=events)
     request = replace(_request(), grant=ScriptToolGrant("", "calculate"))
+    app = FastAPI()
+    app.include_router(script_gateway_router)
+    bind_script_tool_broker(app, broker)
+    payload = {
+        "run_id": request.run_id,
+        "call_id": request.call_id,
+        "function_name": "calculate",
+        "arguments": request.arguments,
+    }
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway.test") as client:
+        headers = {"Authorization": f"Bearer {token}"}
+        route = "/api/script-gateway/calls"
+        invalid = await client.post(route, json=payload | {"toolkit_name": None}, headers=headers)
+        assert invalid.status_code == 422
+        admitted = await client.post(route, json=payload, headers=headers)
+        assert admitted.status_code == 202, admitted.text
+        assert admitted.json()["toolkit_name"] == "calculator"
     receipt = await _call_through_gateway(broker, request, token)
     assert (receipt.state, receipt.grant) == (ScriptCallState.COMPLETED, _CALCULATE)
     assert receipt == await _call_through_gateway(broker, _request(), token)
@@ -2696,6 +2718,51 @@ async def test_exact_script_name_not_unambiguous_in_launch_grants_is_unavailable
         await _call_through_gateway(broker, request, token)
     with pytest.raises(ScriptCallNotFoundError):
         broker.store.get_call(request.run_id, request.call_id)
+
+
+@pytest.mark.asyncio
+async def test_exact_script_grant_without_static_names_and_direct_only_boundary(tmp_path: Path) -> None:
+    """A launch grant provides its own exact identity, but direct-only tools never grant or execute in scripts."""
+
+    class LedgerTools(Toolkit):
+        """A toolkit that deliberately has no static function list."""
+
+        def __init__(self) -> None:
+            """Offer one ordinary function and one that is only callable directly."""
+            super().__init__(name="ledger", tools=[self.append_entry, self.private_view])
+
+        def offered_function(self, function: ToolFunction) -> ToolFunction:
+            """Keep the private view direct-only without any other gate."""
+            return replace(function, direct_only=function.name == "private_view")
+
+        def append_entry(self, *, entry: str) -> str:
+            """Record one entry."""
+            return f"recorded {entry}"
+
+        def private_view(self) -> str:
+            """Show the private view only to the direct model."""
+            pytest.fail("a direct-only tool ran in a script")
+
+    grant = ScriptToolGrant("ledger", "append_entry")
+    direct = ScriptToolGrant("ledger", "private_view")
+    with registered_toolkit("ledger", LedgerTools):
+        broker, token = _broker(tmp_path, events=[], grant=grant, run_id="script")
+        context = cast("_RuntimeResolver", broker.runtime_resolver).context
+        assert resolve_script_launch_grants(context) == (grant,)
+        request = ScriptToolCallRequest("script", "call-1", ScriptToolGrant("", "append_entry"), {"entry": "wave"})
+        receipt = await _call_through_gateway(broker, request, token)
+        assert (receipt.state, receipt.result) == (ScriptCallState.COMPLETED, "recorded wave")
+
+        workflow, _ = _broker(tmp_path, events=[], grant=direct, run_id="attempt", workflow_run_id="workflow-1")
+        refusal = await workflow.execute_for_workflow(
+            workflow.store.get_run("attempt"),
+            call_id="call-2",
+            grant=direct,
+            arguments={},
+        )
+        assert refusal.state is ScriptCallState.FAILED
+        assert isinstance(refusal.error, dict)
+        assert refusal.error["kind"] == "capability_revoked"
 
 
 def test_script_broker_refuses_a_call_outside_its_launch_grants(tmp_path: Path) -> None:

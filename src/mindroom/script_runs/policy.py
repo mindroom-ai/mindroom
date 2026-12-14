@@ -143,7 +143,7 @@ def known_script_function_keys(
         except (OSError, ValueError, TypeError):
             continue
         # A plain run already has an exact launch grant even if this owner supplies no static names.
-        if owner is not None if names is None else name in names:
+        if (names is None and owner is not None) or (names is not None and name in names):
             yield ToolKey(entry.name, name)
 
 

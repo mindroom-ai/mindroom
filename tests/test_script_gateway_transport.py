@@ -185,7 +185,9 @@ def test_background_tool_ignores_cached_keyword_but_accepts_it_in_payload_mappin
     """An inherited inline token does not change background's established cache-keyword handling."""
 
     def respond(handler: BaseHTTPRequestHandler) -> None:
-        _send_receipt(handler, seen[-1][-1], "completed", result={"exit_code": 0, "output": "ok"})
+        body = seen[-1][-1]
+        owner = json.loads(body).get("toolkit_name", "shell")
+        _send_receipt(handler, body, "completed", toolkit_name=owner, result={"exit_code": 0, "output": "ok"})
 
     with _serve(respond) as (url, seen):
         _configure(monkeypatch, tmp_path, gateway_url=url)
@@ -194,11 +196,14 @@ def test_background_tool_ignores_cached_keyword_but_accepts_it_in_payload_mappin
         workflow_sdk.tool("files", "read", path="a", cached=False)
         workflow_sdk.tool("files", "read", {"cached": "payload"}, path="b", cached=False)
         assert workflow_sdk.shell("true", cached=False).ok
+        assert tool("run_shell_command", args="true") == {"exit_code": 0, "output": "ok"}
     assert [json.loads(body)["arguments"] for _, _, _, _, body in seen] == [
         {"path": "a"},
         {"cached": "payload", "path": "b"},
         {"args": "true", "kill_after": 3600, "tail": 2000},
+        {"args": "true"},
     ]
+    assert json.loads(seen[-1][-1])["structured_shell"] is True
 
 
 @pytest.mark.parametrize("accepted", [False, True])
