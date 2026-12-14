@@ -273,6 +273,7 @@ class ResponsesSettings(_WireSettings):
     # Codex CLI login.
     auth_scope: CodexAuthScope = "shared"
     codex_home: str | None = None
+    connection: str | None = field(default=None, metadata=SECRET)
     prompt_cache_key: str | None = None
     session_id: str | None = None
     default_instructions: str | None = None
@@ -352,6 +353,7 @@ CODEX_REJECTED_FIELDS = frozenset({"max_output_tokens", "temperature"})
 CODEX_FIELDS = RESPONSES_FIELDS - CODEX_REJECTED_FIELDS | {
     "auth_scope",
     "codex_home",
+    "connection",
     "prompt_cache_key",
     "session_id",
     "default_instructions",

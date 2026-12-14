@@ -114,12 +114,25 @@ export interface ModelAccountChallenge {
 
 export interface ModelAccount {
   provider: "codex";
+  connection?: string;
   display_name: string;
   models: string[];
   connected: boolean;
   has_credentials: boolean;
   plan_type: string | null;
   challenge: ModelAccountChallenge | null;
+}
+
+export interface ModelAccountUsage {
+  connection: string | null;
+  reported_tokens_7d: number | null;
+  windows: {
+    id: string;
+    label: string;
+    used_percent: number;
+    resets_at: string | null;
+  }[];
+  limits_observed_at: string | null;
 }
 
 export interface ModelAccountsResponse<A extends ModelAccount = ModelAccount> {

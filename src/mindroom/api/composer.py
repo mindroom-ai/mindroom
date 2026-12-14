@@ -257,7 +257,7 @@ async def _locally_ready(editor: _Editor, model_name: str) -> bool:
     try:
         model = registry.configured_model(config, paths, model_name)
         if is_user_scoped_codex_model(model):
-            return await _codex_signed_in(editor)
+            return await _codex_signed_in(editor, model.codex_connection)
         if is_shared_codex_model(model):
             extra = model.extra_kwargs or {}
             resolved = resolve_shared_codex_home(
@@ -279,9 +279,9 @@ async def _locally_ready(editor: _Editor, model_name: str) -> bool:
         return False
 
 
-async def _codex_signed_in(editor: _Editor) -> bool:
+async def _codex_signed_in(editor: _Editor, connection: str | None) -> bool:
     try:
-        status, _ = await CODEX_LOGINS.snapshot(editor.paths, editor.requester_id)
+        status, _ = await CODEX_LOGINS.snapshot(editor.paths, editor.requester_id, connection)
     except (OSError, ValueError) as error:
         logger.warning("composer_codex_login_read_failed", error_type=type(error).__name__)
         return False

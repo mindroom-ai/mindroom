@@ -72,6 +72,7 @@ class ChainModel:
     context_window: int | None
     build: Callable[[], ModelProvider]
     cooldown_key: str
+    connection: str | None = None
 
 
 def _follows_fallback(messages: Sequence[Message]) -> bool:
@@ -271,6 +272,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     model_name: str,
     chain: Sequence[ChainModel],
     cooldown_key: str,
+    connection: str | None = None,
     allow_fallback: Callable[[str], bool] | None = None,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` on ``inner`` (``model_name``), then on eligible ``chain`` members while models fail over.
@@ -289,13 +291,13 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 yield event
         return
 
-    primary = ChainModel(model_name, None, lambda: inner, cooldown_key)
+    primary = ChainModel(model_name, None, lambda: inner, cooldown_key, connection)
     pinned = request.overrides.warm_cache_only or request.compact_on_demand
     members = [primary] if pinned else _in_turn(primary, chain, request.refused_routes)
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
     seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
     failure: tuple[str, ProviderError] | None = None
-    login_required_provider = None
+    login_required_provider = login_required_connection = None
     excluded_by_size = False
     saw_reasoning = False
     for member in members:
@@ -316,6 +318,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             model_name=member.name,
             capabilities=provider.capabilities,
             login_required_provider=login_required_provider if is_fallback else None,
+            login_required_connection=login_required_connection if is_fallback else None,
         )
         selection: tuple[StreamEvent, ...] = (ReasoningReset(), selected) if saw_reasoning else (selected,)
         committed_output = committed_tool = False
@@ -381,8 +384,12 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 request.refused_routes.add(member.cooldown_key)
             excluded_by_size |= rejects_required_input
             failure = (member.name, error)
-            if isinstance(error, AuthenticationFailed) and error.code == PROVIDER_LOGIN_REQUIRED:
-                login_required_provider = login_required_provider or error.provider
+            if (
+                login_required_provider is None
+                and isinstance(error, AuthenticationFailed)
+                and error.code == PROVIDER_LOGIN_REQUIRED
+            ):
+                login_required_provider, login_required_connection = error.provider, member.connection
         else:
             _clear_cooldown(member.cooldown_key, seen[member.cooldown_key])
             if not pinned and request.refused_routes is not None:

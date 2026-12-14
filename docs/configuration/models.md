@@ -352,6 +352,37 @@ A saved dashboard login blocks host fallback even if it needs to be reconnected;
 Models pointing at a custom Codex endpoint never use the dashboard login.
 Model access and usage limits depend on the logged-in ChatGPT account, so check the [current Codex model catalog](https://developers.openai.com/codex/models).
 
+### Separate work and personal Codex sign-ins
+
+With `auth_scope: user`, set `extra_kwargs.connection` to a stable name of 1–32 lowercase letters, digits, or hyphens, starting with a letter or digit; `default` and `shared` are reserved.
+Omitting it uses your existing unnamed sign-in; named connections use only OpenAI's official Codex endpoint, without a custom home, host, or API key.
+Models with the same connection name share a sign-in for each person, even when their upstream IDs differ.
+
+```yaml
+models:
+  default:
+    provider: codex
+    id: gpt-6.2-sol
+    display_name: Sol (Work)
+    extra_kwargs: {auth_scope: user, connection: work}
+    fallbacks: [approved_api]
+  personal_sol:
+    provider: codex
+    id: gpt-6.2-sol
+    display_name: Sol (Personal)
+    extra_kwargs: {auth_scope: user, connection: personal}
+  approved_api:
+    provider: openai
+    id: gpt-6.2-sol
+```
+
+Connect both accounts in [Connections](../connections-portal.md#model-accounts), then select the work or personal model through your usual agent, room, or thread model setting.
+The work model can use `approved_api` only when configured as shown and allowed by [AI policy](../ai-policy.md) and [budgets](../budgets.md); that sends the conversation to the API and can incur charges.
+The personal model has no fallback in this example.
+Automatic fallback can use aliases on the selected named Codex connection, but cannot switch Codex connections or enter a named connection from an API model, even through another fallback model.
+If you use a budget substitution model with named connections, keep that model and its fallback chain off Codex.
+Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
+
 | Model | Model ID | Best fit |
 |-------|----------|----------|
 | GPT-6.2 Sol | `gpt-6.2-sol` | Near-Astra reasoning for long-running work; the starter default |
@@ -440,6 +471,8 @@ Managed settings an administrator installed for Claude Code on the machine, such
 Use it for a personal deployment that runs as the subscriber: every reply the agent gives, to anyone who may talk to it, counts toward that one subscription's limits.
 No reply is billed to an API key, but that does not mean no extra charge: Claude Code follows your Claude account's extra-usage setting.
 With extra usage turned on, replies continue past the plan's included usage and Anthropic charges the account for them; turn it off in your Claude account's usage settings if you want a hard limit.
+
+To allow billed Anthropic API use instead when the subscription is unavailable, list an explicitly approved `provider: anthropic` model in `fallbacks`; the Claude Code sign-in never uses that API key itself.
 
 Set it up as the user that runs MindRoom:
 
@@ -703,7 +736,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `groq` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_tokens`, `presence_penalty`, `request_params`, `seed`, `stop`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user` |
 | `cerebras` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `max_completion_tokens`, `parallel_tool_calls`, `repetition_penalty`, `request_params`, `strict_output`, `temperature`, `timeout`, `top_k`, `top_p` |
 | `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
-| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `default_instructions`, `prompt_cache_key`, and `session_id` |
+| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `prompt_cache_key`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
 | `claude_code` | `api_key`, `cli_path`, `effort` |
 | `github_copilot` | `api_key`, `cli_path`, `reasoning_effort` |

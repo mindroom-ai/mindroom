@@ -20,6 +20,7 @@ from mindroom.ai_policy import (
     refresh_active_ai_policy_scope,
 )
 from mindroom.config.models import (
+    allows_connection_fallback,
     fallback_references,
     split_model_reference,
     unsupported_level_message,
@@ -55,6 +56,7 @@ from mindroom.providers.openai.codex_auth import (
     SHARED_CODEX_COOLDOWN_SCOPE,
     is_user_scoped_codex_model,
     user_codex_cooldown_scope,
+    user_codex_usage_scope,
     uses_dashboard_shared_codex,
 )
 from mindroom.providers.pipeline.compose import wrap_provider
@@ -404,6 +406,7 @@ def _build_model_provider(
             fallback_stream,
             model_name=model_name,
             chain=chain,
+            connection=config.models[model_name].codex_connection,
             cooldown_key=_cooldown_key(
                 config,
                 model_name,
@@ -481,7 +484,7 @@ def _cooldown_key(
     key = f"{base_name}:{model.provider}:{model.id}:{model.host or ''}"
     if is_user_scoped_codex_model(model):
         owner = _codex_owner(config, runtime_paths, execution_identity)
-        key += user_codex_cooldown_scope(owner)
+        key += user_codex_cooldown_scope(owner, model.codex_connection)
     elif uses_dashboard_shared_codex(model):
         key += SHARED_CODEX_COOLDOWN_SCOPE
     return key
@@ -503,6 +506,9 @@ def _fallback_chain(
     bound_scope = current_ai_policy_scope()
     chain: list[ChainModel] = []
     for reference in fallback_references(config.models, model_name) if references is None else references:
+        candidate = config.models[reference]
+        if not allows_connection_fallback(config.models[model_name], candidate):
+            continue
         # Built once per chain, on its first failover, and logged at debug since that happens per request.
         build = cache(
             partial(
@@ -519,8 +525,9 @@ def _fallback_chain(
         chain.append(
             ChainModel(
                 reference,
-                config.models[reference].context_window,
+                candidate.context_window,
                 build,
+                connection=candidate.codex_connection,
                 cooldown_key=_cooldown_key(
                     config,
                     reference,
@@ -559,11 +566,15 @@ def _build_single_provider(
         configured_id=model_config.id,
         effective_id=adapter.identity.id,
     )
+    codex_owner = (
+        _codex_owner(config, runtime_paths, execution_identity) if is_user_scoped_codex_model(model_config) else None
+    )
     request_log = RequestLog(
         model_name=model_name,
         configured_provider=model_config.provider,
         debug=config.debug,
         storage_root=runtime_paths.storage_root,
+        codex_usage_scope=user_codex_usage_scope(codex_owner, model_config.codex_connection) if codex_owner else None,
     )
 
     # Refuse before preparing media, and recheck at each adapter dispatch after media downloads and retry waits.

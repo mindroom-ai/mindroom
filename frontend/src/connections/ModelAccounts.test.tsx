@@ -68,6 +68,7 @@ beforeEach(() => {
   read = () => json({ accounts: account ? [account] : [] });
   vi.mocked(fetch).mockImplementation(async (url, options) => {
     if (options?.method === "GET" && url === path) return read();
+    if (url === `${path}/codex/usage`) return new Response("[]");
     expect(options).toMatchObject({ method: "POST", body: "{}" });
     switch (url) {
       case `${path}/codex/connect`: {
@@ -222,7 +223,11 @@ it("disconnects a connected account only after confirmation", async () => {
   await act(async () =>
     fireEvent.click(dialog().getByRole("button", { name: "Cancel" })),
   );
-  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(
+    vi
+      .mocked(fetch)
+      .mock.calls.filter(([, options]) => options?.method === "POST"),
+  ).toHaveLength(0);
   await click("Disconnect");
   await act(async () =>
     fireEvent.click(dialog().getByRole("button", { name: "Disconnect" })),
@@ -474,4 +479,79 @@ it("uses an administrator-specific 403 message and keeps status retry available"
     "Administrator access required.",
   );
   expect(button("Retry status")).toBeEnabled();
+});
+
+it("keeps named rows, sign-ins and usage independent", async () => {
+  const rows: Record<string, ModelAccount> = Object.fromEntries(
+    ["work", "personal"].map((connection) => [
+      connection,
+      {
+        ...disconnected,
+        connection,
+        display_name: `Codex (ChatGPT) · ${connection}`,
+        models: [`Sol (${connection})`],
+      },
+    ]),
+  );
+  vi.mocked(fetch).mockImplementation(async (url) => {
+    if (url === path) return json({ accounts: Object.values(rows) });
+    if (url === `${path}/codex/usage`)
+      return new Response(
+        JSON.stringify([
+          {
+            connection: "work",
+            reported_tokens_7d: 1234,
+            windows: [],
+            limits_observed_at: null,
+          },
+          {
+            connection: "personal",
+            reported_tokens_7d: 56,
+            windows: [],
+            limits_observed_at: null,
+          },
+        ]),
+      );
+    const match = String(url).match(
+      /\/codex\/(work|personal)\/(connect|cancel)$/,
+    );
+    if (!match) throw new Error(`Unexpected request: ${url}`);
+    const [, slot, action] = match;
+    const challenge =
+      action === "connect" ? { ...pending(), user_code: `${slot}-code` } : null;
+    rows[slot] = { ...rows[slot], challenge };
+    return challenge ? json(challenge) : new Response(null, { status: 204 });
+  });
+  await show();
+  const row = (slot: string) =>
+    within(screen.getByRole("group", { name: `Codex (ChatGPT) · ${slot}` }));
+  expect(row("work").getByText("Models: Sol (work)")).toBeVisible();
+  expect(row("work").getByText("1,234 tokens", { exact: false })).toBeVisible();
+  expect(
+    row("personal").getByText("56 tokens", { exact: false }),
+  ).toBeVisible();
+  await act(async () =>
+    fireEvent.click(row("work").getByRole("button", { name: "Connect Codex" })),
+  );
+  await act(async () =>
+    fireEvent.click(
+      row("personal").getByRole("button", { name: "Connect Codex" }),
+    ),
+  );
+  expect(row("work").getByText("work-code")).toBeVisible();
+  expect(row("personal").getByText("personal-code")).toBeVisible();
+  await act(async () =>
+    fireEvent.click(row("work").getByRole("button", { name: "Cancel" })),
+  );
+  expect(row("work").queryByText("work-code")).not.toBeInTheDocument();
+  expect(row("personal").getByText("personal-code")).toBeVisible();
+  rows.personal = {
+    ...rows.personal,
+    connected: true,
+    has_credentials: true,
+    challenge: null,
+  };
+  await advance(2500);
+  expect(row("personal").getByText("Connected")).toBeVisible();
+  expect(row("work").getByText("Not connected")).toBeVisible();
 });

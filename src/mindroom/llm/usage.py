@@ -362,6 +362,7 @@ class ProviderCall:
     cost_unknown: bool = False
     node_name: str | None = None
     request_tokens: tuple[TokenCounts, ...] | None = None
+    codex_usage_scope: str | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the compact JSON shape, keeping zero timings and counters."""
@@ -408,6 +409,9 @@ class ProviderCall:
             if (counts := _read_call_counts(tokens)) is None:
                 return Decoded(None, False)
             values["tokens"] = counts
+        # Damaged optional private attribution must not discard usage needed by aggregate budgets.
+        if not isinstance(values.get("codex_usage_scope"), str):
+            values.pop("codex_usage_scope", None)
         invalid = False
         if (requests := values.get("request_tokens")) is not None:
             decoded = tuple(map(_read_call_counts, requests)) if isinstance(requests, list | tuple) else (None,)

@@ -68,6 +68,7 @@ from mindroom.config.models import (
     ModelConfig,
     ModelTable,
     RouterConfig,
+    allows_connection_fallback,
     effective_model_reference,
     fallback_references,
     reject_unmergeable_spellings,
@@ -597,8 +598,20 @@ class Config(BaseModel):
     @model_validator(mode="after")
     def validate_budgets(self) -> Config:
         """Require a configured fallback model for budgets."""
-        if self.budgets is not None and self.budgets.fallback_model not in self.models:
-            msg = self._unknown_model_message("budgets fallback_model", self.budgets.fallback_model)
+        if self.budgets is None:
+            return self
+        fallback = self.budgets.fallback_model
+        if fallback not in self.models:
+            msg = self._unknown_model_message("budgets fallback_model", fallback)
+            raise ValueError(msg)
+        # Budget substitution happens before the provider builds its fallback chain, so it must be safe as a new root.
+        named = [model for model in self.models.values() if model.codex_connection is not None]
+        if self.models[fallback].codex_connection is not None or any(
+            not allows_connection_fallback(model, self.models[ref])
+            for model in named
+            for ref in (fallback, *fallback_references(self.models, fallback))
+        ):
+            msg = "budgets.fallback_model and its fallbacks cannot switch Codex connections"
             raise ValueError(msg)
         return self
 

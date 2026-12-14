@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 import httpx
 
 from mindroom import __version__
+from mindroom.config.models import valid_codex_connection
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.providers.login_notices import reset_disconnected_notice
 from mindroom.providers.openai.codex_auth import (
@@ -56,18 +57,26 @@ type _Status = Literal["pending", "completed", "failed", "expired"]
 class _LoginOwner:
     storage_root: Path
     user_id: str | None = None
+    connection: str | None = None
 
     @property
     def codex_home(self) -> Path:
         return (
             shared_codex_home(self.storage_root)
             if self.user_id is None
-            else user_codex_home(self.storage_root, self.user_id)
+            else user_codex_home(self.storage_root, self.user_id, self.connection)
         )
 
 
-def _owner(runtime_paths: RuntimePaths, user_id: str | None = None) -> _LoginOwner:
-    return _LoginOwner(runtime_paths.storage_root.resolve(), user_id)
+def _owner(runtime_paths: RuntimePaths, user_id: str | None = None, connection: str | None = None) -> _LoginOwner:
+    return _LoginOwner(runtime_paths.storage_root.resolve(), user_id, connection)
+
+
+def _stored_connections(default_home: Path) -> set[str]:
+    try:
+        return {path.name for path in (default_home / "connections").iterdir() if valid_codex_connection(path.name)}
+    except FileNotFoundError:
+        return set()
 
 
 class CodexLoginUnavailableError(RuntimeError):
@@ -100,10 +109,12 @@ class _Login:
 
 def _credentials_changed(owner: _LoginOwner) -> None:
     clear_cooldowns_for_scope(
-        SHARED_CODEX_COOLDOWN_SCOPE if owner.user_id is None else user_codex_cooldown_scope(owner.user_id),
+        SHARED_CODEX_COOLDOWN_SCOPE
+        if owner.user_id is None
+        else user_codex_cooldown_scope(owner.user_id, owner.connection),
     )
     if owner.user_id is not None:
-        reset_disconnected_notice(owner.storage_root, owner.user_id, "codex")
+        reset_disconnected_notice(owner.storage_root, owner.user_id, "codex", owner.connection)
 
 
 def _http_client(paths: RuntimePaths) -> httpx.AsyncClient:
@@ -193,13 +204,24 @@ class _CodexLoginManager:
             del self._recent[owner]
         return None
 
+    async def known_connections(self, runtime_paths: RuntimePaths, user_id: str) -> set[str]:
+        """Find slots with storage or an in-flight login, even if they left the configuration."""
+        owner = _owner(runtime_paths, user_id)
+        stored = await asyncio.to_thread(_stored_connections, owner.codex_home)
+        return stored | {
+            key.connection
+            for key in self._active
+            if key.user_id == user_id and key.storage_root == owner.storage_root and key.connection is not None
+        }
+
     async def snapshot(
         self,
         runtime_paths: RuntimePaths,
         user_id: str,
+        connection: str | None = None,
     ) -> tuple[CodexLoginStatus, CodexLoginChallenge | None]:
         """Read the user's credentials status and challenge."""
-        return await self._snapshot(runtime_paths, _owner(runtime_paths, user_id))
+        return await self._snapshot(runtime_paths, _owner(runtime_paths, user_id, connection))
 
     async def shared_snapshot(self, runtime_paths: RuntimePaths) -> tuple[CodexLoginStatus, CodexLoginChallenge | None]:
         """Read the dashboard's shared credential status and challenge."""
@@ -223,9 +245,18 @@ class _CodexLoginManager:
             elif challenge is self._challenge(owner):
                 return status, challenge
 
-    async def start_login(self, runtime_paths: RuntimePaths, user_id: str) -> CodexLoginChallenge:
+    async def start_login(
+        self,
+        runtime_paths: RuntimePaths,
+        user_id: str,
+        connection: str | None = None,
+        *,
+        can_publish: Callable[[], bool] | None = None,
+    ) -> CodexLoginChallenge:
         """Start or reuse a personal device sign-in."""
-        return await self._start_login(runtime_paths, _owner(runtime_paths, user_id))
+        return await self._start_login(
+            runtime_paths, _owner(runtime_paths, user_id, connection), can_publish=can_publish
+        )
 
     async def start_shared_login(
         self,
@@ -277,9 +308,9 @@ class _CodexLoginManager:
             result = replace(challenge, status=status, error=error, user_code="", verification_url="")
             self._recent[owner] = (result, time.time() + _RESULT_TTL)
 
-    async def cancel_login(self, runtime_paths: RuntimePaths, user_id: str) -> None:
+    async def cancel_login(self, runtime_paths: RuntimePaths, user_id: str, connection: str | None = None) -> None:
         """Cancel this user's pending sign-in without changing their existing login."""
-        await self._cancel_login(_owner(runtime_paths, user_id))
+        await self._cancel_login(_owner(runtime_paths, user_id, connection))
 
     async def cancel_shared_login(self, runtime_paths: RuntimePaths) -> None:
         """Cancel the shared sign-in, leaving the saved credentials alone."""
@@ -298,9 +329,9 @@ class _CodexLoginManager:
             await asyncio.shield(asyncio.gather(login.task, return_exceptions=True))
         self._recent.pop(owner, None)
 
-    async def disconnect(self, runtime_paths: RuntimePaths, user_id: str) -> bool:
+    async def disconnect(self, runtime_paths: RuntimePaths, user_id: str, connection: str | None = None) -> bool:
         """Cancel device login and forget the stored login, if present."""
-        return await self._disconnect(_owner(runtime_paths, user_id))
+        return await self._disconnect(_owner(runtime_paths, user_id, connection))
 
     async def disconnect_shared(self, runtime_paths: RuntimePaths) -> bool:
         """Drain the shared device sign-in and forget only the dashboard's stored login."""

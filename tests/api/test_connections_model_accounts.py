@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import errno
+import time
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -15,19 +17,33 @@ import pytest
 
 from mindroom.api import config_lifecycle, main
 from mindroom.config.main import Config
+from mindroom.constants import agent_session_namespace
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
+from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.usage import ProviderCall, TokenCounts
 from mindroom.providers.login_notices import disconnected_notice_sent, mark_disconnected_notice_sent
-from mindroom.providers.openai.codex_auth import shared_codex_home, user_codex_home, write_codex_auth
+from mindroom.providers.openai.codex_auth import (
+    codex_login_owner,
+    shared_codex_home,
+    user_codex_home,
+    user_codex_usage_scope,
+    write_codex_auth,
+)
 from mindroom.providers.openai.codex_login import CODEX_LOGINS
 from mindroom.providers.pipeline import fallback, retry
 from mindroom.providers.registry import _cooldown_key, build_model_provider
+from mindroom.runtime_resolution import resolve_agent_storage
+from mindroom.session_storage.agent_storage import create_agent_state_storage
+from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from tests.api.conftest import publish_api_payload, trusted_upstream_env, trusted_upstream_headers
+from mindroom.usage.limit_store import normalize_codex_scope_key, record_codex_headers
+from tests.api.conftest import api_snapshot, publish_api_payload, trusted_upstream_env, trusted_upstream_headers
 from tests.api.test_oauth_api import _runtime_paths
 from tests.providers.openai_family_support import unsigned_jwt
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.support.sessions import persist_runs
 from tests.test_codex_login import device_auth as device_auth  # noqa: PLC0414
 from tests.test_codex_login import mock_auth as mock_auth  # noqa: PLC0414
 
@@ -44,6 +60,10 @@ _BOB = "@bob:example.org"
 _CAROL = "@carol:example.org"
 _CODEX = {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope": "user"}}
 _SHARED_CODEX = {"provider": "codex", "id": "gpt-6.2-sol"}
+
+
+def _named(slot: str) -> dict[str, object]:
+    return {**_CODEX, "extra_kwargs": {"auth_scope": "user", "connection": slot}}
 
 
 @pytest.fixture
@@ -119,7 +139,7 @@ async def test_personal_disconnect_reports_inaccessible_credentials(
     monkeypatch.setattr(CODEX_LOGINS, "disconnect", disconnect)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
         response = await client.post(f"{_PATH}/codex/disconnect", headers=headers["alice"])
-    disconnect.assert_awaited_once_with(paths, _ALICE)
+    disconnect.assert_awaited_once_with(paths, _ALICE, None)
     assert response.status_code == 503
     assert response.json() == {"detail": "Could not disconnect Codex."}
     assert response.headers["cache-control"] == "private, no-store"
@@ -643,3 +663,175 @@ async def test_trusted_upstream_dashboard_operator_policy(
     headers = trusted_upstream_headers(email="operator@example.org", matrix_user_id=matrix_user_id)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
         assert (await client.get(_SHARED_PATH, headers=headers)).status_code == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("device_auth")
+async def test_named_rows_and_removed_slots_are_isolated(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, headers = portal
+    work, personal = _named("work"), _named("personal")
+    config = Config.model_validate({"models": {"default": work, "alias": work, "personal": personal}})
+    publish_api_payload(main.app, config.model_dump(mode="json"))
+    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
+    keys = [
+        _cooldown_key(config, name, runtime_paths=paths, execution_identity=identity)
+        for name in ("default", "personal")
+    ]
+    for key, slot in zip(keys, ("work", "personal"), strict=True):
+        monkeypatch.setitem(fallback._COOLDOWN_UNTIL, key, time.monotonic() + 60)
+        mark_disconnected_notice_sent(paths.storage_root, _ALICE, "codex", slot)
+    auth = {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}}
+    for user_id, slot in ((_ALICE, "work"), (_BOB, "personal")):
+        write_codex_auth(
+            user_codex_home(paths.storage_root, user_id, slot),
+            auth,
+            credentials_manager=get_runtime_credentials_manager(paths),
+        )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+
+        async def rows(who: str) -> dict[str, dict]:
+            response = await client.get(_PATH, headers=headers[who])
+            assert response.status_code == 200
+            return {row["connection"]: row for row in response.json()["accounts"]}
+
+        alice, bob = await rows("alice"), await rows("bob")
+        assert alice["work"]["models"] == ["default", "alias"]
+        assert alice["work"]["connected"]
+        assert not alice["personal"]["connected"]
+        assert bob["personal"]["connected"]
+        assert not bob["work"]["connected"]
+        for slot in ("work", "personal"):
+            assert (await client.post(f"{_PATH}/codex/{slot}/connect", headers=headers["alice"])).status_code == 200
+        assert (await client.post(f"{_PATH}/codex/work/cancel", headers=headers["alice"])).status_code == 204
+        running = await rows("alice")
+        assert running["work"]["challenge"] is None
+        assert running["work"]["connected"]
+        assert running["personal"]["challenge"]["status"] == "pending"
+        publish_api_payload(main.app, {"models": {"default": personal}})
+        stale = await rows("alice")
+        assert stale["work"]["models"] == []
+        assert stale["work"]["connected"]
+        assert (await client.post(f"{_PATH}/codex/work/connect", headers=headers["alice"])).status_code == 404
+        assert (await client.post(f"{_PATH}/codex/default/disconnect", headers=headers["alice"])).status_code == 404
+        assert (await client.post(f"{_PATH}/codex/work/disconnect", headers=headers["alice"])).status_code == 204
+        assert "work" not in await rows("alice")
+        assert keys[0] not in fallback._COOLDOWN_UNTIL
+        assert keys[1] in fallback._COOLDOWN_UNTIL
+        assert not disconnected_notice_sent(paths.storage_root, _ALICE, "codex", "work")
+        assert disconnected_notice_sent(paths.storage_root, _ALICE, "codex", "personal")
+        assert (await rows("alice"))["personal"]["challenge"]["status"] == "pending"
+        assert (await rows("bob"))["personal"]["connected"]
+        assert (await client.post(f"{_PATH}/codex/personal/cancel", headers=headers["alice"])).status_code == 204
+
+
+@pytest.mark.asyncio
+async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+) -> None:
+    paths, headers = portal
+    publish_api_payload(
+        main.app,
+        {
+            "models": {"default": _CODEX, "work": _named("work"), "personal": _named("personal")},
+            "agents": {
+                "code": {"display_name": "Code", "model": "work"},
+                "private_code": {"display_name": "Private code", "model": "work", "private": {"per": "user"}},
+            },
+            "authorization": {"aliases": {_ALICE: ["@alicealias:example.org"]}},
+        },
+    )
+    now = time.time()
+    usage_scope = user_codex_usage_scope(_ALICE, "work")
+    work = ProviderCall(
+        provider_attempt_id="work-1",
+        provider="OpenAI Codex",
+        model_id="gpt-6.2-sol",
+        started_at=now - 30,
+        duration_ms=10,
+        outcome="completed",
+        tokens=TokenCounts(total_tokens=12),
+        codex_usage_scope=usage_scope,
+    )
+    calls = (
+        work,
+        replace(
+            work,
+            provider_attempt_id="personal-1",
+            codex_usage_scope=user_codex_usage_scope(_ALICE, "personal"),
+            tokens=TokenCounts(total_tokens=3),
+        ),
+        replace(
+            work,
+            provider_attempt_id="bob-1",
+            codex_usage_scope=user_codex_usage_scope(_BOB, "work"),
+            tokens=TokenCounts(total_tokens=55),
+        ),
+        replace(work, provider_attempt_id="api-1", provider="OpenAI", tokens=TokenCounts(total_tokens=41)),
+        replace(work, provider_attempt_id="aged-1", started_at=now - 8 * 86400),
+        replace(work, provider_attempt_id="legacy-1", codex_usage_scope=None),
+    )
+    storage = create_agent_state_storage("code", agent_session_namespace(paths) / "agents" / "code")
+    persist_runs(
+        storage,
+        ConversationSession(kind="agent", session_id="session-1", owner_id="code"),
+        RunRecord(run_id="original", provider_calls=calls, status=RunStatus.completed),
+        RunRecord(run_id="continued", provider_calls=(work,), status=RunStatus.completed),
+    )
+    config = api_snapshot(main.app).runtime_config
+    assert config is not None
+    alias_identity = build_requester_execution_identity(
+        agent_name="private_code",
+        runtime_paths=paths,
+        requester_id="@alicealias:example.org",
+    )
+    private = resolve_agent_storage("private_code", config, paths, alias_identity)
+    private_store = create_agent_state_storage("private_code", private.session_state_root)
+    private_calls = (
+        replace(work, provider_attempt_id="alias-private", tokens=TokenCounts(total_tokens=2)),
+        # Even a mismatched record must not let Bob read a private store that belongs to Alice's alias.
+        replace(calls[2], provider_attempt_id="wrong-private-owner"),
+    )
+    persist_runs(
+        private_store,
+        ConversationSession(kind="agent", session_id="private-session", owner_id="private_code"),
+        RunRecord(run_id="alias-work", provider_calls=private_calls, status=RunStatus.completed),
+    )
+    manager = get_runtime_credentials_manager(paths)
+    home = user_codex_home(paths.storage_root, _ALICE, "work")
+    login = {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}}
+    write_codex_auth(home, login, credentials_manager=manager)
+    key = normalize_codex_scope_key(home, codex_login_owner(codex_home=home, credentials_manager=manager))
+    record_codex_headers(key, {"x-codex-primary-used-percent": "25", "x-codex-primary-reset-at": str(now + 300)})
+    endpoint = f"{_PATH}/codex/usage"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+
+        async def read(who: str) -> dict[str | None, dict]:
+            response = await client.get(endpoint, headers=headers[who])
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "private, no-store"
+            assert str(home) not in response.text
+            assert usage_scope not in response.text
+            return {entry["connection"]: entry for entry in response.json()}
+
+        assert (await client.get(endpoint)).status_code == 401
+        assert (await client.get(endpoint, params={"user_id": _BOB}, headers=headers["alice"])).status_code == 400
+        alice, bob = await read("alicealias"), await read("bob")
+        assert {slot: row["reported_tokens_7d"] for slot, row in alice.items()} == {
+            None: None,
+            "work": 14,
+            "personal": 3,
+        }
+        assert {slot: row["reported_tokens_7d"] for slot, row in bob.items()} == {
+            None: None,
+            "work": 55,
+            "personal": None,
+        }
+        [window] = alice["work"]["windows"]
+        assert window["used_percent"] == 25
+        assert bob["work"]["windows"] == []
+        assert alice["personal"]["windows"] == []
+        write_codex_auth(home, login, credentials_manager=manager)
+        assert (await read("alice"))["work"]["windows"] == []

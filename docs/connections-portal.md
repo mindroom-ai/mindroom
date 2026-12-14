@@ -106,6 +106,11 @@ In **Connections → Model accounts**, select **Connect Codex**, copy the one-ti
 If OpenAI asks you to enable device-code authorization in your ChatGPT security settings, enable it and try again.
 Leave Connections open until it shows **Connected**; future replies use your Codex login when they select a listed model.
 **Reconnect** keeps your existing sign-in until a new one succeeds, and **Disconnect** removes it from MindRoom.
+If your operator configured [named Codex connections](configuration/models.md#separate-work-and-personal-codex-sign-ins), sign in to each row with the intended ChatGPT account, then choose one of that row's listed models when you want to use it.
+**Cancel**, **Reconnect**, and **Disconnect** affect only that row; if a model is removed, you can still disconnect its saved sign-in.
+Each row shows the tokens MindRoom recorded on that connection over the last seven days, not an estimate of your subscription allowance; older untracked requests and API fallbacks are not included.
+If Codex reported usage limits on a recent reply, the row also shows the last reported allowance usage and resets for the current sign-in; Connections does not make requests to refresh those limits.
+
 If your login is missing or no longer works, eligible replies use the configured fallback and MindRoom posts a one-time notice; without a fallback, sign in and retry the reply.
 Background system tasks without a requester identity, such as routing and thread summaries, use the configured fallback model instead of a personal Codex sign-in.
 Enabling or rotating `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` requires users with previously saved personal Codex logins to reconnect.
