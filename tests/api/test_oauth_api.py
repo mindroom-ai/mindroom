@@ -57,7 +57,11 @@ from mindroom.oauth import reset_execution as oauth_reset_execution
 from mindroom.oauth import service as oauth_service
 from mindroom.oauth.credential_binding import oauth_credential_binding, oauth_credential_binding_payload
 from mindroom.oauth.credential_lifecycle import OAuthCredentialConflictError, oauth_credentials_satisfy_identity_policy
-from mindroom.oauth.google import GOOGLE_GMAIL_SETTINGS_SCOPE, google_oauth_provider
+from mindroom.oauth.google import (
+    _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY,
+    GOOGLE_GMAIL_SETTINGS_SCOPE,
+    google_oauth_provider,
+)
 from mindroom.oauth.providers import (
     OAuthAccessVerificationContext,
     OAuthAccessVerificationResult,
@@ -7579,6 +7583,81 @@ def _mock_relay_transport(monkeypatch: pytest.MonkeyPatch, handler: Callable[[Re
 def _drive_relay_metadata(request: Request) -> Response:
     assert str(request.url) == f"{_RELAY_URL}/client"
     return Response(200, json={"client_id": "relay-client", "allowed_providers": ["google_drive"]})
+
+
+def test_relay_status_refreshes_with_stale_metadata_and_preserves_grant_during_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Status uses the cached client, and a temporary refresh denial never drops the saved grant."""
+    paths = _relay_paths(tmp_path)
+    provider = google_oauth_provider("google_drive")
+    manager = get_runtime_credentials_manager(paths)
+    token_url = f"{_RELAY_URL}/token"
+    refresh_token = "mr1r.saved-grant"
+    stopped = True
+
+    def refresh(request: httpx2.Request) -> httpx2.Response:
+        assert (request.method, str(request.url)) == ("POST", token_url)
+        assert parse_qs(request.content.decode())["refresh_token"] == [refresh_token]
+        if stopped:
+            return httpx2.Response(503, json={"error": "temporarily_unavailable"})
+        return httpx2.Response(200, json={"access_token": "refreshed-access", "expires_in": 3600})
+
+    def unexpected_metadata(_request: Request) -> Response:
+        msg = "Status must not fetch relay metadata"
+        raise AssertionError(msg)
+
+    real_client = authlib_httpx_client.AsyncOAuth2Client
+    monkeypatch.setattr(
+        authlib_httpx_client,
+        "AsyncOAuth2Client",
+        lambda **kwargs: real_client(transport=httpx2.MockTransport(refresh), **kwargs),
+    )
+    monkeypatch.setattr("mindroom.oauth.google_platform_relay._metadata_retry_after", {})
+    _mock_relay_transport(monkeypatch, _drive_relay_metadata)
+    with TestClient(_make_test_app(paths, _config_payload()), base_url=_RELAY_ORIGIN) as client:
+        login_with_api_key(client)
+        connect = client.get("/api/oauth/google_drive/authorize?agent_name=general", follow_redirects=False)
+        assert connect.status_code == 307, connect.text
+        cached = manager.load_credentials("google_oauth_client")
+        assert cached is not None
+        cached[_GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY] = 1.0
+        manager.save_credentials("google_oauth_client", cached)
+        _mock_relay_transport(monkeypatch, unexpected_metadata)
+        _publish_stored_oauth_credentials(
+            provider,
+            paths,
+            {
+                "client_id": "relay-client",
+                "token": "expired-access",
+                "refresh_token": refresh_token,
+                "token_uri": token_url,
+                "scopes": list(provider.scopes),
+                "expires_at": 1.0,
+                "_oauth_claims": {"sub": "google-account"},
+                "_oauth_claims_verified": True,
+            },
+        )
+        before = _stored_oauth_credentials(provider, paths)
+        assert before is not None
+        status_path = "/api/oauth/google_drive/status?agent_name=general"
+        denied = client.get(status_path)
+        assert denied.status_code == 200, denied.text
+        assert denied.json()["issue"] == "temporarily_unavailable"
+        assert denied.json()["has_saved_grant"] is True
+        assert _stored_oauth_credentials(provider, paths) == before
+
+        stopped = False
+        resumed = client.get(status_path)
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["connected"] is True
+
+    assert manager.load_credentials("google_oauth_client") == cached
+    after = _stored_oauth_credentials(provider, paths)
+    assert after is not None
+    assert after["token"] == "refreshed-access"
+    assert after["refresh_token"] == refresh_token
 
 
 @pytest.mark.parametrize(

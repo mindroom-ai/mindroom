@@ -258,8 +258,13 @@ def _is_fresh(credentials: Mapping[str, object]) -> bool:
     return 0 <= time.time() - fetched_at < _GOOGLE_PROVISIONED_CLIENT_TTL_SECONDS
 
 
-async def _google_runtime_bootstrapper(provider: OAuthProvider, runtime_paths: RuntimePaths) -> OAuthRuntimeEndpoints:
-    """Provision either platform relay metadata or the paired desktop client, never both."""
+async def _google_runtime_bootstrapper(
+    provider: OAuthProvider,
+    runtime_paths: RuntimePaths,
+    *,
+    for_refresh: bool = False,
+) -> OAuthRuntimeEndpoints:
+    """Provision relay metadata or the paired desktop client on connect; resolve locally on refresh."""
     resolution = await asyncio.to_thread(provider.client_config_resolution, runtime_paths)
     direct = OAuthRuntimeEndpoints(authorization_url=provider.authorization_url, token_url=provider.token_url)
     if resolution and resolution.custom:
@@ -270,6 +275,8 @@ async def _google_runtime_bootstrapper(provider: OAuthProvider, runtime_paths: R
     existing = await asyncio.to_thread(manager.load_credentials, _GOOGLE_SHARED_OAUTH_CLIENT_SERVICE) or {}
     if existing and existing.get(RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY) is not True:
         return direct  # Leave operator-managed metadata alone.
+    if for_refresh:
+        return endpoints  # Refresh uses the cached client regardless of metadata age.
     cache_matches = relay.matches_cache(existing) if relay else _desktop_client_metadata(existing) is not None
     if cache_matches and _is_fresh(existing):
         return endpoints
@@ -435,6 +442,7 @@ def google_oauth_provider(provider_id: str) -> OAuthProvider:
         runtime_bootstrapper=OAuthRuntimeBootstrapper(
             _google_runtime_bootstrapper,
             partial(_can_attempt_client_setup, provider_id),
+            resolve_for_refresh=partial(_google_runtime_bootstrapper, for_refresh=True),
         ),
         status_capabilities=spec.status_capabilities,
         optional_scopes=dict(spec.optional_service_scopes),

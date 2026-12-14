@@ -234,14 +234,11 @@ async def _require_active_instance(iid: str) -> None:
         instance = await run_in_threadpool(instances_data.get_instance, supabase, iid, "status")
     except Exception:  # A DB/transport failure cannot authorize this grant, but it must not revoke it either.
         raise _TokenError(503, "temporarily_unavailable", unavailable) from None
-    if instance is not None:
-        status = instance.get("status")
-        if status in ("running", "restarting"):
-            return
-        # An instance can become reachable before provisioning records it as running. Don't revoke existing grants.
-        if not status or status == "provisioning":
-            raise _TokenError(503, "temporarily_unavailable", unavailable)
-    raise _TokenError(400, "invalid_grant", "Instance no longer available")
+    if instance is None:
+        raise _TokenError(400, "invalid_grant", "Instance no longer available")
+    if instance.get("status") not in ("running", "restarting"):
+        # A stopped instance may still be draining and can resume. Deny the request without revoking its grant.
+        raise _TokenError(503, "temporarily_unavailable", "Instance is not active")
 
 
 async def _google_token(data: dict[str, str]) -> tuple[int, dict[str, Any]]:
