@@ -8,9 +8,20 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from mindroom.turn_record import SourceEventRevision
     from mindroom.turn_store import SourcePreparation
 
-__all__ = ["EligiblePrompt", "Owned", "ResponseSources", "SourceFate", "Unclaimed", "UnclaimedReason"]
+__all__ = [
+    "CertifyRoutedPrompt",
+    "EligiblePrompt",
+    "Owned",
+    "ResponseSources",
+    "SourceFate",
+    "Unclaimed",
+    "UnclaimedReason",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +34,9 @@ class EligiblePrompt:
     requester_id: str
     speaker: str | None
     authored_ts: int
+
+
+type CertifyRoutedPrompt = Callable[[SourceEventRevision | None], Awaitable[tuple[EligiblePrompt, ...]]]
 
 
 def _validate_event_ids(field_name: str, event_ids: tuple[str, ...], *, required: bool) -> None:

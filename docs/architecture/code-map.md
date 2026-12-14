@@ -103,7 +103,8 @@ Matrix sync callback
 | `providers/tool_policy.py` | A decision request's tool policy: `tool_choice` "none" keeps tool schemas and allows no tool use, native tools included |
 | `config/participation.py` | Opt-in participation settings for existing thread agents: bounded pause and decision instructions |
 | `config/skill_learning.py` | Opt-in agent settings for skill reviews: trigger settings, review models, budgets, notices, and archival |
-| `dispatch_replay_guard.py` | Replay-guard checks for dispatch sequencing |
+| `dispatch_replay_guard.py` | Supersession eligibility and checks for newer pending turns |
+| `dispatch_answer_proof.py` | Assemble prompt certifications and look up proof of newer answered turns |
 | `event_journal/` | Durable ownership of admitted Matrix events, conversation projection, and delivery outbox |
 | `event_journal/upgrades.py` | The ordered schema upgrades both backends run inside their schema transaction, against one schema inspector, then the current schema and the conversions that fill it |
 | `event_journal/write_queue.py` | The one writer task each backend's writes queue for, from any event loop; the writes queued at once commit in one transaction |

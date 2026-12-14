@@ -23,15 +23,13 @@ from mindroom.constants import (
     VOICE_TRANSCRIPT_KEY,
     RuntimePaths,
 )
+from mindroom.dispatch_answer_proof import has_newer_answered_thread_turn, newest_source_timestamp, prepare_answer_proof
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_replay_guard import (
-    has_newer_answered_thread_turn,
     has_newer_unresponded_in_thread,
     has_newer_unresponded_journal_thread_event,
     may_be_superseded_by_answered_turn,
     may_be_superseded_static,
-    newest_source_timestamp,
-    prepare_answer_proof,
 )
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -126,7 +124,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.identity import MatrixID
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_runner import ResponseRunner
-    from mindroom.response_sources import EligiblePrompt, SourceFate
+    from mindroom.response_sources import CertifyRoutedPrompt, EligiblePrompt, SourceFate
     from mindroom.turn_policy import DispatchPlan, TurnPolicy
     from mindroom.turn_record import SourceEventRevision
     from mindroom.turn_store import TurnClaim, TurnStore
@@ -1129,7 +1127,7 @@ class TurnDispatcher:
             name=f"inbox_response:{turn.event.event_id}",
             room_id=turn.room.room_id,
             recovery_proof_ready=lambda: (
-                True if superseded_before_claim else self.deps.turn_store.response_recovery_ready(handled_turn)
+                superseded_before_claim or self.deps.turn_store.response_recovery_ready(handled_turn)
             ),
             # The claim moves to the response task, which releases it when it ends. If this dispatch is
             # cancelled while waiting for the lifecycle lock, it must not reopen the source meanwhile.
@@ -1522,7 +1520,7 @@ class TurnDispatcher:
         try_supersede_before_claim: Callable[[], Awaitable[bool]] | None = None,
         human_route: bool = False,
         eligible_prompts: tuple[EligiblePrompt, ...] = (),
-        certify_route: Callable[[SourceEventRevision | None], Awaitable[tuple[EligiblePrompt, ...]]] | None = None,
+        certify_route: CertifyRoutedPrompt | None = None,
         mention_names: tuple[str, ...] = (),
         on_model_response_selected: Callable[[], Awaitable[None]] | None = None,
         notices: tuple[QueuedHumanNoticeReservation, ...] = (),

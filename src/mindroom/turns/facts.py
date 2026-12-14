@@ -21,12 +21,15 @@ from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
     from mindroom.commands.parsing import Command
     from mindroom.tool_system.plugins import ConfigPlugins
 
 __all__ = [
     "IngressFacts",
     "RunIdentity",
+    "SourceClassifier",
     "command_for",
     "is_authored_prompt",
     "is_voice_echo",
@@ -44,6 +47,9 @@ _AUTHORED_SOURCE_KINDS = {
 
 # Who a turn runs as, plus the sender that stays its speaker when it wrote for that requester.
 type RunIdentity = tuple[str, str | None]
+
+# Classify a stored item's sender and source the same way as a live event in the room.
+type SourceClassifier = Callable[[str, Mapping[str, object]], IngressFacts]
 
 
 @dataclass(frozen=True, slots=True)

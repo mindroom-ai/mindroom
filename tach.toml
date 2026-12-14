@@ -6711,7 +6711,7 @@ path = "mindroom.response_sources"
 depends_on = []
 visibility = [
     "mindroom.coalescing.batch",
-    "mindroom.dispatch_replay_guard",
+    "mindroom.dispatch_answer_proof",
     "mindroom.turn_rerun",
     "mindroom.edit_regenerator",
     "mindroom.event_journal",
@@ -11716,6 +11716,7 @@ depends_on = [
     "mindroom.bot_runtime_view",
     "mindroom.constants",
     "mindroom.matrix_content_keys",
+    "mindroom.dispatch_answer_proof",
     "mindroom.dispatch_replay_guard",
     "mindroom.entity_resolution",
     "mindroom.matrix.event_info",
@@ -11755,6 +11756,11 @@ visibility = [
 
 [[modules]]
 path = "mindroom.dispatch_replay_guard"
+depends_on = ["mindroom.tool_system.events", "mindroom.turn_record", "mindroom.turns.facts"]
+visibility = ["mindroom.turns.dispatch"]
+
+[[modules]]
+path = "mindroom.dispatch_answer_proof"
 depends_on = [
     "mindroom.constants",
     "mindroom.matrix_content_keys",
@@ -11762,7 +11768,6 @@ depends_on = [
     "mindroom.matrix.event_info",
     "mindroom.matrix.thread_membership",
     "mindroom.tool_system.events",
-    "mindroom.turn_record",
     "mindroom.turns.facts",
 ]
 visibility = ["mindroom.turns.dispatch"]

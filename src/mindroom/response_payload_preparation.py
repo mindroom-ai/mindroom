@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from mindroom.ingress_validation import IngressValidator
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reply_turn.request import ResponseRequest
-    from mindroom.response_sources import EligiblePrompt
+    from mindroom.response_sources import CertifyRoutedPrompt
     from mindroom.turn_policy import PreparedDispatch
     from mindroom.turn_record import SourceDisposition, SourceEventRevision
 
@@ -134,7 +134,7 @@ class ResponsePayloadPreparation:
     # A route's ``ROUTE_REVISION_KEY`` as it arrived: which edit of its lone message its prompt is.
     routed_revision: Any = None
     human_route: bool = False
-    certify_route: Callable[[SourceEventRevision | None], Awaitable[tuple[EligiblePrompt, ...]]] | None = None
+    certify_route: CertifyRoutedPrompt | None = None
     commit_routed_edit: _CommitRoutedEdit | None = None
     on_model_response_selected: Callable[[], Awaitable[None]] | None = None
     select_team_mode: bool = False
