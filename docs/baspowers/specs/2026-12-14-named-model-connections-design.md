@@ -14,7 +14,7 @@ No relay, credential sharing, automatic account selection, or quota rotation.
   Use requester plus slot throughout the primary-only credential, device flow, notices, and cooldowns, without changing the shared Codex or Claude Code owners.
   Removed slots cannot start a new sign-in; list any of the owner's remaining credentials or challenges for cleanup.
 - Keep `/api/connections/model-accounts` and `/codex/{action}`; named rows add `connection` and use `/codex/{connection}/{action}` under that prefix.
-  Read usage separately at `/codex/usage`: per slot, return fresh existing provider windows when available (with reset and observation time), plus retained MindRoom token reports for the last seven days.
+  Read usage separately at `/codex/usage`: per slot, return fresh existing provider windows when available (with reset and observation time), plus retained MindRoom token reports for the last seven days from configured agents and other visible sessions.
   Polling sign-in status does not trigger usage scans or provider requests.
   Do not expose credential paths, account keys, or private telemetry to other users, Matrix, or admin account reports.
 - Stamp an opaque private slot reference at the actual provider attempt, not the requested model, then reuse retained attempt IDs to avoid overlap and double counting.

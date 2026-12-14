@@ -7033,6 +7033,7 @@ depends_on = ["mindroom.yaml_io"]
 [[modules]]
 path = "mindroom.config.main"
 depends_on = [
+    "mindroom.budgets.pricing",
     "mindroom.config.database",
     "mindroom.config.ai_policy",
     "mindroom.config.judgment",
@@ -21474,7 +21475,6 @@ depends_on = [
     "mindroom.ai",
     "mindroom.ai_run_metadata",
     "mindroom.background_tasks",
-    "mindroom.budgets.monitor",
     "mindroom.budgets.pricing",
     "mindroom.budgets.run_budget",
     "mindroom.config.database",

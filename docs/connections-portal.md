@@ -108,7 +108,9 @@ Leave Connections open until it shows **Connected**; future replies use your Cod
 **Reconnect** keeps your existing sign-in until a new one succeeds, and **Disconnect** removes it from MindRoom.
 If your operator configured [named Codex connections](configuration/models.md#separate-work-and-personal-codex-sign-ins), sign in to each row with the intended ChatGPT account, then choose one of that row's listed models when you want to use it.
 **Cancel**, **Reconnect**, and **Disconnect** affect only that row; if a model is removed, you can still disconnect its saved sign-in.
-Each row shows the tokens MindRoom recorded on that connection over the last seven days, not an estimate of your subscription allowance; older untracked requests and API fallbacks are not included.
+Each row shows reported tokens for that connection over the last seven days, from currently configured agents and other visible sessions.
+Removing an agent can lower this total even if its sessions are still on disk.
+This is not an estimate of your subscription allowance; older untracked requests and API fallbacks are not included.
 If Codex reported usage limits on a recent reply, the row also shows the last reported allowance usage and resets for the current sign-in; Connections does not make requests to refresh those limits.
 
 If your login is missing or no longer works, eligible replies use the configured fallback and MindRoom posts a one-time notice; without a fallback, sign in and retry the reply.

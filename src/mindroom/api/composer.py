@@ -20,8 +20,8 @@ from mindroom.ai_policy import AIPolicyError, is_model_allowed
 from mindroom.api.app_state import app_state
 from mindroom.api.composer_access import authorize_composer_user
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
-from mindroom.budgets.monitor import budget_model, is_priced_model
-from mindroom.budgets.pricing import model_prices
+from mindroom.budgets.monitor import budget_model
+from mindroom.budgets.pricing import is_priced_model, model_prices
 from mindroom.config.models import fallback_references
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.helper_usage import record_system_usage

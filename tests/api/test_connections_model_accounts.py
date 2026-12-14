@@ -737,17 +737,15 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
     portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
 ) -> None:
     paths, headers = portal
-    publish_api_payload(
-        main.app,
-        {
-            "models": {"default": _CODEX, "work": _named("work"), "personal": _named("personal")},
-            "agents": {
-                "code": {"display_name": "Code", "model": "work"},
-                "private_code": {"display_name": "Private code", "model": "work", "private": {"per": "user"}},
-            },
-            "authorization": {"aliases": {_ALICE: ["@alicealias:example.org"]}},
+    payload = {
+        "models": {"default": _CODEX, "work": _named("work"), "personal": _named("personal")},
+        "agents": {
+            "code": {"display_name": "Code", "model": "work"},
+            "private_code": {"display_name": "Private code", "model": "work", "private": {"per": "user"}},
         },
-    )
+        "authorization": {"aliases": {_ALICE: ["@alicealias:example.org"]}},
+    }
+    publish_api_payload(main.app, payload)
     now = time.time()
     usage_scope = user_codex_usage_scope(_ALICE, "work")
     work = ProviderCall(
@@ -840,3 +838,13 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
         assert alice["personal"]["windows"] == []
         write_codex_auth(home, login, credentials_manager=manager)
         assert (await read("alice"))["work"]["windows"] == []
+
+        # Removing an agent hides its reports without deleting any retained sessions or changing the login.
+        publish_api_payload(main.app, payload | {"agents": {"code": payload["agents"]["code"]}})
+        assert (await read("alicealias"))["work"]["reported_tokens_7d"] == 12
+        publish_api_payload(main.app, payload | {"agents": {}})
+        assert (await read("alice"))["work"]["reported_tokens_7d"] is None
+        assert (await read("bob"))["work"]["reported_tokens_7d"] is None
+        publish_api_payload(main.app, payload)
+        assert (await read("alicealias"))["work"]["reported_tokens_7d"] == 14
+        assert (await read("bob"))["work"]["reported_tokens_7d"] == 55

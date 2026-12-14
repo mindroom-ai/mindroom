@@ -95,7 +95,10 @@ def read_codex_connection_usage(
     user_id: str,
     connections: Iterable[str | None],
 ) -> list[CodexConnectionUsage]:
-    """Use only recent, explicitly attributed attempts, deduplicated across retained runs and helpers."""
+    """Count recent, attributed attempts in visible stores, deduplicated across retained runs and helpers.
+
+    Discovery follows current agent configuration; retained sessions from removed agents are not visible here.
+    """
     by_scope = {user_codex_usage_scope(user_id, slot): slot for slot in connections}
     if not by_scope:
         return []

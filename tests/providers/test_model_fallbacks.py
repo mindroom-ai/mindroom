@@ -1690,7 +1690,12 @@ def test_named_codex_fallbacks_keep_the_requested_connection_across_api_hops() -
 @pytest.mark.parametrize("fallback", ["work", "shared", "api_with_shared_chain"])
 def test_budget_substitution_cannot_change_codex_connections(fallback: str) -> None:
     models = {
-        "work": ModelConfig(provider="codex", id="same", extra_kwargs={"auth_scope": "user", "connection": "work"}),
+        "work": ModelConfig(
+            provider="codex",
+            id="same",
+            pricing=ModelPricing(input=1, output=1),
+            extra_kwargs={"auth_scope": "user", "connection": "work"},
+        ),
         "shared": ModelConfig(provider="codex", id="same"),
         "api_with_shared_chain": ModelConfig(provider="openai", id="approved", fallbacks=["shared"]),
         "api": ModelConfig(provider="openai", id="approved"),

@@ -60,12 +60,19 @@ def _resolve_history_execution_plan(
     Its budgets bound a whole request, the system prompt, tools, history, and turn together, as providers report one.
     """
     compaction_config = history_settings.compaction_config
+    active_config = active_config or config
     effective_active_window = (
         active_context_window
         if pin_active_context_window or active_context_window is not None
         else config.get_model_context_window(active_model_name)
     )
     compaction_model_name = compaction_config.model or active_model_name
+    allow_active_connection = _same_compaction_connection(
+        config,
+        compaction_model_name,
+        active_config,
+        active_model_name,
+    )
     compaction_context_window = config.get_model_context_window(compaction_model_name)
     if compaction_config.model is None and compaction_context_window is None:
         # Only the active model falls back to the runtime window; an explicit summary model has just its own.
@@ -113,12 +120,14 @@ def _resolve_history_execution_plan(
             compaction_model_name,
             active_model_name,
             effective_active_window,
-            active_config or config,
+            active_config,
+            allow_active_connection=allow_active_connection,
         ),
         compaction_context_window=compaction_context_window,
         active_model_name=active_model_name,
         fit_limit_tokens=fit_limit_tokens,
         active_context_window=effective_active_window,
+        can_summarize_on_active_connection=allow_active_connection,
     )
 
 
@@ -242,6 +251,15 @@ def _resolve_summary_input_budget(
     return summary_input_budget_tokens, None
 
 
+def _same_compaction_connection(config: Config, primary: str, active_config: Config, active: str) -> bool:
+    """Compare the intended summary slot to the retained turn's slot, not to its possibly reloaded alias."""
+    summary = config.models.get(primary)
+    bound = active_config.models.get(active) or config.models.get(active)
+    summary_slot = summary.codex_connection if summary is not None else None
+    active_slot = bound.codex_connection if bound is not None else None
+    return summary_slot == active_slot
+
+
 def static_compaction_fallbacks(
     config: Config,
     compaction: CompactionConfig,
@@ -256,6 +274,7 @@ def static_compaction_fallbacks(
         active,
         config.get_model_context_window(active),
         config,
+        allow_active_connection=_same_compaction_connection(config, primary, config, active),
     )
     return tuple(candidate.model_name for candidate in candidates)
 
@@ -267,7 +286,11 @@ def _resolve_compaction_fallbacks(
     active: str,
     active_context_window: int | None,
     active_config: Config,
+    *,
+    allow_active_connection: bool,
 ) -> tuple[CompactionFallbackCandidate, ...]:
+
+    pinned = active_config.models.get(active)
     refs = config.fallback_references(primary) if primary in config.models else []
     active_reference = active_config.effective_model_reference(active)
     bound_name: str | None = active
@@ -276,7 +299,7 @@ def _resolve_compaction_fallbacks(
         if name != active and not equivalent:
             continue
         # Keep the authored position, but don't reuse the turn's provider for a changed route.
-        pinned, live = active_config.models.get(active), config.models.get(name)
+        live = config.models.get(name)
         bound_name = (
             name
             if equivalent
@@ -287,7 +310,9 @@ def _resolve_compaction_fallbacks(
         )
         break
     else:
-        refs.append(active)
+        if allow_active_connection:
+            # A named summary needs an authored API fallback, just as it cannot implicitly switch Codex slots.
+            refs.append(active)
     candidates = []
     for name in refs:
         use_bound_route = name == bound_name

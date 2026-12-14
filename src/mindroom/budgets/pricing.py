@@ -23,6 +23,7 @@ __all__ = [
     "cache_savings_usd",
     "cost_usd",
     "format_cost_usd",
+    "is_priced_model",
     "model_prices",
 ]
 
@@ -164,6 +165,15 @@ def model_prices(config: Config) -> Mapping[tuple[str, str], PricedModel]:
     table = _price_table(config)
     _cached_prices = (config, table)
     return table
+
+
+def is_priced_model(config: Config, model_name: str) -> bool:
+    """Return whether usage of this model adds spend: whether it or another entry with its identity has prices."""
+    model_config = config.models.get(model_name)
+    if model_config is None:
+        return False
+    identity = model_identity(model_config)
+    return (identity.provider, identity.id) in model_prices(config)
 
 
 def format_cost_usd(value: float) -> str:

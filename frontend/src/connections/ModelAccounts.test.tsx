@@ -482,6 +482,12 @@ it("uses an administrator-specific 403 message and keeps status retry available"
 });
 
 it("keeps named rows, sign-ins and usage independent", async () => {
+  const reportedAt = "2026-12-14T16:29:47Z";
+  const resetsAt = "2026-12-14T19:41:52Z";
+  const time = new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
   const rows: Record<string, ModelAccount> = Object.fromEntries(
     ["work", "personal"].map((connection) => [
       connection,
@@ -493,8 +499,18 @@ it("keeps named rows, sign-ins and usage independent", async () => {
       },
     ]),
   );
+  const delayedRead: { pause: boolean; release?: () => void } = {
+    pause: false,
+  };
   vi.mocked(fetch).mockImplementation(async (url) => {
-    if (url === path) return json({ accounts: Object.values(rows) });
+    if (url === path) {
+      const snapshot = json({ accounts: Object.values(rows) });
+      if (!delayedRead.pause) return snapshot;
+      delayedRead.pause = false;
+      return new Promise((resolve) => {
+        delayedRead.release = () => resolve(snapshot);
+      });
+    }
     if (url === `${path}/codex/usage`)
       return new Response(
         JSON.stringify([
@@ -507,8 +523,15 @@ it("keeps named rows, sign-ins and usage independent", async () => {
           {
             connection: "personal",
             reported_tokens_7d: 56,
-            windows: [],
-            limits_observed_at: null,
+            windows: [
+              {
+                id: "primary",
+                label: "5-hour window",
+                used_percent: 25.5,
+                resets_at: resetsAt,
+              },
+            ],
+            limits_observed_at: reportedAt,
           },
         ]),
       );
@@ -526,6 +549,9 @@ it("keeps named rows, sign-ins and usage independent", async () => {
   const row = (slot: string) =>
     within(screen.getByRole("group", { name: `Codex (ChatGPT) · ${slot}` }));
   expect(row("work").getByText("Models: Sol (work)")).toBeVisible();
+  expect(
+    row("work").getByText("From configured agents and other visible sessions."),
+  ).toBeVisible();
   expect(row("work").getByText("1,234 tokens", { exact: false })).toBeVisible();
   expect(
     row("personal").getByText("56 tokens", { exact: false }),
@@ -533,11 +559,16 @@ it("keeps named rows, sign-ins and usage independent", async () => {
   await act(async () =>
     fireEvent.click(row("work").getByRole("button", { name: "Connect Codex" })),
   );
+  delayedRead.pause = true;
+  await advance(2500);
+  expect(delayedRead.release).toBeTypeOf("function");
   await act(async () =>
     fireEvent.click(
       row("personal").getByRole("button", { name: "Connect Codex" }),
     ),
   );
+  // The work poll's snapshot predates the personal sign-in. It must not overwrite the personal row.
+  await act(async () => delayedRead.release?.());
   expect(row("work").getByText("work-code")).toBeVisible();
   expect(row("personal").getByText("personal-code")).toBeVisible();
   await act(async () =>
@@ -553,5 +584,18 @@ it("keeps named rows, sign-ins and usage independent", async () => {
   };
   await advance(2500);
   expect(row("personal").getByText("Connected")).toBeVisible();
+  const percent = new Intl.NumberFormat(undefined, {
+    style: "percent",
+    maximumFractionDigits: 1,
+  });
+  expect(
+    row("personal").getByText(`${percent.format(0.255)} used`).tagName,
+  ).toBe("STRONG");
+  for (const stamp of [reportedAt, resetsAt]) {
+    expect(
+      row("personal").getByText(time.format(new Date(stamp))),
+    ).toHaveAttribute("datetime", stamp);
+  }
+  expect(row("work").queryByText("5-hour window:")).not.toBeInTheDocument();
   expect(row("work").getByText("Not connected")).toBeVisible();
 });

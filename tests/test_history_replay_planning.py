@@ -20,10 +20,12 @@ from mindroom.config.models import (
     CompactionConfig,
     CompactionOverrideConfig,
     DefaultsConfig,
+    IdleCompactionConfig,
     ModelConfig,
     ReasoningConfig,
 )
 from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.history.idle_compaction import resolve_idle_compaction_threshold
 from mindroom.history.policy import (
     _context_budget_after_reserve,
     _resolve_history_execution_plan,
@@ -754,6 +756,75 @@ def test_compaction_fallbacks_deduplicate_the_active_reference(
     assert plan.compaction_fallbacks == (
         () if expected is None else (CompactionFallbackCandidate("fallback-model", 10_800), expected)
     )
+
+
+@pytest.mark.parametrize(
+    ("summary_slot", "pinned_slot", "live_slot", "add_active"),
+    [
+        ("work", "personal", "personal", False),
+        ("work", "personal", "work", False),
+        ("work", "work", "personal", True),
+        ("work", None, None, False),
+        ("work", "api", "api", False),
+        (None, "personal", "personal", False),
+        (None, None, None, True),
+    ],
+    ids=[
+        "cross-slot",
+        "pinned-not-live",
+        "retained-work",
+        "named-to-unnamed",
+        "no-implicit-api-fallback",
+        "unnamed-to-named",
+        "legacy",
+    ],
+)
+def test_compaction_fallbacks_keep_the_summary_connection(
+    tmp_path: Path,
+    summary_slot: str | None,
+    pinned_slot: str | None,
+    live_slot: str | None,
+    *,
+    add_active: bool,
+) -> None:
+    def codex(slot: str | None, *fallbacks: str) -> ModelConfig:
+        extra = {"auth_scope": "user"} if slot is None else {"auth_scope": "user", "connection": slot}
+        return ModelConfig(
+            provider="codex",
+            id="same-upstream",
+            context_window=48_000,
+            extra_kwargs=extra,
+            fallbacks=list(fallbacks),
+        )
+
+    def active_model(slot: str | None) -> ModelConfig:
+        if slot == "api":
+            return ModelConfig(provider="openai", id="test-api", context_window=48_000)
+        return codex(slot)
+
+    config = _fallback_inheritance_config(tmp_path, override=CompactionOverrideConfig(enabled=True))
+    config.models["summary-model"] = codex(summary_slot, "fallback-model")
+    config.models["fallback-model"].fallbacks = ["other-account", "summary-alias"]
+    config.models["other-account"] = codex("personal")
+    config.models["summary-alias"] = codex(summary_slot)
+    config.models["default"] = active_model(live_slot)
+    active_config = config.model_copy(deep=True)
+    active_config.models["default"] = active_model(pinned_slot)
+
+    plan = _resolve_history_execution_plan(
+        config=config,
+        history_settings=_agent_settings(config),
+        active_model_name="default",
+        active_context_window=48_000,
+        active_config=active_config,
+    )
+    assert (resolve_idle_compaction_threshold(plan, IdleCompactionConfig()) is not None) == add_active
+    expected = [("fallback-model", False), ("summary-alias", False)]
+    if add_active:
+        expected.append(("default", True))
+    assert [
+        (candidate.model_name, candidate.use_bound_active_route) for candidate in plan.compaction_fallbacks
+    ] == expected
 
 
 def test_resolve_history_execution_plan_uses_compaction_model_window_only_for_summary_budget(

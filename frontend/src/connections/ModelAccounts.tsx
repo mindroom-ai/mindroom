@@ -18,6 +18,19 @@ import type {
 const expired = "Codex sign-in expired. Try again.";
 type Action = "connect" | "cancel" | "disconnect";
 type Account = ModelAccount | SharedModelAccount;
+type UpdateAccount = (
+  connection: string | undefined,
+  update: (account: Account) => Account | null,
+) => void;
+
+const allowanceTime = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+const usedPercent = new Intl.NumberFormat(undefined, {
+  style: "percent",
+  maximumFractionDigits: 1,
+});
 
 function DeviceCode({ challenge }: { challenge: ModelAccountChallenge }) {
   const [feedback, setFeedback] = useState("");
@@ -77,9 +90,13 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
     );
     setUsageRevision((value) => value + 1);
   }, []);
-  const remove = useCallback((connection?: string) => {
+  const updateAccount = useCallback<UpdateAccount>((connection, update) => {
     setAccounts((current) =>
-      current.filter((row) => row.connection !== connection),
+      current.flatMap((account) => {
+        const next =
+          account.connection === connection ? update(account) : account;
+        return next ? [next] : [];
+      }),
     );
   }, []);
 
@@ -165,7 +182,7 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
       {accounts.map((account) => (
         <ModelAccountRow
           key={account.connection ?? "default"}
-          initial={account}
+          account={account}
           named={named}
           path={path}
           shared={shared}
@@ -173,7 +190,7 @@ export function ModelAccounts({ shared = false }: { shared?: boolean }) {
           usage={usage.find(
             (reading) => reading.connection === (account.connection ?? null),
           )}
-          onRemove={remove}
+          updateAccount={updateAccount}
           onRefreshUsage={refreshUsage}
         />
       ))}
@@ -205,18 +222,32 @@ function ConnectionUsage({
           </strong>
         )}
       </p>
+      <p className="text-xs text-muted-foreground">
+        From configured agents and other visible sessions.
+      </p>
       {connected && observed && windows.length > 0 && (
         <div className="space-y-1 rounded-md bg-muted/50 px-3 py-2">
           <p className="font-medium">
             ChatGPT allowance · last reported{" "}
-            {new Date(observed).toLocaleString()}
+            <time dateTime={observed}>
+              {allowanceTime.format(new Date(observed))}
+            </time>
           </p>
           {windows.map((window) => (
             <p key={window.id} className="text-muted-foreground">
-              {window.label}: {window.used_percent}% used
-              {window.resets_at
-                ? ` · Resets ${new Date(window.resets_at).toLocaleString()}`
-                : ""}
+              {window.label}:{" "}
+              <strong className="font-semibold text-foreground">
+                {usedPercent.format(window.used_percent / 100)} used
+              </strong>
+              {window.resets_at && (
+                <>
+                  {" "}
+                  · Resets{" "}
+                  <time dateTime={window.resets_at}>
+                    {allowanceTime.format(new Date(window.resets_at))}
+                  </time>
+                </>
+              )}
             </p>
           ))}
         </div>
@@ -226,26 +257,25 @@ function ConnectionUsage({
 }
 
 function ModelAccountRow({
-  initial,
+  account,
   named,
   path,
   shared,
   send,
   usage,
-  onRemove,
+  updateAccount,
   onRefreshUsage,
 }: {
-  initial: Account;
+  account: Account;
   named: boolean;
   path: string;
   shared: boolean;
   send: typeof requestConnection;
   usage?: ModelAccountUsage;
-  onRemove: (connection?: string) => void;
+  updateAccount: UpdateAccount;
   onRefreshUsage: (connection?: string) => void;
 }) {
-  const [account, setAccount] = useState(initial);
-  const { connection } = initial;
+  const { connection } = account;
   const headingId = useId();
   const [busy, setBusy] = useState<Action | null>(null);
   const [refresh, setRefresh] = useState(false);
@@ -276,12 +306,15 @@ function ModelAccountRow({
           { unavailableDetail: true },
         );
         if (!signal.aborted)
-          setAccount((current) => ({ ...current, challenge: next }));
+          updateAccount(connection, (current) => ({
+            ...current,
+            challenge: next,
+          }));
       } else {
         await send<void>(endpoint, signal, "POST");
         if (signal.aborted) return;
         // The mutation succeeded even if its status read fails.
-        setAccount((current) => ({
+        updateAccount(connection, (current) => ({
           ...current,
           challenge: null,
           ...(action === "disconnect" && {
@@ -319,11 +352,10 @@ function ModelAccountRow({
         );
         if (signal.aborted) return;
         const next = accounts.find((row) => row.connection === connection);
-        if (next) {
-          setAccount(next);
-          if (pending && next.challenge?.status !== "pending" && !shared)
-            onRefreshUsage(connection);
-        } else onRemove(connection);
+        // A whole-list response can be stale for a sibling with a concurrent action. Only update this row.
+        updateAccount(connection, () => next ?? null);
+        if (pending && next && next.challenge?.status !== "pending" && !shared)
+          onRefreshUsage(connection);
       } catch (cause) {
         if (!signal.aborted)
           setError({
@@ -347,13 +379,13 @@ function ModelAccountRow({
     busy,
     connection,
     onRefreshUsage,
-    onRemove,
     path,
     pending,
     refresh,
     retryStatus,
     send,
     shared,
+    updateAccount,
   ]);
 
   const message =

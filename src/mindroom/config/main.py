@@ -31,6 +31,7 @@ from mindroom.agent_policy import (
     resolve_agent_policy_index,
     unsupported_team_agent_message,
 )
+from mindroom.budgets.pricing import is_priced_model
 from mindroom.config.access import OwnerPlaceholderUserIds, RoomDefaultsConfig
 from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig  # noqa: TC001
 from mindroom.config.ai_policy import AIPolicyConfig  # noqa: TC001 - Pydantic needs the runtime model
@@ -604,12 +605,14 @@ class Config(BaseModel):
         if fallback not in self.models:
             msg = self._unknown_model_message("budgets fallback_model", fallback)
             raise ValueError(msg)
-        # Budget substitution happens before the provider builds its fallback chain, so it must be safe as a new root.
-        named = [model for model in self.models.values() if model.codex_connection is not None]
-        if self.models[fallback].codex_connection is not None or any(
-            not allows_connection_fallback(model, self.models[ref])
-            for model in named
-            for ref in (fallback, *fallback_references(self.models, fallback))
+        # Substitution starts a new chain. Check it only for named routes the budget can actually substitute.
+        destination = self.models[fallback]
+        chain = (destination, *(self.models[ref] for ref in fallback_references(self.models, fallback)))
+        if destination.codex_connection is not None or any(
+            model.codex_connection is not None
+            and any(not allows_connection_fallback(model, candidate) for candidate in chain)
+            and is_priced_model(self, name)
+            for name, model in self.models.items()
         ):
             msg = "budgets.fallback_model and its fallbacks cannot switch Codex connections"
             raise ValueError(msg)

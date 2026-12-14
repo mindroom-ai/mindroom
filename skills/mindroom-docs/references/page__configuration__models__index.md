@@ -376,7 +376,12 @@ Connect both accounts in [Connections](https://docs.mindroom.chat/connections-po
 The work model can use `approved_api` only when configured as shown and allowed by [AI policy](https://docs.mindroom.chat/ai-policy/) and [budgets](https://docs.mindroom.chat/budgets/); that sends the conversation to the API and can incur charges.
 The personal model has no fallback in this example.
 Automatic fallback can use aliases on the selected named Codex connection, but cannot switch Codex connections or enter a named connection from an API model, even through another fallback model.
-If you use a budget substitution model with named connections, keep that model and its fallback chain off Codex.
+A dedicated [compaction model](https://docs.mindroom.chat/configuration/history/#agent-compaction-settings) also will not reuse the active turn's Codex connection if it belongs to a different slot.
+That also skips warm idle compaction when it would use a different connection.
+For a named Codex summary model, list any approved API fallback in its fallback chain rather than relying on the active turn's model.
+`budgets.fallback_model` cannot target a named connection.
+When a named connection has a priced model, including a price inherited from an alias with the same provider and upstream model ID, keep the budget fallback and its chain off Codex.
+Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
 Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
 
 | Model | Model ID | Best fit |

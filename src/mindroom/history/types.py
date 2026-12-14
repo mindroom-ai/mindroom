@@ -422,6 +422,8 @@ class ResolvedHistoryExecutionPlan:
     fit_limit_tokens: int | None = None
     # The active model's window before any replay cap or reserve, including an explicit turn override.
     active_context_window: int | None = None
+    # A warm or implicit summary may reuse the active provider only within the same Codex connection.
+    can_summarize_on_active_connection: bool = True
 
 
 @dataclass(frozen=True)
