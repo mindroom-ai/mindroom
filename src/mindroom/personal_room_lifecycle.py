@@ -22,6 +22,7 @@ from mindroom.matrix.personal_room_store import (
 )
 from mindroom.matrix.personal_rooms import (
     PersonalRoomLinkError,
+    PersonalRoomMembershipPendingError,
     PersonalRoomRosterMismatchError,
     PersonalRoomValidationError,
     is_onboarding_room_member,
@@ -115,6 +116,7 @@ class PersonalRoomLifecycle:
     # The owner account's client while it runs, for the optional admin join and root Space link.
     owner_client: Callable[[], nio.AsyncClient | None]
     lookup_steward: Callable[[str], PersonalRoomLifecycle | None]
+    accepting_work: Callable[[], bool] = field(kw_only=True)
     # A live join and a reconciliation pass can both reach one user; only one may register the account.
     _provisioning: set[tuple[str, str]] = field(default_factory=set, init=False)
     _reconciled: bool = field(default=False, init=False)
@@ -133,6 +135,8 @@ class PersonalRoomLifecycle:
     # The personal room and unattested members each candidate last reported, warned about only when they change.
     # Kept across reloads, which each user's provisioning from a template requests.
     _roster_mismatches: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = field(default_factory=dict, init=False)
+    # Grant-blocked candidates, with the room checked (lobby or welcome room) and whether it can now be decided.
+    _pending_grants: dict[tuple[str, str], tuple[str, Callable[[], bool]]] = field(default_factory=dict, init=False)
     # Candidates whose personal room's membership changed since their last attempt, retried without their delay.
     _membership_changed: set[tuple[str, str]] = field(default_factory=set, init=False)
     # Recently reported membership events, in arrival order.
@@ -159,22 +163,33 @@ class PersonalRoomLifecycle:
         settings = self.runtime.config.personal_rooms
         return settings is not None and room_id in resolve_room_aliases(settings.onboarding_rooms, self.runtime_paths)
 
-    def config_changed(self) -> None:
-        """Revisit existing records and optional backfill after a configuration reload."""
+    def config_changed(self, *, reconcile: bool = False) -> None:
+        """Invalidate old results and revisit queued work under the current configuration."""
+        reconcile |= bool(self._pending_grants or self._retry_candidates or self._reconciliation_task)
         self._config_revision += 1
         self._reconciled = False
         self._completed_candidates.clear()
         self._candidate_backoff.clear()
+        self._pending_grants.clear()
         self._next_reconciliation_at = 0.0
+        if self.runtime.config.personal_rooms is None:
+            self._retry_candidates.clear()
+        elif reconcile:
+            self._reconcile_now()
 
     def target_ready(self) -> None:
-        """Reconcile at once because a user's own agent has just finished its first sync."""
-        self._reconcile_now()
+        """Resume onboarding when a serving agent completes its first sync."""
+        settings = self.runtime.config.personal_rooms
+        if settings is not None and self._uses_template(settings):
+            # A pass can skip an unsynced per-user agent, so that user's work needs another look at once.
+            self._reconcile_now()
+        else:
+            # A static target gates the whole pass. Reconsider it without resetting its cooldown or backoffs.
+            self.schedule_reconciliation()
 
     def root_space_ready(self) -> None:
         """Revisit records that may have reconciled before room setup made the root Space available."""
-        self.config_changed()
-        self._reconcile_now()
+        self.config_changed(reconcile=True)
 
     def membership_changed(self, room_id: str, event_id: str) -> None:
         """Retry at once each requester whose personal room is this room and failed its imported-roster check.
@@ -189,6 +204,29 @@ class PersonalRoomLifecycle:
         if self._changes_during_attempt is not None:
             self._changes_during_attempt.add(room_id)
         self._retry_at_once({candidate for candidate, (room, _) in self._roster_mismatches.items() if room == room_id})
+
+    def reply_memberships_published(self, live_join: tuple[str, str] | None = None) -> None:
+        """Nudge reconciliation when a blocked authorization can now be decided."""
+        if live_join is not None:
+            pending = self._pending_grants.get(live_join)
+            if pending is not None and pending[0] == live_join[1]:
+                # Only the exact lobby waiter may be nudged here; don't read policy on the live transition lane.
+                asyncio.get_running_loop().call_soon(self._reconcile_now)
+        elif any(resolved() for _, resolved in self._pending_grants.values()):
+            self._reconcile_now()
+
+    def _wait_for_grant(
+        self,
+        candidate: tuple[str, str],
+        error: PersonalRoomMembershipPendingError,
+        revision: int,
+    ) -> None:
+        if revision == self._config_revision:
+            self._pending_grants[candidate] = (error.room_id, error.resolved)
+            if not error.resolved():
+                return
+        # A publication or config reload may have overtaken the attempt as it unwound.
+        self._reconcile_now()
 
     def _retry_at_once(self, candidates: set[tuple[str, str]]) -> None:
         """Mark candidates to retry without their delay, starting a pass only for ones not marked yet."""
@@ -215,7 +253,7 @@ class PersonalRoomLifecycle:
 
     def _reconciliation_ready(self, settings: PersonalRoomsConfig) -> bool:
         """Whether a pass can start; each user's own agent is checked per candidate instead."""
-        if self.runtime.client is None:
+        if self.runtime.client is None or not self.accepting_work():
             return False
         if self._uses_template(settings):
             return True
@@ -292,6 +330,7 @@ class PersonalRoomLifecycle:
         An unsynced agent's membership changes wait for its sync to catch up,
         which would stall the pass for every other user.
         """
+        self._pending_grants.pop((user_id, source_room_id), None)
         settings = self.runtime.config.personal_rooms
         if (
             settings is None
@@ -394,13 +433,13 @@ class PersonalRoomLifecycle:
         on restart or configuration reload. Any other failure, such as a
         requester whose server refuses the invite, also settles the event and
         hands the trigger to reconciliation, which retries it after doubling
-        delays up to hourly. A personal-room agent that is not connected yet
-        still raises, so the journal keeps the trigger across restarts until
-        that agent is ready. A requester's own agent that is still starting
-        settles the event and hands the trigger to reconciliation without a
-        delay, and that agent's first sync asks for a pass at once.
+        delays up to hourly. The journal keeps a trigger for a disconnected
+        static target across restarts. A requester's own agent still starting
+        or an unresolved reply grant hands the trigger to reconciliation;
+        the dependency's owner asks for a pass once it is ready.
         """
         candidate = (user_id, source_room_id)
+        revision = self._config_revision
         try:
             await self._onboard(user_id, source_room_id, reinvite_departed_owner=reinvite_departed_owner)
         except _TargetNotReadyError:
@@ -408,6 +447,9 @@ class PersonalRoomLifecycle:
         except _TargetPendingError:
             logger.info("Personal agent is starting", user_id=user_id, room_id=source_room_id)
             self._queue_retry(candidate, reinvite_departed_owner=reinvite_departed_owner)
+        except PersonalRoomMembershipPendingError as error:
+            self._queue_retry(candidate, reinvite_departed_owner=reinvite_departed_owner)
+            self._wait_for_grant(candidate, error, revision)
         except PersonalRoomLinkError:
             # A baseline claim holder need not be the steward that reads recorded intent.
             if (steward := self.lookup_steward(source_room_id)) is not None:
@@ -443,6 +485,8 @@ class PersonalRoomLifecycle:
 
     def _queue_retry(self, candidate: tuple[str, str], *, reinvite_departed_owner: bool) -> None:
         """Hand a live trigger that did not finish to the next reconciliation pass."""
+        if self.runtime.config.personal_rooms is None:
+            return
         self._retry_candidates[candidate] = reinvite_departed_owner or self._retry_candidates.get(candidate, False)
         self._completed_candidates.discard(candidate)
         self._reconciled = False
@@ -616,6 +660,7 @@ class PersonalRoomLifecycle:
             # Forget what requesters whose intent is gone last reported.
             self._roster_mismatches = {key: seen for key, seen in self._roster_mismatches.items() if key in candidates}
             self._failure_streaks = {key: seen for key, seen in self._failure_streaks.items() if key in candidates}
+            self._pending_grants = {key: seen for key, seen in self._pending_grants.items() if key in candidates}
             self._membership_changed &= candidates
         for candidate in sorted(candidates - self._completed_candidates):
             if revision != self._config_revision:
@@ -628,7 +673,7 @@ class PersonalRoomLifecycle:
             self._reconciled, self._reconciled_rooms = True, stewarded
 
     async def _reconcile_candidate(self, candidate: tuple[str, str], revision: int) -> bool:
-        """Retry one candidate when due or its personal room's membership changed; False leaves it pending."""
+        """Retry one candidate when due or nudged; False leaves it pending."""
         previous = self._candidate_backoff.get(candidate)
         if previous is not None and monotonic() < previous.retry_at and candidate not in self._membership_changed:
             return False
@@ -642,6 +687,10 @@ class PersonalRoomLifecycle:
             await self._onboard(user_id, room_id, reinvite_departed_owner=reinvite_departed_owner)
         except _TargetPendingError:
             # The user's own agent is starting; its first sync asks for the next pass.
+            return False
+        except PersonalRoomMembershipPendingError as error:
+            # Like an agent still starting, this is an outstanding dependency. The grant owner logs failed reads.
+            self._wait_for_grant(candidate, error, revision)
             return False
         except Exception as error:
             backoff = _next_backoff(previous)

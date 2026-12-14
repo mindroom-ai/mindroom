@@ -393,6 +393,7 @@ class AgentBot:
             lambda room, sender: None if (bot := orchestrator.room_poster(room, sender)) is None else bot.client,
             lambda: orchestrator.running_entity_client(ROUTER_AGENT_NAME),
             lambda room: None if (bot := orchestrator.room_steward(room)) is None else bot._personal_room_lifecycle,
+            accepting_work=lambda: self.accepting_work,
         )
         self._room_lifecycle = BotRoomLifecycle(
             BotRoomLifecycleDeps(
@@ -2484,8 +2485,12 @@ class AgentBot:
         return PersonalRoomTarget(target.personal_rooms, target.first_sync_complete)
 
     def personal_room_target_ready(self) -> None:
-        """Onboard a user at once where this bot observes onboarding, because their own agent finished its first sync."""
+        """Revisit observed onboarding when its serving agent finishes its first sync."""
         self._personal_room_lifecycle.target_ready()
+
+    def personal_room_reply_memberships_published(self, live_join: tuple[str, str] | None = None) -> None:
+        """Revisit onboarding once its pending reply authorization resolves."""
+        self._personal_room_lifecycle.reply_memberships_published(live_join)
 
     def personal_room_root_space_ready(self) -> None:
         """Revisit personal rooms now that their root Space is available."""

@@ -1384,6 +1384,13 @@ class Config(BaseModel):
         """Return the template and owner of one generated agent, or None for an authored agent."""
         return self._personal_agent_instances.get(agent_name)
 
+    def personal_room_settings_for(self, agent_name: str) -> PersonalRoomsConfig | None:
+        """Return the settings this agent serves, directly or as an instance of the named template."""
+        settings = self.personal_rooms
+        instance = self.personal_agent_instance(agent_name)
+        target = agent_name if instance is None else instance.template
+        return settings if settings is not None and settings.agent == target else None
+
     def generated_agent(self, agent_name: str) -> GeneratedAgentInfo | None:
         """Return whether one personal or created agent was created and its allowed tools, or None for an authored one."""
         return self._generated_agents.get(agent_name)
