@@ -462,18 +462,25 @@ def should_send_oversized_nonterminal_streaming_edit(
     if not isinstance(source_content, dict) or not _is_nonterminal_stream_content(source_content):
         return True
 
-    event_size = calculate_event_size(edit_content)
-    if event_size <= EDIT_MESSAGE_SIZE_LIMIT:
-        return True
-    if REASONING_CONTENT_KEY in source_content:
-        # Reasoning is cut to fit an edit that is ordinary without it, so only the rest can make one oversized. An
-        # oversized edit carries a bounded part of it, which its size paces as the upload it is.
-        without_reasoning = {key: value for key, value in edit_content.items() if key != REASONING_CONTENT_KEY}
-        without_reasoning["m.new_content"] = {
+    has_reasoning = REASONING_CONTENT_KEY in source_content
+    measured_content = edit_content
+    if has_reasoning:
+        # Delivery cuts reasoning to fit an edit that is ordinary without it.
+        measured_content = {key: value for key, value in edit_content.items() if key != REASONING_CONTENT_KEY}
+        measured_content["m.new_content"] = {
             key: value for key, value in source_content.items() if key != REASONING_CONTENT_KEY
         }
-        if calculate_event_size(without_reasoning) <= EDIT_MESSAGE_SIZE_LIMIT:
-            return True
+    event_size = calculate_event_size(measured_content)
+    if event_size <= EDIT_MESSAGE_SIZE_LIMIT:
+        return True
+
+    key = (room_id, original_event_id)
+    now = monotonic()
+    _prune_expired_oversized_nonterminal_streaming_edit_rate_limits(now)
+    if key in _oversized_nonterminal_streaming_edit_next_allowed_at:
+        return False
+
+    if has_reasoning:
         reasoning = source_content[REASONING_CONTENT_KEY]
         text = reasoning.get("text") if isinstance(reasoning, dict) else None
         if isinstance(text, str) and len(text) > _PROGRESS_SIDECAR_REASONING_CHARACTERS:
@@ -484,14 +491,9 @@ def should_send_oversized_nonterminal_streaming_edit(
             if isinstance(segments, list):
                 end = utf16_length(kept)
                 reasoning["segments"] = [segment for segment in segments if segment["start"] < end]
-        without_reasoning["m.new_content"][REASONING_CONTENT_KEY] = reasoning
-        event_size = calculate_event_size(without_reasoning)
+        measured_content["m.new_content"][REASONING_CONTENT_KEY] = reasoning
+        event_size = calculate_event_size(measured_content)
 
-    key = (room_id, original_event_id)
-    now = monotonic()
-    _prune_expired_oversized_nonterminal_streaming_edit_rate_limits(now)
-    if key in _oversized_nonterminal_streaming_edit_next_allowed_at:
-        return False
     # Each allowed oversized edit uploads a fresh full-content sidecar, so the
     # wait grows with its size and bounds the average upload rate per stream.
     min_interval = max(
