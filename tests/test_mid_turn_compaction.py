@@ -52,6 +52,7 @@ from mindroom.history.storage import (
     read_scope_state,
     update_pruned_tool_outputs,
 )
+from mindroom.history.summary_call import SummaryBudgetExceededError
 from mindroom.history.summary_message import is_compaction_summary, is_scope_summary, summary_follows
 from mindroom.history.tool_output_lookup import ToolOutputReader, bind_tool_output_reader
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
@@ -824,14 +825,15 @@ async def test_failed_mid_turn_compaction_does_not_retry_in_the_same_run(
     tmp_path: Path,
     summary_calls: SummaryCalls,
 ) -> None:
-    config, paths = _config(tmp_path)
+    config, paths = _config(tmp_path, context_window=12_000, replay_window_tokens=4_000)
     summary_calls.fail = True
     model = ToolLoopModel(tool_rounds=6)
 
     output = await _run(_Agent(model, config, paths), "Do the task")
 
     assert str(output.content).endswith("done")
-    assert len(summary_calls.inputs) == 1
+    # One fold tries both the configured summary provider and the active-model fallback.
+    assert len(summary_calls.inputs) == 2
     assert not any(is_compaction_summary(message) for request in model.requests for message in request.messages)
 
 
@@ -840,7 +842,7 @@ async def test_failed_mid_turn_compaction_does_not_carry_into_the_next_run(
     tmp_path: Path,
     summary_calls: SummaryCalls,
 ) -> None:
-    config, paths = _config(tmp_path)
+    config, paths = _config(tmp_path, context_window=12_000, replay_window_tokens=4_000)
     summary_calls.fail = True
     model = ToolLoopModel(tool_rounds=6)
     agent = _Agent(model, config, paths)
@@ -2488,7 +2490,7 @@ async def test_failure_in_a_later_chunk_of_the_turn_commits_nothing(
     summary_calls: SummaryCalls,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config, paths = _config(tmp_path, summary_context_window=6_000)
+    config, paths = _config(tmp_path, context_window=12_000, replay_window_tokens=4_000, summary_context_window=6_000)
     storage = create_session_storage("test_agent", config, paths, execution_identity=None)
     seed_session(storage, _session("session-1"))
 
@@ -2505,7 +2507,7 @@ async def test_failure_in_a_later_chunk_of_the_turn_commits_nothing(
     output = await _run(_scoped_agent(model, config, paths, storage), "Do the task")
 
     assert str(output.content).endswith("done")
-    assert len(summary_calls.inputs) == 2
+    assert len(summary_calls.inputs) == 3  # The later chunk failed on both summary routes.
     # The second chunk failed, so nothing was written and the request kept every exchange unchanged.
     assert not any(is_compaction_summary(message) for request in model.requests for message in request.messages)
     assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
@@ -2551,7 +2553,8 @@ async def test_rolling_back_a_partial_compaction_keeps_an_earlier_one(
         with pytest.raises(asyncio.CancelledError):
             await _run(agent, "Do the task")
     else:
-        await _run(agent, "Do the task")
+        with pytest.raises(SummaryBudgetExceededError):
+            await _run(agent, "Do the task")
 
     assert len(attempts) >= 2
     assert attempts[1] == 2
@@ -2911,7 +2914,7 @@ async def test_a_fold_that_loses_its_append_reports_the_change_and_keeps_the_req
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A fold another writer outran stores nothing, leaves the request whole, and says the conversation changed."""
-    config, paths = _config(tmp_path)
+    config, paths = _config(tmp_path, context_window=12_000, replay_window_tokens=4_000)
     storage = seeded_storage(config, paths)
     model = ToolLoopModel(tool_rounds=5)
     lifecycle = RecordingCompactionLifecycle()
@@ -2935,7 +2938,7 @@ async def test_a_storage_failure_while_folding_costs_no_reply(
     failing: str,
 ) -> None:
     """A fold whose stored conversation cannot be read or appended to stores nothing and sends the turn whole."""
-    config, paths = _config(tmp_path)
+    config, paths = _config(tmp_path, context_window=12_000, replay_window_tokens=4_000)
     storage = seeded_storage(config, paths)
     model = ToolLoopModel(tool_rounds=5)
     failures: list[str] = []
@@ -2970,7 +2973,7 @@ async def test_transient_conversation_changed_does_not_permanently_disable_mid_t
     conflict: str,
 ) -> None:
     """A transient stale basis or rejected CAS append skips that attempt without disabling later mid-turn retries."""
-    config, paths = _config(tmp_path)
+    config, paths = _config(tmp_path, context_window=12_000, replay_window_tokens=4_000)
     storage = seeded_storage(config, paths)
     model = ToolLoopModel(tool_rounds=5)
     real_read_fold_basis = read_fold_basis
@@ -3168,7 +3171,7 @@ async def test_indirect_compaction_failure_reaches_the_continuing_model(
     strict: bool,
     image: bool,
 ) -> None:
-    config, paths = _config(tmp_path, enabled=False)
+    config, paths = _config(tmp_path, enabled=False, context_window=8_000)
 
     def outer_tool() -> ToolValue:
         return ToolValue(content="outer result", images=(Image(content=b"image", format="png"),) if image else ())
@@ -3177,8 +3180,13 @@ async def test_indirect_compaction_failure_reaches_the_continuing_model(
         [calls(tool_call("outer_tool", "outer-call")), answer("Done")],
         capabilities=Capabilities(strict_tool_continuation=strict),
     )
-    failing = summary_model(RuntimeError("summary unavailable"))
-    install_model_providers(monkeypatch, {"summary": failing})
+    install_model_providers(monkeypatch, {"summary": summary_model()})
+
+    async def fail_summary(*_args: object, **_kwargs: object) -> Never:
+        msg = "summary unavailable"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(mid_turn_compaction, "summarize_runs", fail_summary)
 
     def queue_from_inner_tool(state: LoopState) -> None:
         if any(m.tool_call_id == "outer-call" for m in state.messages[-2:]):
@@ -3190,7 +3198,6 @@ async def test_indirect_compaction_failure_reaches_the_continuing_model(
         "Do the task",
     )
 
-    assert len(failing.requests) == 1
     failure = "Error: Mid-turn compaction failed (summary unavailable); context was NOT compacted."
     messages = model.requests[1].messages
     if strict:
@@ -3392,7 +3399,7 @@ async def test_oversized_native_request_in_a_stored_conversation_covers_the_turn
 
 @pytest.mark.asyncio
 async def test_failed_text_fallback_keeps_native_compaction(tmp_path: Path, summary_calls: SummaryCalls) -> None:
-    config, paths = _config(tmp_path)
+    config, paths = _config(tmp_path, context_window=12_000, replay_window_tokens=4_000)
     summary_calls.fail = True
     model = ToolLoopModel(tool_rounds=5)
 
@@ -4288,14 +4295,9 @@ async def test_scoped_mid_turn_rewrite_failure_aborts_before_commit_and_leaves_s
     monkeypatch.setattr(model, "request_tokens", size_rewritten_request)
 
     agent = _scoped_agent(model, config, paths, storage, lifecycle=lifecycle, turn_recorder=recorder)
-    with tool_runtime_context(hook_context):
-        if rewritten_tokens is None:
-            output = await _run(agent, "Do the task")
-            assert COMPACTED_REQUESTS_METADATA_KEY not in (output.metadata or {})
-        else:
-            with pytest.raises(HistorySummaryBudgetError):
-                await _run(agent, "Do the task")
-            assert len(model.requests) < model.tool_rounds + 1  # Never dispatch the over-hard-limit original.
+    with tool_runtime_context(hook_context), pytest.raises(SummaryBudgetExceededError):
+        await _run(agent, "Do the task")
+    assert len(model.requests) < model.tool_rounds + 1  # Never dispatch the over-hard-limit original.
 
     assert summary_calls.inputs
     assert append_calls == 0
@@ -4384,7 +4386,7 @@ async def test_failed_summary_fallback_cannot_hide_a_rewrite_budget_rejection(
         lifecycle=lifecycle,
     )
 
-    with tool_runtime_context(hook_context), pytest.raises(HistorySummaryBudgetError):
+    with tool_runtime_context(hook_context), pytest.raises(SummaryBudgetExceededError):
         await _run(agent, "Review the sample report.")
 
     assert attempts[0] == "sizing rejected"
@@ -4394,6 +4396,44 @@ async def test_failed_summary_fallback_cannot_hide_a_rewrite_budget_rejection(
     if store is not None:
         assert folds_of(store, TEST_AGENT_SCOPE.key) == []
         assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionLifecycleFailure]
+
+
+@pytest.mark.asyncio
+async def test_scoped_summary_budget_rejection_before_rewrite_cannot_dispatch_oversized_original(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _config(tmp_path)
+    config.models["summary"].fallbacks = ["backup"]
+    config.models["backup"] = ModelConfig(provider="openai", id="backup-model", context_window=100_000)
+    primary = summary_model("Short summary.")
+    backup = summary_model(RuntimeError("Backup summary provider unavailable"), model_id="backup-model")
+    install_model_providers(monkeypatch, {"summary": primary, "backup": backup})
+    model = ScriptedModel([calls(tool_call("probe", "sample")), answer("Unexpected dispatch")])
+    checked_rewrite: list[ModelRequest] = []
+    size_request = model.request_tokens
+
+    def size_with_no_room_for_summary(request: ModelRequest, *, start: int = 0) -> int:
+        if len(request.messages) > 1 and any(is_scope_summary(m) for m in request.messages):
+            checked_rewrite.append(request)
+        if any(m.role == "tool" for m in request.messages):
+            return 4_100
+        if any(m.ephemeral and 'key="untrusted_tool_results"' in m.get_content_string() for m in request.messages):
+            return 3_501  # Even the minimum recovery packet exhausts the 3,500-token budget.
+        return size_request(request, start=start)
+
+    monkeypatch.setattr(model, "request_tokens", size_with_no_room_for_summary)
+    lifecycle = RecordingCompactionLifecycle()
+    store = seeded_storage(config, paths)
+    agent = _scoped_agent(model, config, paths, store, lifecycle=lifecycle)
+    with pytest.raises(SummaryBudgetExceededError, match="4,100 estimated tokens; 3,500 available"):
+        await _run(agent, "Review the sample report.")
+
+    assert len(primary.requests) == len(backup.requests) == 1
+    assert checked_rewrite == []
+    assert len(model.requests) == 1
+    assert folds_of(store, TEST_AGENT_SCOPE.key) == []
+    assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionLifecycleFailure]
 
 
 @pytest.mark.asyncio

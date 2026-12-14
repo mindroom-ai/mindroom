@@ -1423,4 +1423,5 @@ async def test_a_member_run_whose_compaction_failed_leaves_its_sibling_run_compa
     assert summary_calls.inputs
     assert writer.compacted_tasks() == ["Task B"]
     _record, members = team.stored_runs()
-    assert sorted(str(member.content) for member in members) == ["Task A done", "Task B done"]
+    assert [member.content for member in members if member.status is RunStatus.completed] == ["Task B done"]
+    assert [member.status for member in members if member.content != "Task B done"] == [RunStatus.error]

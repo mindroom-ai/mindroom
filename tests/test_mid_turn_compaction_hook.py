@@ -101,7 +101,7 @@ async def test_a_text_fallback_on_a_native_route_stops_asking_the_provider_to_co
     On the Responses wire that means no ``context_management`` and the route's own storage setting again; a failed
     fallback changes nothing, so the provider keeps compacting.
     """
-    config, runtime_paths = _small_window_config(tmp_path)
+    config, runtime_paths = _small_window_config(tmp_path, context_window=30_000)
 
     install_model_providers(monkeypatch, {"summary": summary_model()})
 
@@ -202,12 +202,16 @@ def _responses_body(request: ModelRequest) -> dict[str, object]:
     return {**kwargs, **kwargs.get("extra_body", {})}
 
 
-def _small_window_config(tmp_path: Path) -> tuple[Config, RuntimePaths]:
+def _small_window_config(tmp_path: Path, *, context_window: int = 4_000) -> tuple[Config, RuntimePaths]:
     return _make_config(
         tmp_path,
-        defaults_compaction=CompactionConfig(model="summary", reserve_tokens=500),
+        defaults_compaction=CompactionConfig(
+            model="summary",
+            reserve_tokens=500,
+            replay_window_tokens=4_000 if context_window > 4_000 else None,
+        ),
         models={
-            "default": ModelConfig(provider="openai", id="test-model", context_window=4000),
+            "default": ModelConfig(provider="openai", id="test-model", context_window=context_window),
             "summary": ModelConfig(provider="openai", id="summary-model", context_window=100_000),
         },
     )
@@ -338,11 +342,13 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         "explicit-window": 48_000,
         "inherit-runtime-window": None,
         "retag-active": None,
+        "deny-local-fold": 16_000,
+        "deny-scoped-fold": 16_000,
     }.get(change, 8_000)
     uses_pinned_window = change in {"explicit-window", "inherit-runtime-window", "retag-active"}
     compaction = CompactionConfig(
         reserve_tokens=500,
-        replay_window_tokens=8_000 if change == "enable" else None,
+        replay_window_tokens=8_000 if change == "enable" or change.startswith("deny-") else None,
     )
     config, paths = _make_config(
         tmp_path,
@@ -531,9 +537,15 @@ async def test_failed_automatic_compaction_retries_after_config_reload(
 ) -> None:
     """A failed fold is not retried until the operator reloads the repaired summary route."""
     config, paths = _small_window_config(tmp_path)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.replay_window_tokens = 1_500
     reloaded = config.model_copy(deep=True)
     reloaded.models["summary"].id = "repaired-summary"
     current = config
+
+    def collect_sample() -> str:
+        """Exceed the replay target while leaving room in the working model's window."""
+        return "sample " * 640
 
     def reload_config() -> str:
         """Publish a working summary route after another request on the broken config."""
@@ -560,8 +572,8 @@ async def test_failed_automatic_compaction_retries_after_config_reload(
     monkeypatch.setattr(provider_registry, "build_single_model_provider", build_provider)
     model = ScriptedModel(
         [
-            calls(tool_call("probe", "first")),
-            calls(tool_call("probe", "second")),
+            calls(tool_call("collect_sample", "first")),
+            calls(tool_call("collect_sample", "second")),
             calls(tool_call("reload_config", "reload")),
             answer("Done."),
         ],
@@ -570,7 +582,7 @@ async def test_failed_automatic_compaction_retries_after_config_reload(
     with live_config_context(lambda: current):
         _, record = await collect(
             run_agent(
-                spec(model, toolkit(probe, reload_config)),
+                spec(model, toolkit(collect_sample, reload_config)),
                 [Message(role="user", content="Do the task")],
                 ctx=context(),
                 hooks=LoopHooks(before_request=(hook,)),
@@ -1286,7 +1298,7 @@ async def test_tools_the_request_defers_stay_out_of_its_size(
     deferred: bool,
 ) -> None:
     """A definition the request leaves to tool search costs nothing until a search loads it, so it never compacts."""
-    config, runtime_paths = _small_window_config(tmp_path)
+    config, runtime_paths = _small_window_config(tmp_path, context_window=48_000)
     install_model_providers(monkeypatch, {"summary": summary_model()})
     summaries: list[object] = []
 
@@ -1317,7 +1329,7 @@ async def test_tools_the_request_defers_stay_out_of_its_size(
     )
 
     assert record.content == "done"
-    # The 80,000-character definition alone exceeds the 4,000-token window; deferred, the request fits.
+    # The 80,000-character definition alone exceeds the replay window; deferred, the request fits it.
     assert len(summaries) == (0 if deferred else 1)
 
 
