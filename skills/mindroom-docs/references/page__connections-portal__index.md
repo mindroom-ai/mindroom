@@ -107,7 +107,8 @@ If your operator configured [named Codex connections](https://docs.mindroom.chat
 Each row shows reported tokens for that connection over the last seven days, from currently configured agents and other visible sessions.
 Removing an agent can lower this total even if its sessions are still on disk.
 This is not an estimate of your subscription allowance; older untracked requests and API fallbacks are not included.
-If Codex reported usage limits on a recent reply, the row also shows the last reported allowance usage and resets for the current sign-in; Connections does not make requests to refresh those limits.
+The row also shows the last reported allowance usage for the current sign-in, but only for windows whose Codex-reported reset time is still in the future.
+Connections does not make requests to refresh those limits.
 
 If your login is missing or no longer works, eligible replies use the configured fallback and MindRoom posts a one-time notice; without a fallback, sign in and retry the reply.
 Background system tasks without a requester identity, such as routing and thread summaries, use the configured fallback model instead of a personal Codex sign-in.

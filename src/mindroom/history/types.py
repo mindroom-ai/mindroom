@@ -73,6 +73,7 @@ _CompactionDecisionMode = Literal["none", "required"]
 CompactionReplyOutcome = Literal["none", "success", "failed", "timeout"]
 CompactionLifecycleStatus = Literal["failed", "timeout"]
 CompactionAvailabilityReason = Literal[
+    "active_connection_changed",
     "no_context_window",
     "non_positive_summary_input_budget",
     "summary_input_budget_without_retry_headroom",

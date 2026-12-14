@@ -520,6 +520,84 @@ async def test_mid_turn_active_fallback_resolves_the_right_route_after_reload(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pinned", "live", "explicit", "expected"),
+    [
+        ("work", "personal", False, None),
+        (None, "personal", False, None),
+        ("work", "work", False, "default"),
+        ("work", "personal", True, "summary"),
+        (None, None, False, "default"),
+    ],
+    ids=["changed-slot", "entered-slot", "same-slot", "explicit", "unnamed"],
+)
+async def test_mid_turn_reloaded_implicit_summary_cannot_change_connections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pinned: str | None,
+    live: str | None,
+    *,
+    explicit: bool,
+    expected: str | None,
+) -> None:
+    """A hot reload can replace the summary config but cannot change the retained reply's implicit slot."""
+
+    def codex(slot: str | None) -> ModelConfig:
+        route = {"auth_scope": "user"}
+        if slot is not None:
+            route["connection"] = slot
+        return ModelConfig(provider="codex", id="same-upstream", context_window=48_000, extra_kwargs=route)
+
+    config, paths = _make_config(
+        tmp_path,
+        defaults_compaction=CompactionConfig(
+            model="summary" if explicit else None,
+            reserve_tokens=500,
+            replay_window_tokens=8_000,
+        ),
+        models={"default": codex(pinned), "summary": codex("work")},
+    )
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["default"] = codex(live)
+    current = config
+
+    def reload_config() -> str:
+        nonlocal current
+        current = reloaded
+        return probe()
+
+    summary = summary_model(default="FOLDED TOOL RESULT", provider="OpenAI Codex", model_id="same-upstream")
+    built: list[tuple[str, str | None]] = []
+
+    def build_provider(cfg: Config, _paths: RuntimePaths, name: str, **_options: object) -> ModelProvider:
+        assert cfg is reloaded
+        built.append((name, cfg.models[name].codex_connection))
+        return summary
+
+    monkeypatch.setattr(provider_registry, "build_single_model_provider", build_provider)
+    model = ScriptedModel(
+        [calls(tool_call("reload_config", "reload")), answer("done")],
+        identity=ModelIdentity(provider="OpenAI Codex", id="same-upstream"),
+    )
+    with live_config_context(lambda: current):
+        _, record = await collect(
+            run_agent(
+                spec(model, toolkit(reload_config)),
+                [Message(role="user", content="Do the task")],
+                ctx=context(),
+                hooks=LoopHooks(before_request=(_run_local_hook(config, paths, model),)),
+                persist=None,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+
+    assert record.content == "done"
+    assert built == ([] if expected is None else [(expected, reloaded.models[expected].codex_connection)])
+    assert bool(summary.requests) == (expected is not None)
+    assert any(is_compaction_summary(message) for message in model.requests[-1].messages) == (expected is not None)
+
+
+@pytest.mark.asyncio
 async def test_failed_automatic_compaction_retries_after_config_reload(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

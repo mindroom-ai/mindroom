@@ -82,10 +82,7 @@ def _limits(
     if reading is None:
         return (), None
     current = format_utc_iso(now)
-    fresh = reading.observed_at >= now - timedelta(minutes=30)
-    windows = tuple(
-        window for window in reading.windows if (window.resets_at > current if window.resets_at is not None else fresh)
-    )
+    windows = tuple(window for window in reading.windows if window.resets_at is not None and window.resets_at > current)
     return windows, format_utc_iso(reading.observed_at) if windows else None
 
 

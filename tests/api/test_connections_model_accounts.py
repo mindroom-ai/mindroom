@@ -733,8 +733,10 @@ async def test_named_rows_and_removed_slots_are_isolated(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("secondary_reset", [None, -300], ids=["no-reset", "expired-reset"])
 async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
     portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    secondary_reset: int | None,
 ) -> None:
     paths, headers = portal
     payload = {
@@ -807,7 +809,15 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
     login = {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}}
     write_codex_auth(home, login, credentials_manager=manager)
     key = normalize_codex_scope_key(home, codex_login_owner(codex_home=home, credentials_manager=manager))
-    record_codex_headers(key, {"x-codex-primary-used-percent": "25", "x-codex-primary-reset-at": str(now + 300)})
+    record_codex_headers(
+        key,
+        {
+            "x-codex-primary-used-percent": "25",
+            "x-codex-primary-reset-at": str(now + 300),
+            "x-codex-secondary-used-percent": "80",
+            **({"x-codex-secondary-reset-at": str(now + secondary_reset)} if secondary_reset is not None else {}),
+        },
+    )
     endpoint = f"{_PATH}/codex/usage"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
 

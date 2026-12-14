@@ -85,6 +85,8 @@ def _resolve_history_execution_plan(
         compaction_context_window=compaction_context_window,
         reserve_tokens=compaction_config.reserve_tokens,
     )
+    if compaction_config.model is None and not allow_active_connection:
+        summary_input_budget_tokens, unavailable_reason = None, "active_connection_changed"
     threshold_tokens = None
     trigger_tokens = None
     limit_tokens = None
@@ -206,6 +208,8 @@ def classify_compaction_decision(  # noqa: PLR0911
 def describe_compaction_unavailability(plan: ResolvedHistoryExecutionPlan) -> str | None:
     """Return a short description for one unavailable text-compaction reason."""
     reason = plan.unavailable_reason
+    if reason == "active_connection_changed":
+        return "the live model's Codex connection differs from the active turn's connection"
     if reason == "no_context_window":
         if plan.explicit_compaction_model:
             return "no context_window is configured on the selected compaction model"
