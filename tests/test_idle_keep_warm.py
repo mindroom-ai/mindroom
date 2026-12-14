@@ -546,7 +546,12 @@ def test_session_warmth_survives_nondestination_model_reload(tmp_path: Path, war
 
     def key(config: ModelConfig) -> SessionWarmKey | None:
         return session_warm_key(
-            paths.storage_root, "agent", "thread", config, model_name="default", runtime_paths=paths
+            paths.storage_root,
+            "agent",
+            "thread",
+            config,
+            model_name="default",
+            runtime_paths=paths,
         )
 
     hint = key(model)
