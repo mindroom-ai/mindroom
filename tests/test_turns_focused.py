@@ -1586,6 +1586,50 @@ async def test_older_voice_turn_reaches_policy_despite_newer_text(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["room-root", "visible-history", "journal-fallback"])
+async def test_goal_resume_cannot_supersede_pending_request(tmp_path: Path, scope: str) -> None:
+    """An addressed resume with no saved goal cannot take the place of an ordinary request."""
+    config = _single_agent_config(tmp_path, "thread")
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    event = _text_event(
+        "Can you inspect the build?",
+        event_id=_THREAD_ROOT if scope == "room-root" else "$request",
+        thread_id=None if scope == "room-root" else _THREAD_ROOT,
+    )
+    resume = _text_event("/goal resume", event_id="$resume", thread_id=_THREAD_ROOT, origin_server_ts=2_000_000)
+    mention = {"user_ids": [_entity_user_id(config, "general")]}
+    event.source["content"]["m.mentions"] = resume.source["content"]["m.mentions"] = mention
+    for pending in (event, resume):
+        await harness.journal_principal.admit(
+            _inbound_event(room.room_id, pending, EventKind.MESSAGE, EventClass.ACTIONABLE),
+        )
+    if scope == "visible-history":
+        _serve_conversation(
+            harness,
+            [
+                make_visible_message(
+                    sender=resume.sender,
+                    event_id=resume.event_id,
+                    timestamp=resume.server_timestamp,
+                    content=resume.source["content"],
+                ),
+            ],
+        )
+    elif scope == "journal-fallback":
+        _serve_degraded_history(harness)
+
+    try:
+        with turn_dispatch_recovery_scope(active=True), capture_logs() as logs:
+            await harness.deliver(room, event)
+            await harness.deliver(room, resume)
+        assert [request.reply_to_event_id for request in harness.runner.requests] == [event.event_id]
+        assert _skip_logs(logs) == []
+    finally:
+        await harness.journal_store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("history_degraded", [False, True])
 @pytest.mark.parametrize("control", ["/goal resume", "/goal inspect"])
 async def test_goal_control_precedes_pending_requester_followup(
