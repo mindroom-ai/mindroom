@@ -639,9 +639,7 @@ class _TaskRunner:
             with bound_log_context(**current_target.log_context):
                 logger.exception("cron_task_failed", task_id=task_id)
                 if workflow.room_id:
-                    error_message = (
-                        f"❌ Recurring task failed: {workflow.description}\nTask ID: `{task_id}`\nError: {failure_text(e)}"
-                    )
+                    error_message = f"❌ Recurring task failed: {workflow.description}\nTask ID: `{task_id}`\nError: {failure_text(e)}"
                     await self._send_failure_notice(current_target, error_message)
         finally:
             self.runtime._runner_finished(task_id)
@@ -706,9 +704,7 @@ class _TaskRunner:
                 if approval_state == "armed":
                     await _withdraw_unsent_scheduled_call(task_id)
                 if workflow.room_id:
-                    error_message = (
-                        f"❌ One-time task failed: {workflow.description}\nTask ID: `{task_id}`\nError: {failure_text(e)}"
-                    )
+                    error_message = f"❌ One-time task failed: {workflow.description}\nTask ID: `{task_id}`\nError: {failure_text(e)}"
                     await self._send_failure_notice(current_target, error_message)
                 if latest_pending_task is not None:
                     await self._save_status(latest_pending_task, "failed")

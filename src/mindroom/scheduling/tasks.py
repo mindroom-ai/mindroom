@@ -615,7 +615,9 @@ def _decode_task_event(
         or not (record.owner_id or "").strip()
         or record.status != content.get("status")
         or not (
-            (record.revision or "").strip() if record.status == "pending" else record.status in SETTLED_SCHEDULE_STATUSES
+            (record.revision or "").strip()
+            if record.status == "pending"
+            else record.status in SETTLED_SCHEDULE_STATUSES
         )
         or has_redaction_marker(event)
     ):
