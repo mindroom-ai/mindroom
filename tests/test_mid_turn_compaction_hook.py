@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState, SendRequest
+from mindroom.agent_loop.model_loop import EMPTY_REQUEST, ContinueText, LoopHooks, LoopState, PassText, SendRequest
 from mindroom.agent_loop.run import resumed_record, run_agent
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai_policy import agent_ai_policy_scope
@@ -27,6 +27,7 @@ from mindroom.history.conversation_text import own_thread_message
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_size import RequestSize, RequestSizer
+from mindroom.history.summary_call import SummaryBudgetExceededError
 from mindroom.history.summary_message import compaction_summary_message, is_compaction_summary
 from mindroom.history.types import (
     MID_TURN_COMPACTION_QUEUED_TEXT,
@@ -34,7 +35,7 @@ from mindroom.history.types import (
     MidTurnCompactionRequest,
     ResolvedReplayPlan,
 )
-from mindroom.hooks.enrichment import runtime_enrichment_message
+from mindroom.hooks.enrichment import continuation_notice_message, runtime_enrichment_message
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_compaction_status_message, is_context_gauge_message
 from mindroom.llm.provider import DeferredTools, ModelIdentity, ModelRequest, NativeCompactionReplay, TurnCompleted
@@ -188,6 +189,70 @@ async def test_a_later_loop_of_the_run_sizes_and_falls_back_by_its_own_request_s
         False,
         True,
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("original_tokens", [4_225, 8_225], ids=["fits-hard-limit", "over-hard-limit"])
+async def test_failed_rewrite_before_prose_continuation_only_sends_a_request_that_fits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    original_tokens: int,
+) -> None:
+    """A rejected rewrite must respect the hard limit even without a new tool-result batch."""
+    config, paths = _small_window_config(tmp_path, context_window=8_000)
+    install_model_providers(monkeypatch, {"summary": summary_model()})
+    model = ScriptedModel([answer("Here is the draft."), answer("Done.")])
+    size_request = model.request_tokens
+    checked_rewrites = 0
+
+    def size(request: ModelRequest, *, start: int = 0) -> int:
+        nonlocal checked_rewrites
+        if any(is_compaction_summary(message) for message in request.messages):
+            checked_rewrites += 1
+            return 7_501  # Reject the rewrite, independently of whether the original fits.
+        if any(message.meta.runtime_event == "continuation" for message in request.messages):
+            return original_tokens
+        return size_request(request, start=start)
+
+    async def summarize(
+        summarizer: Summarizer,
+        *_args: object,
+        validate_final_summary: Callable[[str], None],
+        **_kwargs: object,
+    ) -> tuple[str, str]:
+        summary = "Short summary of the draft."
+        validate_final_summary(summary)
+        return summary, summarizer.model.name
+
+    async def continue_after_text(_state: LoopState, turn: TurnCompleted) -> ContinueText | PassText:
+        if turn.message.content == "Here is the draft.":
+            return ContinueText(continuation_notice_message("Now review the draft."))
+        return PassText()
+
+    monkeypatch.setattr(model, "request_tokens", size)
+    monkeypatch.setattr(mid_turn_compaction, "summarize_runs", summarize)
+    events = run_agent(
+        spec(model, toolkit(probe)),
+        [Message(role="user", content="Draft a sample.")],
+        ctx=context(),
+        hooks=LoopHooks(
+            before_request=(_run_local_hook(config, paths, model),),
+            continue_after_text=(continue_after_text,),
+        ),
+        request_template=EMPTY_REQUEST,
+        persist=None,
+    )
+    if original_tokens > 7_500:
+        with pytest.raises(SummaryBudgetExceededError, match="8,225 estimated tokens; 7,500 available"):
+            await collect(events)
+        assert len(model.requests) == 1
+    else:
+        _, record = await collect(events)
+        assert str(record.content).endswith("Done.")
+        _, continuation = model.requests
+        assert any(message.meta.runtime_event == "continuation" for message in continuation.messages)
+        assert not any(is_compaction_summary(message) for message in continuation.messages)
+    assert checked_rewrites == 1
 
 
 def _responses_body(request: ModelRequest) -> dict[str, object]:

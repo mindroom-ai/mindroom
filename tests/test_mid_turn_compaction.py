@@ -671,6 +671,37 @@ async def test_oversized_batches_survive_empty_retry_then_drop_on_next_committed
 
 
 @pytest.mark.asyncio
+async def test_run_local_handoffs_over_replay_target_do_not_disable_the_next_fold(
+    tmp_path: Path,
+    summary_calls: SummaryCalls,
+) -> None:
+    config, paths = _config(tmp_path, context_window=8_000, replay_window_tokens=4_000)
+
+    def report(label: str) -> str:
+        """Return a report that is larger than the replay target, but fits the hard window on its own."""
+        return label * 4_400
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("report", "first", label="red ")),
+            calls(tool_call("report", "second", label="new ")),
+            answer("Done"),
+        ],
+    )
+    record = await _run(_Agent(model, config, paths, tools=[report]), "Compare the sample reports.")
+
+    assert record.content == "Done"
+    _, first, second = model.requests
+    assert 4_000 < model.request_tokens(first) <= 7_500
+    assert 4_000 < model.request_tokens(second) <= 7_500
+    for request, call_id, label in ((first, "first", "red "), (second, "second", "new ")):
+        [result] = unread_tool_results_data(request.messages)["results"]
+        assert result["tool_call_id"] == call_id
+        assert result["content"] == report(label)
+    assert len(summary_calls.inputs) == 2
+
+
+@pytest.mark.asyncio
 async def test_empty_output_retry_stops_if_its_notice_pushes_a_protected_handoff_over_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3440,6 +3471,24 @@ async def test_failed_text_fallback_keeps_native_compaction(tmp_path: Path, summ
 
     assert summary_calls.inputs
     assert model.requests[-1].request.native_compaction == _native(2000)
+
+
+@pytest.mark.asyncio
+async def test_failed_text_fallback_cannot_rely_on_client_triggered_native_compaction(
+    tmp_path: Path,
+    summary_calls: SummaryCalls,
+) -> None:
+    config, paths = _config(tmp_path)
+    summary_calls.fail = True
+    model = ToolLoopModel(tool_rounds=5)
+    model.capabilities = replace(model.capabilities, native_compaction=True, native_compaction_client_triggered=True)
+    agent = _Agent(model, config, paths, native_compaction=_native(3_500))
+
+    with pytest.raises(SummaryBudgetExceededError, match="3,500 available"):
+        await _run(agent, "Review the sample report.")
+
+    assert summary_calls.inputs
+    assert all(model.request_tokens(sent.request) <= 3_500 for sent in model.requests)
 
 
 class _CheckpointingLoop(ToolLoopModel):
