@@ -106,6 +106,8 @@ class PersonalRoomLifecycle:
     lookup_target: Callable[[str], PersonalRoomTarget | None]
     # Starts a user's agent once provisioning added it to the roster.
     config_reload: ConfigReloadLifecycle
+    # The runtime's shared refresh, which reconciliation can wait for without holding a live event lane.
+    refresh_reply_memberships: Callable[[], Awaitable[None]]
     # Tells every bot that a membership event (room_id, event_id) changed a room, which may unblock a roster.
     report_membership_change: Callable[[str, str], None]
     # Whether this bot is a room's steward now; an onboarding room's steward takes its commands and known rejoins.
@@ -114,8 +116,6 @@ class PersonalRoomLifecycle:
     poster_client: Callable[[str, tuple[str | None, str] | None], nio.AsyncClient | None]
     # The owner account's client while it runs, which backs the optional admin join.
     owner_client: Callable[[], nio.AsyncClient | None]
-    # The runtime's shared refresh, which reconciliation can wait for without holding a live event lane.
-    refresh_reply_memberships: Callable[[], Awaitable[None]]
     # A live join and a reconciliation pass can both reach one user; only one may register the account.
     _provisioning: set[tuple[str, str]] = field(default_factory=set, init=False)
     _reconciled: bool = field(default=False, init=False)

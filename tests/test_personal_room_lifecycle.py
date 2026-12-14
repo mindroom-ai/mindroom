@@ -89,11 +89,11 @@ def coordination(tmp_path: Path) -> Coordination:
         local,
         lookup,
         Mock(),
+        refresh,
         Mock(),
         lambda _room_id: True,
         lambda _room_id, _device_id: runtime.client,
         lambda: runtime.client,
-        refresh_reply_memberships=refresh,
     )
     return Coordination(lifecycle, owner, local, lookup, refresh)
 
@@ -147,11 +147,11 @@ def template_coordination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Te
         Mock(spec=PersonalRoomService),
         lookup,
         config_reload := Mock(status=ConfigReloadStatus(status="applied")),
+        AsyncMock(),
         Mock(),
         lambda _room_id: True,
         lambda _room_id, _device_id: runtime.client,
         lambda: runtime.client,
-        refresh_reply_memberships=AsyncMock(),
     )
     return TemplateCoordination(lifecycle, target, lookup, provision, config_reload)
 
@@ -822,9 +822,12 @@ async def test_failed_live_trigger_is_retried_by_reconciliation_with_its_reinvit
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("clock")
 @pytest.mark.parametrize("in_flight", [False, True])
-async def test_pending_live_rejoin_nudges_reconciliation(coordination: Coordination, in_flight: bool) -> None:
+async def test_pending_live_rejoin_nudges_reconciliation(
+    coordination: Coordination,
+    clock: Clock,
+    in_flight: bool,
+) -> None:
     """With no backfill, a live rejoin hands off its invite immediately, even during a pass or its cooldown."""
     lifecycle = coordination.lifecycle
     refresh = coordination.refresh
@@ -840,18 +843,21 @@ async def test_pending_live_rejoin_nudges_reconciliation(coordination: Coordinat
         elif not refresh.await_count:
             raise ReplyMembershipPendingError
 
-    coordination.owner.ensure.side_effect = ensure
-    if in_flight:
-        record_intent(lifecycle, "bob")
+    recorded_user = "bob" if in_flight else "alice"
+    record_intent(lifecycle, recorded_user)
+    coordination.owner.ensure.side_effect = ensure if in_flight else RuntimeError("membership check unavailable")
     lifecycle.schedule_reconciliation()
     if not in_flight:
         assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.runtime)
+        assert clock.now < lifecycle._candidate_backoff[("@alice:localhost", LOBBY.room_id)].retry_at
+        coordination.owner.ensure.side_effect = ensure
         await rejoin()
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=lifecycle.runtime)
 
     refresh.assert_awaited_once()
+    initial = _ensured(f"@{recorded_user}:localhost", LOBBY.room_id, lifecycle.runtime.client)
     retry = _ensured("@alice:localhost", LOBBY.room_id, lifecycle.runtime.client, reinvite=True)
-    assert coordination.owner.ensure.await_args_list[int(in_flight) :] == [retry, retry, retry]
+    assert coordination.owner.ensure.await_args_list == [initial, retry, retry, retry]
     assert lifecycle._reconciled
 
 

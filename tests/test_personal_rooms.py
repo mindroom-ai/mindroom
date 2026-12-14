@@ -312,11 +312,11 @@ def _lifecycle(service: PersonalRoomService, *, stewards_lobby: bool = False) ->
         service=service,
         lookup_target=lambda _agent: PersonalRoomTarget(service, True) if stewards_lobby else None,
         config_reload=Mock(),
+        refresh_reply_memberships=AsyncMock(),
         report_membership_change=Mock(),
         is_steward=lambda _room_id: stewards_lobby,
         poster_client=lambda _room_id, _device_id: service.runtime.client,
         owner_client=lambda: service.runtime.client,
-        refresh_reply_memberships=AsyncMock(),
     )
 
 
