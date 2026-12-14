@@ -86,7 +86,12 @@ from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.events import CollectedStreamPresentation, append_stream_text, with_stored_calls
+from mindroom.tool_system.events import (
+    CollectedStreamPresentation,
+    append_stream_text,
+    strip_visible_tool_markers,
+    with_stored_calls,
+)
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import EXPLICIT_CONFIRMATION_APPROVAL_TYPE
 from mindroom.turn_model import ModelScope, resolve_turn_model
@@ -498,12 +503,14 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
     stopped = reload_stop_text(controls)
     terminal_text = collected.terminal_content
     text = append_stream_text(terminal_text, stopped, separate=True)
+    displayed_text = presentation.final_text()
+    assistant_text = strip_visible_tool_markers(displayed_text) if presentation.show_tool_calls else displayed_text
     attempt = CompletedAttempt(
-        response_text=text or ("" if presentation.final_text() else "Tool approval continuation completed"),
+        response_text=text or ("" if displayed_text else "Tool approval continuation completed"),
         # Text the run handed over whole is its answer too, which a quiet turn must not read as reporting nothing.
-        replayable_text=append_stream_text(presentation.final_text(), text, separate=True),
+        replayable_text=append_stream_text(displayed_text, text, separate=True),
         has_visible_content=collected.has_visible_content or bool(stopped),
-        generated_answer=bool(presentation.final_text().strip() or terminal_text.strip()),
+        generated_answer=bool(assistant_text.strip() or terminal_text.strip()),
         run_id=response.run_id,
         attempt_run_id=response.run_id,
         record=response,

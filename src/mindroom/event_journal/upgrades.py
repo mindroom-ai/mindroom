@@ -78,11 +78,6 @@ def _upgrade_source_disposition(transaction: Transaction, inspector: SchemaInspe
         transaction.execute("ALTER TABLE turn_sources ADD COLUMN disposition TEXT")
 
 
-# LEGACY_COMPAT: projected messages and held edits without a wire event type.
-# Legacy format: before native polls, projection stored only m.room.message bodies and did not record their type.
-# Last legacy release: v2026.12.391 at the native polls branch point; native polls record their exact wire type.
-# Handling: default old rows to m.room.message; rebuild held edits to include the event type in their primary key.
-# Coverage: tests/polls/test_poll_projection_upgrade.py::test_upgrade_backfills_projected_event_types.
 def _upgrade_projected_original_relation(transaction: Transaction, inspector: SchemaInspector) -> None:
     columns = inspector.columns("visible_messages")
     if columns and "original_related_event_id" not in columns:
@@ -90,6 +85,11 @@ def _upgrade_projected_original_relation(transaction: Transaction, inspector: Sc
         transaction.execute("ALTER TABLE visible_messages ADD COLUMN original_related_event_id TEXT")
 
 
+# LEGACY_COMPAT: projected messages and held edits without a wire event type.
+# Legacy format: before native polls, projection stored only m.room.message bodies and did not record their type.
+# Last legacy release: v2026.12.391 at the native polls branch point; native polls record their exact wire type.
+# Handling: default old rows to m.room.message; rebuild held edits to include the event type in their primary key.
+# Coverage: tests/polls/test_poll_projection_upgrade.py::test_upgrade_backfills_projected_event_types.
 def _upgrade_projected_event_type(transaction: Transaction, inspector: SchemaInspector) -> None:
     visible = inspector.columns("visible_messages")
     if visible and "event_type" not in visible:

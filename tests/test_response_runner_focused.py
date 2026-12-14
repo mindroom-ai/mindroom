@@ -106,7 +106,7 @@ from mindroom.hooks.types import (
     EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
 )
 from mindroom.llm.errors import ProviderUnavailable
-from mindroom.llm.events import ReportedCall
+from mindroom.llm.events import ReportedCall, RunFinished, ToolCompleted
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
@@ -280,7 +280,6 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
-    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.hooks.context import (
         AfterResponseContext,
         BeforeResponseContext,
@@ -4242,13 +4241,14 @@ def test_hidden_textless_team_pause_keeps_internal_continuation_snapshot() -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answered", [False, True], ids=["notice-only", "assistant-answer"])
+@pytest.mark.parametrize("answer_at", [None, "before-pause", "terminal"], ids=["notice-only", "prior-text", "handover"])
 async def test_detached_approval_certifies_its_frozen_prompt_only_with_an_answer(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     *,
-    answered: bool,
+    answer_at: str | None,
 ) -> None:
-    """Only a resumed run that actually answers certifies the source frozen at suspension."""
+    """Restored tool markers plus a reload-stop notice cannot certify the paused prompt by themselves."""
     runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
     store = runner.deps.replies.store
     await _admit_approval_source(store, event_id="$older")
@@ -4256,17 +4256,37 @@ async def test_detached_approval_certifies_its_frozen_prompt_only_with_an_answer
     target = _target(thread_id="$thread", reply_to_event_id="$source")
     prompt = EligiblePrompt("$source", "$source", "$source", "@user:localhost", None, 1)
     request = replace(_plain_request(target, source_event_id="$source"), eligible_prompts=(prompt,))
+    identity = runner.deps.tool_runtime.build_execution_identity(target=target, user_id=request.user_id)
+    scope = runner.deps.state_writer.history_scope()
+    tool = ToolExecution(tool_call_id="call-1", tool_name="tool")
+    before_pause = "Partial answer" if answer_at == "before-pause" else None
+    persisted = RunRecord(
+        run_id="run-1",
+        session_id=identity.session_id,
+        status=RunStatus.paused,
+        content=before_pause,
+        tools=[tool],
+        metadata={"agent_mode": "minimal"},
+    )
+    session = new_scope_session(session_id=identity.session_id, scope=scope)
+    session.runs.append(persisted)
+    seed_session(runner.deps.state_writer.create_storage(identity), session)
+    marker, entry = format_tool_started_event(tool.call, tool_index=1)
     async with _in_reply_span(runner, request):
         outcome = await runner.approvals.suspend_for_approval(
-            PausedAttempt(session_id="session-1", run_id="run-1", requirements=(), toolkit_owners={}),
+            PausedAttempt(
+                session_id=identity.session_id,
+                run_id=persisted.run_id,
+                requirements=(),
+                toolkit_owners={},
+                response_text=f"{before_pause}\n\n{marker}" if before_pause else marker,
+                tool_trace=(entry,),
+            ),
             request=request,
             target=target,
-            execution_identity=runner.deps.tool_runtime.build_execution_identity(
-                target=target,
-                user_id=request.user_id,
-            ),
+            execution_identity=identity,
             entity_kind="agent",
-            history_scope=runner.deps.state_writer.history_scope(),
+            history_scope=scope,
             show_tool_calls=True,
         )
     assert outcome.ending == AwaitingApproval()
@@ -4279,31 +4299,37 @@ async def test_detached_approval_certifies_its_frozen_prompt_only_with_an_answer
     assert continuation is not None
     assert continuation.eligible_prompts == (prompt,)
 
-    async def resume(*_args: object, recorder: TurnRecorder, **_kwargs: object) -> CompletedApprovalRun:
-        text = "Approved answer" if answered else RELOAD_STOPPED
-        recorder.record_completed(
-            run_id="run-1",
-            run_metadata=None,
-            assistant_text=text,
-            completed_tools=(),
-            generated_answer=answered,
+    async def events() -> AsyncIterator[ToolCompleted | RunFinished]:
+        completed = replace(tool, result="done", is_error=False)
+        yield ToolCompleted(completed.call)
+        yield RunFinished(
+            replace(
+                persisted,
+                status=RunStatus.completed,
+                content="Approved answer" if answer_at == "terminal" else before_pause,
+                carried_content=before_pause,
+                tools=[completed],
+            ),
         )
-        return CompletedApprovalRun(response_text=text, metadata_content={})
 
-    with patch.object(runner.approvals, "_continue_entity_call", new=resume):
-        async with resumed_approval(restarted, continuation) as claimed:
-            assert await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target) == Completed()
-    assert (
-        await store.has_newer_answered_thread_prompt(
-            room_id=target.room_id,
-            thread_id="$thread",
-            requester_id=prompt.requester_id,
-            speaker=None,
-            after_origin_server_ts=0,
-            source_event_ids=("$older",),
-        )
-        is answered
-    )
+    reload_call = ReportedCall("reload", CONFIG_RELOAD_CALL, None, RELOAD_STOPPED)
+    monkeypatch.setattr("mindroom.approval.execution.cli_control_calls", lambda _run_id: (reload_call,))
+    monkeypatch.setattr("mindroom.approval.execution.resume_from_approval", lambda *_: (events(), ()))
+    async with resumed_approval(restarted, continuation) as claimed:
+        assert await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target) == Completed()
+        final = await store.load_matrix_delivery(delivery_id=claimed.final_delivery_id, stage=DeliveryStage.FINAL)
+    assert final is not None
+    assert final.acknowledged_event_id is not None
+    assert final.payload is not None
+    assert RELOAD_STOPPED in final.payload["body"]
+    assert await store.has_newer_answered_thread_prompt(
+        room_id=target.room_id,
+        thread_id="$thread",
+        requester_id=prompt.requester_id,
+        speaker=None,
+        after_origin_server_ts=0,
+        source_event_ids=("$older",),
+    ) is (answer_at is not None)
 
 
 @pytest.mark.asyncio
