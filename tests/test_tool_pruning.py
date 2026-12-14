@@ -33,6 +33,7 @@ from mindroom.history.tool_pruning import (
     tool_output_recovery_receipt,
 )
 from mindroom.history.types import with_pruned_tool_outputs
+from mindroom.history.unread_tool_results import UnreadToolResults
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.prompt_cache import PromptCacheStatus
@@ -57,6 +58,7 @@ from tests.history_helpers import (
     _session,
     stamp_request_identity,
     summary_tool_work,
+    unread_tool_results_data,
 )
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers
@@ -156,17 +158,20 @@ def test_unknown_projection_version_is_inert() -> None:
         _render_pruned_tool_output(raw, version=future_version)
 
 
-@pytest.mark.parametrize("serialize", [json.dumps, str], ids=["json", "invocation-repr"])
+@pytest.mark.parametrize("encoding", ["json", "invocation-repr", "escaped-envelope-key"])
 def test_saved_receipt_keeps_the_path_and_original_file_size_not_the_preview(
     tmp_path: Path,
-    serialize: Callable[[object], str],
+    encoding: str,
 ) -> None:
     """The auto-save writer returns a dict; normal invocation exposes it as str(result.value)."""
     content = "Tool's full output\n" * 2000
     request = ToolOutputFileRequest(ToolOutputFilePolicy(tmp_path, auto_save_threshold_bytes=100), "test_tool", None)
     receipt = finalize_tool_output_file(request, content)
     assert isinstance(receipt, dict)
-    _assert_replay_keeps_artifact(tmp_path, serialize(receipt), receipt["mindroom_tool_output"], content)
+    text = str(receipt) if encoding == "invocation-repr" else json.dumps(receipt)
+    if encoding == "escaped-envelope-key":
+        text = text.replace("mindroom_tool_output", r"mindroom_tool_\u006futput")
+    _assert_replay_keeps_artifact(tmp_path, text, receipt["mindroom_tool_output"], content)
 
 
 @pytest.mark.asyncio
@@ -186,6 +191,44 @@ async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(tmp_pat
         assert len(failed.get_content_string().encode()) > 2048
         assert not select_pre_reply_tier1_prune_ids([_run("old", failed), _run("new")], already_pruned={})
         assert apply_pruned_tool_outputs([failed], {failed.id: _VERSION}) == [failed]
+        recovered = _overflow_handoff_record(failed)
+        assert (recovered["status"], recovered["path"], recovered["bytes"], recovered["shell_exit_code"]) == (
+            "saved_to_file",
+            outcome["path"],
+            outcome["bytes"],
+            1,
+        )
+    finally:
+        await owner.close()
+
+
+def _overflow_handoff_record(result: Message) -> dict[str, object]:
+    """Run the projection with room for recovery data but not the original tool payload."""
+    unread = UnreadToolResults(((1, result),), (), lookup=True, keep_verbatim=frozenset())
+
+    def size(messages: list[Message]) -> tuple[list[Message], int]:
+        return messages, sum(len(message.get_content_string()) for message in messages)
+
+    _, full_tokens = unread.fit(size, None)
+    compacted, compacted_tokens = unread.fit(size, full_tokens - 1)
+    assert compacted_tokens < full_tokens
+    [record] = unread_tool_results_data(compacted)["results"]
+    assert "content" not in record
+    return record
+
+
+@pytest.mark.asyncio
+async def test_live_cli_serialized_capture_rejection_is_not_recallable_in_handoff(tmp_path: Path) -> None:
+    """A rejection raised during tool capture reaches the CLI as text, not a saved artifact."""
+    policy = ToolOutputFilePolicy(tmp_path / "workspace", max_bytes=512, auto_save_threshold_bytes=256)
+    owner, _, receipt = await run_cli_tool(tmp_path, "sample " * 100, capture_policy=policy)
+    try:
+        assert receipt["status"] == "completed"
+        assert isinstance(receipt["outcome"], str)
+        result = _result("shell", canonical_json(receipt))
+        recovered = _overflow_handoff_record(result)
+        assert recovered["status"] == "original_not_captured"
+        assert "reader" not in recovered
     finally:
         await owner.close()
 
@@ -735,11 +778,12 @@ def test_metadata_updates_merge_without_reversion_and_garbage_collect_only_known
 
 
 @pytest.mark.parametrize("serializer", [json.dumps, repr])
-@pytest.mark.parametrize("nested", [False, True])
-def test_capture_rejection_is_not_a_recovery_reference(serializer: Callable[[object], str], nested: bool) -> None:
+@pytest.mark.parametrize("shape", ["bare", "nested", "serialized-outcome"])
+def test_capture_rejection_is_not_a_recovery_reference(serializer: Callable[[object], str], shape: str) -> None:
     """A saved rejection receipt is not the rejected payload, even with an appended notice."""
     receipt = {"mindroom_tool_output": {"status": "error", "error": "Capture rejected"}}
-    content = serializer({"outcome": receipt} if nested else receipt) + "\n\nA sample job finished."
+    outcome = serializer(receipt) if shape == "serialized-outcome" else receipt
+    content = serializer(receipt if shape == "bare" else {"outcome": outcome}) + "\n\nA sample job finished."
     assert tool_output_recovery_receipt(content) == {
         "status": "original_not_captured",
         "appended_notice": "A sample job finished.",

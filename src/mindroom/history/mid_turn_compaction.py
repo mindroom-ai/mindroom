@@ -55,7 +55,7 @@ from mindroom.history.tool_pruning import (
     select_mid_turn_tier1_prune_ids,
 )
 from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, owner_scope
-from mindroom.history.unread_tool_results import UnreadToolResults
+from mindroom.history.unread_tool_results import UnreadToolResults, has_unread_tool_results_handoff
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.messages import (
     is_consumable_runtime_event,
@@ -503,6 +503,22 @@ async def _maybe_emit_meter_without_full_size(
         compaction.maybe_emit_gauge(state, request, size, limit=limit)
 
 
+def _require_text_dispatch_fit(request: ModelRequest, size: RequestSize | None, limit: int | None) -> None:
+    # A failed portable fallback must leave any live native compaction route available to the provider.
+    if request.native_compaction is None and size is not None and limit is not None and size.tokens > limit:
+        msg = (
+            "Mid-turn compaction did not produce a request that fits the model's context window "
+            f"({size.tokens:,} estimated tokens; {limit:,} available)."
+        )
+        raise SummaryBudgetExceededError(msg)
+
+
+async def _check_handoff_retry_budget(compaction: _MidTurnCompaction, request: ModelRequest, limit: int | None) -> None:
+    if limit is not None and request.native_compaction is None and has_unread_tool_results_handoff(request.messages):
+        size = await asyncio.to_thread(compaction._sizer.size, request)
+        _require_text_dispatch_fit(request, size, limit)
+
+
 async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and the no-commit dispatch guard
     compaction: _MidTurnCompaction,
     state: LoopState,
@@ -523,6 +539,8 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
     plan = inputs.execution_plan
     messages = state.messages
     live_request = state.request()
+    # A retry can add input before any new exchange is eligible to fold. Keep the packet intact or stop.
+    await _check_handoff_retry_budget(compaction, live_request, plan.fit_limit_tokens)
     scope_fold = compaction.scope_fold
     if scope_fold is not None:
         store, session = scope_fold
@@ -557,9 +575,8 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
         report(failure="compaction is unavailable under the current configuration")
         await _maybe_emit_meter_without_full_size(compaction, state, limit=plan.limit_tokens)
         return
-    request_size = None
     unread = None
-    hard_limit = plan.fit_limit_tokens
+    request_size = None
     try:
         request_size = await _size_request_if_compaction_due(
             compaction,
@@ -605,12 +622,7 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
         # Stale basis or rejected append is transient: another writer changed the scope, so a later request can retry.
         failure = "the conversation changed during compaction"
     except Exception as error:
-        if not requested or (
-            isinstance(error, (HistorySummaryBudgetError, SummaryBudgetExceededError))
-            and request_size is not None
-            and hard_limit is not None
-            and request_size.tokens > hard_limit
-        ):
+        if not requested:
             raise
         logger.exception("Could not prepare the requested mid-turn compaction", run_id=state.record.run_id)
         failure = compaction_failure_reason(error)
@@ -624,18 +636,8 @@ async def _prepare_request(  # noqa: C901, PLR0912, PLR0915 - fold lifecycle and
             compaction.stopped_config = policy.config
     # Scoped lifecycle reporting and summary fallbacks can hide budget errors. Decide from the measured
     # original and the lack of a committed fold, not from which summary attempt failed last.
-    if (
-        unread is not None
-        and (unread.results or unread.media)
-        and request_size is not None
-        and hard_limit is not None
-        and request_size.tokens > hard_limit
-    ):
-        msg = (
-            "Mid-turn compaction did not produce a request that fits the model's context window "
-            f"({request_size.tokens:,} estimated tokens; {hard_limit:,} available)."
-        )
-        raise SummaryBudgetExceededError(msg)
+    if unread is not None and (unread.results or unread.media):
+        _require_text_dispatch_fit(live_request, request_size, plan.fit_limit_tokens)
     report(failure=failure)
     if requested:
         await _maybe_emit_meter_without_full_size(compaction, state, limit=plan.limit_tokens)
@@ -842,14 +844,14 @@ async def _summarize(
             logger.warning("Request exceeds its window without history; not compacting", run_id=record.run_id)
             return "non-history turn content already fills the context window"
         budget_limit = limit if limit is not None and kept_tokens < limit else plan.fit_limit_tokens
-        minimum = unread.minimum()
-        if minimum:
-            kept_tokens = await asyncio.to_thread(size_request, [*messages[: layout.leading], *layout.kept, *minimum])
+        if unread.results or unread.media:
+            # Measure the smallest candidate with the actual provider, in its final position but without the summary.
+            _, kept_tokens = await asyncio.to_thread(_size_rewrite, messages, layout, None, unread, size_request, 0)
         max_summary_tokens = None if budget_limit is None else max(0, budget_limit - kept_tokens)
 
         def prepare_rewrite(summary_message: Message) -> tuple[list[Message], int]:
-            # A run-local summary without a handoff can still fill the actual model window as before.
-            target = budget_limit if minimum or scope_fold is not None else plan.fit_limit_tokens
+            # The replay window is the trigger, not a hard constraint on an in-progress run-local turn.
+            target = budget_limit if scope_fold is not None else plan.fit_limit_tokens
             return _select_rewrite(policy, messages, layout, summary_message, unread, size_request, target)
 
         if scope_fold is None:
@@ -950,7 +952,7 @@ async def _summarize(
             hook_mode=hook_mode,
             focus=focus,
         )
-    except (ConversationChangedError, HistorySummaryBudgetError, SummaryBudgetExceededError):
+    except ConversationChangedError:
         raise
     except Exception as error:
         logger.exception("Mid-turn compaction failed", run_id=record.run_id)
@@ -1153,17 +1155,36 @@ def _select_rewrite(
     size_request: Callable[[list[Message]], int],
     target: int | None,
 ) -> tuple[list[Message], int]:
-    """Verify the complete provider request before any fold commits, never dropping required recovery records."""
+    """Validate a complete provider request before any fold commits."""
     fit_limit = policy.inputs.execution_plan.fit_limit_tokens
     if fit_limit is not None:
         target = fit_limit if target is None else min(target, fit_limit)
+    rewritten, tokens = _size_rewrite(messages, layout, summary, unread, size_request, target)
+    if target is None or tokens <= target:
+        return rewritten, tokens
+    summary_tokens = count(policy.sizer.model.token_counter, str(summary.content))
+    raise HistorySummaryBudgetError(
+        summary_tokens=summary_tokens,
+        available_tokens=max(0, target - (tokens - summary_tokens)),
+    )
+
+
+def _size_rewrite(
+    messages: Sequence[Message],
+    layout: _Layout,
+    summary: Message | None,
+    unread: UnreadToolResults,
+    size_request: Callable[[list[Message]], int],
+    target: int | None,
+) -> tuple[list[Message], int]:
+    """Size the complete provider request, or measure its recovery packet before generating a summary."""
     first = unread.results[0][1] if unread.results else next(iter(unread.media), None)
     anchor = next((i for i, message in enumerate(messages) if message is first), len(messages))
     before_handoff = {id(message) for message in messages[:anchor]}
     before = [
         *messages[: layout.leading],
         *layout.before_summary,
-        summary,
+        *([summary] if summary is not None else []),
         *(message for message in layout.after_summary if id(message) in before_handoff),
     ]
     after = [message for message in layout.after_summary if id(message) not in before_handoff]
@@ -1172,14 +1193,7 @@ def _select_rewrite(
         rewritten = [*before, *handoff, *after]
         return rewritten, size_request(rewritten)
 
-    rewritten, tokens = unread.fit(size, target)
-    if target is None or tokens <= target:
-        return rewritten, tokens
-    summary_tokens = count(policy.sizer.model.token_counter, str(summary.content))
-    raise HistorySummaryBudgetError(
-        summary_tokens=summary_tokens,
-        available_tokens=max(0, target - (tokens - summary_tokens)),
-    )
+    return unread.fit(size, target)
 
 
 def _layout(messages: list[Message], prompt_id: str | None, *, scoped: bool) -> _Layout:

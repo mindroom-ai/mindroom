@@ -36,7 +36,6 @@ from mindroom.history.compaction_status import carry_live_compaction_request, se
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.replay import (
-    HistorySummaryBudgetError,
     configured_replay_plan,
     estimate_summary_text_tokens,
     prompt_visible_history,
@@ -52,7 +51,7 @@ from mindroom.history.storage import (
     read_scope_state,
     update_pruned_tool_outputs,
 )
-from mindroom.history.summary_call import SummaryBudgetExceededError
+from mindroom.history.summary_call import CompactionSummaryOutputLimitError, SummaryBudgetExceededError
 from mindroom.history.summary_message import is_compaction_summary, is_scope_summary, summary_follows
 from mindroom.history.tool_output_lookup import ToolOutputReader, bind_tool_output_reader
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
@@ -669,6 +668,41 @@ async def test_oversized_batches_survive_empty_retry_then_drop_on_next_committed
     assert len(summary_calls.inputs) == 2
     assert all("untrusted_tool_results" not in xml for xml in summary_calls.inputs)
     assert record.model_calls == 4
+
+
+@pytest.mark.asyncio
+async def test_empty_output_retry_stops_if_its_notice_pushes_a_protected_handoff_over_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    config, paths = _config(tmp_path)
+    model = ScriptedModel(
+        [
+            calls(tool_call("probe", "sample")),
+            [TurnCompleted(message=Message(role="assistant"), stop_reason="output_limit")],
+            answer("Unexpected retry"),
+        ],
+    )
+    size_request = model.request_tokens
+
+    def size(request: ModelRequest, *, start: int = 0) -> int:
+        if any(m.role == "tool" for m in request.messages):
+            return 4_100
+        if any(is_compaction_summary(m) for m in request.messages):
+            retry = any(
+                "Your previous response hit the output token limit" in m.get_content_string() for m in request.messages
+            )
+            return 3_526 if retry else 3_485
+        return size_request(request, start=start)
+
+    monkeypatch.setattr(model, "request_tokens", size)
+    with pytest.raises(SummaryBudgetExceededError, match="3,526 estimated tokens; 3,500 available"):
+        await _run(_Agent(model, config, paths, retry_empty=True), "Review the sample report.")
+
+    _, folded = model.requests
+    assert unread_tool_results_data(folded.messages)["results"][0]["tool_call_id"] == "sample"
+    assert len(summary_calls.inputs) == 1
 
 
 @pytest.mark.asyncio
@@ -1686,12 +1720,13 @@ async def test_rewritten_request_over_the_limit_raises_the_summary_budget_error(
     agent = _Agent(model, config, paths)
 
     with pytest.raises(
-        HistorySummaryBudgetError,
-        match="Saved conversation summary exceeds the available history budget",
+        SummaryBudgetExceededError,
+        match="Mid-turn compaction did not produce a request that fits the model's context window",
     ):
         await _run(agent, [Message(role="user", content="p" * 16_000)])
 
     assert summary_calls.inputs
+    assert len(model.requests) == 1
     assert [record.status for record in agent.records] == [RunStatus.error]
 
 
@@ -3270,16 +3305,11 @@ async def test_run_local_oversized_rewrite_falls_back_to_active_model(
     *,
     manual: bool,
 ) -> None:
-    config, paths = _config(
-        tmp_path,
-        enabled=not manual,
-        context_window=8000 if manual else 10_000,
-        replay_window_tokens=4000,
-    )
+    config, paths = _config(tmp_path, enabled=not manual, context_window=8_000, replay_window_tokens=4_000)
     primary = summary_model("x" * 32_000)
     install_model_providers(monkeypatch, {"summary": primary})
     # Larger than the replay window, but small enough for the active model's window.
-    recovered = "fact " * (3600 if manual else 3000)
+    recovered = "fact " * 3600
     model = ScriptedModel(
         [
             calls(tool_call("compact_context" if manual else "probe", "fold"), metrics=usage(4000, 1)),
@@ -3291,7 +3321,7 @@ async def test_run_local_oversized_rewrite_falls_back_to_active_model(
     agent = _Agent(model, config, paths, extra_toolkits=(_compact_context_toolkit(config, paths),))
 
     with tool_runtime_context(hook_context):
-        record = await _run(agent, "Do the task" if manual else "p" * 14_600)
+        record = await _run(agent, "Do the task")
 
     assert record.content == "Task complete"
     assert len(primary.requests) == 1
@@ -3300,6 +3330,9 @@ async def test_run_local_oversized_rewrite_falls_back_to_active_model(
     [summary] = [message for message in resumed.messages if is_compaction_summary(message)]
     assert recovered.strip() in summary.get_content_string()
     assert not any(is_compaction_status_message(message) for message in resumed.messages)
+    if not manual:
+        assert 4_000 < model.request_tokens(resumed) <= 7_500
+        assert unread_tool_results_data(resumed.messages)["results"][0]["tool_call_id"] == "fold"
 
 
 _NATIVE_ROUTE = "test-route"
@@ -3399,7 +3432,7 @@ async def test_oversized_native_request_in_a_stored_conversation_covers_the_turn
 
 @pytest.mark.asyncio
 async def test_failed_text_fallback_keeps_native_compaction(tmp_path: Path, summary_calls: SummaryCalls) -> None:
-    config, paths = _config(tmp_path, context_window=12_000, replay_window_tokens=4_000)
+    config, paths = _config(tmp_path)
     summary_calls.fail = True
     model = ToolLoopModel(tool_rounds=5)
 
@@ -4317,7 +4350,7 @@ async def test_run_local_mid_turn_budget_error_does_not_mutate_messages_or_recor
     tmp_path: Path,
     summary_calls: SummaryCalls,
 ) -> None:
-    """When _require_fit raises HistorySummaryBudgetError on a run-local fold, state.messages and record stay untouched."""
+    """When no run-local rewrite fits, the live messages and record stay untouched."""
     config, paths = _config(tmp_path)
     model = ToolLoopModel(tool_rounds=5)
     snapshots: list[tuple[LoopState, list[Message], dict[str, Any] | None]] = []
@@ -4328,7 +4361,7 @@ async def test_run_local_mid_turn_budget_error_does_not_mutate_messages_or_recor
 
     hook_context, observed = _observed_compaction_hooks(config, paths)
     agent = _Agent(model, config, paths, before_request=(capture,))
-    with tool_runtime_context(hook_context), pytest.raises(HistorySummaryBudgetError):
+    with tool_runtime_context(hook_context), pytest.raises(SummaryBudgetExceededError):
         await _run(agent, [Message(role="user", content="p" * 16_000)])
 
     assert summary_calls.inputs
@@ -4338,6 +4371,41 @@ async def test_run_local_mid_turn_budget_error_does_not_mutate_messages_or_recor
     assert state.record.metadata == before_metadata
     assert not any(is_compaction_summary(m) for m in state.messages)
     assert COMPACTED_REQUESTS_METADATA_KEY not in (state.record.metadata or {})
+
+
+@pytest.mark.asyncio
+async def test_run_local_summary_output_limit_stops_compaction_but_not_a_reply_that_fits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _config(tmp_path, context_window=12_000, replay_window_tokens=4_000)
+    model = ScriptedModel(
+        [
+            calls(tool_call("probe", "first"), metrics=usage(4_000, 1)),
+            calls(tool_call("probe", "second"), metrics=usage(4_000, 1)),
+            answer("Task complete"),
+        ],
+    )
+    primary = summary_model()
+    install_model_providers(monkeypatch, {"summary": primary})
+    attempts: list[ModelProvider] = []
+
+    async def hit_output_limit(*, model: ModelProvider, **_kwargs: object) -> Never:
+        attempts.append(model)
+        msg = "Summary output limit reached"
+        raise CompactionSummaryOutputLimitError(msg)
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", hit_output_limit)
+    record = await _run(_Agent(model, config, paths), "Review the sample report.")
+
+    assert record.content == "Task complete"
+    assert attempts[0] is primary
+    assert attempts[-1] is model
+    assert all(attempt is model for attempt in attempts[attempts.index(model) :])  # No second fold.
+    _, first, second = model.requests
+    assert [m.tool_call_id for m in first.messages if m.role == "tool"] == ["first"]
+    assert [m.tool_call_id for m in second.messages if m.role == "tool"] == ["first", "second"]
+    assert not any(is_compaction_summary(m) for m in second.messages)
 
 
 @pytest.mark.asyncio
@@ -4434,6 +4502,45 @@ async def test_scoped_summary_budget_rejection_before_rewrite_cannot_dispatch_ov
     assert len(model.requests) == 1
     assert folds_of(store, TEST_AGENT_SCOPE.key) == []
     assert [type(event) for event in lifecycle.events] == [CompactionLifecycleStart, CompactionLifecycleFailure]
+
+
+@pytest.mark.asyncio
+async def test_scoped_summary_reserves_the_provider_sized_recovery_packet(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+) -> None:
+    config, paths = _config(tmp_path)
+    store = seeded_storage(config, paths)
+
+    def sample() -> str:
+        """Return text shorter than the receipt before escaping, but larger once framed."""
+        return "<x>" * 3
+
+    model = ScriptedModel([calls(tool_call("sample", "example")), answer("Task complete")])
+    size_request = model.request_tokens
+
+    def size(request: ModelRequest, *, start: int = 0) -> int:
+        if any(m.role == "tool" for m in request.messages):
+            return 4_100
+        for message in request.messages:
+            content = message.get_content_string()
+            if message.ephemeral and 'key="untrusted_tool_results"' in content:
+                if "&lt;x&gt;" in content:
+                    return 3_501
+                return 3_300 if not any(is_scope_summary(m) for m in request.messages) else 3_500
+        return size_request(request, start=start)
+
+    monkeypatch.setattr(model, "request_tokens", size)
+    agent = _scoped_agent(model, config, paths, store, tools=[sample])
+    record = await _run(agent, "Review the sample report.")
+
+    assert record.content == "Task complete"
+    [summary] = summary_rows_of(store, TEST_AGENT_SCOPE.key)
+    assert summary.summary
+    assert len(summary_calls.inputs) == 1
+    _, folded = model.requests
+    assert unread_tool_results_data(folded.messages)["results"][0]["status"] == "unavailable"
 
 
 @pytest.mark.asyncio

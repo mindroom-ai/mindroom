@@ -12,7 +12,25 @@ from mindroom.llm.messages import Message, stable_serialize
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
-__all__ = ["UnreadToolResults"]
+__all__ = ["UnreadToolResults", "has_unread_tool_results_handoff"]
+
+_HANDOFF_KEY = "untrusted_tool_results"
+
+
+def has_unread_tool_results_handoff(messages: Sequence[Message]) -> bool:
+    """Check the live tail: an accepted assistant response consumes the protection, not the packet."""
+    for message in reversed(messages):
+        if message.from_history:
+            continue
+        if message.role == "assistant":
+            break
+        if (
+            message.ephemeral
+            and message.meta.runtime_event == "notice"
+            and f'key="{_HANDOFF_KEY}"' in message.get_content_string()
+        ):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -30,7 +48,7 @@ class UnreadToolResults:
         data: dict[str, object] = {"results": records}
         if self.media and not media:
             data["media"] = "omitted_not_recallable"
-        packet = runtime_enrichment_message("untrusted_tool_results", stable_serialize(data), event="notice")
+        packet = runtime_enrichment_message(_HANDOFF_KEY, stable_serialize(data), event="notice")
         packet.ephemeral = True
         return [
             packet,
@@ -70,14 +88,6 @@ class UnreadToolResults:
                 yield {**record, **receipt}
                 continue
             yield original
-
-    def minimum(self) -> list[Message]:
-        """Reserve space for complete recovery data, not for optional arguments, binaries, or bulky originals."""
-        records = [
-            min(original, fallback, key=lambda record: len(stable_serialize(record)))
-            for original, fallback in zip(self._records(compact=False), self._records(compact=True), strict=True)
-        ]
-        return self._render(records, media=False)
 
     def fit(
         self,

@@ -45,6 +45,10 @@ _SAVED_OUTPUT_KEY = "mindroom_tool_output"
 _PROTECTED_TOOL_NAMES = frozenset({"tool_search", "read_tool_output"})
 _PLACEHOLDER = "[Earlier tool output omitted from replay ("
 _SHELL_RESULT_HEADER = r"(?:\[worker: [^\n]*\]\n)?(?:(?:Exit code -?[0-9]+|Stopped after [0-9.e+-]+s\.)\n)?"
+_SHELL_RECEIPT_WRAPPER = re.compile(
+    r"(?:\[worker: [^\n]*\]\n)?"
+    r"(?:Exit code (?P<code>-?[0-9]{1,10})|Stopped after [0-9.e+-]+s\.(?: No output file was saved\.)?)\nOutput:\n",
+)
 # LEGACY_COMPAT: Plain-text shell spill receipts (introduced in v2026.11.716).
 # Legacy format: a generated spill name in the leading shell receipt line, after optional worker/status headers.
 # Last legacy release: v2026.11.734; unified spills use the canonical saved_to_file envelope instead.
@@ -128,9 +132,9 @@ def is_inline_prunable_tool_output(message: Message, *, folded: bool = False) ->
     return text is not None and _tool_output_source(text) == "inline"
 
 
-def _output_envelope(text: str, *, allow_literal: bool) -> dict[str, object] | None:
+def _output_dict(text: str, *, allow_literal: bool) -> dict[str, object] | None:
     text = text.lstrip()
-    if not text.startswith("{") or _SAVED_OUTPUT_KEY not in text:
+    if not text.startswith("{"):
         return None
     try:
         receipt = json.loads(text)
@@ -141,11 +145,24 @@ def _output_envelope(text: str, *, allow_literal: bool) -> dict[str, object] | N
             receipt = literal_eval(text) if allow_literal else None
         except (SyntaxError, ValueError, TypeError, RecursionError, MemoryError):
             return None
-    if not isinstance(receipt, dict):
+    return receipt if isinstance(receipt, dict) else None
+
+
+def _output_envelope(
+    text: str,
+    *,
+    allow_literal: bool,
+    serialized_outcome: bool = False,
+) -> dict[str, object] | None:
+    receipt = _output_dict(text, allow_literal=allow_literal)
+    if receipt is None:
         return None
-    outcome = receipt.get("outcome")
-    if _SAVED_OUTPUT_KEY not in receipt and isinstance(outcome, dict):
-        receipt = outcome
+    if _SAVED_OUTPUT_KEY not in receipt:
+        outcome = receipt.get("outcome")
+        if serialized_outcome and isinstance(outcome, str):
+            outcome = _output_dict(outcome, allow_literal=True)
+        if isinstance(outcome, dict):
+            receipt = outcome
     envelope = receipt.get(_SAVED_OUTPUT_KEY)
     return envelope if isinstance(envelope, dict) else None
 
@@ -172,17 +189,26 @@ def tool_output_recovery_receipt(text: str) -> dict[str, object] | None:
     """Describe a saved or rejected capture without mistaking a rejection receipt for the original payload."""
     if spill := _LEGACY_SPILL.match(text):
         return {"status": "saved_to_file", "receipt": f"{spill['header']}{spill['saved_clause']}"}
+    shell = _SHELL_RECEIPT_WRAPPER.match(text)
+    body = text[shell.end() :] if shell is not None else text
     # The job hook appends plain text to receipts that don't accept a structured note, e.g. a nested CLI outcome.
     notice = ""
-    envelope = _output_envelope(text, allow_literal=True)
+    envelope = _output_envelope(body, allow_literal=True, serialized_outcome=True)
     if envelope is None:
-        head, _, notice = text.lstrip().partition("\n\n")
-        envelope = _output_envelope(head, allow_literal=True) if notice else None
+        head, notice_separator, notice = body.lstrip().partition("\n\n")
+        stdout, stderr_separator, _ = head.partition("\nStderr:\n")
+        if notice_separator or stderr_separator:
+            envelope = _output_envelope(stdout, allow_literal=True, serialized_outcome=True)
     if envelope is None:
         return None
     notes = {key: envelope[key] for key in ("notices", "handoff") if key in envelope}
     if notice:
         notes["appended_notice"] = notice
+    if shell is not None:
+        if (code := shell["code"]) is not None:
+            notes["shell_exit_code"] = int(code)
+        else:
+            notes["shell_timed_out"] = True
     if _saved_output_fields(envelope) is not None:
         keys = ("status", "path", "bytes", "exit_code", "timed_out", "truncated_at_bytes")
         return {**{key: envelope[key] for key in keys if key in envelope}, **notes}
