@@ -817,6 +817,7 @@ agents:
 An agent's own `cheap_model` takes precedence over `defaults.cheap_model`.
 Inherited cold-cache switching skips agents without a compatible cheap model; enabling it on an agent explicitly requires one.
 The cheap model must differ from the agent's model, and `context_window` must be set on both models or neither; when set, the cheap model's window must be at least as large.
+Unlike a temporary fallback to an explicitly configured API model, a cold-cache switch persists a new thread default and cannot enter or leave a named Codex connection or switch between named connections.
 
 | `cold_cache` field | Type | Default | Description |
 |-------|------|---------|-------------|

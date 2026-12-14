@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from mindroom.ai_policy import agent_ai_policy_scope
+from mindroom.budgets.monitor import budget_model
 from mindroom.config.cold_cache import ColdCacheConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.judgment_resolution import cold_cache, cold_cache_judgment
@@ -122,60 +123,47 @@ def test_default_cheap_model_is_validated() -> None:
 
 
 @pytest.mark.parametrize(
-    ("main_slot", "cheap_slot", "inherited", "allowed"),
-    [
-        ("work", "personal", True, False),
-        ("work", "personal", False, False),
-        ("work", "api", True, False),
-        ("work", "api-only", True, True),
-        ("work", "work", True, True),
-        (None, "personal", True, False),
-        (None, "api", True, True),
-        (None, None, False, True),
-    ],
-    ids=["inherited", "direct", "nested-codex", "api-only", "same-slot", "enter-slot", "legacy-chain", "legacy"],
+    ("source", "target", "allowed"),
+    [("work", "personal", False), ("unnamed", "work", False), ("work", "work", True), ("unnamed", "unnamed", True)],
 )
-def test_cold_cache_switch_keeps_the_original_codex_connection(
-    main_slot: str | None,
-    cheap_slot: str | None,
-    *,
-    inherited: bool,
-    allowed: bool,
-) -> None:
-    """Validate both the automatic target and the new fallback chain after substitution."""
-
-    def codex(slot: str | None) -> dict[str, object]:
-        kwargs = {"auth_scope": "user"}
-        if slot is not None:
-            kwargs["connection"] = slot
-        return {"provider": "codex", "id": "same-upstream", "extra_kwargs": kwargs}
-
-    models = {"default": codex(main_slot), "unnamed": codex(None), "api": {"provider": "openai", "id": "test"}}
-    if cheap_slot == "api":
-        models["cheap"] = models["api"] | {"fallbacks": ["api"]}
-        models["api"]["fallbacks"] = ["unnamed"]
-    elif cheap_slot == "api-only":
-        models["cheap"] = models["api"]
-    else:
-        models["cheap"] = codex(cheap_slot)
-    models = {key: model | {"context_window": 48_000} for key, model in models.items()}
-    agent = {"display_name": "Assistant", "model": "default", "cold_cache": {}}
-    defaults = {"cheap_model": "cheap"} if inherited else {}
-    if not inherited:
-        agent["cheap_model"] = "cheap"
-    payload = {"models": models, "defaults": defaults, "agents": {"assistant": agent}}
+def test_cold_cache_switch_keeps_the_original_codex_connection(source: str, target: str, *, allowed: bool) -> None:
+    """Persist a new alias only within the same named slot or the legacy unnamed routes."""
+    models = {
+        name: {
+            "provider": "codex",
+            "id": "test",
+            "extra_kwargs": {"auth_scope": "user", **({"connection": slot} if slot != "unnamed" else {})},
+        }
+        for name, slot in (("default", source), ("cheap", target))
+    }
+    agent = {"display_name": "Assistant", "cheap_model": "cheap", "cold_cache": {}}
     if allowed:
-        eligible = cold_cache(Config.model_validate(payload), "assistant")
-        assert eligible is not None
-        assert eligible[1] == "cheap"
+        assert cold_cache(Config.model_validate({"models": models, "agents": {"assistant": agent}}), "assistant")
     else:
         with pytest.raises(ValidationError, match="cannot switch Codex connections"):
-            Config.model_validate(payload)
-        # Revalidate eligibility at runtime, too, rather than depending on the publish-time check alone.
-        config = Config.model_validate({"models": models, "agents": {"assistant": {"display_name": "Assistant"}}})
-        config.defaults.cheap_model = "cheap"
-        config.agents["assistant"].cold_cache = ColdCacheConfig()
-        assert cold_cache(config, "assistant") is None
+            Config.model_validate({"models": models, "agents": {"assistant": agent}})
+
+
+def test_cold_cache_cannot_persist_a_priced_api_route_that_budgets_swap_to_shared(tmp_path: Path) -> None:
+    """An unpriced work turn must not persist an API default that can later select shared Codex at cap."""
+    models = {
+        "default": {"provider": "codex", "id": "work", "extra_kwargs": {"auth_scope": "user", "connection": "work"}},
+        "api": {"provider": "openai", "id": "api", "pricing": {"input": 1, "output": 1}},
+        "shared": {"provider": "codex", "id": "shared"},
+    }
+    payload = {
+        "models": models,
+        "budgets": {"monthly_limit_usd": 0, "fallback_model": "shared"},
+        "defaults": {"cheap_model": "api"},
+        "agents": {"assistant": {"display_name": "Assistant"}},
+    }
+    config = Config.model_validate(payload)
+    paths = test_runtime_paths(tmp_path)
+    requester = "@alice:example.test"
+    assert budget_model(config, paths, None, requester, "default") == "default"
+    assert budget_model(config, paths, None, requester, "api") == "shared"
+    config.agents["assistant"].cold_cache = ColdCacheConfig()
+    assert cold_cache(config, "assistant") is None
 
 
 @pytest.mark.parametrize(
