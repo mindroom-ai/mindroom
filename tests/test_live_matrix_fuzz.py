@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import AsyncExitStack, closing
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
@@ -21,6 +21,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+import pytest_asyncio
 import yaml
 from nio.durable.store import DurableStore
 
@@ -30,6 +31,7 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.conversation_hydration import ConversationHydrator
+from mindroom.matrix.durable_ingestion import _validate_ingestion_batch
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from scripts.testing import fuzz_live_matrix
 from scripts.testing.fuzz_live_matrix import (
@@ -74,7 +76,9 @@ from scripts.testing.fuzz_live_matrix import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import AsyncIterator, Iterator, Mapping
+
+    from mindroom.event_journal.store import PrincipalStore
 
 
 import io
@@ -109,6 +113,8 @@ from scripts.testing.fuzz_live_matrix import (
     saturation_scenario,
 )
 from tests.journal_helpers import admit_room_event
+from tests.test_durable_ingestion_admission import ROOM as CHECKPOINT_ROOM
+from tests.test_durable_ingestion_admission import message as ingestion_message
 from tests.test_turn_store import _redact
 
 if TYPE_CHECKING:
@@ -2156,74 +2162,111 @@ def test_restart_regression_projection_probe_does_not_create_an_empty_database()
         stack.close()
 
 
-@pytest.mark.parametrize("debt", ["input", "batch"])
-def test_restart_regression_waits_for_projected_event_and_drained_source(debt: str) -> None:
-    """Projection alone cannot cross the restart boundary before producer settlement."""
-    stack = ManagedTuwunelStack()
-    writer: threading.Thread | None = None
-    try:
+@pytest_asyncio.fixture
+async def restart_checkpoint_source(
+    tmp_path: Path,
+) -> AsyncIterator[tuple[ManagedTuwunelStack, DurableStore, PrincipalStore]]:
+    """Keep the real producer open after admitting and acknowledging the fresh message batch."""
+    async with AsyncExitStack() as cleanup:
+        stack = ManagedTuwunelStack(state_root=tmp_path)
+        cleanup.callback(stack.close)
         stack.agent_id = "@agent:example"
-        stack.storage_path.mkdir()
-        database_path = stack.storage_path / "tracking" / "event_journal.db"
-        database_path.parent.mkdir(parents=True, exist_ok=True)
-        store = EventJournalStore.open_sqlite(database_path)
-        asyncio.run(store.close())
-        with closing(sqlite3.connect(database_path)) as fixture_database:
-            fixture_database.execute(
-                """
-                INSERT INTO visible_messages(
-                    principal_id,
-                    room_id,
-                    logical_event_id,
-                    thread_id,
-                    sender,
-                    created_ts,
-                    revision_event_id,
-                    revision_ts,
-                    content_json,
-                    membership_epoch
-                ) VALUES (?, ?, ?, '', '@sender:example', 1, ?, 1, '{}', 0)
-                """,
-                (journal_principal_id("general", stack.agent_id), "!target:example", "$fresh", "$fresh"),
-            )
-            fixture_database.commit()
-        for name, user in (("router", "@router:example"), ("general", stack.agent_id)):
-            producer = DurableStore(
-                stack.storage_path / "encryption_keys" / name,
-                user_id=user,
-                device_id="DEVICE",
-                consumer_id=uuid4(),
-            )
-            with producer.transaction():
-                producer.set_cursor("opaque-unchanged-position")
-                if name == "general":
-                    if debt == "input":
-                        producer.capture(b"{}")
-                    else:
-                        producer.publish((), completes_sync=True)
-            producer_path = producer.path
-            producer.close()
-        assert not stack.wait_for_restart_event_checkpoint("!target:example", "$fresh", timeout=0.01)
+        generation = uuid4()
+        producer = DurableStore(
+            stack.storage_path / "encryption_keys" / "general",
+            user_id=stack.agent_id,
+            device_id="DEVICE",
+            consumer_id=generation,
+        )
+        cleanup.callback(producer.close)
+        store = EventJournalStore.open_sqlite(stack.storage_path / "tracking" / "event_journal.db")
+        cleanup.push_async_callback(store.close)
+        principal = store.principal(journal_principal_id("general", stack.agent_id))
+        await principal.load_or_create_ingestion_consumer(new_generation=generation)
+        await principal.bind_ingestion_stream(generation=generation, stream_id=producer.stream_id)
+        with producer.transaction():
+            producer.set_cursor("opaque-position")
+            fresh = producer.publish((ingestion_message("$fresh"), ingestion_message("$other")), completes_sync=True)
+        await principal.admit_ingestion_batch(_validate_ingestion_batch(fresh, account_id=stack.agent_id))
+        producer.ack(fresh)
+        yield stack, producer, principal
 
-        def advance_checkpoint() -> None:
-            time.sleep(0.1)
-            with closing(sqlite3.connect(producer_path)) as database:
-                database.execute("DELETE FROM NioDurableInput")
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completes_sync", [True, False], ids=["deferred-completion", "not-a-completion"])
+async def test_restart_checkpoint_accepts_only_a_consumed_empty_completion(
+    restart_checkpoint_source: tuple[ManagedTuwunelStack, DurableStore, PrincipalStore],
+    completes_sync: bool,
+) -> None:
+    """The journal frontier distinguishes a deferred empty acknowledgement from unconsumed debt."""
+    stack, producer, principal = restart_checkpoint_source
+    with producer.transaction():
+        marker = producer.publish((), completes_sync=completes_sync)
+    assert not stack.wait_for_restart_event_checkpoint(CHECKPOINT_ROOM, "$fresh", timeout=0)
+
+    await principal.admit_ingestion_batch(_validate_ingestion_batch(marker, account_id=stack.agent_id))
+    producer.ack(marker)
+    with closing(sqlite3.connect(producer.path)) as database:
+        assert database.execute("SELECT acked_sequence, sequence FROM NioDurableMeta, NioDurableBatch").fetchall() == [
+            (marker.sequence - 1, marker.sequence),
+        ]
+    assert stack.wait_for_restart_event_checkpoint(CHECKPOINT_ROOM, "$fresh", timeout=0) is completes_sync
+
+
+@pytest.mark.asyncio
+async def test_restart_checkpoint_requires_exact_fresh_pending_event_even_when_drained(
+    restart_checkpoint_source: tuple[ManagedTuwunelStack, DurableStore, PrincipalStore],
+) -> None:
+    """Acknowledgement and projection do not prove the fresh obligation is still pending."""
+    stack, _producer, principal = restart_checkpoint_source
+    assert stack.wait_for_restart_event_checkpoint(CHECKPOINT_ROOM, "$fresh", timeout=0)
+    assert not stack.wait_for_restart_event_checkpoint("!wrong:example", "$fresh", timeout=0)
+    await principal.settle("$fresh")
+    assert stack.wait_for_restart_event_checkpoint(CHECKPOINT_ROOM, "$other", timeout=0)
+    assert not stack.wait_for_restart_event_checkpoint(CHECKPOINT_ROOM, "$fresh", timeout=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("debt", ["input", "records", "deleted-batch"])
+async def test_restart_checkpoint_rejects_producer_debt(
+    restart_checkpoint_source: tuple[ManagedTuwunelStack, DurableStore, PrincipalStore],
+    debt: str,
+) -> None:
+    """Records need a committed acknowledgement, not just an advanced journal or a missing batch row."""
+    stack, producer, principal = restart_checkpoint_source
+    if debt == "input":
+        with producer.transaction():
+            producer.capture(b"{}")
+    else:
+        with producer.transaction():
+            batch = producer.publish((ingestion_message("$later"),), completes_sync=True)
+        await principal.admit_ingestion_batch(_validate_ingestion_batch(batch, account_id=stack.agent_id))
+        if debt == "deleted-batch":
+            with closing(sqlite3.connect(producer.path)) as database:
                 database.execute("DELETE FROM NioDurableBatch")
                 database.commit()
+    assert not stack.wait_for_restart_event_checkpoint(CHECKPOINT_ROOM, "$fresh", timeout=0)
 
-        writer = threading.Thread(target=advance_checkpoint)
-        writer.start()
-        assert stack.wait_for_restart_event_checkpoint(
-            "!target:example",
-            "$fresh",
-            timeout=1,
-        )
-        writer.join(timeout=1)
-    finally:
-        if writer is not None:
-            writer.join(timeout=1)
-        stack.close()
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        pytest.param("UPDATE NioDurableMeta SET user_id = '@wrong:example'", id="wrong-user"),
+        pytest.param("UPDATE NioDurableMeta SET consumer_id = stream_id", id="wrong-consumer"),
+        pytest.param("UPDATE NioDurableMeta SET stream_id = consumer_id", id="wrong-stream"),
+        pytest.param("UPDATE NioDurableMeta SET cursor = NULL", id="missing-cursor"),
+    ],
+)
+def test_restart_checkpoint_requires_bound_source_and_cursor(
+    restart_checkpoint_source: tuple[ManagedTuwunelStack, DurableStore, PrincipalStore],
+    mutation: str,
+) -> None:
+    """An otherwise drained store is not evidence for a different source or one without a cursor."""
+    stack, producer, _principal = restart_checkpoint_source
+    with closing(sqlite3.connect(producer.path)) as database:
+        database.execute(mutation)
+        database.commit()
+    assert not stack.wait_for_restart_event_checkpoint(CHECKPOINT_ROOM, "$fresh", timeout=0)
 
 
 def test_restart_regression_reads_exact_durable_journal_state() -> None:
