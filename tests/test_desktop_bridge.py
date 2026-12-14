@@ -9,22 +9,34 @@ import shlex
 import signal
 import sys
 import threading
-from collections import UserList
-from contextlib import nullcontext, suppress
+from collections import UserDict, UserList
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
+from functools import partial
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from typing import TYPE_CHECKING, Any, Literal
+from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
+import pytest_asyncio
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
 from mindroom import __version__
+from mindroom.browser import cdp_targeting, page_act, page_snapshot
+from mindroom.browser.input_authority import (
+    dispatch_atomic_browser_gesture,
+    dispatch_browser_input,
+    mark_browser_dispatch,
+)
+from mindroom.browser.page_snapshot import BrowserTabState, record_active_dialog, run_interruptible_by_dialog
 from mindroom.desktop import bridge as desktop_bridge_module
+from mindroom.desktop import local_browser as local_browser_module
+from mindroom.desktop import windows_input
 from mindroom.desktop.accessibility import (
+    PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityElement,
     AccessibilityError,
@@ -32,8 +44,10 @@ from mindroom.desktop.accessibility import (
     AccessibilityWindowChangedError,
     DesktopApp,
     DesktopRect,
-    MacAccessibilityBackend,
-    filter_accessibility_state,
+    DesktopWindowInfo,
+    InputDestination,
+    _filter_accessibility_state,
+    _MacAccessibilityBackend,
 )
 from mindroom.desktop.bridge import (
     DesktopBridge,
@@ -42,19 +56,31 @@ from mindroom.desktop.bridge import (
     _DesktopBridgeStoppedError,
     _run_macos_application_events,
 )
+from mindroom.desktop.bridge_session import DesktopBridgeSession
 from mindroom.desktop.browser_contract import (
     BrowserImage,
     BrowserProviderResult,
     PlaywrightActionOutcomeUnknownError,
+    PlaywrightBrowserError,
+    browser_action_requires_control,
 )
 from mindroom.desktop.command_journal import (
     DesktopCommandJournalError,
+    DesktopCommandJournalFullError,
     check_controller_binding,
     controller_journal_key,
     desktop_journal_path,
 )
 from mindroom.desktop.filesystem import DesktopFilesystem
+from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
+from mindroom.desktop.local_browser_runtime import write_pdf_artifact
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
+from mindroom.desktop.os_safety import (
+    DisplaySleepAssertion,
+    EscapeInterruptMonitor,
+    UserInterruptedError,
+    protected_security_app_error,
+)
 from mindroom.desktop.protocol import (
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_SHELL_PROTOCOL_VERSION,
@@ -64,11 +90,18 @@ from mindroom.desktop.protocol import (
     DesktopResponse,
     EncryptedDesktopMedia,
 )
-from mindroom.desktop.provider import DesktopProviderError, ScreenCapture
-from mindroom.desktop.reply_fitting import _WIDEST_METRICS
+from mindroom.desktop.provider import (
+    BackgroundClickEffectUnverifiedError,
+    DesktopProvider,
+    DesktopProviderError,
+    LocalDesktopProvider,
+    ScreenCapture,
+)
+from mindroom.desktop.reply_fitting import _WIDEST_METRICS, fits_inline, success_response
 from mindroom.desktop.shell import DesktopShell, DesktopShellError
-from mindroom.matrix.olm_to_device import OlmToDeviceError, PinnedMatrixDevice
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from mindroom.desktop.windows_input import WindowsInput
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.olm_to_device import OlmToDeviceError
 from tests.desktop_helpers import (
     _LARGE_OUTPUT,
     _LONGEST_SESSION_ID,
@@ -90,13 +123,25 @@ from tests.desktop_helpers import (
     _root_id,
     _run_shell,
     _stall_output_uploads,
+    virtual_ax_clock,
 )
 from tests.desktop_helpers import selected_root as selected_root  # noqa: PLC0414
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_desktop_accessibility import _fake_mac_backend
-from tests.test_olm_to_device import olm_transport
+from tests.test_desktop_local_browser import (
+    _FakeBrowser,
+    _FakeContext,
+    _FakePage,
+    _FakePlaywrightManager,
+    _install_fake_extension_start,
+    _install_public_url_validator,
+)
+from tests.test_olm_to_device import decrypt_peer_put, olm_transport, pin_for, wire_puts
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
+
+    from mindroom.desktop.browser_contract import BrowserProvider
 
 # The Matrix spec sets no to-device or EDU size limit (matrix-org/matrix-doc#3121). Synapse 1.148 caps
 # request bodies at 200 * 65,536 bytes and Tuwunel at 24 MiB, and one federation transaction carries up to
@@ -121,6 +166,10 @@ class FakeBrowserProvider:
     calls: list[tuple[str, dict[str, object]]] = field(default_factory=list)
     error: Exception | None = None
 
+    def capabilities(self) -> dict[str, object]:
+        """Opt the bridge scheduling double in to explicit target parallelism."""
+        return {"parallel_explicit_targets": True}
+
     async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
         """Record and return the planned result."""
         self.calls.append((action, parameters))
@@ -132,16 +181,16 @@ class FakeBrowserProvider:
         """Satisfy the provider lifecycle contract."""
 
 
-def _event(command: DesktopCommand) -> AuthenticatedToDeviceEvent:
+def _event(command: DesktopCommand, controller: PinnedMatrixDevice = CONTROLLER) -> AuthenticatedToDeviceEvent:
     return AuthenticatedToDeviceEvent(
         source={"content": command.to_content()},
-        sender=CONTROLLER.user_id,
+        sender=controller.user_id,
         type=DESKTOP_COMMAND_EVENT_TYPE,
         authenticated_sender=AuthenticatedDevice(
-            CONTROLLER.user_id,
-            CONTROLLER.device_id,
+            controller.user_id,
+            controller.device_id,
             "controller-curve-key",
-            CONTROLLER.ed25519,
+            controller.ed25519,
         ),
     )
 
@@ -164,9 +213,10 @@ def _response(send: AsyncMock) -> DesktopResponse:
 
 
 @pytest.fixture(autouse=True)
-def _stub_macos_permissions(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stub host macOS TCC probes so fake-provider bridge tests do not depend on local grants."""
+def _stub_macos_console(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fake-provider tests assume an unlocked desktop with all required permissions."""
     monkeypatch.setattr("mindroom.desktop.bridge.missing_macos_desktop_permissions", lambda: ())
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
 
 
 @pytest.fixture
@@ -184,7 +234,7 @@ def transport(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
 
 async def _execute(bridge: DesktopBridge) -> None:
     """Drain both executor lanes once, as the bridge's two worker loops would."""
-    await asyncio.gather(bridge.execute_pending(shell_starts=False), bridge.execute_pending(shell_starts=True))
+    await asyncio.gather(bridge._execute_pending(shell_starts=False), bridge._execute_pending(shell_starts=True))
 
 
 async def _handle(bridge: DesktopBridge, event: AuthenticatedToDeviceEvent) -> None:
@@ -202,7 +252,7 @@ async def _handle(bridge: DesktopBridge, event: AuthenticatedToDeviceEvent) -> N
             bridge._observations.invalidate_diff_bases(STATE.app_id)
     await bridge.on_to_device_event(event)
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
 
 
 def _local_bridge(
@@ -443,7 +493,7 @@ async def test_exact_local_approval_runs_shell_once_and_restart_never_replays(
     assert not (tmp_path / "marker").exists()
     bridge.decide_local_shell(approval_id, approved=True, auto_approve_seconds=0)
     await execution
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     completed = _response(transport)
     assert completed.result["exit_code"] == 0
     assert (tmp_path / "marker").read_text() == "private-shell-text"
@@ -455,7 +505,7 @@ async def test_exact_local_approval_runs_shell_once_and_restart_never_replays(
     bridge.close()
 
     restarted = _local_bridge(shell=_local_shell(), journal_path=journal)
-    restarted.recover_interrupted()
+    restarted._recover_interrupted()
     await _handle(restarted, _event(command))
     assert _response(transport).to_content() == completed.to_content()
     assert restarted.local_status()["shell"]["pending"] is None
@@ -503,7 +553,7 @@ async def test_stop_settles_shell_work_promptly_without_replay(
     bridge.close()
 
     restarted = _local_bridge(shell=_local_shell(), journal_path=journal)
-    restarted.recover_interrupted()
+    restarted._recover_interrupted()
     await _handle(restarted, _event(command))
     assert _response(transport).to_content() == stopped.to_content()
     assert restarted.local_status()["shell"]["pending"] is None
@@ -543,8 +593,8 @@ async def test_stop_preserves_undelivered_cancellation_when_delivery_fails(
     sender = None
     if failure == "sender_busy":
         await bridge.on_to_device_event(_event(_command("status", request_id="status", sequence=2)))
-        await bridge.execute_pending(shell_starts=False)
-        sender = asyncio.create_task(bridge.deliver_pending())
+        await bridge._execute_pending(shell_starts=False)
+        sender = asyncio.create_task(bridge._deliver_pending())
         await asyncio.wait_for(sending.wait(), 1)
     try:
         await asyncio.wait_for(bridge.stop(), 1)
@@ -561,13 +611,13 @@ async def test_stop_preserves_undelivered_cancellation_when_delivery_fails(
     transport.reset_mock()
     restarted = _local_bridge(shell=_local_shell(), journal_path=journal)
     try:
-        restarted.recover_interrupted()
-        await restarted.deliver_pending()
+        restarted._recover_interrupted()
+        await restarted._deliver_pending()
         replies = [DesktopResponse.from_content(call.kwargs["content"]) for call in transport.await_args_list]
         cancellation = next(reply for reply in replies if reply.request_id == command.request_id)
         assert "did not run" in (cancellation.error or "")
         assert not (tmp_path / "marker").exists()
-        assert not restarted._journal.pending_responses()
+        assert not restarted._journal._pending_responses()
     finally:
         restarted.close()
 
@@ -592,7 +642,7 @@ async def test_other_callers_see_shell_state_without_pending_command(transport: 
         parameters={"request_id": "request-1"},
     )
     await bridge.on_to_device_event(_event(receipt))
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).result == {"request_id": "request-1", "state": "not_found"}
     # Shell starts wait for approval in their own lane, so status still runs while this request is pending.
     await _handle(bridge, _event(_command("status", request_id="status", sequence=3, requester_id=BOB)))
@@ -660,7 +710,7 @@ async def test_app_input_is_refused_while_a_shell_command_awaits_approval(
     provider = FakeProvider()
     bridge = _control_shell_bridge(provider, _local_shell())
     await bridge.on_to_device_event(_event(_run_shell(PRIVATE_COMMAND, tmp_path, expires_at_ms=120_000)))
-    shell_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+    shell_lane = asyncio.create_task(bridge._execute_pending(shell_starts=True))
     pending = await _wait_for_pending_shell(bridge)
     await _handle(bridge, _event(_app_input(action, parameters, sequence=2)))
     refused = _response(transport)
@@ -686,43 +736,64 @@ class _BlockingClickProvider(FakeProvider):
     def click(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         x: int,
         y: int,
         button: str,
-        allow_window_fallback: bool = False,
         **_extra: object,
     ) -> None:
         """Block like slow activation and input posting do on a real Mac."""
         self.started.set()
         assert self.release.wait(5)
         super().click(
-            app_id=app_id,
-            state_id=state_id,
+            destination=destination,
             x=x,
             y=y,
             button=button,
-            allow_window_fallback=allow_window_fallback,
         )
 
 
 @pytest.mark.asyncio
-async def test_launch_app_still_works_while_a_shell_command_awaits_approval(
+async def test_launch_and_browser_control_are_interlocked_with_shell_approval(
     transport: AsyncMock,
     tmp_path: Path,
 ) -> None:
-    """Launching or foregrounding an allowed app sends it no input, so it is not paused."""
-    provider = FakeProvider()
-    bridge = _control_shell_bridge(provider, _local_shell())
-    await bridge.on_to_device_event(_event(_run_shell(PRIVATE_COMMAND, tmp_path, expires_at_ms=120_000)))
-    shell_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+    """No app launch or browser mutation runs while a local shell approval is live, but reads stay available."""
+    provider, browser = FakeProvider(), FakeBrowserProvider()
+    bridge = DesktopBridge(
+        client=object(),
+        provider=provider,
+        policy=replace(_policy(allow_control=True, browser_enabled=True), shell_enabled=True),
+        shell=_local_shell(),
+        browser_provider=browser,
+        clock=lambda: NOW_SECONDS,
+    )
+    await bridge.on_to_device_event(_event(_run_shell(PRIVATE_COMMAND, tmp_path)))
+    shell_lane = asyncio.create_task(bridge._execute_pending(shell_starts=True))
     pending = await _wait_for_pending_shell(bridge)
-    await _handle(bridge, _event(_command("launch_app", request_id="launch", sequence=2)))
+    launch = _command("launch_app", request_id="launch", sequence=2)
+    focus = _command(
+        "browser_control",
+        request_id="focus",
+        sequence=3,
+        parameters={"browser_action": "focus", "browser_parameters": {"targetId": "tab-1"}},
+    )
+    for command in (launch, focus):
+        await _handle(bridge, _event(command))
+        response = _response(transport)
+        assert not response.ok
+        assert "waiting for local approval" in str(response.error)
+    assert provider.calls == browser.calls == []
+    await _send(bridge, "browser_observe", 4, browser_action="tabs", browser_parameters={})
     assert _response(transport).ok
-    assert provider.calls[0] == ("launch_app", APP_ID)
+    assert browser.calls == [("tabs", {})]
     bridge.decide_local_shell(str(pending["approval_id"]), approved=False, auto_approve_seconds=0)
     await shell_lane
+    for sequence, command in enumerate((launch, focus), 5):
+        await _handle(bridge, _event(replace(command, sequence=sequence, request_id=f"after-{sequence}")))
+        assert _response(transport).ok
+    assert provider.calls[0] == ("launch_app", APP_ID)
+    assert browser.calls[-1] == ("focus", {"targetId": "tab-1"})
     bridge.close()
 
 
@@ -743,12 +814,12 @@ async def test_shell_approval_is_shown_only_after_app_input_in_progress_finishes
         controller_key=bridge._primary_controller_key(),
     )
     await bridge.on_to_device_event(_event(click))
-    input_lane = asyncio.create_task(bridge.execute_pending(shell_starts=False))
+    input_lane = asyncio.create_task(bridge._execute_pending(shell_starts=False))
     try:
         assert await asyncio.to_thread(provider.started.wait, 5)
         run = _run_shell(PRIVATE_COMMAND, tmp_path, sequence=2, expires_at_ms=120_000)
         await bridge.on_to_device_event(_event(run))
-        shell_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+        shell_lane = asyncio.create_task(bridge._execute_pending(shell_starts=True))
         for _ in range(20):
             await asyncio.sleep(0.01)
             assert bridge.local_status()["shell"]["pending"] is None
@@ -759,7 +830,7 @@ async def test_shell_approval_is_shown_only_after_app_input_in_progress_finishes
     assert pending["request_id"] == "run"
     bridge.decide_local_shell(str(pending["approval_id"]), approved=False, auto_approve_seconds=0)
     await shell_lane
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).error == "Shell command denied locally."
     assert provider.calls[0][0] == "click"
     bridge.close()
@@ -1111,7 +1182,7 @@ async def test_worst_case_escaped_output_is_inline_only_while_the_encrypted_repl
             )
             await bridge.on_to_device_event(_event(replace(command, session_id=_LONGEST_SESSION_ID)))
             await _execute(bridge)
-            await bridge.deliver_pending()
+            await bridge._deliver_pending()
             body = requests[-1]["body"]
             assert "/sendToDevice/m.room.encrypted/" in requests[-1]["path"]
             assert len(json.dumps(body, separators=(",", ":")).encode()) <= _MAX_TO_DEVICE_BYTES
@@ -1126,7 +1197,7 @@ async def test_worst_case_escaped_output_is_inline_only_while_the_encrypted_repl
             parameters={"request_id": inline_id},
         )
         await bridge.on_to_device_event(_event(receipt))
-        await bridge.deliver_pending()
+        await bridge._deliver_pending()
         assert len(json.dumps(requests[-1]["body"], separators=(",", ":")).encode()) <= _MAX_TO_DEVICE_BYTES
         await bridge.stop()
         bridge.close()
@@ -1271,7 +1342,7 @@ async def test_bridge_refreshes_macos_apps_during_worker_launch(
     monkeypatch.setitem(sys.modules, "AppKit", appkit)
     monkeypatch.setitem(sys.modules, "ApplicationServices", SimpleNamespace())
     monkeypatch.setattr("mindroom.desktop.accessibility._LAUNCH_ATTEMPTS", 6)
-    backend = MacAccessibilityBackend(frozenset({APP_ID}), lambda: (1920, 1080))
+    backend = _MacAccessibilityBackend(frozenset({APP_ID}), lambda: (1920, 1080))
     provider = FakeProvider()
     monkeypatch.setattr(provider, "launch_app", backend.launch_app)
     bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
@@ -1386,7 +1457,7 @@ async def test_request_status_reports_queued_work_without_executing_it(transport
     await bridge.on_to_device_event(_event(_command()))
     query = _command("request_status", request_id="query", sequence=2, parameters={"request_id": "request-1"})
     await bridge.on_to_device_event(_event(query))
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).result == {"request_id": "request-1", "state": "queued"}
     assert provider.calls == []
 
@@ -1410,7 +1481,7 @@ async def test_request_status_restores_completed_result_for_original_caller(
     )
     bridge._journal._max_entries = 1
     await bridge.on_to_device_event(_event(query))
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     result = _response(transport).result
     assert result == {"request_id": "request-1", "state": "completed", "response": original.to_content()}
     assert provider.calls == [("status", None)]
@@ -1431,7 +1502,7 @@ async def test_request_status_hides_another_allowed_callers_receipt(transport: A
         parameters={"request_id": "request-1"},
     )
     await bridge.on_to_device_event(_event(query))
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).result == {"request_id": "request-1", "state": "not_found"}
 
 
@@ -1765,6 +1836,1024 @@ async def test_active_browser_request_keeps_original_response_owner(transport: A
     assert browser.calls == [("navigate", {"targetUrl": "https://example.org"})]
 
 
+def _browser_command(
+    action: str,
+    sequence: int,
+    target: str,
+    *,
+    kind: str = "batch",
+    steps: list[dict[str, str]] | None = None,
+) -> DesktopCommand:
+    control = action == "act"
+    params = (
+        {"request": {"kind": kind, "targetId": target, **({"steps": steps} if steps is not None else {})}}
+        if control
+        else {"targetId": target}
+    )
+    return _browser_action(action, sequence, **params)
+
+
+class _ArmedEscapeMonitor(EscapeInterruptMonitor):
+    def start(self) -> bool:
+        return True
+
+    def stop(self, *, wait: bool = False) -> None:
+        del wait
+
+
+def _make_browser_bridge(
+    resources: AsyncExitStack,
+    browser: BrowserProvider,
+    *,
+    policy: DesktopBridgePolicy | None = None,
+    provider: FakeProvider | None = None,
+    clock: Callable[[], float] = lambda: NOW_SECONDS,
+    monitor: Callable[[Callable[[], None]], EscapeInterruptMonitor] = _ArmedEscapeMonitor,
+    journal_path: Path | None = None,
+) -> DesktopBridge:
+    bridge = DesktopBridge(
+        object(),
+        FakeProvider() if provider is None else provider,
+        policy or _policy(allow_control=True, browser_enabled=True),
+        browser,
+        clock=clock,
+        escape_monitor_factory=monitor,
+        display_sleep_assertion=DisplaySleepAssertion(create_assertion=lambda _reason: None),
+        journal_path=journal_path,
+    )
+    resources.callback(bridge.close)
+    resources.push_async_callback(browser.close)
+    resources.push_async_callback(bridge.stop)
+    return bridge
+
+
+@pytest_asyncio.fixture
+async def browser_bridge(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[partial[DesktopBridge]]:
+    """Build a deterministic bridge with automatic reverse-order cleanup."""
+    monkeypatch.setattr(desktop_bridge_module, "_run_macos_application_events", AsyncMock())
+    async with AsyncExitStack() as resources:
+        yield partial(_make_browser_bridge, resources)
+
+
+def _browser_action(verb: str, sequence: int = 1, **parameters: object) -> DesktopCommand:
+    return _command(
+        "browser_control" if browser_action_requires_control(verb) else "browser_observe",
+        request_id=f"request-{sequence}",
+        sequence=sequence,
+        parameters={"browser_action": verb, "browser_parameters": parameters},
+    )
+
+
+def _fake_playwright_browser(
+    monkeypatch: pytest.MonkeyPatch,
+    output_dir: Path,
+    page: _FakePage | None = None,
+    *,
+    mode: Literal["profile", "cdp"] = "profile",
+    call_timeout_seconds: float = 90,
+) -> tuple[_LocalPlaywrightDesktopBrowser, _FakePlaywrightManager]:
+    context = _FakeContext([page] if page is not None else None)
+    manager = _FakePlaywrightManager(profile_context=context, cdp_browser=_FakeBrowser([context]))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    return _LocalPlaywrightDesktopBrowser(
+        mode=mode,
+        output_dir=output_dir,
+        cdp_url="ws://127.0.0.1:9222" if mode == "cdp" else None,
+        call_timeout_seconds=call_timeout_seconds,
+    ), manager
+
+
+@asynccontextmanager
+async def _run_browser_bridge(
+    bridge: DesktopBridge,
+    transport: AsyncMock,
+) -> AsyncIterator[asyncio.Queue[DesktopResponse]]:
+    replies: asyncio.Queue[DesktopResponse] = asyncio.Queue()
+    transport.side_effect = lambda *_, content, **_kw: replies.put_nowait(DesktopResponse.from_content(content))
+    worker = asyncio.create_task(bridge.run())
+    try:
+        async with asyncio.timeout(3):
+            yield replies
+    finally:
+        await bridge.stop()
+        await asyncio.wait_for(worker, 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "dispatched"),
+    [("tabs", False), ("start", False), ("start", True), ("pdf", True)],
+    ids=["observe", "before-handoff", "after-handoff", "pdf-after-attach"],
+)
+async def test_provider_owned_browser_cancellation_settles_and_executor_keeps_serving(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    action: str,
+    *,
+    dispatched: bool,
+) -> None:
+    """A provider cancelling its own work must not cancel the global command executor."""
+
+    class Browser(FakeBrowserProvider):
+        guarded_dispatch = True
+
+        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+            result = await super().execute(action, parameters)
+            if len(self.calls) == 1:
+                if dispatched:
+                    mark_browser_dispatch()
+                work = asyncio.create_task(asyncio.sleep(0))
+                work.cancel()
+                await work
+            return result
+
+    browser = Browser()
+    bridge = browser_bridge(browser)
+    cancelled = _event(_browser_action(action))
+    async with _run_browser_bridge(bridge, transport) as replies:
+        await bridge.on_to_device_event(cancelled)
+        reply = await replies.get()
+        reason = "Desktop browser operation was cancelled."
+        assert reply.request_id == "request-1"
+        unknown = dispatched and action != "pdf"
+        assert reply.ok is unknown  # Unknown controls use a wire-OK safety warning.
+        assert reply.result.get("action_outcome") == ("unknown" if unknown else None)
+        assert str(reply.result.get("warning") if unknown else reply.error).startswith(reason)
+        await bridge.on_to_device_event(cancelled)
+        assert await replies.get() == reply  # Replay the settled receipt, not the provider call.
+        await bridge.on_to_device_event(_event(_browser_action("tabs", 2)))
+        following = await replies.get()
+        assert (following.request_id, following.ok) == ("request-2", True)
+        assert browser.calls == [(action, {}), ("tabs", {})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("barrier", ["native", "stop"])
+async def test_browser_executor_admits_staggered_tabs_but_never_crosses_a_global_barrier(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    barrier: str,
+) -> None:
+    """Distinct tabs overlap; a same-tab successor and a global command retain their positions."""
+    entered, release, stopping, finish_stop = (asyncio.Event() for _ in range(4))
+    provider = FakeProvider()
+
+    class Browser(FakeBrowserProvider):
+        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+            if not self.calls:
+                self.calls.append((action, parameters))
+                entered.set()
+                await release.wait()
+                return self.result
+            if action == "stop":
+                stopping.set()
+                await finish_stop.wait()
+            if parameters.get("targetId") == "after-barrier" and barrier == "native":
+                assert ("list_apps", None) in provider.calls
+            return await super().execute(action, parameters)
+
+    browser = Browser()
+    bridge = browser_bridge(browser, provider=provider)
+    first = _browser_command("snapshot", 1, "tab-a")
+    global_command = (
+        _command("list_apps", request_id="request-4", sequence=4) if barrier == "native" else _browser_action("stop", 4)
+    )
+    async with _run_browser_bridge(bridge, transport) as replies:
+        try:
+            await bridge.on_to_device_event(_event(first))
+            await entered.wait()
+            for command in (
+                _browser_command("screenshot", 2, "tab-a"),
+                _browser_command("snapshot", 3, "tab-b"),
+                global_command,
+                _browser_command("snapshot", 5, "after-barrier"),
+                first,  # Exact in-flight replay must not dispatch again.
+            ):
+                await bridge.on_to_device_event(_event(command))
+            assert (await replies.get()).request_id == "request-3"
+            status = _command("request_status", sequence=6, parameters={"request_id": first.request_id})
+            await bridge.on_to_device_event(_event(replace(status, request_id="status")))
+            assert (await replies.get()).result["state"] == "running"
+            assert bridge.local_status()["active_action"] == "browser_observe"
+            assert browser.calls == [("snapshot", {"targetId": "tab-a"}), ("snapshot", {"targetId": "tab-b"})]
+            assert not provider.calls
+            release.set()
+            if barrier == "stop":
+                await stopping.wait()
+                await asyncio.to_thread(bridge._on_physical_escape)
+                assert len(browser.calls) == 3  # Stop holds the barrier until its teardown has finished.
+                finish_stop.set()
+            completed = [await replies.get() for _ in range(4)]
+            assert [reply.request_id for reply in completed] == [
+                "request-1",
+                "request-2",
+                global_command.request_id,
+                "request-5",
+            ]
+            assert all(reply.ok for reply in completed)
+            assert bridge.local_status()["active_action"] is None
+        finally:
+            release.set()
+            finish_stop.set()
+
+
+def _browser_controller_policy(monkeypatch: pytest.MonkeyPatch, *pins: PinnedMatrixDevice) -> DesktopBridgePolicy:
+    monkeypatch.setattr(
+        desktop_bridge_module,
+        "authenticated_sender_matches",
+        lambda _client, event, pin: event.sender == pin.user_id,
+    )
+    return replace(
+        _policy(allow_control=True, browser_enabled=True),
+        controllers=tuple(DesktopControllerPolicy(pin, frozenset({ALICE}), frozenset({"computer"})) for pin in pins),
+    )
+
+
+@pytest.mark.asyncio
+async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_reobservation(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Esc stops running and queued input, without interrupting cleanup or idle controllers."""
+    second, mixed, idle = (
+        PinnedMatrixDevice(f"@{name}:example.org", name.upper(), f"{name}-fingerprint")
+        for name in ("second", "mixed", "idle")
+    )
+    entered = {target: asyncio.Event() for target in ("a", "b")}
+    unwinding, release = asyncio.Event(), asyncio.Event()
+    presses: list[tuple[str, str]] = []
+
+    class Browser(FakeBrowserProvider):
+        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+            if action != "act":
+                assert not unwinding.is_set() or release.is_set()
+                return await super().execute(action, parameters)
+            request = parameters["request"]
+            target = request["targetId"]
+
+            async def press(key: str) -> None:
+                presses.append((target, key))
+                if key != "hold":
+                    return
+                entered[target].set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    if target == "a":
+                        unwinding.set()
+                        await release.wait()
+
+            tab = page_snapshot.BrowserTabState(target, SimpleNamespace(keyboard=SimpleNamespace(press=press)))
+            _, payload = await page_act.execute_act(tab, request, observation="none", settle_ms=0)
+            return BrowserProviderResult(payload)
+
+    def batch(sequence: int, target: str, *keys: str) -> DesktopCommand:
+        return _browser_command("act", sequence, target, steps=[{"kind": "press", "key": key} for key in keys])
+
+    bridge = browser_bridge(Browser(), policy=_browser_controller_policy(monkeypatch, CONTROLLER, second, mixed, idle))
+    first_key, second_key, mixed_key, idle_key = map(controller_journal_key, (CONTROLLER, second, mixed, idle))
+    native = _command("launch_app", request_id="queued-native", sequence=5)
+    async with _run_browser_bridge(bridge, transport) as replies:
+        try:
+            for pin, command in (
+                (CONTROLLER, batch(1, "a", "hold", "never")),
+                (second, batch(2, "b", "hold", "never")),
+                (mixed, _browser_command("snapshot", 3, "a")),
+                (mixed, batch(4, "a", "never")),
+                (mixed, native),
+                (idle, _browser_action("stop", 5)),
+            ):
+                await bridge.on_to_device_event(_event(command, pin))
+            await asyncio.gather(*(event.wait() for event in entered.values()))
+            await asyncio.to_thread(bridge._on_physical_escape)
+            await unwinding.wait()
+            outcomes = {reply.request_id: reply.result for reply in [await replies.get() for _ in range(3)]}
+            assert outcomes["request-2"]["action_outcome"] == "unknown"
+            assert outcomes["request-2"]["interrupted_by_user"] is True
+            assert {outcomes[key]["action_outcome"] for key in ("request-4", "queued-native")} == {"not_sent"}
+            with pytest.raises(ValueError, match="Wait for interrupted"):
+                bridge.grant_local_control(60, controller_key=first_key)
+            assert not bridge._is_controller_interrupted(idle_key)
+            await bridge.on_to_device_event(_event(_browser_action("stop", 6), second))
+            await bridge.on_to_device_event(_event(_browser_command("snapshot", 7, "a")))
+            status = _command("request_status", request_id="status", sequence=8, parameters={"request_id": "request-1"})
+            await bridge.on_to_device_event(_event(status))
+            assert (await replies.get()).result["state"] == "running"
+            release.set()
+            interrupted = await replies.get()
+            assert interrupted.request_id == "request-1"
+            assert (interrupted.result["action_outcome"], interrupted.result["requires_requery"]) == ("unknown", True)
+            assert [(reply.request_id, reply.ok) for reply in [await replies.get() for _ in range(4)]] == [
+                ("request-3", True),
+                ("request-5", True),
+                ("request-6", True),
+                ("request-7", True),
+            ]
+            assert sorted(presses) == [("a", "hold"), ("b", "hold")]
+            assert not bridge._is_controller_interrupted(first_key)
+            assert bridge._is_controller_interrupted(second_key)
+            assert bridge._is_controller_interrupted(mixed_key)
+            for command in (batch(6, "a", "never"), replace(native, request_id="blocked-native", sequence=7)):
+                await bridge.on_to_device_event(_event(command, mixed))
+                assert (await replies.get()).result["requires_requery"] is True
+            await bridge.on_to_device_event(
+                _event(_command("get_app_state", request_id="native-read", sequence=8), mixed),
+            )
+            assert (await replies.get()).ok
+            assert not bridge._is_controller_interrupted(mixed_key)
+            await bridge.on_to_device_event(_event(batch(7, "fresh", "fresh"), idle))
+            assert (await replies.get()).ok
+            assert presses[-1] == ("fresh", "fresh")
+        finally:
+            release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rotate", [False, True], ids=["unpair", "rotate"])
+@pytest.mark.parametrize("unpair_before_escape", [False, True], ids=["already-interrupted", "later-escape"])
+async def test_interrupted_pairing_retires_its_latch_only_after_settlement(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    rotate: bool,
+    unpair_before_escape: bool,
+) -> None:
+    """Unpairing before Esc or during unwind must not reopen work or leave an orphaned interruption."""
+    monkeypatch.setattr(
+        desktop_bridge_module,
+        "authenticated_sender_matches",
+        lambda _client, event, pin: event.sender == pin.user_id,
+    )
+    entered, unwinding, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    browser = FakeBrowserProvider()
+
+    async def act(action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+        browser.calls.append((action, parameters))
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            unwinding.set()
+            await release.wait()
+
+    monkeypatch.setattr(browser, "execute", act)
+    first = DesktopControllerPolicy(CONTROLLER, frozenset({ALICE}), frozenset({"computer"}), pairing_id="first")
+    second = replace(first, controller=PinnedMatrixDevice("@second:example.org", "SECOND", "second-fingerprint"))
+    second_key = controller_journal_key(second.controller)
+    next_pairings = (second, replace(first, pairing_id="replacement")) if rotate else (second,)
+    bridge = browser_bridge(
+        browser,
+        policy=replace(_policy(allow_control=True, browser_enabled=True), controllers=(first, second)),
+    )
+    command = _browser_command("act", 1, "a", steps=[{"kind": "press", "key": "Tab"}])
+    event = _event(command)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        group.create_task(_handle(bridge, event))
+        await entered.wait()
+        await bridge.on_to_device_event(_event(command, second.controller))  # Queued in the same tab lane.
+        if unpair_before_escape:
+            bridge.update_controllers(next_pairings)
+            assert not bridge._user_interrupted
+            if rotate:
+                with pytest.raises(ValueError, match="Wait for interrupted desktop control"):
+                    bridge.grant_local_control(60, controller_key=controller_journal_key(first.controller))
+        await asyncio.to_thread(bridge._on_physical_escape)
+        await unwinding.wait()
+        if not unpair_before_escape:
+            assert bridge.update_controllers(next_pairings)["interrupted_by_user"] is True
+        assert bridge._is_controller_interrupted(controller_journal_key(first.controller), "browser")
+        assert bridge.local_status()["active_action"] == "browser_control"
+        release.set()
+    assert bridge.local_status()["controllers"][second_key]["interrupted_by_user"] is True
+    assert "interrupted_by_user" not in bridge.grant_local_control(60, controller_key=second_key)
+    assert not bridge._user_interrupted
+    if not rotate:
+        bridge.update_controllers((second, first))
+    await _handle(bridge, event)
+    assert _response(transport).result["action_outcome"] == "unknown"
+    assert _response(transport).result["interrupted_by_user"] is True
+    assert len(browser.calls) == 1
+
+
+async def _escape_during_browser_start(bridge: DesktopBridge, entered: asyncio.Event, release: asyncio.Event) -> None:
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        group.create_task(_handle(bridge, _event(_browser_action("start"))))
+        await entered.wait()
+        await asyncio.to_thread(bridge._on_physical_escape)
+        release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inventory", ["failed", "offline", "stopped", "empty", "populated", "hidden"])
+async def test_browser_escape_recovery_requires_an_authoritative_empty_inventory(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    monkeypatch: pytest.MonkeyPatch,
+    inventory: str,
+) -> None:
+    """An empty public listing cannot clear Esc unless the provider confirmed no live tabs."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    browser = FakeBrowserProvider()
+
+    async def execute(action: str, _parameters: dict[str, object]) -> BrowserProviderResult:
+        if action == "start" and not entered.is_set():
+            entered.set()
+            await release.wait()
+        if action == "snapshot" or (action == "tabs" and inventory == "failed"):
+            msg = "Browser observation failed."
+            raise PlaywrightBrowserError(msg)
+        return BrowserProviderResult(
+            {
+                "status": "ok",
+                "provider": "local_playwright_profile" if inventory == "stopped" else "local_playwright_extension",
+                "running": inventory not in {"offline", "stopped"},
+                "tabs": [{"targetId": "a"}] if inventory == "populated" else [],
+            },
+            authoritative_empty_tabs=inventory in {"empty", "stopped"},
+        )
+
+    monkeypatch.setattr(browser, "execute", execute)
+    bridge = browser_bridge(browser)
+    await _escape_during_browser_start(bridge, entered, release)
+    assert _response(transport).result["action_outcome"] == "unknown"
+    for sequence, command in enumerate((_command("get_app_state"), _browser_action("snapshot")), 2):
+        await _handle(bridge, _event(replace(command, request_id=f"observe-{sequence}", sequence=sequence)))
+        assert _response(transport).ok is (sequence == 2)
+        assert bridge.local_status()["interrupted_by_user"] is True
+    await _handle(bridge, _event(_browser_action("tabs", 4)))
+    assert _response(transport).ok is (inventory != "failed")
+    if inventory == "hidden":
+        assert _response(transport).result["tabs"] == []
+        assert bridge.local_status()["interrupted_by_user"] is True
+    await _handle(bridge, _event(_browser_action("start", 5)))
+    recovered = inventory in {"empty", "stopped"}
+    assert _response(transport).ok is recovered
+    assert _response(transport).result.get("requires_requery") is (None if recovered else True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_tab", [False, True], ids=["empty-browser", "user-tab"])
+async def test_escape_recovers_stopped_local_cdp_by_observing_chrome(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    user_tab: bool,
+) -> None:
+    """Esc permits CDP observation after Stop without creating a context or taking a new control grant."""
+    page = _FakePage(url="https://example.org/kept") if user_tab else None
+    browser, manager = _fake_playwright_browser(monkeypatch, tmp_path, page, mode="cdp")
+    contexts = manager.cdp_browser.contexts if user_tab else []
+    entered, release = asyncio.Event(), asyncio.Event()
+    start_driver = manager.start
+
+    async def start() -> object:
+        entered.set()
+        await release.wait()
+        return await start_driver()
+
+    monkeypatch.setattr(manager, "start", start)
+    bridge = browser_bridge(browser)
+    await _escape_during_browser_start(bridge, entered, release)
+    assert _response(transport).result["interrupted_by_user"] is True
+    await _handle(bridge, _event(_browser_action("stop", 2)))
+    assert _response(transport).ok
+    assert not browser.running
+    manager.cdp_browser = _FakeBrowser(contexts)
+
+    await _handle(bridge, _event(_browser_action("tabs", 3)))
+    result = _response(transport)
+    assert result.ok
+    assert result.result["running"] is True
+    assert len(manager.cdp_browser.contexts) == int(user_tab)
+    if user_tab:
+        assert page is not None
+        assert not page.is_closed()
+        assert bridge.local_status()["interrupted_by_user"] is True
+        [entry] = result.result["tabs"]
+        await _handle(bridge, _event(_browser_command("snapshot", 4, entry["targetId"])))
+        assert _response(transport).ok
+    else:
+        assert result.result["tabs"] == []
+    assert not bridge._user_interrupted
+    await _handle(bridge, _event(_browser_action("start", 5)))
+    assert _response(transport).ok
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("landing", ["allowed", "blocked", "uncommitted"])
+async def test_esc_checks_committed_redirect_without_navigating_again(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    landing: str,
+) -> None:
+    """A committed blocked redirect cannot serve the snapshot that clears the Esc latch."""
+    page = _FakePage(url="https://example.org/user")
+    browser, _manager = _fake_playwright_browser(monkeypatch, tmp_path, page, mode="cdp")
+    bridge = browser_bridge(browser)
+    [entry] = (await browser.execute("start", {})).payload["tabs"]
+    target = entry["targetId"]
+    requested = "https://93.184.216.34/start"
+    committed = asyncio.Event()
+
+    async def commit_redirect(_url: str, **_kwargs: object) -> None:
+        if landing != "uncommitted":
+            page.url = "http://127.0.0.1/landing" if landing == "blocked" else "https://93.184.216.34/landing"
+        committed.set()
+        await asyncio.Future()
+
+    goto = AsyncMock(side_effect=commit_redirect)
+    monkeypatch.setattr(page, "goto", goto)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        navigate = _browser_action("navigate", targetId=target, targetUrl=requested, settleMs=0)
+        group.create_task(_handle(bridge, _event(navigate)))
+        await committed.wait()
+        await asyncio.to_thread(bridge._on_physical_escape)
+    interrupted = _response(transport)
+    assert interrupted.result["interrupted_by_user"] is True
+    assert interrupted.result["action_outcome"] == "unknown"
+    if landing == "uncommitted":
+        # Chrome can commit after its Playwright waiter was cancelled.
+        page.url = "http://127.0.0.1/landing"
+    await _handle(bridge, _event(_browser_command("snapshot", 2, target)))
+    assert _response(transport).ok is (landing == "allowed")
+    assert bridge._user_interrupted is (landing != "allowed")
+    goto.assert_awaited_once_with(requested, wait_until="domcontentloaded", timeout=page_snapshot.DEFAULT_TIMEOUT_MS)
+    assert not page.is_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fence", ["stop", "escape", "regrant", "expired-command"])
+async def test_prearmed_browser_dialog_uses_live_control_at_dispatch(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fence: str,
+) -> None:
+    """A dialog response must still have the authority that armed it when actually sent."""
+    page = _FakePage()
+    browser, _ = _fake_playwright_browser(monkeypatch, tmp_path, page)
+    peer = PinnedMatrixDevice("@peer:example.org", "PEER", "peer-fingerprint")
+    now = NOW_SECONDS
+    bridge = browser_bridge(
+        browser,
+        policy=_browser_controller_policy(monkeypatch, CONTROLLER, peer),
+        clock=lambda: now,
+    )
+    target = str((await browser.execute("start", {})).payload["activeTargetId"])
+    arm = _browser_action("dialog", targetId=target, accept=True, promptText="fixture-answer")
+    await _handle(bridge, _event(arm, peer))
+    assert _response(transport).result["armed"] is True
+    dialog = SimpleNamespace(
+        type="prompt",
+        message="Fixture prompt",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
+    if fence != "escape":
+        page.emit("dialog", dialog)
+    if fence == "stop":
+        await bridge.stop()
+    elif fence == "escape":
+        with bridge._active_control_scope(controller_journal_key(CONTROLLER), "browser_setup"):
+            await asyncio.to_thread(bridge._on_physical_escape)
+        await _handle(bridge, _event(_browser_command("snapshot", 2, target)))
+        assert _response(transport).ok
+        page.emit("dialog", dialog)  # Re-observation must not resurrect old consent.
+    elif fence == "regrant":
+        key = controller_journal_key(peer)
+        bridge.revoke_local_control(key)
+        bridge.grant_local_control(60, controller_key=key)
+    elif fence == "expired-command":
+        now += 1  # Only the command has expired, not the grant that armed the one-shot answer.
+    await asyncio.sleep(0)
+    if fence == "expired-command":
+        dialog.accept.assert_awaited_once_with("fixture-answer")
+        page.emit("dialogclosed", dialog)
+        return
+    dialog.accept.assert_not_awaited()
+    dialog.dismiss.assert_not_awaited()
+    tab = browser.registry.tabs[target]
+    assert tab.active_dialog is not None
+    assert tab.active_dialog.dialog is dialog
+    page.emit("dialogclosed", dialog)  # The human can still dismiss it in the browser.
+    assert tab.active_dialog is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("phase", "expire"),
+    [("url", True), ("proxy", False), ("manager", False), ("manager", True), ("guards", False), ("guards", True)],
+)
+async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # noqa: C901, PLR0915 - common teardown across setup phases
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    phase: str,
+    *,
+    expire: bool,
+) -> None:
+    """Stop fences input immediately and reaps the resources acquired before the setup deadline."""
+    setup_timeout = SETTLE_TIMEOUT_SECONDS
+    entered, release, expire_setup = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    real_within_seconds = page_snapshot.within_seconds
+
+    async def expire_first_call[T](seconds: float, call: Awaitable[T]) -> T:
+        # Restore the real timeout before starting setup so teardown calls use it.
+        monkeypatch.setattr(page_snapshot, "within_seconds", real_within_seconds)
+        assert seconds == setup_timeout
+        task = asyncio.ensure_future(call)
+        waiter = asyncio.create_task(expire_setup.wait())
+        try:
+            done, _ = await asyncio.wait((task, waiter), return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                return await task
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            raise TimeoutError
+        finally:
+            waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await waiter
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    if expire:
+        monkeypatch.setattr(page_snapshot, "within_seconds", expire_first_call)
+
+    async def stall() -> None:
+        entered.set()
+        await release.wait()
+
+    _install_public_url_validator(monkeypatch)
+    context = _FakeContext()
+    manager = _FakePlaywrightManager(profile_context=context, cdp_browser=_FakeBrowser([context]))
+    monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
+    relay = None
+    if phase in {"manager", "guards"}:
+        browser, relay = _install_fake_extension_start(monkeypatch, tmp_path, context, timeout=setup_timeout)
+    else:
+        browser = _LocalPlaywrightDesktopBrowser(
+            mode="profile",
+            output_dir=tmp_path,
+            call_timeout_seconds=setup_timeout,
+        )
+    proxy = SimpleNamespace(endpoint="socks5://127.0.0.1:1234", start=stall, close=AsyncMock())
+    open_tab = AsyncMock(side_effect=AssertionError("browser setup must not run"))
+    if phase == "url":
+
+        async def validate(url: str) -> str:
+            await stall()
+            return url
+
+        monkeypatch.setattr(browser, "validate_url", validate)
+        monkeypatch.setattr(browser, "open_tab", open_tab)
+    elif phase == "proxy":
+        monkeypatch.setattr("mindroom.desktop.local_browser.BrowserDestinationProxy", lambda **_kw: proxy)
+    else:
+        owner, method = (
+            (manager, "start") if phase == "manager" else (local_browser_module, "install_browser_page_guards")
+        )
+        original = getattr(owner, method)
+
+        async def paused(*args: object, **kwargs: object) -> object:
+            await stall()
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, method, paused)
+    command = (
+        _browser_action("open", targetUrl="https://example.org/", focus=True)
+        if phase in {"url", "guards"}
+        else _browser_action("start")
+    )
+    resources = AsyncExitStack()
+    bridge = _make_browser_bridge(resources, browser)
+    session = DesktopBridgeSession(bridge, browser, (asyncio.create_task(bridge.run()),), resources)
+    try:
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            await bridge.on_to_device_event(_event(command))
+            await entered.wait()
+            await bridge.on_to_device_event(_event(_browser_command("act", 2, "queued", kind="wait")))
+            await bridge.on_to_device_event(_event(_browser_action("stop", 3)))
+            stop = asyncio.create_task(session.close())
+            await asyncio.sleep(0)
+            assert bridge.local_status()["gui_mode"] == "stopped"
+            assert not stop.done()
+            if expire:
+                expire_setup.set()
+            else:
+                release.set()
+            await stop
+        assert manager.stopped == int(phase not in {"url", "manager"} or (phase == "manager" and not expire))
+        assert all(not page.actions for page in context.pages)
+        if relay is not None:
+            relay.stop.assert_awaited_once_with(close_agent_tabs=True)
+        if phase == "proxy":
+            assert not manager.launch_calls
+            proxy.close.assert_awaited_once()
+        open_tab.assert_not_awaited()
+        transport.assert_awaited_once()
+        response = _response(transport)
+        assert response.result.get("action_outcome") == ("unknown" if phase == "guards" else None)
+        assert "interrupted_by_user" not in response.result
+        if expire:
+            detail = response.result.get("warning", response.error)
+            assert f"did not finish within {setup_timeout:g} seconds" in str(detail)
+    finally:
+        release.set()
+        expire_setup.set()
+        await session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "fence"),
+    [
+        ("locator", "stop"),
+        ("cdp", "stop"),
+        ("locator", "none"),
+        ("locator", "ttl"),
+        ("locator", "regrant"),
+        ("locator", "reobserve"),
+        ("cdp", "escape"),
+    ],
+)
+async def test_parked_browser_input_still_needs_live_authority(  # noqa: PLR0915
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    path: str,
+    fence: str,
+) -> None:
+    """Parked input needs the original unexpired command and grant, not unrelated bridge authority."""
+    resume = asyncio.Event()
+    page = _FakePage()
+    dialog = SimpleNamespace(
+        type="alert",
+        message="Fixture dialog",
+        default_value="",
+        accept=AsyncMock(),
+        dismiss=AsyncMock(),
+    )
+    browser, _ = _fake_playwright_browser(monkeypatch, tmp_path, page, mode="cdp")
+    now = NOW_SECONDS
+    monitor = Mock(spec=EscapeInterruptMonitor)
+    monitor.start.return_value = True
+    bridge = browser_bridge(browser, clock=lambda: now, monitor=lambda _: monitor)
+
+    async def fill_and_open_dialog(*_args: object, **_kwargs: object) -> None:
+        page.actions.append(("fill",))  # Already sent before the browser opens its modal.
+        page.emit("dialog", dialog)
+        await resume.wait()
+
+    try:
+        async with asyncio.timeout(4):
+            (entry,) = (await browser.execute("start", {})).payload["tabs"]
+            target = entry["targetId"]
+            tab = browser.registry.tabs[target]
+            if path == "cdp":
+                monkeypatch.setattr("mindroom.browser.cdp_targeting._cdp_fill", fill_and_open_dialog)
+                tab.ref_targets["e1"] = cdp_targeting.ResolvedRef(ref="e1", selector=None, backend_dom_node_id=1)
+                ref, submit = "e1", ("press", "Enter")
+            else:
+                monkeypatch.setattr("mindroom.browser.page_act.resilient_fill", fill_and_open_dialog)
+                ref, submit = "#field", ("locator_press", "#field", "Enter")
+            command = _browser_action(
+                "act",
+                targetId=target,
+                request={"kind": "type", "ref": ref, "text": "fixture", "submit": True},
+                observation="none",
+                settle_ms=0,
+            )
+            await _handle(bridge, _event(command))
+            assert _response(transport).result["interruptedByDialog"] is True
+            assert tab.active_dialog is not None
+            parked = tab.active_dialog.interrupted_task
+            assert parked is not None
+            assert page.actions == [("fill",)]
+            assert not bridge._active_controls
+            assert bridge._escape_kill_switch_armed
+            monitor.stop.assert_not_called()
+            if fence == "stop":
+                await bridge.stop()
+                assert parked.cancelling() or parked.done()
+            elif fence == "ttl":
+                now = command.expires_at_ms / 1000
+            elif fence == "regrant":
+                bridge.revoke_local_control()
+                assert not bridge._escape_kill_switch_armed
+                bridge.grant_local_control(60)
+            elif fence in {"reobserve", "escape"}:
+                key = controller_journal_key(CONTROLLER)
+                await asyncio.to_thread(bridge._on_physical_escape)
+                assert not bridge._user_interrupted_event.is_set()
+                monitor.stop.assert_called_once_with(wait=False)
+                assert bridge._is_controller_interrupted(key, "browser")
+                assert not parked.cancelling()
+                if fence == "reobserve":
+                    await _handle(bridge, _event(_browser_action("snapshot", 2, targetId=target)))
+                    assert _response(transport).ok
+                    assert not bridge._is_controller_interrupted(key, "browser")
+                    await _send(bridge, "launch_app", 3, app=APP_ID, observation="none")
+                    assert _response(transport).ok
+                    assert not parked.done()
+            page.emit("dialogclosed", dialog)
+            resume.set()
+            await asyncio.gather(parked, return_exceptions=True)
+            assert page.actions == ([("fill",), submit] if fence == "none" else [("fill",)])
+            if fence != "stop":
+                assert not bridge._escape_kill_switch_armed
+            dialog.accept.assert_not_awaited()
+            dialog.dismiss.assert_not_awaited()
+    finally:
+        resume.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["command", "lease", "removed", "done", "handoff"])
+async def test_parked_control_only_keeps_escape_armed_while_live(
+    browser_bridge: partial[DesktopBridge],
+    ending: str,
+) -> None:
+    """Expiry or removal disarms without Esc, and a done child is stale before its cleanup callback."""
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    clock = (lambda: NOW_SECONDS + loop.time() - start) if ending == "command" else lambda: NOW_SECONDS
+    stopped, resume = asyncio.Event(), asyncio.Event()
+    monitor = Mock(spec=EscapeInterruptMonitor)
+    monitor.start.return_value = True
+    monitor.stop.side_effect = lambda **_: stopped.set()
+    bridge = browser_bridge(FakeBrowserProvider(), clock=clock, monitor=lambda _: monitor)
+    key = controller_journal_key(CONTROLLER)
+    command = _browser_action("act")
+    if ending == "command":
+        command = replace(command, expires_at_ms=round(NOW_SECONDS * 1000) + 100)
+    if ending == "lease":
+        bridge._control_grants[key] = replace(bridge._control_grants[key], deadline=bridge.monotonic_clock() + 0.1)
+    if ending == "removed":
+        # The grant is still live even when rounding would say it expired.
+        bridge.clock = lambda: NOW_SECONDS - 0.00025
+        bridge._control_grants[key] = replace(bridge._control_grants[key], expires_at_ms=round(NOW_SECONDS * 1000))
+    child = asyncio.create_task(resume.wait())
+    if ending == "done":
+        child.add_done_callback(lambda _: bridge._on_physical_escape())
+    try:
+        with bridge._active_control_scope(key):
+            bridge._browser_input_guard(command, key, control=True).park(child)
+        assert bridge._escape_kill_switch_armed
+        if ending == "removed":
+            bridge.update_controllers(())
+        elif ending in {"done", "handoff"}:
+            with bridge._active_control_scope(key) if ending == "handoff" else nullcontext():
+                resume.set()
+                await child
+                if ending == "handoff":
+                    monitor.start.assert_called_once_with()
+                    monitor.stop.assert_not_called()
+        await asyncio.wait_for(stopped.wait(), 2)
+        assert not bridge._escape_kill_switch_armed
+        assert not bridge._user_interrupted
+        if ending in {"command", "lease", "removed"}:
+            assert not child.done()
+            assert child in bridge._parked_browser_input
+    finally:
+        resume.set()
+        await child
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [False, True])
+async def test_failed_escape_start_is_cleaned_up_before_overlapping_scope_exits(
+    browser_bridge: partial[DesktopBridge],
+    raises: bool,
+) -> None:
+    """A failed start must not leave cleanup to the last scope, which did not start the tap."""
+    monitor = Mock(spec=EscapeInterruptMonitor)
+    bridge = browser_bridge(FakeBrowserProvider(), monitor=lambda _: monitor)
+    key = controller_journal_key(CONTROLLER)
+    with ExitStack() as overlapping:
+
+        def start() -> bool:
+            overlapping.enter_context(bridge._active_control_scope(key, "browser_setup"))
+            if raises:
+                msg = "tap start failed"
+                raise RuntimeError(msg)
+            return False
+
+        monitor.start.side_effect = start
+        expectation = pytest.raises(RuntimeError, match="tap start failed") if raises else nullcontext()
+        with expectation, bridge._active_control_scope(key):
+            monitor.stop.assert_called_once_with(wait=False)
+        monitor.stop.assert_called_once_with(wait=False)
+    monitor.stop.assert_called_once_with(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_escape_while_parked_finishes_atomic_release_but_denies_fresh_input(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+) -> None:
+    """Esc invalidates the parked guard without cancelling the already authorized press/release."""
+    tab = BrowserTabState("tab", _FakePage())
+    resume = asyncio.Event()
+    actions: list[str] = []
+    fresh = AsyncMock()
+
+    async def gesture() -> None:
+        actions.append("press")
+        record_active_dialog(tab, SimpleNamespace(type="alert", message="Fixture dialog", default_value=""))
+        await resume.wait()
+        actions.append("release")
+
+    async def input_action() -> None:
+        await dispatch_atomic_browser_gesture(gesture)
+        await dispatch_browser_input(fresh)
+
+    class Browser(FakeBrowserProvider):
+        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+            del action, parameters
+            _, dialog = await run_interruptible_by_dialog(tab, input_action())
+            return BrowserProviderResult({"status": "ok", "interruptedByDialog": dialog is not None})
+
+    bridge = browser_bridge(Browser())
+    try:
+        await _handle(bridge, _event(_browser_command("act", 1, "tab")))
+        assert _response(transport).result["interruptedByDialog"] is True
+        parked = tab.active_dialog.interrupted_task
+        bridge._on_physical_escape()
+        assert not parked.cancelling()
+        assert actions == ["press"]
+        resume.set()
+        await asyncio.wait_for(asyncio.gather(parked, return_exceptions=True), 2)
+        assert actions == ["press", "release"]
+        fresh.assert_not_awaited()
+    finally:
+        resume.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", ["stop", "cancel"])
+async def test_browser_workers_drain_or_leave_started_receipts_without_replay(
+    transport: AsyncMock,
+    tmp_path: Path,
+    shutdown: str,
+) -> None:
+    """Stop records unknown receipts; cancelled workers leave started entries that recover as unknown."""
+    started: asyncio.Queue[None] = asyncio.Queue()
+    release = asyncio.Event()
+
+    class Browser(FakeBrowserProvider):
+        async def execute(self, action: str, parameters: dict[str, object]) -> BrowserProviderResult:
+            self.calls.append((action, parameters))
+            started.put_nowait(None)
+            await release.wait()
+            return self.result
+
+    browser = Browser()
+    journal_path = tmp_path / "commands.sqlite3"
+    async with AsyncExitStack() as resources:
+        bridge = _make_browser_bridge(resources, browser, journal_path=journal_path)
+        worker = asyncio.create_task(bridge.run())
+        try:
+            async with asyncio.timeout(3):
+                for sequence, target in enumerate(("a", "b"), 1):
+                    await bridge.on_to_device_event(_event(_browser_command("act", sequence, target, kind="wait")))
+                await started.get()
+                await started.get()
+                if shutdown == "stop":
+                    await bridge.stop()
+                    await worker
+                    assert len(transport.await_args_list) == 2
+                else:
+                    worker.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await worker
+                    transport.assert_not_awaited()
+        finally:
+            release.set()
+
+    transport.reset_mock()
+    async with AsyncExitStack() as resources:
+        restarted = _make_browser_bridge(resources, browser, journal_path=journal_path)
+        restarted._recover_interrupted()
+        for sequence in (1, 2):
+            await _handle(restarted, _event(_browser_command("act", sequence, "ab"[sequence - 1], kind="wait")))
+            assert _response(transport).result["action_outcome"] == "unknown"
+            assert "interrupted_by_user" not in _response(transport).result
+        assert len(browser.calls) == 2
+
+
 @pytest.mark.asyncio
 async def test_browser_screenshot_is_uploaded_as_encrypted_matrix_media(transport: AsyncMock) -> None:
     """Browser-native screenshots use the same encrypted media path as desktop captures."""
@@ -1803,6 +2892,106 @@ async def test_browser_screenshot_is_uploaded_as_encrypted_matrix_media(transpor
         filename="browser-request-1.png",
         timeout_seconds=30.0,
     )
+
+
+@pytest.mark.parametrize(("action", "route"), [("screenshot", "browser_observe"), ("pdf", "browser_control")])
+@pytest.mark.asyncio
+async def test_browser_capture_during_prompt_is_a_failed_bridge_call(
+    monkeypatch: pytest.MonkeyPatch,
+    transport: AsyncMock,
+    tmp_path: Path,
+    action: str,
+    route: str,
+) -> None:
+    """A known pre-dispatch refusal must not become ok=True or an unknown outcome on the wire."""
+    page = SimpleNamespace(is_closed=lambda: False, screenshot=AsyncMock(), pdf=AsyncMock())
+    tab = BrowserTabState(target_id="tab-1", page=page)
+    record_active_dialog(tab, SimpleNamespace(type="prompt", message="Continue?", default_value=""))
+    browser = _LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    browser.registry.tabs[tab.target_id] = tab
+    monkeypatch.setattr(browser, "require_bound_tab", AsyncMock(return_value=(tab.target_id, tab)))
+    upload = AsyncMock()
+    monkeypatch.setattr("mindroom.desktop.bridge.upload_encrypted_media", upload)
+    bridge = DesktopBridge(
+        client=object(),
+        provider=FakeProvider(),
+        policy=_policy(allow_control=True, browser_enabled=True),
+        browser_provider=browser,
+        clock=lambda: NOW_SECONDS,
+    )
+
+    parameters = {"browser_action": action, "browser_parameters": {"targetId": tab.target_id}}
+    await _handle(bridge, _event(_command(route, parameters=parameters)))
+
+    response = _response(transport)
+    assert not response.ok
+    assert "active JavaScript prompt dialog" in (response.error or "")
+    assert "action_outcome" not in response.result
+    assert "path" not in response.result
+    assert response.screenshot is None
+    assert not list(tmp_path.iterdir())
+    page.screenshot.assert_not_awaited()
+    page.pdf.assert_not_awaited()
+    upload.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pdf_write_failure_is_a_definite_bridge_error(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rendering a PDF does not make an output directory failure an unknown mutation."""
+    (tmp_path / "pdfs").touch()
+    page = _FakePage()
+    browser, _ = _fake_playwright_browser(monkeypatch, tmp_path, page)
+    bridge = browser_bridge(browser)
+    started = await browser.execute("start", {})
+
+    await _handle(bridge, _event(_browser_action("pdf", targetId=started.payload["activeTargetId"])))
+
+    response = _response(transport)
+    assert not response.ok
+    assert "Could not save the desktop browser PDF" in (response.error or "")
+    assert ("pdf",) in page.actions
+    assert "action_outcome" not in response.result
+    assert "path" not in response.result
+
+
+@pytest.mark.asyncio
+async def test_escape_during_pdf_write_removes_the_artifact(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interrupted PDF write must not leave an artifact that the agent never receives."""
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def blocked_write(output_dir: Path, content: bytes) -> Path:
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return write_pdf_artifact(output_dir, content)
+
+    monkeypatch.setattr("mindroom.desktop.local_browser_actions.write_pdf_artifact", blocked_write)
+    browser, _ = _fake_playwright_browser(monkeypatch, tmp_path, _FakePage())
+    bridge = browser_bridge(browser)
+    started = await browser.execute("start", {})
+    event = _event(_browser_action("pdf", targetId=started.payload["activeTargetId"]))
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        group.create_task(_handle(bridge, event))
+        try:
+            await entered.wait()
+            await asyncio.to_thread(bridge._on_physical_escape)
+        finally:
+            release.set()
+
+    response = _response(transport)
+    assert not response.ok
+    assert response.result["interrupted_by_user"] is True
+    assert not list((tmp_path / "pdfs").glob("*.pdf"))
 
 
 @pytest.mark.asyncio
@@ -1870,6 +3059,26 @@ async def test_screenshot_action_still_requires_pixels(transport: AsyncMock) -> 
     response = _response(transport)
     assert not response.ok
     assert response.error == "Screenshot failed."
+
+
+@pytest.mark.asyncio
+async def test_screenshot_preserves_native_capture_error(transport: AsyncMock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bridge reports a native capture refusal instead of its unexpected-error fallback."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(windows_input, "_user32", Mock(return_value=Mock(GetSystemMetrics=lambda _: 320)))
+    grab = Mock(side_effect=OSError("capture unavailable"))
+    monkeypatch.setattr("PIL.ImageGrab.grab", grab)
+    apps = frozenset({PRIMARY_SCREEN_APP_ID})
+    provider = LocalDesktopProvider(allowed_app_ids=apps)
+    bridge = DesktopBridge(object(), provider, replace(_policy(), allowed_app_ids=apps), clock=lambda: NOW_SECONDS)
+    try:
+        await _handle(bridge, _event(_command("screenshot", parameters={"app": PRIMARY_SCREEN_APP_ID})))
+        response = _response(transport)
+        assert not response.ok
+        assert response.error == "Could not capture the Windows primary screen."
+        grab.assert_called_once_with(all_screens=False)
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio
@@ -2154,12 +3363,12 @@ async def test_requester_agent_replay_and_sequence_are_enforced(transport: Async
 
 
 @pytest.mark.asyncio
-async def test_started_control_is_not_repeated_after_bridge_restart(
+async def test_escape_settles_queued_input_without_replaying_started_control_after_restart(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     transport: AsyncMock,
 ) -> None:
-    """A redelivered command with an interrupted durable record returns an unknown outcome."""
+    """Graceful stop persists exact queued refusals, preserving started uncertainty and unrelated reads."""
     journal_path = tmp_path / "desktop_bridge" / "command_journal.json"
     provider = FakeProvider()
     command = _command(
@@ -2172,6 +3381,8 @@ async def test_started_control_is_not_repeated_after_bridge_restart(
         policy=_policy(allow_control=True),
         clock=lambda: NOW_SECONDS,
         journal_path=journal_path,
+        escape_monitor_factory=lambda _: SimpleNamespace(start=lambda: True, stop=lambda **_: None),
+        display_sleep_assertion=DisplaySleepAssertion(create_assertion=lambda _reason: None),
     )
     monkeypatch.setattr(first_bridge, "_execute_safely", AsyncMock(side_effect=asyncio.CancelledError))
 
@@ -2179,6 +3390,21 @@ async def test_started_control_is_not_repeated_after_bridge_restart(
         await _handle(first_bridge, _event(command))
 
     transport.assert_not_awaited()
+    queued = _command("launch_app", request_id="queued", sequence=2)
+    read = _command("get_app_state", request_id="read", sequence=3, parameters={"app": APP_ID, "observation": "tree"})
+    await first_bridge.on_to_device_event(_event(queued))
+    [stale] = first_bridge._journal.queued()
+    await first_bridge.on_to_device_event(_event(read))
+    with first_bridge._active_control_scope(controller_journal_key(CONTROLLER)):
+        await asyncio.to_thread(first_bridge._on_physical_escape)
+    await first_bridge.stop()
+    assert transport.await_count == 1
+    rejected = _response(transport)
+    assert rejected.request_id == "queued"
+    assert not rejected.ok
+    assert rejected.result == {"action_outcome": "not_sent", "requires_requery": True, "interrupted_by_user": True}
+    first_bridge.close()
+
     restarted_bridge = DesktopBridge(
         client=object(),
         provider=provider,
@@ -2186,12 +3412,18 @@ async def test_started_control_is_not_repeated_after_bridge_restart(
         clock=lambda: NOW_SECONDS,
         journal_path=journal_path,
     )
-    await _handle(restarted_bridge, _event(command))
-
-    response = _response(transport)
-    assert response.ok
-    assert response.result["action_outcome"] == "unknown"
-    assert provider.calls == []
+    try:
+        await restarted_bridge._execute_entry(stale)
+        assert provider.calls == []
+        await _handle(restarted_bridge, _event(queued))
+        replies = [DesktopResponse.from_content(call.kwargs["content"]) for call in transport.await_args_list]
+        assert replies.count(rejected) == 2
+        assert any(reply.ok and reply.request_id == "read" for reply in replies)
+        await _handle(restarted_bridge, _event(command))
+        assert _response(transport).result["action_outcome"] == "unknown"
+        assert provider.calls == [("get_app_state", APP_ID)]
+    finally:
+        restarted_bridge.close()
 
 
 @pytest.mark.asyncio
@@ -2249,16 +3481,15 @@ async def test_bridge_refuses_permissive_command_journal(tmp_path: Path, transpo
         )
 
 
-def test_setup_binding_check_accepts_multiple_controllers_and_rejects_corrupt_journal(tmp_path: Path) -> None:
-    """Setup's read-only pre-check accepts multi-controller v2 journals and fails closed on corruption."""
+def test_setup_binding_check_rejects_corrupt_journal(tmp_path: Path) -> None:
+    """Setup's read-only pre-check accepts a valid journal and fails closed on corruption."""
     journal_path = desktop_journal_path(tmp_path)
     DesktopBridge(object(), FakeProvider(), _policy(), journal_path=journal_path).close()
 
-    check_controller_binding(tmp_path, CONTROLLER)
-    check_controller_binding(tmp_path, replace(CONTROLLER, device_id="OTHER"))
+    check_controller_binding(tmp_path)
     journal_path.write_bytes(b"corrupt")
     with pytest.raises(DesktopCommandJournalError):
-        check_controller_binding(tmp_path, CONTROLLER)
+        check_controller_binding(tmp_path)
 
 
 OTHER_APP_ID = "com.example.Terminal"
@@ -2288,7 +3519,7 @@ async def _app_error(
     command = _command(action, request_id=f"r{sequence}", sequence=sequence, parameters=parameters)
     await bridge.on_to_device_event(_event(command))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     return _response(transport).error
 
 
@@ -2314,7 +3545,7 @@ async def test_computer_control_never_expires_and_a_timed_lease_keeps_to_the_sav
     assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) is None
     assert await _app_error(bridge, transport, "click", OTHER_APP_ID, 3) is None
     assert bridge.revoke_local_control()["gui_mode"] == "observe_only"
-    assert "allowlist" in (await _app_error(bridge, transport, "click", OTHER_APP_ID, 4) or "")
+    assert "no longer active" in (await _app_error(bridge, transport, "click", OTHER_APP_ID, 4) or "")
     assert "observe-only" in (await _app_error(bridge, transport, "click", APP_ID, 5) or "")
 
 
@@ -2322,27 +3553,27 @@ class _EndingProvider(FakeProvider):
     """End control while an input is in flight, as Revoke does without interrupting it."""
 
     bridge: DesktopBridge
+    fence_after_click = False
 
     def click(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         x: int,
         y: int,
         button: str,
-        allow_window_fallback: bool = False,
         **_extra: object,
     ) -> None:
         super().click(
-            app_id=app_id,
-            state_id=state_id,
+            destination=destination,
             x=x,
             y=y,
             button=button,
-            allow_window_fallback=allow_window_fallback,
         )
-        self.bridge.revoke_local_control()
+        if self.fence_after_click:
+            self.bridge.fence()
+        else:
+            self.bridge.revoke_local_control()
 
 
 @pytest.mark.asyncio
@@ -2366,7 +3597,47 @@ async def test_no_new_observation_starts_once_the_app_left_the_scope(
     assert ("state" in result, _response(transport).screenshot is not None) == (observed, observed)
     assert ("warning" in result) is not observed
     assert [name for name, _ in provider.calls[calls:]] == ["click", *(["get_app_state", "screenshot"] * observed)]
-    assert provider.all_apps is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("app_id", "stop", "expected"),
+    [
+        (OTHER_APP_ID, False, "Whole-computer control is no longer active. Ask the user to resume control."),
+        (APP_ID, True, "Desktop access stopped before a new observation could be taken."),
+    ],
+    ids=["hud-stop", "stop-access"],
+)
+async def test_batch_stop_keeps_partial_receipt_without_follow_up(
+    transport: AsyncMock,
+    app_id: str,
+    *,
+    stop: bool,
+    expected: str,
+) -> None:
+    """Both stop paths block the next step and follow-up without losing the posted step's receipt."""
+    provider = _EndingProvider()
+    provider.fence_after_click = stop
+    bridge = provider.bridge = _granting_bridge(provider, [NOW_SECONDS])
+    bridge.grant_local_control(computer=True)
+    assert await _app_error(bridge, transport, "get_app_state", app_id, 1) is None
+    state_id = _response(transport).result["state"]["state_id"]
+    provider.calls.clear()
+
+    step = {"action": "click", "x": 10, "y": 10, "button": "left"}
+    await _send(bridge, "batch", 2, app=app_id, state_id=state_id, steps=[step, step])
+
+    response = _response(transport)
+    assert response.ok
+    assert response.result["action_outcome"] == "partial"
+    assert response.result["completed_steps"] == 1
+    assert response.result["failed_step"]["error"] == expected
+    assert response.result["follow_up_state"] == "skipped"
+    assert "no follow-up observation was taken" in response.result["warning"]
+    assert "state" not in response.result
+    assert response.screenshot is None
+    assert [name for name, _ in provider.calls] == ["click"]
+    bridge.close()
 
 
 @pytest.mark.asyncio
@@ -2389,7 +3660,6 @@ async def test_computer_scope_targets_every_app_but_mindroom(transport: AsyncMoc
     await _handle(bridge, _event(_command("status", request_id="r20", sequence=20)))
     assert _response(transport).result["bridge"]["control_scope"] == "computer"
     assert "control_lease_expires_at_ms" not in _response(transport).result["bridge"]
-    assert provider.all_apps is True
     assert "chat.mindroom.menubar" not in repr(provider.calls)
 
 
@@ -2414,11 +3684,98 @@ async def test_computer_scope_ends_with_its_grant(transport: AsyncMock, ending: 
     assert bridge.local_status()["control_scope"] == "saved_apps"
     if ending == "stop":
         return
-    assert "allowlist" in (await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) or "")
+    expected = "no longer active" if ending == "revoke" else "allowlist"
+    assert expected in (await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) or "")
     assert provider.calls == calls
     await _handle(bridge, _event(_command("list_apps", request_id="r3", sequence=3)))
     assert _response(transport).result["apps"] == [DesktopApp(APP_ID, "Editor", True).to_result()]
-    assert provider.all_apps is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["get_app_state", "keypress"])
+@pytest.mark.parametrize("queued", [False, True], ids=["admission", "execution"])
+async def test_revoked_computer_scope_asks_user_to_resume(transport: AsyncMock, action: str, queued: bool) -> None:
+    """The HUD's unscoped revoke denies new and queued commands without asking for an allowlist edit."""
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    bridge.grant_local_control(computer=True)
+    assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 1) is None
+    calls = list(provider.calls)
+    parameters: dict[str, object] = {"app": OTHER_APP_ID}
+    if action == "keypress":
+        parameters |= {"state_id": _response(transport).result["state"]["state_id"], "keys": ["enter"]}
+    event = _event(_command(action, request_id="r2", sequence=2, parameters=parameters))
+    if queued:
+        await bridge.on_to_device_event(event)
+
+    status = bridge.revoke_local_control()
+    assert status["control_available"] is False
+    assert "interrupted_by_user" not in status
+    if not queued:
+        await bridge.on_to_device_event(event)
+    await _execute(bridge)
+    await bridge._deliver_pending()
+
+    response = _response(transport)
+    assert response.error == "Whole-computer control is no longer active. Ask the user to resume control."
+    assert "requires_requery" not in response.result
+    assert provider.calls == calls
+    bridge.grant_local_control(computer=True, controller_key=controller_journal_key(CONTROLLER))
+    assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 3) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paused_first", [False, True])
+async def test_controller_scoped_revoke_keeps_the_allowlist_error(transport: AsyncMock, paused_first: bool) -> None:
+    """Edit limits revokes Full Access, including any previous HUD pause for that controller."""
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    bridge.grant_local_control(computer=True)
+    if paused_first:
+        bridge.revoke_local_control()
+        assert "no longer active" in (await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 1) or "")
+
+    bridge.revoke_local_control(controller_key=controller_journal_key(CONTROLLER))
+    assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) == (
+        "Desktop command must target an application in the local allowlist."
+    )
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_expired_saved_apps_lease_keeps_allowlist_after_computer_scope(transport: AsyncMock) -> None:
+    """A bounded saved-apps grant replaces the previous computer scope, even after the lease expires."""
+    now = [NOW_SECONDS]
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, now)
+    bridge.grant_local_control(computer=True)
+    bridge.revoke_local_control()
+    bridge.grant_local_control(60)
+    assert await _app_error(bridge, transport, "get_app_state", APP_ID, 1) is None
+
+    calls = list(provider.calls)
+    now[0] += 61
+    assert await _app_error(bridge, transport, "get_app_state", OTHER_APP_ID, 2) == (
+        "Desktop command must target an application in the local allowlist."
+    )
+    assert await _app_error(bridge, transport, "click", APP_ID, 3) == "Local desktop control lease has expired."
+    assert provider.calls == calls
+
+
+@pytest.mark.asyncio
+async def test_revoked_computer_scope_keeps_hard_block_errors(transport: AsyncMock) -> None:
+    """A revoke does not change the errors for apps that computer scope cannot reach."""
+    bridge = _granting_bridge(FakeProvider(), [NOW_SECONDS])
+    bridge.grant_local_control(computer=True)
+    bridge.revoke_local_control()
+
+    assert await _app_error(bridge, transport, "get_app_state", "chat.mindroom.menubar", 1) == (
+        "Desktop command must target an application in the local allowlist."
+    )
+    protected_app = "com.apple.SecurityAgent"
+    assert await _app_error(bridge, transport, "get_app_state", protected_app, 2) == protected_security_app_error(
+        protected_app,
+    )
 
 
 def test_control_can_never_be_granted_remotely() -> None:
@@ -2472,7 +3829,7 @@ async def test_admission_persists_without_running_the_desktop(transport: AsyncMo
     await _execute(bridge)
     assert provider.calls == [("status", None)]
     transport.assert_not_awaited()
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).ok
 
 
@@ -2493,10 +3850,10 @@ async def test_failed_response_delivery_retries_without_repeating_action(
     await bridge.on_to_device_event(_event(_command("status")))
     await _execute(bridge)
     transport.side_effect = OlmToDeviceError("offline")
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     first_content = transport.await_args.kwargs["content"]
     transport.side_effect = None
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert transport.await_args.kwargs["content"] == first_content
     assert provider.calls == [("status", None)]
     assert _response(transport).ok
@@ -2511,7 +3868,7 @@ async def test_queued_command_rechecks_expiry_before_execution(transport: AsyncM
     await bridge.on_to_device_event(_event(_command("status")))
     now += 120
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert provider.calls == []
     assert not _response(transport).ok
     assert "expired" in (_response(transport).error or "")
@@ -2552,7 +3909,7 @@ async def test_slow_action_does_not_block_new_durable_admission(transport: Async
         release.set()
         await worker
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert transport.await_count == 2
 
 
@@ -2570,7 +3927,7 @@ async def test_controller_revocation_between_admission_and_execution_blocks_acti
         AsyncMock(side_effect=OlmToDeviceError("Controller identity changed.")),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert provider.calls == []
     assert not _response(transport).ok
 
@@ -2654,6 +4011,152 @@ async def test_local_stop_fences_admission_without_consuming_command(transport: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["get_app_state", "list_apps"])
+async def test_local_stop_fences_app_read_waiting_for_pin(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """Neither a saved-app read nor an inventory can start after Stop fences the bridge."""
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    verifying, release = asyncio.Event(), asyncio.Event()
+
+    async def verify_pin(*_args: object) -> None:
+        verifying.set()
+        await release.wait()
+
+    monkeypatch.setattr("mindroom.desktop.bridge.resolve_pinned_device", verify_pin)
+    parameters = {"app": APP_ID, "observation": "tree"} if action == "get_app_state" else {}
+    command = _command(action, parameters=parameters)
+    try:
+        await bridge.on_to_device_event(_event(command))
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            group.create_task(bridge._execute_pending(shell_starts=False))
+            await verifying.wait()
+            bridge.fence()
+            release.set()
+        await bridge.stop()
+
+        assert provider.calls == []
+        entry = bridge._journal.get(command.request_id)
+        assert entry is not None
+        assert entry.state == "queued"
+        transport.assert_not_awaited()
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [True, False], ids=["stop", "revoke"])
+async def test_local_stop_discards_fresh_inventory_from_an_in_flight_provider(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stop: bool,
+) -> None:
+    """Fence a collection already in flight, not a recorded inventory waiting for delivery."""
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    saved = DesktopApp(APP_ID, "Fresh Editor Name", True)
+
+    def collect_after_fence() -> list[DesktopApp]:
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return [saved, DesktopApp(OTHER_APP_ID, "Unsaved Terminal", True)]
+
+    monkeypatch.setattr(provider, "list_apps", collect_after_fence)
+    try:
+        bridge.grant_local_control(computer=True)
+        await bridge.on_to_device_event(_event(_command("list_apps")))
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            group.create_task(bridge._execute_pending(shell_starts=False))
+            try:
+                await entered.wait()
+                if stop:
+                    bridge.fence()
+                else:
+                    bridge.revoke_local_control()
+            finally:
+                release.set()
+
+        if stop:
+            await bridge.stop()
+            response = _response(transport)
+            assert not response.ok
+            assert response.error == "Desktop access stopped before a new observation could be taken."
+            assert "apps" not in response.result
+        else:
+            await bridge._deliver_pending()
+            response = _response(transport)
+            assert response.ok
+            assert response.result["apps"] == [saved.to_result()]
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [True, False], ids=["stop", "revoke"])
+async def test_local_stop_drains_posted_click_without_follow_up(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stop: bool,
+) -> None:
+    """Stop keeps the posted click receipt but skips a new observation; Revoke still permits saved-app reads."""
+    provider = FakeProvider()
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    posted, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    click = provider.click
+
+    def hold_click(*, destination: InputDestination, x: int, y: int, button: str, **_kwargs: object) -> None:
+        click(destination=destination, x=x, y=y, button=button)
+        loop.call_soon_threadsafe(posted.set)
+        assert release.wait(5)
+
+    monkeypatch.setattr(provider, "click", hold_click)
+    try:
+        bridge.grant_local_control(60)
+        assert await _app_error(bridge, transport, "get_app_state", APP_ID, 1) is None
+        state_id = _response(transport).result["state"]["state_id"]
+        provider.calls.clear()
+        transport.reset_mock()
+        command = _command(
+            "click",
+            request_id="posted-click",
+            sequence=2,
+            parameters={"app": APP_ID, **CLICK, "state_id": state_id, "button": "left", "observation": "tree"},
+        )
+        await bridge.on_to_device_event(_event(command))
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            group.create_task(bridge._execute_pending(shell_starts=False))
+            try:
+                await posted.wait()
+                if stop:
+                    bridge.fence()
+                else:
+                    bridge.revoke_local_control()
+            finally:
+                release.set()
+        if stop:
+            await bridge.stop()
+        else:
+            await bridge._deliver_pending()
+
+        transport.assert_awaited_once()
+        response = _response(transport)
+        assert response.ok
+        assert response.result["action_completed"] is True
+        assert ("state" in response.result) is not stop
+        assert [name for name, _ in provider.calls] == (["click"] if stop else ["click", "get_app_state"])
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_observed_opaque_ref_drives_exact_semantic_target(transport: AsyncMock) -> None:
     """A ref returned through the wire must resolve before the provider receives input."""
     provider = FakeProvider()
@@ -2678,7 +4181,7 @@ async def test_observed_opaque_ref_drives_exact_semantic_target(transport: Async
     )
     await bridge.on_to_device_event(_event(command))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).ok
     assert ("click_element", (APP_ID, "state-1", 0)) in provider.calls
     assert _response(transport).result["state"]["state_id"] == "state-2"
@@ -2703,7 +4206,7 @@ async def test_bridge_rejects_reference_observed_by_another_allowed_requester(tr
     )
     await bridge.on_to_device_event(_event(command))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "scope" in _response(transport).error
     assert provider.calls == [("get_app_state", APP_ID)]
@@ -2736,6 +4239,7 @@ def _two_controller_bridge(
     *,
     provider: FakeProvider,
     shell: DesktopShell | None = None,
+    journal_path: Path | None = None,
 ) -> tuple[DesktopBridge, PinnedMatrixDevice, PinnedMatrixDevice, DesktopControllerPolicy, DesktopControllerPolicy]:
     ctrl_a = PinnedMatrixDevice("@ctrl-a:example.org", "DEV_A", "key-a")
     ctrl_b = PinnedMatrixDevice("@ctrl-b:example.org", "DEV_B", "key-b")
@@ -2755,8 +4259,148 @@ def _two_controller_bridge(
         shell=shell,
         clock=lambda: NOW_SECONDS,
         monotonic_clock=lambda: NOW_SECONDS,
+        journal_path=journal_path,
     )
     return bridge, ctrl_a, ctrl_b, policy_a, policy_b
+
+
+def test_controller_removal_revokes_shell_even_if_journal_retirement_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed journal write must not leave a removed controller with local shell authority."""
+    shell = Mock(spec=DesktopShell)
+    bridge, removed, _, _, remaining = _two_controller_bridge(provider=FakeProvider(), shell=shell)
+    retire = Mock(side_effect=DesktopCommandJournalError("Journal write failed."))
+    monkeypatch.setattr(bridge._journal, "retire_controller", retire)
+    try:
+        with pytest.raises(DesktopCommandJournalError, match="Journal write failed"):
+            bridge.update_controllers((remaining,))
+        shell.cancel_disallowed_pending.assert_called_once()
+        shell.revoke.assert_called_once_with(controller_key=controller_journal_key(removed))
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drain_allows_removal_but_not_new_pairing(transport: AsyncMock) -> None:
+    """Removal during shutdown retires only that controller's work."""
+    bridge, a, b, policy_a, _ = _two_controller_bridge(provider=FakeProvider())
+    a_key, b_key = map(controller_journal_key, (a, b))
+    try:
+        for key in (a_key, b_key):
+            bridge._journal.queue_response(DesktopResponse("status", "session", True, {}), key)
+        bridge.fence()
+        with pytest.raises(ValueError, match="stopping"):
+            bridge.update_controllers((replace(policy_a, pairing_id="new"),))
+        bridge.update_controllers((policy_a,))
+        with pytest.raises(ValueError, match="stopping"):
+            bridge.update_controllers((policy_a, replace(policy_a, controller=b)))
+        assert all(key == a_key for _, key, _ in bridge._journal.pending_responses_with_controller())
+        await bridge.stop()
+        transport.assert_awaited_once()
+        assert transport.await_args.args[1] == a
+        assert not bridge._journal.pending_responses_with_controller()
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("started", [False, True], ids=["selected", "started"])
+async def test_removed_pairing_retires_unsent_work_and_never_delivers_old_outcome(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    started: bool,
+) -> None:
+    """Selection doesn't cross a removal; a started executor records its actual outcome privately."""
+    monkeypatch.setattr(desktop_bridge_module, "authenticated_sender_matches", _match_pinned)
+    provider = FakeProvider()
+    bridge, a, _, policy_a, policy_b = _two_controller_bridge(provider=provider)
+    key = controller_journal_key(a)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    execute = bridge._execute_safely
+
+    async def hold(*args: Any) -> object:  # noqa: ANN401 - share the async gate across verification and execution
+        result = await execute(*args) if started else None
+        entered.set()
+        await resume.wait()
+        return result
+
+    if started:
+        monkeypatch.setattr(bridge, "_execute_safely", hold)
+    else:
+        monkeypatch.setattr(desktop_bridge_module, "resolve_pinned_device", hold)
+    command = _command("status", requester_id=ALICE, agent_name="agent_a")
+    await bridge.on_to_device_event(_event(command, a))
+    try:
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            group.create_task(_execute(bridge))
+            await entered.wait()
+            bridge.update_controllers((policy_b,))
+            retired = bridge._journal.get(command.request_id, key)
+            assert retired.state == ("started" if started else "completed")
+            bridge.update_controllers((policy_b, replace(policy_a, pairing_id="repaired")))
+            resume.set()
+        receipt = bridge._journal.get(command.request_id, key)
+        assert receipt.state == "completed"
+        assert receipt.response.ok is started
+        if not started:
+            assert receipt == retired
+            assert receipt.response.result["action_outcome"] == "not_sent"
+        assert provider.calls == ([("status", None)] if started else [])
+        await bridge._deliver_pending()
+        transport.assert_not_awaited()
+        await _handle(bridge, _event(command, a))
+        assert _response(transport) == receipt.response
+    finally:
+        resume.set()
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reopen", [False, True], ids=["blocked-admission", "orphan-outbox"])
+async def test_removed_controller_releases_shared_journal_capacity(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    reopen: bool,
+) -> None:
+    """Live retirement and a reopened orphan outbox both wake blocked admission."""
+    monkeypatch.setattr(desktop_bridge_module, "authenticated_sender_matches", _match_pinned)
+    path = tmp_path / "journal.sqlite3"
+    provider = FakeProvider()
+    bridge, a, b, _, policy_b = _two_controller_bridge(provider=provider, journal_path=path)
+    a_key = controller_journal_key(a)
+    old = _command("status", requester_id=ALICE, agent_name="agent_a")
+    remaining = _command("status", request_id="new", requester_id=BOB, agent_name="agent_b")
+    bridge._journal.admit(old, "old", a_key)
+    if reopen:
+        bridge._journal.remember_response(old, "old", DesktopResponse(old.request_id, old.session_id, True), a_key)
+        policy = DesktopBridgePolicy(
+            b,
+            policy_b.allowed_requester_ids,
+            policy_b.allowed_agent_names,
+            frozenset({APP_ID}),
+        )
+        bridge.close()
+        bridge = DesktopBridge(object(), provider, policy, journal_path=path, clock=lambda: NOW_SECONDS)
+    bridge._journal._max_entries = 1
+    try:
+        with pytest.raises(DesktopCommandJournalFullError):
+            await bridge.on_to_device_event(_event(remaining, b))
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            waiting = group.create_task(bridge.wait_for_capacity())
+            await asyncio.sleep(0)
+            assert not waiting.done()
+            if reopen:
+                await bridge._deliver_pending()
+            else:
+                bridge.update_controllers((policy_b,))
+            await waiting
+        assert not bridge._journal.has_pending_responses()
+        assert bridge._journal.get(old.request_id, a_key).response.ok is reopen
+        transport.assert_not_awaited()
+        await bridge.on_to_device_event(_event(remaining, b))
+        assert bridge._journal.get(old.request_id, a_key) is None
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio
@@ -2773,7 +4417,7 @@ async def test_queued_shell_request_with_same_id_needs_its_own_local_approval(
     run_b = replace(_run_shell("printf second > b.txt", tmp_path, requester_id=BOB), agent_name="agent_b")
     await bridge.on_to_device_event(_controller_event(ctrl_a, run_a))
     await bridge.on_to_device_event(_controller_event(ctrl_b, run_b))
-    start_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+    start_lane = asyncio.create_task(bridge._execute_pending(shell_starts=True))
     try:
         first = await _wait_for_pending_shell(bridge)
         assert (first["controller_key"], first["request_id"]) == (key_a, run_a.request_id)
@@ -2841,7 +4485,7 @@ async def test_controller_update_withdraws_only_disallowed_shell_approvals(
     allowed = (requester, agent) == (ALICE, "agent_a")
     try:
         with shell.agent_input() if held else nullcontext():
-            start_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+            start_lane = asyncio.create_task(bridge._execute_pending(shell_starts=True))
             if held:
                 await asyncio.sleep(0)
                 with pytest.raises(DesktopShellError, match="waiting for local approval"), shell.agent_input():
@@ -2863,7 +4507,7 @@ async def test_controller_update_withdraws_only_disallowed_shell_approvals(
                         bridge.decide_local_shell(approval_id, approved=True, auto_approve_seconds=300)
 
         await asyncio.wait_for(start_lane, timeout=3)
-        await bridge.deliver_pending()
+        await bridge._deliver_pending()
         response = _response(transport)
         assert response.ok is allowed
         assert (tmp_path / "marker").exists() is allowed
@@ -2971,11 +4615,11 @@ async def test_two_controllers_per_controller_full_access_isolation(
             expires_at_ms=round((NOW_SECONDS + 60) * 1000),
         )
         await bridge.on_to_device_event(_controller_event(ctrl_b, bg_b))
-        exec_b = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+        exec_b = asyncio.create_task(bridge._execute_pending(shell_starts=True))
         approval_id = str((await _wait_for_pending_shell(bridge))["approval_id"])
         bridge.decide_local_shell(approval_id, approved=True, auto_approve_seconds=0)
         await exec_b
-        await bridge.deliver_pending()
+        await bridge._deliver_pending()
         handle_b = str(_response(transport).result["handle"])
 
         bg_a = replace(
@@ -3043,7 +4687,7 @@ async def test_responses_route_back_to_issuing_controller(
         await bridge.on_to_device_event(_controller_event(ctrl_a, cmd_a))
         await bridge.on_to_device_event(_controller_event(ctrl_b, cmd_b))
         await _execute(bridge)
-        await bridge.deliver_pending()
+        await bridge._deliver_pending()
         assert [call.args[1] for call in transport.await_args_list] == [ctrl_a, ctrl_b]
 
         # Removing controller A revokes its access and ignores further commands from A while B continues working.
@@ -3057,7 +4701,7 @@ async def test_responses_route_back_to_issuing_controller(
             _controller_event(ctrl_b, replace(cmd_b, request_id="after-remove", sequence=2)),
         )
         await _execute(bridge)
-        await bridge.deliver_pending()
+        await bridge._deliver_pending()
         assert [call.args[1] for call in transport.await_args_list] == [ctrl_b]
     finally:
         await bridge.stop()
@@ -3099,7 +4743,7 @@ async def test_omitted_controller_key_grants_only_primary_while_revoke_clears_al
             ),
         )
         await _execute(bridge)
-        await bridge.deliver_pending()
+        await bridge._deliver_pending()
         assert not _response(transport).ok
         assert "observe-only" in (_response(transport).error or "")
 
@@ -3113,6 +4757,21 @@ async def test_omitted_controller_key_grants_only_primary_while_revoke_clears_al
         assert revoked["controllers"][key_b]["control_available"] is False
         assert revoked["controllers"][key_a]["shell"]["auto_approve_until_revoked"] is False
         assert revoked["controllers"][key_b]["shell"]["auto_approve_remaining_seconds"] == 0
+
+        for controller, requester, agent, error in (
+            (ctrl_a, ALICE, "agent_a", "Whole-computer control is no longer active. Ask the user to resume control."),
+            (ctrl_b, BOB, "agent_b", "Desktop command must target an application in the local allowlist."),
+        ):
+            command = _command(
+                "get_app_state",
+                request_id=f"read-after-revoke-{agent}",
+                sequence=2,
+                requester_id=requester,
+                agent_name=agent,
+                parameters={"app": OTHER_APP_ID},
+            )
+            await _handle(bridge, _controller_event(controller, command))
+            assert _response(transport).error == error
     finally:
         await bridge.stop()
         bridge.close()
@@ -3168,12 +4827,12 @@ async def test_agent_status_exposes_gui_permissions_ready(
 async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
     transport: AsyncMock,
 ) -> None:
-    """Oversized AX replies drop a suffix within MAX_INLINE_RESPONSE_BYTES and refuse targeting dropped elements."""
+    """Wire fitting preserves a tail focus path and its refs while dropping ordinary breadth."""
     big_elements = tuple(
         AccessibilityElement(
             index=i,
-            depth=1,
-            parent_index=0,
+            depth=0 if i == 0 else 1,
+            parent_index=None if i == 0 else 0,
             role="AXButton",
             subrole=None,
             name=f"button-{i:03d}-" + ("n" * 140),
@@ -3185,6 +4844,16 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
         )
         for i in range(128)
     )
+    focus_parent = replace(big_elements[-2], role="AXGroup", name="Composer")
+    focus = replace(
+        big_elements[-1],
+        depth=2,
+        parent_index=focus_parent.index,
+        role="AXTextArea",
+        name="Distant note",
+        focused=True,
+    )
+    big_elements = (*big_elements[:-2], focus_parent, focus)
     state_seq = iter(f"big-state-{n}" for n in range(1, 5))
     provider = FakeProvider()
     provider.get_app_state = lambda _app_id, *, include_elements=True, **_kwargs: AccessibilityState(  # type: ignore[method-assign]
@@ -3208,21 +4877,26 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
     assert response.screenshot == MEDIA
     assert response.content_bytes() <= MAX_INLINE_RESPONSE_BYTES
     returned_state = response.result["state"]
-    kept_count = len(returned_state["elements"])
-    assert 0 < kept_count < 128
+    kept = {element["index"]: element for element in returned_state["elements"]}
+    assert kept[focus.index]["focused"] is True
+    assert kept[focus.index]["parent_index"] == focus_parent.index
+    assert kept[focus_parent.index]["parent_index"] == 0
+    assert 0 in kept
+    dropped_index = next(element.index for element in big_elements if element.index not in kept)
     assert returned_state["truncated"] is True
     assert returned_state["stability"] == "truncated"
+    assert not bridge._observations._states["big-state-1"].diff_base_eligible
 
     # A dropped element is rejected even with bare element_index; a kept element succeeds.
     dropped_cmd = _command(
         "click_element",
         request_id="r2",
         sequence=2,
-        parameters={"app": APP_ID, "state_id": "big-state-1", "element_index": kept_count, "observation": "tree"},
+        parameters={"app": APP_ID, "state_id": "big-state-1", "element_index": dropped_index, "observation": "tree"},
     )
     await bridge.on_to_device_event(_event(dropped_cmd))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "index" in (_response(transport).error or "")
 
@@ -3242,7 +4916,7 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
     )
     await bridge.on_to_device_event(_event(fallback_cmd))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).ok
     assert provider.window_fallback_calls == [("click", True)]
     tree_only_state_id = _response(transport).result["state"]["state_id"]
@@ -3263,7 +4937,7 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
     )
     await bridge.on_to_device_event(_event(tree_fallback_cmd))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "stable complete observation" in (_response(transport).error or "")
 
@@ -3271,13 +4945,341 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
         "click_element",
         request_id="r3",
         sequence=5,
-        parameters={"app": APP_ID, "state_id": "big-state-1", "element_index": kept_count - 1, "observation": "tree"},
+        parameters={
+            "app": APP_ID,
+            "state_id": "big-state-1",
+            "element_ref": kept[focus.index]["ref"],
+            "observation": "tree",
+        },
     )
     await bridge.on_to_device_event(_event(kept_cmd))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).ok
     assert _response(transport).content_bytes() <= MAX_INLINE_RESPONSE_BYTES
+
+    assert ("click_element", (APP_ID, "big-state-1", focus.index)) in provider.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["tree", "both"])
+@pytest.mark.parametrize(("app_id", "stop"), [(APP_ID, False), (OTHER_APP_ID, False), (APP_ID, True)])
+async def test_app_read_rechecks_live_scope_after_collection(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    app_id: str,
+    *,
+    stop: bool,
+) -> None:
+    """Neither a fenced bridge nor a revoked unsaved app may retain fresh state returned by the provider."""
+    provider = FakeProvider()
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    collect = provider.get_app_state
+
+    def collect_then_end_access(app: str, **kwargs: object) -> AccessibilityState:
+        state = collect(app, **kwargs)
+        if stop:
+            bridge.fence()
+        else:
+            bridge.revoke_local_control()
+        return state
+
+    monkeypatch.setattr(provider, "get_app_state", collect_then_end_access)
+    bridge.grant_local_control(computer=True)
+    await _send(bridge, "get_app_state", 1, app=app_id, observation=mode)
+    response = _response(transport)
+    assert response.ok
+    if app_id == APP_ID and not stop:
+        assert "state" in response.result
+    else:
+        assert "state" not in response.result
+        assert not bridge._observations._states
+        assert response.screenshot is None
+        assert "Access to this application ended" in response.result["warning"]
+    bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["get_app_state", "click"])
+@pytest.mark.parametrize("stop", [True, False], ids=["stop", "revoke"])
+async def test_live_policy_between_mac_ax_walks(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    *,
+    stop: bool,
+) -> None:
+    """Stop bars additional AX walks during stabilization, including after input was already sent."""
+    backend, services, _ = _fake_mac_backend()
+    provider = FakeProvider()
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
+    )
+    loop = asyncio.get_running_loop()
+    walking, release = asyncio.Event(), threading.Event()
+
+    def hold_first_walk(count: int) -> None:
+        if count == 1:
+            loop.call_soon_threadsafe(walking.set)
+            assert release.wait(5)
+
+    try:
+        bridge.grant_local_control(computer=True)
+        params: dict[str, object] = {"app": APP_ID, "observation": "tree"}
+        if action == "click":
+            await _send(bridge, "get_app_state", 1, **params)
+            params.update(CLICK)
+        monkeypatch.setattr(provider, "get_app_state", backend.get_app_state)
+        services.collection_hook = hold_first_walk
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            group.create_task(_send(bridge, action, 2, **params))
+            try:
+                await walking.wait()
+                if stop:
+                    bridge.fence()
+                else:
+                    bridge.revoke_local_control()
+            finally:
+                release.set()
+
+        response = _response(transport)
+        if action == "click":
+            assert response.ok
+            assert response.result["action_completed"] is True
+        assert ("state" in response.result) is not stop
+        if stop:
+            assert services.collection_count == 1
+            assert not backend._states
+        else:
+            assert services.collection_count > 1
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_pending_app_inventory_and_recovered_receipt_use_live_scope(transport: AsyncMock) -> None:
+    """Revoke before first delivery removes unsaved apps from the reply and later receipt recovery."""
+    saved = DesktopApp(APP_ID, "Editor", True).to_result()
+    unsaved = DesktopApp(OTHER_APP_ID, "Terminal", True)
+    provider = FakeProvider(running_apps=[unsaved])
+    bridge = _granting_bridge(provider, [NOW_SECONDS])
+    key = controller_journal_key(CONTROLLER)
+    command = _command("list_apps", request_id="inventory", sequence=1)
+    try:
+        bridge.grant_local_control(computer=True)
+        await bridge.on_to_device_event(_event(command))
+        await _execute(bridge)
+        transport.assert_not_awaited()
+        entry = bridge._journal.get(command.request_id, key)
+        assert entry is not None
+        assert entry.response is not None
+        assert entry.response.result["apps"] == [saved, unsaved.to_result()]
+        original_size = entry.response.result["metrics"]["structured_bytes"]
+
+        bridge.revoke_local_control()
+        await bridge._deliver_pending()
+        response = _response(transport)
+
+        await _send(bridge, "request_status", 2, request_id=command.request_id)
+        receipt = DesktopResponse.from_content(_response(transport).result["response"])
+        for delivered in (response, receipt):
+            assert delivered.ok
+            assert delivered.result["apps"] == [saved]
+            wire_data = {field: value for field, value in delivered.result.items() if field != "metrics"}
+            wire_size = len(json.dumps(wire_data, ensure_ascii=False).encode())
+            assert delivered.result["metrics"]["structured_bytes"] == wire_size
+        assert provider.calls == [("list_apps", None)]
+
+        retained = bridge._journal.get(command.request_id, key)
+        assert retained is not None
+        assert retained.response is not None
+        assert retained.response.result["apps"] == [saved, unsaved.to_result()]
+        assert retained.response.result["metrics"]["structured_bytes"] == original_size
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_late_ack_does_not_ack_explicit_replay_after_repair() -> None:
+    """The old HTTP success cannot consume a requeued receipt or mark its diff base delivered."""
+
+    def replay_before_ack(path: str) -> None:
+        if "/sendToDevice/" in path and len(wire_puts(requests)) == 1:
+            bridge.update_controllers(())
+            bridge.update_controllers((replace(pairing, pairing_id="repaired"),))
+            assert bridge._replay_cached(command, "fingerprint", key)
+
+    async with olm_transport(on_request=replay_before_ack) as (client, peer, requests, _):
+        target = pin_for(peer)
+        key = controller_journal_key(target)
+        bridge = DesktopBridge(client, FakeProvider(), replace(_policy(), controller=target), clock=lambda: NOW_SECONDS)
+        pairing = bridge._controllers[key]
+        command = _command("get_app_state")
+        receipt = DesktopResponse(command.request_id, command.session_id, True, {"state": STATE.to_result()})
+        try:
+            bridge._observations.remember(STATE, command, controller_key=key)
+            bridge._journal.remember_response(command, "fingerprint", receipt, key)
+            await bridge._deliver_pending()
+            assert bridge._journal.has_pending_responses()
+            assert not bridge._observations._states[STATE.state_id].delivered
+            await bridge._deliver_pending()
+            old, replay = wire_puts(requests)
+            assert old["path"] != replay["path"]
+            assert not bridge._journal.has_pending_responses()
+            assert bridge._observations._states[STATE.state_id].delivered
+        finally:
+            bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["ordinary-revoke", "durable-revoke", "remove-during-claim"])
+async def test_screenshot_scope_is_rechecked_during_real_encrypted_delivery(tmp_path: Path, case: str) -> None:
+    """Revoking media scope or removing a pin cannot send the stale ciphertext."""
+    changed = False
+    remove = case == "remove-during-claim"
+
+    def change_policy() -> None:
+        nonlocal changed
+        assert not wire_puts(requests)
+        changed = True
+        if remove:
+            bridge.update_controllers(())
+        else:
+            bridge.revoke_local_control()
+
+    def on_request(path: str) -> None:
+        if remove and path.endswith("/keys/claim"):
+            change_policy()
+
+    class Headers(UserDict[str, str]):
+        async def prepare(self) -> None:
+            if not remove and not changed and requests and requests[-1]["path"].endswith("/keys/claim"):
+                await asyncio.sleep(0)
+                change_policy()
+
+    async with olm_transport(
+        durable_path=tmp_path / "crypto" if case == "durable-revoke" else None,
+        on_request=on_request,
+    ) as (client, peer, requests, _):
+        target = pin_for(peer)
+        key = controller_journal_key(target)
+        client.config = replace(client.config, custom_headers=Headers())
+        bridge = DesktopBridge(client, FakeProvider(), replace(_policy(), controller=target), clock=lambda: NOW_SECONDS)
+        bridge.grant_local_control(computer=True)
+        screenshot = DesktopResponse("capture", "session", True, {"screenshot_app_id": OTHER_APP_ID}, screenshot=MEDIA)
+        try:
+            assert bridge._scope_observation_reply(screenshot, key)[0].screenshot == MEDIA
+            pairing = bridge._controllers[key]
+            bridge._journal.queue_response(screenshot, key)
+            assert await bridge._deliver_pending()
+            assert changed
+            assert not wire_puts(requests)
+            assert bridge._journal.has_pending_responses() is not remove
+            if remove:
+                bridge.update_controllers((replace(pairing, pairing_id="repaired"),))
+                bridge._journal.queue_response(DesktopResponse("next", "session", True, {}), key)
+            await bridge._deliver_pending()
+            assert not bridge._journal.has_pending_responses()
+            (put,) = wire_puts(requests)
+            assert sum(req["path"].endswith("/keys/claim") for req in requests) == 1
+            reply = await decrypt_peer_put(client, peer, put)
+            assert "screenshot" not in reply.source["content"]
+            assert reply.source["content"]["request_id"] == ("next" if remove else "capture")
+        finally:
+            bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["tree", "oversized_tree", "oversized_wait", "oversized_both", "legacy_screenshot"])
+async def test_pending_app_observation_and_receipt_are_withheld_after_revoke(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+) -> None:
+    """Delivery, including a request_status lookup, must use current scope, not journal admission scope."""
+    provider = FakeProvider()
+    if variant.startswith("oversized_"):
+        collect = provider.get_app_state
+        windows = tuple(DesktopWindowInfo(index, "🌿" * 160, focused=False) for index in range(32))
+        monkeypatch.setattr(provider, "get_app_state", lambda app, **kw: replace(collect(app, **kw), windows=windows))
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    bridge.grant_local_control(computer=True)
+    parameters = {"app": OTHER_APP_ID, "observation": "both" if variant == "oversized_both" else "tree"}
+    action = "get_app_state"
+    if variant == "oversized_wait":
+        action = "wait_for"
+        parameters["text"] = "Save"
+    cmd = _command(action, request_id="pending-tree", sequence=1, parameters=parameters)
+    if variant == "legacy_screenshot":
+        legacy = DesktopResponse(cmd.request_id, cmd.session_id, True, {"action": action}, screenshot=MEDIA)
+        bridge._journal.remember_response(cmd, "legacy", legacy, controller_journal_key(CONTROLLER))
+    else:
+        await bridge.on_to_device_event(_event(cmd))
+        await _execute(bridge)
+    if variant == "oversized_both":
+        entry = bridge._journal.get(cmd.request_id, controller_journal_key(CONTROLLER))
+        assert entry is not None
+        assert entry.response is not None
+        assert entry.response.screenshot == MEDIA
+    # Queue a status reply while the observation is still in scope, then revoke before either delivery.
+    status = _command("request_status", request_id="receipt", sequence=2, parameters={"request_id": cmd.request_id})
+    await bridge.on_to_device_event(_event(status))
+    bridge.revoke_local_control()
+    await bridge._deliver_pending()
+    sent = [DesktopResponse.from_content(call.kwargs["content"]) for call in transport.await_args_list]
+    assert len(sent) == 2
+    replies = {reply.request_id: reply for reply in sent}
+    for response in (replies[cmd.request_id], DesktopResponse.from_content(replies["receipt"].result["response"])):
+        assert response.ok
+        assert "state" not in response.result
+        assert response.screenshot is None
+        assert "screenshot_app_id" not in response.result
+        assert "matched" not in response.result
+        warning = (
+            "inline reply size limit"
+            if variant in {"oversized_tree", "oversized_wait"}
+            else "Access to this application ended"
+        )
+        assert warning in response.result["warning"]
+    if variant == "tree":
+        bridge.grant_local_control(computer=True)
+        await _send(bridge, "get_app_state", 3, app=OTHER_APP_ID, observation="tree")
+        fresh = _response(transport).result["state"]
+        assert "diff" not in fresh
+        assert fresh["elements"]
+        await _send(bridge, "get_app_state", 4, app=OTHER_APP_ID, observation="tree")
+        assert _response(transport).result["state"]["diff"]["base_state_id"] == fresh["state_id"]
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_denied_app_receipt_does_not_use_browser_screenshot_exception(transport: AsyncMock) -> None:
+    """A browser command reusing the request ID cannot change the scope of an already queued app receipt."""
+    bridge = DesktopBridge(object(), FakeProvider(), _policy(), clock=lambda: NOW_SECONDS)
+    controller_key = controller_journal_key(CONTROLLER)
+    command = _command("browser_observe")
+    browser_reply = success_response(command, result={}, screenshot=MEDIA)
+    app_receipt = replace(browser_reply, result={"screenshot_app_id": OTHER_APP_ID})
+    try:
+        bridge._journal.remember_response(command, "browser", browser_reply, controller_key)
+        bridge._queue_response(
+            DesktopResponse("query", "session-1", True, {"response": app_receipt.to_content()}),
+            controller_key,
+        )
+        await bridge._deliver_pending()
+        sent = [DesktopResponse.from_content(call.kwargs["content"]) for call in transport.await_args_list]
+        replies = {reply.request_id: reply for reply in sent}
+        assert replies[command.request_id].screenshot == MEDIA
+        recovered = DesktopResponse.from_content(replies["query"].result["response"])
+        assert recovered.screenshot is None
+        assert "screenshot_app_id" not in recovered.result
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio
@@ -3317,7 +5319,7 @@ async def test_screenshot_mode_omits_elements_and_rejects_bare_element_index(
     )
     await bridge.on_to_device_event(_event(click_el))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "index" in (_response(transport).error or "")
 
@@ -3330,7 +5332,7 @@ async def test_screenshot_mode_omits_elements_and_rejects_bare_element_index(
     )
     await bridge.on_to_device_event(_event(click_xy))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).ok
 
 
@@ -3384,6 +5386,51 @@ async def test_oversized_capture_warning_and_error_response_are_bounded(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("extra_bytes", [0, 1])
+async def test_bounded_app_reply_shortens_warning_before_dropping_screenshot(
+    transport: AsyncMock,
+    extra_bytes: int,
+) -> None:
+    """The reserved envelope fits the shorter warning and media exactly, but not one extra byte."""
+    command = _command("batch")
+    omitted = desktop_bridge_module._OMITTED_STATE_WARNING
+    receipt = {"action_outcome": "partial", "completed_steps": 1}
+    base = success_response(
+        command,
+        result={**receipt, "warning": omitted, "metrics": _WIDEST_METRICS},
+        screenshot=MEDIA,
+    )
+    screenshot = replace(MEDIA, url=MEDIA.url + "a" * (MAX_INLINE_RESPONSE_BYTES - base.content_bytes() + extra_bytes))
+    result = {**receipt, "warning": "Do not repeat.", "debug": "x" * MAX_INLINE_RESPONSE_BYTES}
+    bridge = DesktopBridge(object(), FakeProvider(), _policy(), clock=lambda: NOW_SECONDS)
+    controller_key = controller_journal_key(CONTROLLER)
+    try:
+        bounded = bridge._finalize_app_response(
+            command,
+            result,
+            observed_state=STATE,
+            mode="both",
+            controller_key=controller_key,
+            screenshot=screenshot,
+        )
+        executed = replace(bounded, result={**bounded.result, "metrics": _WIDEST_METRICS})
+        bridge._journal.remember_response(command, "fixture", executed, controller_key)
+        await bridge._deliver_pending()
+        response = _response(transport)
+        assert response.screenshot == (None if extra_bytes else screenshot)
+        assert response.result == {
+            **receipt,
+            "warning": f"Do not repeat. {omitted}" if extra_bytes else omitted,
+            "metrics": _WIDEST_METRICS,
+        }
+        assert fits_inline(command, response.result, screenshot=response.screenshot)
+        if not extra_bytes:
+            assert response.content_bytes() == MAX_INLINE_RESPONSE_BYTES
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_two_controllers_cannot_cross_reference_observations(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
@@ -3416,7 +5463,7 @@ async def test_two_controllers_cannot_cross_reference_observations(
     )
     await bridge.on_to_device_event(_controller_event(other, other_cmd))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "scope" in (_response(transport).error or "")
 
@@ -3458,7 +5505,7 @@ async def test_screenshot_observation_skips_elements_and_failed_screenshot_block
         ),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).ok
     assert provider.include_elements_calls == [False, False]
     assert provider.window_fallback_calls == [("click", True)]
@@ -3476,7 +5523,7 @@ async def test_screenshot_observation_skips_elements_and_failed_screenshot_block
         ),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     failed_state_id = _response(transport).result["state"]["state_id"]
     assert _response(transport).screenshot is None
 
@@ -3498,7 +5545,7 @@ async def test_screenshot_observation_skips_elements_and_failed_screenshot_block
         ),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "stable complete observation" in (_response(transport).error or "")
 
@@ -3509,7 +5556,6 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Wire-trimmed screenshot-backed observations use window revalidation even when the local AX tree was untruncated."""
-    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     backend, services, _ = _fake_mac_backend()
     children = UserList([f"button-{index}" for index in range(120)])
     services.attributes["window-1"]["children"] = children
@@ -3547,22 +5593,18 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         def click(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             x: int,
             y: int,
             button: str,
-            allow_window_fallback: bool = False,
             **_extra: object,
         ) -> None:
-            backend.prepare_fallback(app_id, state_id, allow_window_fallback=allow_window_fallback)
+            backend.prepare_fallback(destination)
             super().click(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 x=x,
                 y=y,
                 button=button,
-                allow_window_fallback=allow_window_fallback,
             )
 
     provider = _MacBackedProvider()
@@ -3571,6 +5613,7 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         provider=provider,
         policy=_policy(allow_control=True),
         clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
     )
 
     # 1. Local AX state is untruncated/stable, but bridge wire-trims it while delivering a screenshot.
@@ -3600,7 +5643,7 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         ),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).ok
     assert provider.window_fallback_calls == [("click", True)]
 
@@ -3617,18 +5660,18 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         ),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "window geometry changed" in (_response(transport).error or "")
 
-    # 4. A small untruncated tree that fits inline keeps strict AX revalidation (allow_window_fallback=False).
+    # 4. A small untruncated tree that fits inline keeps strict AX revalidation.
     services.attributes["window-1"]["size"] = SimpleNamespace(width=800, height=600)
     services.attributes["window-1"]["children"] = UserList(["button"])
     await bridge.on_to_device_event(
         _event(_command("get_app_state", request_id="small-1", sequence=4, parameters={"app": APP_ID})),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     small_response = _response(transport)
     assert small_response.ok
     assert small_response.result["state"]["truncated"] is False
@@ -3646,7 +5689,7 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         ),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "Accessibility state changed" in (_response(transport).error or "")
 
@@ -3707,7 +5750,7 @@ async def test_kill_shell_by_request_id_dismisses_pending_approval_in_parallel_b
     marker = tmp_path / "never-run"
     start_cmd = _run_shell(f"touch {marker}", tmp_path, request_id="run-pending", sequence=1)
     await bridge.on_to_device_event(_event(start_cmd))
-    start_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+    start_lane = asyncio.create_task(bridge._execute_pending(shell_starts=True))
     for _ in range(100):
         if shell.status()["pending"] is not None:
             break
@@ -3716,9 +5759,9 @@ async def test_kill_shell_by_request_id_dismisses_pending_approval_in_parallel_b
 
     cancel_cmd = _command("kill_shell", request_id="cancel-1", sequence=2, parameters={"request_id": "run-pending"})
     await bridge.on_to_device_event(_event(cancel_cmd))
-    await bridge.execute_pending(shell_starts=False)
+    await bridge._execute_pending(shell_starts=False)
     await asyncio.wait_for(start_lane, timeout=2)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
 
     assert shell.status()["pending"] is None
     assert not marker.exists()
@@ -3731,6 +5774,69 @@ async def test_kill_shell_by_request_id_dismisses_pending_approval_in_parallel_b
     assert transport.await_count == 2
     await shell.close()
     bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checking_pin", [False, True])
+async def test_kill_shell_retires_a_queued_start_in_the_durable_journal(
+    transport: AsyncMock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    checking_pin: bool,
+) -> None:
+    """The correct owner can cancel a start even if the shell lane snapshotted it or is verifying its pin."""
+    path = tmp_path / "commands.sqlite3"
+    bridge = _local_bridge(shell=_local_shell(), journal_path=path)
+    entered, release = asyncio.Event(), asyncio.Event()
+    if checking_pin:
+
+        async def hold_first_pin(*_args: object) -> None:
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+
+        monkeypatch.setattr("mindroom.desktop.bridge.resolve_pinned_device", hold_first_pin)
+    else:
+        await bridge.on_to_device_event(_event(_run_shell(PRIVATE_COMMAND, tmp_path)))
+    marker = tmp_path / "never-run"
+    queued = _run_shell(f"touch {marker}", tmp_path, request_id="queued", sequence=2)
+    await bridge.on_to_device_event(_event(queued))
+    lane = asyncio.create_task(bridge._execute_pending(shell_starts=True))
+    pending = None
+    if checking_pin:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+    else:
+        pending = await _wait_for_pending_shell(bridge)
+        assert pending["request_id"] == "run"
+    kill = _command(
+        "kill_shell",
+        request_id="wrong-owner",
+        sequence=3,
+        requester_id=BOB,
+        parameters={"request_id": queued.request_id},
+    )
+    await _handle(bridge, _event(kill))
+    assert _response(transport).result["state"] == "not_found"
+    await _handle(bridge, _event(replace(kill, requester_id=ALICE, sequence=4, request_id="kill-queued")))
+    assert bridge._journal.get("kill-queued").response.result["state"] == "cancelled"
+    if pending is not None:
+        bridge.decide_local_shell(str(pending["approval_id"]), approved=False, auto_approve_seconds=0)
+    release.set()
+    await asyncio.wait_for(lane, timeout=2)
+    await bridge._deliver_pending()
+    transport.reset_mock()
+    bridge.close()
+
+    reopened = _local_bridge(shell=_local_shell(), journal_path=path)
+    reopened.grant_local_shell(60)
+    await _handle(reopened, _event(queued))
+    response = _response(transport)
+    assert response.request_id == "queued"
+    assert not response.ok
+    assert "was cancelled" in str(response.error)
+    assert not marker.exists()
+    reopened.close()
 
 
 async def _send(
@@ -3749,7 +5855,45 @@ async def _send(
         cmd = replace(cmd, expires_at_ms=expires_at_ms)
     await bridge.on_to_device_event(_event(cmd))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_delivery", [False, True])
+async def test_native_typing_failure_is_retained_in_request_status(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    after_delivery: bool,
+) -> None:
+    """A mid-text Win32 short write retains an unknown receipt; a first-packet refusal does not."""
+    api = Mock()
+    api.SendInput.side_effect = [1, 1, 0] if after_delivery else [0]
+    monkeypatch.setattr(windows_input, "_user32", lambda: api)
+
+    class _NativeTypingProvider(FakeProvider):
+        def type_text(self, *, destination: InputDestination, text: str, **kwargs: object) -> None:
+            del destination, kwargs
+            WindowsInput().type_text(text)
+
+    bridge = DesktopBridge(object(), _NativeTypingProvider(), _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    try:
+        await _send(bridge, "get_app_state", 1, app=APP_ID)
+        state_id = _response(transport).result["state"]["state_id"]
+        await _send(bridge, "type_text", 2, app=APP_ID, state_id=state_id, text="ab", observation="none")
+        response = _response(transport)
+        assert api.SendInput.call_count == (3 if after_delivery else 1)
+        assert response.ok == after_delivery
+        if after_delivery:
+            assert response.result["action_outcome"] == "unknown"
+        else:
+            assert "SendInput" in str(response.error)
+            assert "action_outcome" not in response.result
+        await _send(bridge, "request_status", 3, request_id=response.request_id)
+        retained = _response(transport).result
+        assert retained["state"] == ("unknown" if after_delivery else "completed")
+        assert retained["response"] == response.to_content()
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio
@@ -3785,17 +5929,17 @@ async def test_chained_observation_none_and_settle_ms_sequence(transport: AsyncM
             timeline.append(("screenshot", state_id))
             return super().screenshot(app_id=app_id, state_id=state_id)
 
-        def click(self, **kwargs: object) -> None:
-            timeline.append(("click", kwargs["state_id"]))
-            super().click(**kwargs)  # type: ignore[arg-type]
+        def click(self, *, destination: InputDestination, **kwargs: object) -> None:
+            timeline.append(("click", destination.state_id))
+            super().click(destination=destination, **kwargs)  # type: ignore[arg-type]
 
-        def type_text(self, **kwargs: object) -> None:
-            timeline.append(("type_text", kwargs["state_id"]))
-            super().type_text(**kwargs)  # type: ignore[arg-type]
+        def type_text(self, *, destination: InputDestination, **kwargs: object) -> None:
+            timeline.append(("type_text", destination.state_id))
+            super().type_text(destination=destination, **kwargs)  # type: ignore[arg-type]
 
-        def keypress(self, **kwargs: object) -> None:
-            timeline.append(("keypress", kwargs["state_id"]))
-            super().keypress(**kwargs)  # type: ignore[arg-type]
+        def keypress(self, *, destination: InputDestination, **kwargs: object) -> None:
+            timeline.append(("keypress", destination.state_id))
+            super().keypress(destination=destination, **kwargs)  # type: ignore[arg-type]
 
     async def fake_sleep(seconds: float) -> None:
         timeline.append(("sleep", seconds))
@@ -4042,16 +6186,18 @@ async def test_launch_app_with_observation_none_invalidates_prior_state_id(
             self.calls.append(("launch_app", app_id))
             backend.launch_app(app_id)
 
-        def click(self, **kwargs: object) -> None:
-            backend.prepare_fallback(
-                str(kwargs["app_id"]),
-                str(kwargs["state_id"]),
-                allow_window_fallback=bool(kwargs.get("allow_window_fallback", False)),
-            )
-            super().click(**kwargs)  # type: ignore[arg-type]
+        def click(self, *, destination: InputDestination, **kwargs: object) -> None:
+            backend.prepare_fallback(destination)
+            super().click(destination=destination, **kwargs)  # type: ignore[arg-type]
 
     provider = _BackendBackedProvider()
-    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
+    )
     await _send(bridge, "screenshot", 1, app=APP_ID, observation="screenshot")
     s1 = _response(transport).result["state"]["state_id"]
 
@@ -4238,8 +6384,8 @@ async def test_change_aware_settle_ms_exits_early_with_mac_backend(
                 replace_state_id=replace_state_id,
             )
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
-            backend.click_element(app_id, state_id, element_index)
+        def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
+            backend.click_element(destination.app_id, destination.state_id, element_index)
             services.collection_count = 0
 
             def open_dialog_on_third_walk(count: int) -> None:
@@ -4587,8 +6733,8 @@ async def test_explicit_settle_ms_zero_skips_phase_one_wait_with_mac_backend(
                 replace_state_id=replace_state_id,
             )
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
-            backend.click_element(app_id, state_id, element_index)
+        def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
+            backend.click_element(destination.app_id, destination.state_id, element_index)
 
     bridge = DesktopBridge(
         object(),
@@ -4736,7 +6882,11 @@ async def test_wait_for_multi_poll_adds_at_most_one_retained_backend_state(
     async def fake_sleep(seconds: float) -> None:
         now[0] += seconds
 
-    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    # Share the deadline's clock, but let only the bridge's backoff advance it to exercise multiple polls.
+    monkeypatch.setattr(
+        "mindroom.desktop.accessibility.time",
+        SimpleNamespace(monotonic=lambda: now[0], sleep=lambda _seconds: None),
+    )
     backend, _, _ = _fake_mac_backend()
     preserved = [backend.get_app_state(APP_ID).state_id for _ in range(127)]
     assert len(backend._states) == 127
@@ -4893,6 +7043,112 @@ async def test_wait_for_does_not_poll_or_match_after_timeout_elapses(transport: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("app_id", "stop", "expected"),
+    [
+        (OTHER_APP_ID, False, "Whole-computer control is no longer active. Ask the user to resume control."),
+        (APP_ID, True, "Desktop access stopped before a new observation could be taken."),
+    ],
+    ids=["unsaved-app-revoked", "saved-app-fenced"],
+)
+async def test_batch_wait_for_does_not_repoll_after_access_ends(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    app_id: str,
+    *,
+    stop: bool,
+    expected: str,
+) -> None:
+    """A batch wait cannot poll again after shutdown or after the app leaves observation scope."""
+    provider = FakeProvider()
+    collect = provider.get_app_state
+
+    def poll(app: str, **kwargs: object) -> AccessibilityState:
+        state = collect(app, **kwargs)
+        return replace(state, elements=()) if provider.state_count == 1 else state
+
+    async def end_access_on_backoff(_seconds: float) -> None:
+        if stop:
+            bridge.fence()
+        else:
+            bridge.revoke_local_control()
+
+    monkeypatch.setattr(provider, "get_app_state", poll)
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        sleep=end_access_on_backoff,
+    )
+    bridge.grant_local_control(computer=True)
+    await _send(
+        bridge,
+        "batch",
+        1,
+        app=app_id,
+        observation="none",
+        steps=[{"action": "wait_for", "text": "Save", "timeout_ms": 100}],
+    )
+    response = _response(transport)
+    assert not response.ok
+    assert response.error == expected
+    assert provider.calls == [("get_app_state", app_id)]
+    bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pairing_id", "requesters"),
+    [
+        ("replacement", frozenset({"@bob:example.org"})),
+        ("replacement", frozenset({"@alice:example.org"})),
+        ("original", frozenset({"@bob:example.org"})),
+    ],
+    ids=["new-pairing-and-caller", "new-pairing", "removed-caller"],
+)
+async def test_wait_for_does_not_repoll_for_a_stale_pairing_or_caller(
+    transport: AsyncMock,
+    pairing_id: str,
+    requesters: frozenset[str],
+) -> None:
+    """Replacing a pairing or removing the requester during backoff ends even saved-app observation."""
+    policy = _policy()
+    original = DesktopControllerPolicy(CONTROLLER, policy.allowed_requester_ids, policy.allowed_agent_names, "original")
+    provider = FakeProvider(state_error_after=1)
+
+    async def reload_on_backoff(_seconds: float) -> None:
+        bridge.update_controllers((replace(original, pairing_id=pairing_id, allowed_requester_ids=requesters),))
+
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        replace(policy, controllers=(original,)),
+        clock=lambda: NOW_SECONDS,
+        sleep=reload_on_backoff,
+    )
+    try:
+        command = _command(
+            "wait_for",
+            parameters={"app": APP_ID, "text": "Never", "timeout_ms": 500, "observation": "tree"},
+        )
+        await _handle(bridge, _event(command))
+        response = bridge._journal.get(command.request_id).response
+        if pairing_id == original.pairing_id:
+            assert _response(transport) == response
+        else:
+            transport.assert_not_awaited()
+        assert response.ok
+        assert response.result["matched"] is False
+        assert response.result["warning"] == "Desktop command requester or agent is no longer allowed by local policy."
+        assert "state" not in response.result
+        assert not bridge._observations._states
+        assert provider.calls == [("get_app_state", APP_ID)]
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_wait_for_tree_discards_state_on_backoff_revocation_and_ttl_expiry(transport: AsyncMock) -> None:
     """Revocation or command TTL expiry during wait_for backoff sleep discards last_state and warns in tree mode."""
     wall = [NOW_SECONDS]
@@ -4951,6 +7207,97 @@ async def test_wait_for_tree_discards_state_on_backoff_revocation_and_ttl_expiry
     assert (exp_resp.ok, exp_resp.result["matched"], "state" in exp_resp.result) == (True, False, False)
     assert "expired" in str(exp_resp.result.get("warning", "")).lower()
     assert set(bridge._observations._states) == retained_before
+    bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", [True, False], ids=["scope-revoked", "unrelated-ax-error"])
+async def test_wait_for_preserves_no_match_receipt_when_native_ax_poll_is_refused(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    revoked: bool,
+) -> None:
+    """A native scope refusal has the same receipt as revocation between polls, unlike unrelated AX failures."""
+    backend, services, workspace = _fake_mac_backend()
+    workspace.applications[0].bundle_id = OTHER_APP_ID
+    provider = FakeProvider()
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
+    )
+
+    def interrupt_ax_poll(_count: int) -> None:
+        if not revoked:
+            msg = "No readable AX window."
+            raise AccessibilityError(msg)
+        bridge.revoke_local_control()
+
+    services.collection_hook = interrupt_ax_poll
+    monkeypatch.setattr(provider, "get_app_state", backend.get_app_state)
+    try:
+        bridge.grant_local_control(computer=True)
+        await _send(bridge, "wait_for", 1, app=OTHER_APP_ID, text="Never", timeout_ms=500, observation="tree")
+
+        response = _response(transport)
+        assert services.collection_count == 1
+        assert not bridge._observations._states
+        assert "state" not in response.result
+        if revoked:
+            assert response.ok
+            assert response.result["matched"] is False
+            assert "Access to this application ended" in response.result["warning"]
+        else:
+            assert not response.ok
+            assert response.error == "No readable AX window."
+            assert "matched" not in response.result
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lock_during", ["collection", "backoff"])
+async def test_wait_for_stops_polling_and_withholds_state_when_screen_locks(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    lock_during: str,
+) -> None:
+    """A lock discards both a matching in-flight result and the last poll before another read."""
+    provider = FakeProvider()
+    collect = provider.get_app_state
+    locked = False
+
+    def poll(app: str, **kwargs: object) -> AccessibilityState:
+        nonlocal locked
+        state = collect(app, **kwargs)
+        locked = lock_during == "collection"
+        return state
+
+    async def lock_on_backoff(_seconds: float) -> None:
+        nonlocal locked
+        locked = True
+
+    monkeypatch.setattr(provider, "get_app_state", poll)
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: locked)
+    bridge = DesktopBridge(object(), provider, _policy(), clock=lambda: NOW_SECONDS, sleep=lock_on_backoff)
+    await _send(
+        bridge,
+        "wait_for",
+        1,
+        app=APP_ID,
+        text="Save" if lock_during == "collection" else "Not ready",
+        observation="tree",
+    )
+    response = _response(transport)
+    assert response.ok
+    assert response.result["matched"] is False
+    assert "Screen is locked" in response.result["warning"]
+    assert "state" not in response.result
+    assert not bridge._observations._states
+    assert provider.calls == [("get_app_state", APP_ID)]
     bridge.close()
 
 
@@ -5025,12 +7372,12 @@ async def test_follow_up_retry_respects_ttl_error_type_action_kind_and_scope(
             self.on_screenshot: Callable[[], None] | None = None
             self.screenshot_calls = 0
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
+        def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
             if self.fail_click_error is not None:
                 err = self.fail_click_error
                 self.fail_click_error = None
                 raise err
-            super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+            super().click_element(destination=destination, element_index=element_index)
 
         def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
             self.screenshot_calls += 1
@@ -5142,7 +7489,8 @@ async def test_bridge_window_id_selection_pinning_and_fallback_when_closed(trans
     assert reply2.result["state"]["window_id"] == 202
     assert reply2.result["state"]["diff"]["base_state_id"] == s1
     s2 = reply2.result["state"]["state_id"]
-    assert bridge._observations.pinned_window_id(s2) == 202
+    assert (destination := bridge._observations.input_destination(s2)) is not None
+    assert destination.pinned_window_id == 202
     assert provider.window_id_calls == [202, 202]
 
     # When the pinned window closes after an action, follow-up falls back to the active window with a concise warning.
@@ -5162,7 +7510,6 @@ async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Bridge threads interactive_only, query, root_ref, and include_bounds while blocking fallback on filtered states."""
-    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     backend, services, _ = _fake_mac_backend()
     services.attributes["window-1"]["children"] = UserList(["status", "sidebar"])
     services.attributes["status"] = {
@@ -5208,14 +7555,15 @@ async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
                 root_element_index=root_element_index,
             )
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
-            backend.click_element(app_id, state_id, element_index)
+        def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
+            backend.click_element(destination.app_id, destination.state_id, element_index)
 
     bridge = DesktopBridge(
         client=object(),
         provider=_MacFilteredProvider(),
         policy=_policy(allow_control=True),
         clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
     )
 
     # 1. Initial full state omits passive bounds by default.
@@ -5269,7 +7617,7 @@ async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
     async def dispatch(cmd: DesktopCommand) -> DesktopResponse:
         await bridge.on_to_device_event(_event(cmd))
         await _execute(bridge)
-        await bridge.deliver_pending()
+        await bridge._deliver_pending()
         return _response(transport)
 
     # Untargeted coordinate fallback is blocked on the filtered state even though a screenshot was captured.
@@ -5504,7 +7852,7 @@ async def test_bridge_diff_isolates_callers_and_falls_back_when_over_budget(tran
     )
     await bridge.on_to_device_event(_event(bob_cmd))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     bob_resp = _response(transport)
     assert bob_resp.ok
     assert "diff" not in bob_resp.result["state"]
@@ -5762,7 +8110,6 @@ async def test_bridge_diff_interaction_with_filtered_reads_delta_root_ref_and_in
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Filtered reads skip/preserve diff bases, delta refs work as root_ref, and include_bounds stays consistent."""
-    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     backend, services, _ = _fake_mac_backend()
     services.attributes["window-1"]["children"] = UserList(["status", "sidebar"])
     services.attributes["status"] = {
@@ -5808,6 +8155,7 @@ async def test_bridge_diff_interaction_with_filtered_reads_delta_root_ref_and_in
         provider=_MacInteractionProvider(),
         policy=_policy(allow_control=True),
         clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
     )
 
     async def read_state(seq: int, **kwargs: object) -> dict[str, object]:
@@ -5944,7 +8292,7 @@ async def test_bridge_diff_cache_isolates_window_pinning_active_switches_title_d
                 window_id=resolved_wid,
                 window_title=self.window_titles[resolved_wid],
             )
-            return filter_accessibility_state(
+            return _filter_accessibility_state(
                 base,
                 interactive_only=interactive_only,
                 query=query,
@@ -6178,6 +8526,304 @@ async def test_batch_fails_closed_before_step_zero_on_validation_resolution_or_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("wait_action", "prior_click"), [("wait", False), ("wait_for", False), ("wait", True)])
+async def test_escape_wakes_batch_wait_without_counting_it_as_completed(
+    transport: AsyncMock,
+    wait_action: str,
+    prior_click: bool,
+) -> None:
+    """Esc wakes a pending wait, stops later input, and preserves the receipt for any earlier input."""
+    sleeping = asyncio.Event()
+
+    async def block_sleep(_seconds: float) -> None:
+        sleeping.set()
+        await asyncio.Event().wait()  # Only interruption can end this sleep.
+
+    provider = FakeProvider()
+    bridge = DesktopBridge(
+        object(),
+        Mock(spec_set=DesktopProvider, wraps=provider),
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        sleep=block_sleep,
+        escape_monitor_factory=_ArmedEscapeMonitor,
+        display_sleep_assertion=DisplaySleepAssertion(create_assertion=lambda _: None),
+    )
+    try:
+        await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+        state = _response(transport).result["state"]
+        assert isinstance(state, dict)
+        state_id = state["state_id"]
+        click = {"action": "click_element", "element_ref": state["elements"][0]["ref"]}
+        wait = (
+            {"action": "wait", "ms": 1_500}
+            if wait_action == "wait"
+            else {"action": "wait_for", "text": "Never shown", "timeout_ms": 1_500}
+        )
+        steps = [click, wait, click] if prior_click else [wait, click]
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            group.create_task(
+                _send(bridge, "batch", 2, expires_at_ms=20_000, app=APP_ID, state_id=state_id, steps=steps),
+            )
+            await sleeping.wait()
+            await asyncio.to_thread(bridge._on_physical_escape)
+
+        response = _response(transport)
+        assert not response.ok
+        assert response.result["interrupted_by_user"] is response.result["requires_requery"] is True
+        assert response.result["action_outcome"] == ("partial" if prior_click else "not_sent")
+        assert (response.result["completed_steps"], response.result["total_steps"]) == (int(prior_click), len(steps))
+        expected_input = [("click_element", (APP_ID, state_id, 0))] if prior_click else []
+        assert [call for call in provider.calls if call[0] == "click_element"] == expected_input
+
+        await _send(bridge, "get_app_state", 3, app=APP_ID, observation="tree")
+        refreshed = _response(transport).result["state"]
+        assert isinstance(refreshed, dict)
+        if prior_click:
+            assert "diff" not in refreshed
+        else:
+            assert refreshed["diff"]["base_state_id"] == state_id
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_escape_after_read_only_batch_steps_keeps_known_outcome(transport: AsyncMock) -> None:
+    """Esc can arrive after the last step completes but before the active scope disarms."""
+
+    def escape_on_scope_exit(_assertion_id: int) -> None:
+        bridge._on_physical_escape()
+
+    provider = FakeProvider()
+    bridge = DesktopBridge(
+        object(),
+        Mock(spec_set=DesktopProvider, wraps=provider),
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        escape_monitor_factory=_ArmedEscapeMonitor,
+        display_sleep_assertion=DisplaySleepAssertion(
+            create_assertion=lambda _: 1,
+            release_assertion=escape_on_scope_exit,
+        ),
+    )
+    try:
+        await _send(bridge, "batch", 1, app=APP_ID, steps=[{"action": "wait_for", "text": "Save", "timeout_ms": 100}])
+        response = _response(transport)
+        assert not response.ok
+        assert response.result["interrupted_by_user"] is response.result["requires_requery"] is True
+        assert response.result["action_outcome"] == "not_sent"
+        assert (response.result["completed_steps"], response.result["total_steps"]) == (1, 1)
+        assert provider.calls == [("get_app_state", APP_ID)]
+
+        await _send(bridge, "request_status", 2, request_id=response.request_id)
+        assert _response(transport).result["state"] == "completed"
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["single", "capture-failed", "single-escape", "batch", "batch-escape"])
+async def test_dispatched_click_with_unverified_effect_is_not_reported_as_completed(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """Unknown single clicks observe where possible, batches stop, and physical Esc wins over either receipt."""
+    provider = FakeProvider()
+    double_click = provider.double_click
+
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        escape_monitor_factory=_ArmedEscapeMonitor,
+    )
+    in_batch = scenario.startswith("batch")
+    escape = scenario.endswith("escape")
+
+    def post_double_click(**parameters: object) -> None:
+        double_click(**parameters)
+        if escape:
+            bridge._on_physical_escape()
+        msg = "Background click events were posted to the app, but their effect is unverified."
+        raise BackgroundClickEffectUnverifiedError(msg)
+
+    monkeypatch.setattr(provider, "double_click", post_double_click)
+    provider.screenshot_error = scenario == "capture-failed"
+    try:
+        await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+        state_id = _response(transport).result["state"]["state_id"]
+        click = {"x": 100, "y": 200, "button": "left"}
+        if in_batch:
+            await _send(
+                bridge,
+                "batch",
+                2,
+                app=APP_ID,
+                state_id=state_id,
+                steps=[
+                    {"action": "wait", "ms": 1},
+                    {"action": "double_click", **click},
+                    {"action": "type_text", "text": "not sent"},
+                ],
+            )
+        else:
+            await _send(bridge, "double_click", 2, app=APP_ID, state_id=state_id, **click)
+
+        response = _response(transport)
+        assert response.ok is not escape
+        assert response.result["action_outcome"] == "unknown"
+        assert response.result.get("action_completed") is not True
+        assert ("state" in response.result) == (not escape and not in_batch)
+        if escape:
+            assert (response.result["interrupted_by_user"], response.result["requires_requery"]) == (True, True)
+            assert response.screenshot is None
+        else:
+            warning = str(response.result["warning"])
+            assert "effect is unverified" in warning
+            assert "do not repeat" in warning.lower()
+            assert "get_app_state" in warning
+        assert [action for action, _ in provider.calls if action in {"double_click", "type_text"}] == ["double_click"]
+        if in_batch:
+            assert (response.result["completed_steps"], response.result["total_steps"]) == (1, 3)
+            if not escape:
+                assert response.result["failed_step"] == {"index": 1, "action": "double_click"}
+        elif not escape:
+            assert response.result["state"]["state_id"] != state_id
+            if scenario == "capture-failed":
+                assert response.result["follow_up_screenshot"] == "failed"
+                assert "The desktop action completed" not in warning
+            else:
+                assert response.screenshot is not None
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["double_click", "batch"])
+async def test_oversized_follow_up_preserves_recovery_warning(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """Keep receipt guidance when window metadata alone exceeds the observation limit."""
+    provider = FakeProvider()
+    collect = provider.get_app_state
+    windows = tuple(DesktopWindowInfo(index, "🌿" * 160, focused=False) for index in range(32))
+    monkeypatch.setattr(
+        provider,
+        "double_click",
+        Mock(side_effect=BackgroundClickEffectUnverifiedError("Do not retry.")),
+    )
+    monkeypatch.setattr(provider, "keypress", Mock(side_effect=AccessibilityError("Second step failed.")))
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    try:
+        await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+        state_id = _response(transport).result["state"]["state_id"]
+        monkeypatch.setattr(
+            provider,
+            "get_app_state",
+            lambda app, **kw: replace(collect(app, **kw), windows=windows),
+        )
+        if action == "batch":
+            await _send(
+                bridge,
+                action,
+                2,
+                app=APP_ID,
+                state_id=state_id,
+                steps=[{"action": "click", "x": 100, "y": 200}, {"action": "keypress", "keys": ["return"]}],
+            )
+        else:
+            await _send(bridge, action, 2, app=APP_ID, state_id=state_id, x=100, y=200)
+
+        response = _response(transport)
+        assert response.ok
+        assert response.result["action_outcome"] == ("partial" if action == "batch" else "unknown")
+        assert "state" not in response.result
+        assert response.screenshot == MEDIA
+        assert "screenshot_app_id" not in response.result
+        assert response.result["metrics"]["screenshot_bytes"] == MEDIA.size
+        shown = {key: value for key, value in response.result.items() if key != "metrics"}
+        assert response.result["metrics"]["structured_bytes"] == len(json.dumps(shown, ensure_ascii=False).encode())
+        assert list(bridge._observations._states) == [state_id]
+        warning = str(response.result["warning"])
+        assert "inline reply size limit" in warning
+        assert "get_app_state" in warning
+        if action == "batch":
+            assert response.result["failed_step"] == {"index": 1, "action": "keypress", "error": "Second step failed."}
+            assert "1 of 2 steps" in warning
+            assert "Do not repeat the completed steps automatically" in warning
+            assert "inspect the fresh app state" not in warning
+        else:
+            assert "Do not retry." in warning
+        await _send(bridge, "request_status", 3, request_id=response.request_id)
+        recorded = DesktopResponse.from_content(_response(transport).result["response"])
+        assert recorded == response
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("batch", "prior_step", "input_sent", "outcome"),
+    [
+        (False, None, False, "not_sent"),
+        (False, None, True, "unknown"),
+        (True, "wait", False, "not_sent"),
+        (True, "click_element", False, "partial"),
+        (True, "click_element", True, "unknown"),
+    ],
+)
+async def test_interrupted_input_counts_only_confirmed_batch_steps(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    batch: bool,
+    prior_step: str | None,
+    input_sent: bool,
+    outcome: str,
+) -> None:
+    """A wait counts as a completed step but not as input; unconfirmed input remains unknown."""
+    provider = FakeProvider()
+
+    def interrupted_click(**_kwargs: object) -> None:
+        raise UserInterruptedError(input_sent=input_sent)
+
+    monkeypatch.setattr(provider, "click", interrupted_click)
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    try:
+        await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+        state = _response(transport).result["state"]
+        assert isinstance(state, dict)
+        state_id = state["state_id"]
+        x, y = 10, 20
+        if batch:
+            prior = {"ms": 1} if prior_step == "wait" else {"element_index": 0}
+            await _send(
+                bridge,
+                "batch",
+                2,
+                app=APP_ID,
+                state_id=state_id,
+                steps=[{"action": prior_step, **prior}, {"action": "click", "x": x, "y": y, "button": "left"}],
+                observation="none",
+            )
+        else:
+            await _send(bridge, "click", 2, app=APP_ID, state_id=state_id, observation="none", x=x, y=y, button="left")
+        response = _response(transport)
+        assert not response.ok
+        assert response.result["action_outcome"] == outcome
+        assert response.result["interrupted_by_user"] is True
+        assert "action_completed" not in response.result
+        assert response.result.get("completed_steps") == (1 if batch else None)
+        assert response.result.get("total_steps") == (2 if batch else None)
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_batch_reports_step_zero_error_partial_with_fresh_state_and_unknown_outcomes(
     transport: AsyncMock,
 ) -> None:
@@ -6188,20 +8834,20 @@ async def test_batch_reports_step_zero_error_partial_with_fresh_state_and_unknow
             super().__init__()
             self.fail_on: dict[str, Exception] = {}
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
+        def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
             if "click_element" in self.fail_on:
                 raise self.fail_on["click_element"]
-            super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+            super().click_element(destination=destination, element_index=element_index)
 
-        def click(self, **kwargs: object) -> None:
+        def click(self, *, destination: InputDestination, **kwargs: object) -> None:
             if "click" in self.fail_on:
                 raise self.fail_on["click"]
-            super().click(**kwargs)  # type: ignore[arg-type]
+            super().click(destination=destination, **kwargs)  # type: ignore[arg-type]
 
-        def keypress(self, **kwargs: object) -> None:
+        def keypress(self, *, destination: InputDestination, **kwargs: object) -> None:
             if "keypress" in self.fail_on:
                 raise self.fail_on["keypress"]
-            super().keypress(**kwargs)  # type: ignore[arg-type]
+            super().keypress(destination=destination, **kwargs)  # type: ignore[arg-type]
 
     provider = _FaultyProvider()
     bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
@@ -6430,16 +9076,22 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
         def set_value(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             value: str,
             allow_value_change: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
-            backend.set_value(app_id, state_id, element_index, value, allow_value_change=allow_value_change)
+            backend.set_value(
+                destination.app_id,
+                destination.state_id,
+                element_index,
+                value,
+                allow_value_change=allow_value_change,
+                is_interrupted=is_interrupted,
+            )
             super().set_value(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 value=value,
                 allow_value_change=allow_value_change,
@@ -6448,28 +9100,29 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
         def select_text(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             text: str | None = None,
             start: int | None = None,
             end: int | None = None,
             allow_value_change: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             backend.select_text(
-                app_id,
-                state_id,
+                destination.app_id,
+                destination.state_id,
                 element_index,
                 text=text,
                 start=start,
                 end=end,
                 allow_value_change=allow_value_change,
+                is_interrupted=is_interrupted,
             )
 
-        def type_text(self, **kwargs: object) -> None:
+        def type_text(self, *, destination: InputDestination, **kwargs: object) -> None:
             target = backend.prepare_typing(
-                kwargs["app_id"],
-                kwargs["state_id"],
+                destination.app_id,
+                destination.state_id,
                 kwargs["element_index"],
                 allow_value_change=kwargs["allow_value_change"],
             )
@@ -6479,51 +9132,49 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
         def keypress(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             keys: list[str],
             element_index: int | None = None,
-            allow_window_fallback: bool = False,
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             target = (
-                backend.prepare_element_keypress(app_id, state_id, element_index)
+                backend.prepare_element_keypress(destination.app_id, destination.state_id, element_index)
                 if element_index is not None
-                else backend.prepare_keyboard(app_id, state_id, allow_window_fallback=allow_window_fallback)
+                else backend.prepare_keyboard(destination)
             )
             target()
             super().keypress(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 keys=keys,
                 element_index=element_index,
-                allow_window_fallback=allow_window_fallback,
                 is_interrupted=is_interrupted,
             )
 
         def click(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             x: int,
             y: int,
             button: str,
-            allow_window_fallback: bool = False,
             **_extra: object,
         ) -> None:
-            backend.prepare_fallback(app_id, state_id, allow_window_fallback=allow_window_fallback)
+            backend.prepare_fallback(destination)
             super().click(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 x=x,
                 y=y,
                 button=button,
-                allow_window_fallback=allow_window_fallback,
             )
 
     provider = _MacBackedProvider()
-    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
+    )
 
     # 1. Repeated writes, selection and typing all reuse the original ref.
     await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
@@ -6679,46 +9330,42 @@ class _DiffWindowBatchProvider(FakeProvider):
     def set_value(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         element_index: int,
         value: str,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         if ("set_value", self._next_call("set_value")) in self.fail_on_call:
             raise self.fail_on_call[("set_value", self.call_counts["set_value"])]
         self.window_values[202] = value
         super().set_value(
-            app_id=app_id,
-            state_id=state_id,
+            destination=destination,
             element_index=element_index,
             value=value,
             allow_value_change=allow_value_change,
+            is_interrupted=is_interrupted,
         )
 
-    def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
+    def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
         if ("click_element", self._next_call("click_element")) in self.fail_on_call:
             raise self.fail_on_call[("click_element", self.call_counts["click_element"])]
-        super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+        super().click_element(destination=destination, element_index=element_index)
 
     def keypress(
         self,
         *,
-        app_id: str,
-        state_id: str,
+        destination: InputDestination,
         keys: list[str],
         element_index: int | None = None,
-        allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         if ("keypress", self._next_call("keypress")) in self.fail_on_call:
             raise self.fail_on_call[("keypress", self.call_counts["keypress"])]
         super().keypress(
-            app_id=app_id,
-            state_id=state_id,
+            destination=destination,
             keys=keys,
             element_index=element_index,
-            allow_window_fallback=allow_window_fallback,
             is_interrupted=is_interrupted,
         )
 
@@ -6734,7 +9381,6 @@ def _mac_multi_window_batch_harness(
     list[str],
 ]:
     backend, services, _ = _fake_mac_backend()
-    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     window_ids = {"window-1": 101, "window-2": 202, "modal-sheet": 303}
     monkeypatch.setattr("mindroom.desktop.accessibility.macos_skylight.ax_window_id", lambda ref: window_ids.get(ref))
 
@@ -6823,54 +9469,62 @@ def _mac_multi_window_batch_harness(
         def set_value(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             value: str,
             allow_value_change: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
-            backend.set_value(app_id, state_id, element_index, value, allow_value_change=allow_value_change)
+            backend.set_value(
+                destination.app_id,
+                destination.state_id,
+                element_index,
+                value,
+                allow_value_change=allow_value_change,
+                is_interrupted=is_interrupted,
+            )
             super().set_value(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 value=value,
                 allow_value_change=allow_value_change,
             )
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
-            fallback = backend.click_element(app_id, state_id, element_index)
+        def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
+            fallback = backend.click_element(destination.app_id, destination.state_id, element_index)
             if fallback is None and on_press_effect:
                 on_press_effect.pop(0)()
-            super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+            super().click_element(destination=destination, element_index=element_index)
 
         def keypress(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             keys: list[str],
             element_index: int | None = None,
-            allow_window_fallback: bool = False,
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             target = (
-                backend.prepare_element_keypress(app_id, state_id, element_index)
+                backend.prepare_element_keypress(destination.app_id, destination.state_id, element_index)
                 if element_index is not None
-                else backend.prepare_keyboard(app_id, state_id, allow_window_fallback=allow_window_fallback)
+                else backend.prepare_keyboard(destination)
             )
             target()
             super().keypress(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 keys=keys,
                 element_index=element_index,
-                allow_window_fallback=allow_window_fallback,
                 is_interrupted=is_interrupted,
             )
 
     provider = _MacBatchProvider()
-    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        monotonic_clock=virtual_ax_clock(monkeypatch),
+    )
     return bridge, provider, services, on_press_effect, screenshot_fail_count, screenshot_attempts
 
 
@@ -7100,6 +9754,28 @@ async def test_batch_preserves_pinned_window_retry_and_closed_window_fallback_wa
 
 
 @pytest.mark.asyncio
+async def test_native_press_refuses_new_blocking_sheet_without_sending_input(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unchanged semantic element does not bypass sheet drift between observation and AXPress."""
+    bridge, provider, services, effects, *_ = _mac_multi_window_batch_harness(monkeypatch)
+    await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+    state = _response(transport).result["state"]
+    trigger = next(el["ref"] for el in state["elements"] if el["name"] == "Trigger")
+    services.attributes["window-1"]["sheets"] = ["modal-sheet"]  # type: ignore[attr-defined]
+    effects.append(lambda: pytest.fail("AXPress was sent behind the blocking sheet"))
+
+    await _send(bridge, "click_element", 2, app=APP_ID, state_id=state["state_id"], element_ref=trigger)
+    response = _response(transport)
+    assert not response.ok
+    assert (response.result["refusal_reason"], response.result["action_outcome"]) == ("blocking_sheet", "not_sent")
+    assert "No input for this action was sent" in (response.error or "")
+    assert not any(action == "click_element" for action, _ in provider.calls)
+    bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_batch_stops_safely_on_title_and_sheet_drift_across_click_fallback_and_keypress(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
@@ -7167,9 +9843,11 @@ async def test_batch_stops_safely_on_title_and_sheet_drift_across_click_fallback
         1,
     )
     assert (
-        "window sheet changed" in str(sheet_partial.result["failed_step"]["error"]).lower(),
+        sheet_partial.result["refusal_reason"],
+        "No input for this action was sent" in sheet_partial.result["failed_step"]["error"],
         "diff" not in sheet_partial.result["state"],
     ) == (
+        "blocking_sheet",
         True,
         True,
     )
@@ -7291,7 +9969,7 @@ async def test_wait_for_preserves_diff_base_isolates_pinned_windows_and_handles_
                 window_title=root_el.name,
                 has_attached_sheet=has_sheet,
             )
-            return filter_accessibility_state(
+            return _filter_accessibility_state(
                 base,
                 interactive_only=interactive_only,
                 query=query,
@@ -7523,23 +10201,29 @@ def _mac_autowait_cross_pr_harness(
                 replace_state_id=replace_state_id,
             )
 
-        def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
-            backend.click_element(app_id, state_id, element_index)
-            super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
+        def click_element(self, *, destination: InputDestination, element_index: int, **_extra: object) -> None:
+            backend.click_element(destination.app_id, destination.state_id, element_index)
+            super().click_element(destination=destination, element_index=element_index)
 
         def set_value(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             element_index: int,
             value: str,
             allow_value_change: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
-            backend.set_value(app_id, state_id, element_index, value, allow_value_change=allow_value_change)
+            backend.set_value(
+                destination.app_id,
+                destination.state_id,
+                element_index,
+                value,
+                allow_value_change=allow_value_change,
+                is_interrupted=is_interrupted,
+            )
             super().set_value(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 element_index=element_index,
                 value=value,
                 allow_value_change=allow_value_change,
@@ -7548,25 +10232,21 @@ def _mac_autowait_cross_pr_harness(
         def keypress(
             self,
             *,
-            app_id: str,
-            state_id: str,
+            destination: InputDestination,
             keys: list[str],
             element_index: int | None = None,
-            allow_window_fallback: bool = False,
             is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             target = (
-                backend.prepare_element_keypress(app_id, state_id, element_index)
+                backend.prepare_element_keypress(destination.app_id, destination.state_id, element_index)
                 if element_index is not None
-                else backend.prepare_keyboard(app_id, state_id, allow_window_fallback=allow_window_fallback)
+                else backend.prepare_keyboard(destination)
             )
             target()
             super().keypress(
-                app_id=app_id,
-                state_id=state_id,
+                destination=destination,
                 keys=keys,
                 element_index=element_index,
-                allow_window_fallback=allow_window_fallback,
                 is_interrupted=is_interrupted,
             )
 
@@ -7875,7 +10555,10 @@ async def test_status_advertises_stable_browser_capabilities_and_chromium_hint(t
     await _handle(bridge, _event(_command("status", request_id="s1", sequence=1)))
     status_bridge = _response(transport).result["bridge"]
     assert status_bridge["version"] == __version__
-    assert status_bridge["browser"]["stable_targeting"] is True
+    assert (
+        status_bridge["browser"]["stable_targeting"],
+        status_bridge["browser"].get("parallel_explicit_targets"),
+    ) == (True, None)
     assert status_bridge["browser"]["mode"] == "profile"
     assert "act" in status_bridge["browser"]["supported_control_actions"]
     assert "browser_read/browser_control(target='desktop')" in str(status_bridge["browser"]["hint"])
@@ -7900,7 +10583,7 @@ async def test_status_advertises_stable_browser_capabilities_and_chromium_hint(t
     )
     await bridge.on_to_device_event(click_event)
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     click_resp = _response(transport)
     assert click_resp.ok is True
     assert click_resp.result["action_completed"] is True
@@ -7928,7 +10611,7 @@ async def test_status_advertises_stable_browser_capabilities_and_chromium_hint(t
     )
     await bridge.on_to_device_event(batch_event)
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     batch_resp = _response(transport)
     assert batch_resp.ok is True
     assert batch_resp.result["action_completed"] is True
@@ -7964,6 +10647,7 @@ async def test_status_advertises_stable_browser_capabilities_and_chromium_hint(t
 @pytest.mark.parametrize(
     ("browser_action", "browser_parameters"),
     [
+        ("stop", {}),
         ("focus", {"targetId": "tab-1"}),
         ("close", {"targetId": "tab-1"}),
         ("navigate", {"targetId": "tab-1", "targetUrl": "https://example.org"}),

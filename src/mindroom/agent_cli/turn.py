@@ -60,22 +60,27 @@ from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallMedia,
     AgentToolCallStep,
     AgentToolCallWaiting,
+    AmbiguousToolkitError,
     execute_agent_shell_call,
     execute_agent_tool_call,
     structured_result_preview,
 )
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
-from mindroom.tool_system.invocation import client_tool_result, tool_outcome
+from mindroom.tool_system.invocation import client_tool_result
 from mindroom.tool_system.progress import (
-    shown_progress,
+    display_progress,
     structured_result_requested,
     structured_tool_result,
     tool_progress_reporter,
 )
-from mindroom.tool_system.runtime_context import CallOutputStream, call_progress_sink_scope
+from mindroom.tool_system.runtime_context import (
+    CallOutputStream,
+    call_progress_sink_scope,
+    retained_runtime_attachment_ids,
+)
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, tool_outcome
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
 
 if TYPE_CHECKING:
@@ -93,6 +98,9 @@ if TYPE_CHECKING:
     )
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
 
+__all__ = ["ContextDocument", "LiveTurnTools"]
+
+type ContextDocument = str | Callable[[], str]
 
 # Bound one response's orchestrator-side CLI state against runaway Bash loops.
 # The catalog separately refuses calls past the agent's per-turn tool-call budget.
@@ -226,7 +234,7 @@ class LiveTurnTools(TurnToolBridge):
         *,
         catalog: PreparedAgentToolCatalog,
         authorize: Callable[[LiveTurnTools, ToolKey | str, dict[str, object]], Awaitable[None]],
-        context: Mapping[str, str],
+        context: Mapping[str, ContextDocument],
         output_file_policy: ToolOutputFilePolicy | None,
         delegation_depth: int,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
@@ -259,7 +267,7 @@ class LiveTurnTools(TurnToolBridge):
         self._admission = asyncio.Lock()
         self._calls: dict[str, _Call] = {}
         self._long_poll_waiters = 0
-        self._schema_documents: dict[ToolKey, str] = {}
+        self._schema_documents: dict[ToolKey | str, str] = {}
         # Each admitted task belongs to the Bash window whose command made the call.
         self._active: dict[asyncio.Task[None], str] = {}
         # Open Bash windows, which may overlap, and the context their admitted calls run in.
@@ -316,17 +324,20 @@ class LiveTurnTools(TurnToolBridge):
         if isinstance(operation, ToolListOperation | ToolSearchOperation | ContextListOperation | ContextReadOperation):
             self._require_bash_window(window)
         if isinstance(operation, ToolListOperation):
-            return _page(self.catalog.metadata(), operation.cursor, operation.limit)
+            return _page(self.catalog.metadata(operation.toolkit), operation.cursor, operation.limit)
         if isinstance(operation, ToolSearchOperation):
             return self._search(operation)
         if isinstance(operation, ContextListOperation):
             return _page(
-                [{"name": key, "length": len(value)} for key, value in self._context.items()],
+                [
+                    {"name": key, "length": len(value) if isinstance(value, str) else None}
+                    for key, value in self._context.items()
+                ],
                 operation.cursor,
                 operation.limit,
             )
         if isinstance(operation, ContextReadOperation):
-            return self._read_context(operation)
+            return await self._read_context(operation)
         if operation.operation == "calls.result.ack":
             call = self._owned_call(str(operation.call_id), window, usable=lambda entry: entry.receipt.result_ref)
             self._release_raw_result(call)
@@ -345,9 +356,7 @@ class LiveTurnTools(TurnToolBridge):
         return await future
 
     def _search(self, operation: ToolSearchOperation) -> dict[str, object]:
-        metadata = self.catalog.metadata()
-        if operation.toolkit:
-            metadata = [item for item in metadata if item["toolkit"] == operation.toolkit]
+        metadata = self.catalog.metadata(operation.toolkit)
         page = project_tool_search(search_tool_metadata(metadata, operation.query, operation.limit))
         if page is None:
             msg = "Tool search exceeds 16 KiB; narrow the query"
@@ -421,11 +430,13 @@ class LiveTurnTools(TurnToolBridge):
             msg = f"At most {_MAX_ACTIVE_OPERATIONS} CLI operations may run at once; wait for some to finish"
             raise CliOperationError(msg)
 
-    def _read_context(self, operation: ContextReadOperation) -> dict[str, object]:
+    async def _read_context(self, operation: ContextReadOperation) -> dict[str, object]:
         value = self._context.get(operation.name)
         if value is None:
             msg = "Context document is unavailable"
             raise CliOperationError(msg)
+        if not isinstance(value, str):
+            value = await asyncio.to_thread(value)
         end = min(len(value), operation.offset + operation.limit)
         while True:
             page: dict[str, object] = {
@@ -623,23 +634,13 @@ class LiveTurnTools(TurnToolBridge):
         return await stream.write_stdin(seq, data, eof)
 
     @staticmethod
-    def _progress_reporter(call: _Call, loop: asyncio.AbstractEventLoop) -> Callable[[str], None]:
-        def report(message: str) -> None:
-            bounded = shown_progress(message, limit=_MAX_PROGRESS_LENGTH)
-
-            def _apply() -> None:
-                if call.receipt.status in _TERMINAL_STATUSES or call.receipt.progress == bounded:
-                    return
-                call.receipt = call.receipt.model_copy(
-                    update={"progress": bounded, "progress_revision": call.receipt.progress_revision + 1},
-                )
-                call.notify()
-
-            if not loop.is_closed():
-                with suppress(RuntimeError):
-                    loop.call_soon_threadsafe(_apply)
-
-        return report
+    def _show_progress(call: _Call, text: str) -> None:
+        if call.receipt.status in _TERMINAL_STATUSES or call.receipt.progress == text:
+            return
+        call.receipt = call.receipt.model_copy(
+            update={"progress": text, "progress_revision": call.receipt.progress_revision + 1},
+        )
+        call.notify()
 
     def _admit(self, queued: _Queued, window: str) -> None:
         call = self._calls[str(queued.operation.call_id)] if isinstance(queued.operation, ToolCallOperation) else None
@@ -916,8 +917,7 @@ class LiveTurnTools(TurnToolBridge):
                 msg = "CLI approval contains an unsupported non-confirmation requirement"
                 raise RuntimeError(msg)
             runtime = self.catalog.runtime_context
-            handler = runtime.cli_approval_handler if runtime is not None else None
-            if handler is None or parent is None:
+            if runtime is None or (handler := runtime.cli_approval_handler) is None or parent is None:
                 msg = "CLI approval requires its response owner"
                 raise RuntimeError(msg)
             # Native iterator has closed; no catalog mutation lock spans human time.
@@ -925,7 +925,7 @@ class LiveTurnTools(TurnToolBridge):
             presentation = CollectedStreamPresentation(
                 show_tool_calls=True,
                 track_hidden_tools=True,
-                preview_limits=self.catalog.config.defaults.tool_trace_preview.to_limits(),
+                preview_limits=runtime.current_config.defaults.tool_trace_preview.to_limits(),
             )
             presentation.start_tool(waiting.tool_execution.call, origin=ToolCallOrigin(parent, binding.key.toolkit))
             resolved = await self._approved(
@@ -939,6 +939,8 @@ class LiveTurnTools(TurnToolBridge):
                         (self.catalog.agent_name, binding.key.function): binding.approval_toolkit,
                     },
                     runtime_model_name=self.catalog.run.model_name,
+                    runtime_attachment_ids=retained_runtime_attachment_ids(runtime),
+                    memory_exposures=tuple(runtime._memory_exposures or ()),
                     response_text=presentation.final_text(),
                     tool_trace=tuple(presentation.tool_trace),
                     cli_call=CliApprovalCall(
@@ -1028,15 +1030,14 @@ class LiveTurnTools(TurnToolBridge):
                 yield AgentToolCallStep("completed", binding.key, result.call)
                 return
             runtime = self.catalog.runtime_context
-            handler = runtime.cli_approval_handler if runtime is not None else None
-            if handler is None:
+            if runtime is None or (handler := runtime.cli_approval_handler) is None:
                 msg = "CLI approval requires its response owner"
                 raise RuntimeError(msg)
             await self.checkpoint.persist_approval(parent)
             presentation = CollectedStreamPresentation(
                 show_tool_calls=True,
                 track_hidden_tools=True,
-                preview_limits=self.catalog.config.defaults.tool_trace_preview.to_limits(),
+                preview_limits=runtime.current_config.defaults.tool_trace_preview.to_limits(),
             )
             for tool in result.tools:
                 child_toolkit = result.toolkit_owners.get(
@@ -1061,42 +1062,87 @@ class LiveTurnTools(TurnToolBridge):
             msg = "Call cancelled before dispatch: continuation requires a rebuilt tool catalog"
             raise _StaleAttemptError(msg)
 
-    async def _describe(self, queued: _Queued, key: ToolKey | str) -> None:
-        try:
-            self._check_dispatch()
+    async def authorize_prepared_read(self, key: ToolKey) -> None:
+        """Recheck an eager read outside Bash without opening a window or executing a tool."""
+        if self._revoked or self._binding_retired or self.control_calls or self.shell_env is None:
+            msg = "The CLI turn no longer authorizes prepared reads"
+            raise PermissionError(msg)
+        if key not in self.catalog.prepared_keys(key.toolkit):
+            msg = "The CLI turn does not offer this prepared read"
+            raise PermissionError(msg)
+        await self._authorize(self, key, {})
+
+    async def _describe_function(self, key: ToolKey | str) -> dict[str, object]:
+        self._check_dispatch()
+        await self._authorize(self, key, {})
+        binding = await self.catalog.bind(key, check_current=self._check_dispatch)
+        self._check_dispatch()
+        function = binding.function
+        definition = tool_definition(function.definition())
+        result: dict[str, object] = {
+            "toolkit": binding.key.toolkit,
+            "function": binding.key.function,
+            "description": definition["description"],
+            "input_schema": definition["parameters"],
+            "instructions": list(binding.instructions),
+        }
+        if function.output_schema is not None:
+            result["output_schema"] = function.output_schema
+        if function.returns is not None:
+            result["returns"] = function.returns
+        return result
+
+    async def _describe_toolkit(self, toolkit: str, *, require_single: bool) -> dict[str, object]:
+        self._check_dispatch()
+        keys = self.catalog.prepared_keys(toolkit)
+        if not keys:
             try:
-                await self._authorize(self, key, {})
-                binding = await self.catalog.bind(key, check_current=self._check_dispatch)
+                # A deferred toolkit has no exact keys to authorize until it materializes.
+                return await self._describe_function(toolkit)
+            except AmbiguousToolkitError as exc:
+                keys = exc.keys
+        if len(keys) == 1:
+            return await self._describe_function(keys[0])
+        if require_single:
+            raise AmbiguousToolkitError(toolkit, keys)
+        functions = []
+        for key in sorted(keys, key=lambda key: key.function):
+            with suppress(PermissionError):
+                functions.append(await self._describe_function(key))
+        if not functions:
+            msg = "Tool is unavailable"
+            raise CliOperationError(msg)
+        return {"toolkit": toolkit, "functions": functions}
+
+    async def _describe_selector(self, operation: ToolDescribeOperation) -> dict[str, object]:
+        toolkit = operation.toolkit
+        result = (
+            await self._describe_toolkit(toolkit, require_single=operation.require_single)
+            if operation.function is None
+            else await self._describe_function(ToolKey(toolkit, operation.function))
+        )
+        document = schema_context_document(result)
+        if len(document.encode()) > 32 * 1024:
+            function = result.get("function")
+            schema_key = ToolKey(toolkit, function) if isinstance(function, str) else toolkit
+            result = {"toolkit": toolkit}
+            if isinstance(function, str):
+                result["function"] = function
+            name = self._schema_documents.setdefault(schema_key, f"tool-schema-{len(self._schema_documents)}")
+            self._context[name] = document
+            result["context"] = {"name": name, "length": len(document), "operation": "context.read"}
+        return result
+
+    async def _describe(self, queued: _Queued, operation: ToolDescribeOperation) -> None:
+        try:
+            try:
+                result = await self._describe_selector(operation)
             except PermissionError as exc:
                 msg = "Tool is unavailable"
                 raise CliOperationError(msg) from exc
             except UnknownToolError as exc:
                 # Production authorization binds the key, so an unknown name can surface from either call.
                 raise CliOperationError(str(exc)) from exc
-            self._check_dispatch()
-            resolved = binding.key
-            function = binding.function
-            definition = tool_definition(function.definition())
-            result: dict[str, object] = {
-                "toolkit": resolved.toolkit,
-                "function": resolved.function,
-                "description": definition["description"],
-                "input_schema": definition["parameters"],
-                "instructions": list(binding.instructions),
-            }
-            if function.output_schema is not None:
-                result["output_schema"] = function.output_schema
-            if function.returns is not None:
-                result["returns"] = function.returns
-            document = schema_context_document(result)
-            if len(document.encode()) > 32 * 1024:
-                name = self._schema_documents.setdefault(resolved, f"tool-schema-{len(self._schema_documents)}")
-                self._context[name] = document
-                result = {
-                    "toolkit": resolved.toolkit,
-                    "function": resolved.function,
-                    "context": {"name": name, "length": len(document), "operation": "context.read"},
-                }
             if queued.future is not None and not queued.future.done():
                 queued.future.set_result(result)
         except Exception as exc:
@@ -1106,10 +1152,7 @@ class LiveTurnTools(TurnToolBridge):
     async def _dispatch(self, queued: _Queued) -> None:  # noqa: C901, PLR0912, PLR0915
         operation = queued.operation
         if isinstance(operation, ToolDescribeOperation):
-            selector: ToolKey | str = (
-                operation.toolkit if operation.function is None else ToolKey(operation.toolkit, operation.function)
-            )
-            await self._describe(queued, selector)
+            await self._describe(queued, operation)
             return
         key = ToolKey(operation.toolkit, operation.function)
         call_id = str(operation.call_id)
@@ -1123,6 +1166,7 @@ class LiveTurnTools(TurnToolBridge):
         allow_output_files = True
         refused = False
         cancelled_never_ran = False
+        observed_terminal = False
         status = "failed"
         result: object = "Tool did not return a terminal execution"
         media_results: list[ToolValue] = []
@@ -1148,44 +1192,45 @@ class LiveTurnTools(TurnToolBridge):
                 cancelled_never_ran = True
 
             structured = structured_tool_result() if operation.raw_result else nullcontext()
-            report = self._progress_reporter(call, asyncio.get_running_loop())
-            with (
-                structured as metadata,
-                call_progress_sink_scope(
-                    report,
-                    on_refused=mark_refused,
-                    on_cancelled_never_ran=mark_cancelled_never_ran,
-                    stream=call.stream,
-                ),
-                # The tool-hook mask runs inside both listeners; delegated tools do not report to the parent's receipt.
-                tool_progress_reporter(report, forward=True) if key.toolkit != "delegate" else nullcontext(),
-            ):
-                events = self._execute(
-                    binding,
-                    call_id,
-                    arguments,
-                    parent=call.receipt.parent_bash_call_id,
-                    shell_leaf=partial(self._invoke_shell, binding, window=window)
-                    if key == ToolKey("shell", SHELL_FUNCTION)
-                    else None,
-                    authorize=authorize,
-                )
-                async with closing_async_stream(events):
-                    async for event in events:
-                        self._check_control(event)
-                        if isinstance(event, AgentToolCallMedia):
-                            self._media.setdefault(window, []).append(event.media)
-                            media_results.append(event.media)
-                        elif isinstance(event, AgentToolCallWaiting):
-                            call.receipt = call.receipt.model_copy(update={"status": "waiting"})
-                        elif event.kind == "started":
-                            started = True
-                            call.receipt = call.receipt.model_copy(update={"status": "running"})
-                        else:
-                            status = "failed" if event.call.is_error else "completed"
-                            result = event.saved_output if event.saved_output is not None else event.call.result
-                            if metadata is not None and event.structured is not None:
-                                status, result = _structured_outcome(event, metadata)
+            async with display_progress(partial(self._show_progress, call), limit=_MAX_PROGRESS_LENGTH) as report:
+                with (
+                    structured as metadata,
+                    call_progress_sink_scope(
+                        report,
+                        on_refused=mark_refused,
+                        on_cancelled_never_ran=mark_cancelled_never_ran,
+                        stream=call.stream,
+                    ),
+                    # The tool-hook mask runs inside both listeners; delegated tools do not report to the parent's receipt.
+                    tool_progress_reporter(report, forward=True) if key.toolkit != "delegate" else nullcontext(),
+                ):
+                    events = self._execute(
+                        binding,
+                        call_id,
+                        arguments,
+                        parent=call.receipt.parent_bash_call_id,
+                        shell_leaf=partial(self._invoke_shell, binding, window=window)
+                        if key == ToolKey("shell", SHELL_FUNCTION)
+                        else None,
+                        authorize=authorize,
+                    )
+                    async with closing_async_stream(events):
+                        async for event in events:
+                            self._check_control(event)
+                            if isinstance(event, AgentToolCallMedia):
+                                self._media.setdefault(window, []).append(event.media)
+                                media_results.append(event.media)
+                            elif isinstance(event, AgentToolCallWaiting):
+                                call.receipt = call.receipt.model_copy(update={"status": "waiting"})
+                            elif event.kind == "started":
+                                started = True
+                                call.receipt = call.receipt.model_copy(update={"status": "running"})
+                            else:
+                                observed_terminal = True
+                                status = "failed" if event.call.is_error else "completed"
+                                result = event.saved_output if event.saved_output is not None else event.call.result
+                                if metadata is not None and event.structured is not None:
+                                    status, result = _structured_outcome(event, metadata)
         except _StaleAttemptError as exc:
             status = "cancelled"
             result = str(exc)
@@ -1194,8 +1239,9 @@ class LiveTurnTools(TurnToolBridge):
         except (ValueError, PermissionError):
             result = "Tool is unavailable or arguments are invalid"
         except asyncio.CancelledError:
-            status = "cancelled"
-            result = "Call interrupted after dispatch; effects may have occurred"
+            if not observed_terminal:
+                status = "cancelled"
+                result = "Call interrupted after dispatch; effects may have occurred"
             raise
         except Exception:
             result = "Internal CLI operation failed"
@@ -1295,7 +1341,12 @@ class LiveTurnTools(TurnToolBridge):
         else:
             await self.catalog.close()
 
-    def bind_catalog(self, catalog: PreparedAgentToolCatalog, *, context: Mapping[str, str] | None = None) -> None:
+    def bind_catalog(
+        self,
+        catalog: PreparedAgentToolCatalog,
+        *,
+        context: Mapping[str, ContextDocument] | None = None,
+    ) -> None:
         """Install the next attempt only after retiring the previous catalog."""
         if not self._binding_retired:
             msg = "Previous CLI catalog must retire before replacement"

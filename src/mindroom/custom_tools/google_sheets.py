@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-from mindroom.config.legacy_fields import RETIRED_CONSOLIDATED_FUNCTIONS
+from mindroom.config.retired_tool_renames import RETIRED_CONSOLIDATED_FUNCTIONS
 from mindroom.custom_tools.google_service import (
     GoogleApiToolkit,
     filter_google_tools,
@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+__all__ = ["GoogleSheetsTools"]
 
 logger = get_logger(__name__)
 

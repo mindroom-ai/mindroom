@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.dispatch_source import (
     ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
-    SILENT_SCHEDULE_SOURCE_KIND,
     content_owns_per_fire_thread_root,
+    is_silent_wake_content,
     per_fire_thread_root_event_id_from_content,
-    source_kind_from_content,
 )
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.client_delivery import cached_room as matrix_cached_room
@@ -29,7 +28,7 @@ from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
-from mindroom.matrix.thread_forks import is_thread_fork_root, with_fork_prefix
+from mindroom.matrix.thread_forks import has_deferred_cross_room_fork, is_thread_fork_root, with_fork_prefix
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.thread_membership import (
     RelatedEventUnavailableError,
@@ -43,23 +42,31 @@ from mindroom.matrix.thread_membership import (
 )
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
-from mindroom.thread_utils import analyze_message_mentions, merge_mention_analyses
+from mindroom.thread_utils import analyze_message_mentions, local_thread_history, merge_mention_analyses
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 
     import nio
     import structlog
 
     from mindroom.constants import RuntimePaths
     from mindroom.dispatch_handoff import DispatchEvent, DispatchPayloadMetadata
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.matrix.relation_lookup import RelationLookup
     from mindroom.thread_utils import RoomMentionAnalysis
     from mindroom.turns.facts import IngressFacts
+
+__all__ = [
+    "ConversationResolver",
+    "ConversationResolverDeps",
+    "DegradedThreadHistoryError",
+    "MessageContext",
+    "read_fresh_thread_history",
+]
 
 # nio retries a stalled or rate-limited homeserver read without limit.
 _RELATED_THREAD_LOOKUP_TIMEOUT_SECONDS = 10.0
@@ -78,6 +85,7 @@ class MessageContext:
     requires_model_history_refresh: bool = False
     unjoined_mentioned_agents: list[MatrixID] = field(default_factory=list)
     raw_mentioned_agent_groups: tuple[tuple[MatrixID, ...], ...] = ()
+    command_event_ids: frozenset[str] = frozenset()
 
     @property
     def mention_groups(self) -> Sequence[Sequence[MatrixID]]:
@@ -126,6 +134,7 @@ class ConversationResolverDeps:
     matrix_id: MatrixID
     conversation_reader: ConversationReader
     relations: RelationLookup
+    claimed_command_events: Callable[[str, tuple[str, ...]], Awaitable[frozenset[str]]]
 
 
 @dataclass
@@ -225,21 +234,15 @@ class ConversationResolver:
             return event_info.thread_id
         return fallback_root_event_id if event_info.can_be_thread_root else None
 
-    def _is_trusted_room_level_silent_schedule(
-        self,
-        event_source: dict[str, Any],
-        event_info: EventInfo,
-        *,
-        thread_id: str | None,
-    ) -> bool:
-        """Return whether a hidden schedule trigger must stay at room level."""
-        if thread_id is not None or event_info.thread_id is not None:
-            return False
-        content = event_source.get("content")
-        if not isinstance(content, dict) or source_kind_from_content(content) != SILENT_SCHEDULE_SOURCE_KIND:
-            return False
-        sender = event_source.get("sender")
-        return isinstance(sender, str) and self._sender_is_managed_entity(sender)
+    def _is_trusted_silent_wake(self, event_source: dict[str, Any]) -> bool:
+        """Return whether the source is a managed account's silent trigger or handoff."""
+        content, sender = event_source.get("content"), event_source.get("sender")
+        return (
+            isinstance(content, dict)
+            and isinstance(sender, str)
+            and self._sender_is_managed_entity(sender)
+            and is_silent_wake_content(content)
+        )
 
     def build_message_target(
         self,
@@ -259,15 +262,12 @@ class ConversationResolver:
         )
         thread_start_root_event_id = None
         automation_fire_root = False
-        room_level_silent_schedule = False
         if event_source is not None:
             event_info = EventInfo.from_event(event_source)
-            room_level_silent_schedule = self._is_trusted_room_level_silent_schedule(
-                event_source,
-                event_info,
-                thread_id=thread_id,
-            )
-            if event_info.can_be_thread_root and reply_to_event_id is not None and not room_level_silent_schedule:
+            if self._is_trusted_silent_wake(event_source):
+                # An explicit wake target takes precedence over room mode. Never quote/root at a hidden trigger.
+                return MessageTarget.resolve(room_id, event_info.thread_id or thread_id, reply_to_event_id=None)
+            if event_info.can_be_thread_root and reply_to_event_id is not None:
                 thread_start_root_event_id = reply_to_event_id
             automation_root_event_id = self._trusted_automation_fire_root_event_id(
                 event_source,
@@ -280,9 +280,9 @@ class ConversationResolver:
         return MessageTarget.resolve(
             room_id=room_id,
             thread_id=thread_id,
-            reply_to_event_id=None if room_level_silent_schedule else reply_to_event_id,
+            reply_to_event_id=reply_to_event_id,
             thread_start_root_event_id=thread_start_root_event_id,
-            room_mode=room_level_silent_schedule or (effective_thread_mode == "room" and not automation_fire_root),
+            room_mode=effective_thread_mode == "room" and not automation_fire_root,
         )
 
     def build_envelope(
@@ -297,7 +297,7 @@ class ConversationResolver:
         active_follow_up: bool = False,
     ) -> MessageEnvelope:
         """Build the normalized inbound envelope consumed by message hooks from one turn's classified provenance."""
-        from mindroom.hooks import MessageEnvelope  # noqa: PLC0415
+        from mindroom.hooks.context import MessageEnvelope  # noqa: PLC0415
 
         return MessageEnvelope(
             source_event_id=event.event_id,
@@ -326,6 +326,8 @@ class ConversationResolver:
         ``ThreadMembershipLookupError`` when the scope is unknown for now.
         """
         event_info = EventInfo.from_event(event.source)
+        if self._is_trusted_silent_wake(event.source):
+            return event_info.thread_id
         if self.room_is_one_conversation(room.room_id):
             return self._trusted_automation_fire_root_event_id(
                 event.source,
@@ -499,6 +501,30 @@ class ConversationResolver:
             source_degraded=source_degraded,
         )
 
+    async def extract_mention_context(
+        self,
+        room: nio.MatrixRoom,
+        event: DispatchEvent | MatrixMediaEvent,
+        *,
+        thread_id: str | None,
+        payload_metadata: DispatchPayloadMetadata | None = None,
+    ) -> MessageContext:
+        """Resolve the event's canonical mentions without reading its thread or command claims."""
+        resolved_event_source = await resolve_event_source_content(event.source, self._client())
+        facts = self._source_mentions(resolved_event_source, room, payload_metadata)
+        mentions = merge_mention_analyses(facts)
+        return MessageContext(
+            am_i_mentioned=mentions.am_i_mentioned,
+            is_thread=thread_id is not None,
+            thread_id=thread_id,
+            thread_history=(),
+            mentioned_agents=mentions.mentioned_agents,
+            has_non_agent_mentions=mentions.has_non_agent_mentions,
+            unjoined_mentioned_agents=mentions.unjoined_mentioned_agents,
+            raw_mentioned_agent_groups=tuple(tuple(fact.raw_mentioned_agents) for fact in facts),
+            requires_model_history_refresh=thread_id is not None,
+        )
+
     async def _message_context(
         self,
         room: nio.MatrixRoom,
@@ -508,23 +534,31 @@ class ConversationResolver:
         thread_history: ThreadHistoryResult | None,
         payload_metadata: DispatchPayloadMetadata | None,
     ) -> MessageContext:
-        """Assemble one context from the event's mentions and its thread's history, which is ``None`` while deferred."""
-        resolved_event_source = await resolve_event_source_content(event.source, self._client())
-        facts = self._source_mentions(resolved_event_source, room, payload_metadata)
-        mentions = merge_mention_analyses(facts)
-        if mentions.am_i_mentioned:
-            self.deps.logger.info("Mentioned", event_id=event.event_id, room_id=room.room_id)
-        return MessageContext(
-            am_i_mentioned=mentions.am_i_mentioned,
-            is_thread=thread_id is not None,
+        """Add planning history to the event's mentions, or keep history deferred until the lock."""
+        context = await self.extract_mention_context(
+            room,
+            event,
             thread_id=thread_id,
-            thread_history=() if thread_history is None else thread_history,
-            mentioned_agents=mentions.mentioned_agents,
-            has_non_agent_mentions=mentions.has_non_agent_mentions,
-            unjoined_mentioned_agents=mentions.unjoined_mentioned_agents,
-            raw_mentioned_agent_groups=tuple(tuple(fact.raw_mentioned_agents) for fact in facts),
+            payload_metadata=payload_metadata,
+        )
+        if context.am_i_mentioned:
+            self.deps.logger.info("Mentioned", event_id=event.event_id, room_id=room.room_id)
+        if thread_history is None:
+            return context
+        command_event_ids: frozenset[str] = frozenset()
+        if thread_history and thread_history.is_full_history and not is_thread_history_degraded(thread_history):
+            # Command claims are room-wide in the journal, unlike per-bot turn records. This also covers silent replies.
+            command_event_ids = await self.deps.claimed_command_events(
+                room.room_id,
+                tuple(msg.event_id for msg in local_thread_history(thread_history, room.room_id)),
+            )
+        return replace(
+            context,
+            command_event_ids=command_event_ids,
+            thread_history=thread_history,
             requires_model_history_refresh=(
-                thread_id is not None and (thread_history is None or not thread_history.is_full_history)
+                thread_id is not None
+                and (not thread_history.is_full_history or has_deferred_cross_room_fork(thread_history))
             ),
         )
 
@@ -544,6 +578,10 @@ class ConversationResolver:
         replay, and the target says which thread the source is in under the
         room's thread mode. A non-blocking read that degrades is repeated
         strictly, because planning must not take a partial read for the thread.
+
+        Both reads stop at the first cross-room fork hop. Round trips (A->B->A)
+        and incomplete foreign parents can affect planning and debounce timing,
+        not authorization or the strict model history read after the lock.
         """
         history: ThreadHistoryResult | None = None
         if thread_id is not None:
@@ -551,14 +589,14 @@ class ConversationResolver:
                 room.room_id,
                 thread_id,
                 requester_id=requester_id,
-                target_room=room,
+                include_cross_room_forks=False,
             )
             history = (
                 await self.fetch_thread_history(
                     room.room_id,
                     thread_id,
                     requester_id=requester_id,
-                    target_room=room,
+                    include_cross_room_forks=False,
                 )
                 if is_thread_history_degraded(snapshot)
                 else snapshot
@@ -604,7 +642,6 @@ class ConversationResolver:
                 room.room_id,
                 thread_id,
                 requester_id=requester_id,
-                target_room=room,
             )
         )
         return await self._message_context(
@@ -635,7 +672,7 @@ class ConversationResolver:
         *,
         mode: ThreadReadMode,
         requester_id: str | None = None,
-        target_room: nio.MatrixRoom | None = None,
+        include_cross_room_forks: bool = True,
     ) -> ThreadHistoryResult:
         """Read a thread and, when it is a fork, put its parent chain's messages in front.
 
@@ -659,8 +696,8 @@ class ConversationResolver:
                 hop=hop,
                 requester_id=requester_id,
                 nonblocking=mode is ThreadReadMode.NONBLOCKING,
-                target_room=target_room,
             ),
+            include_cross_room_forks=include_cross_room_forks,
             logger=self.deps.logger,
         )
 
@@ -670,7 +707,7 @@ class ConversationResolver:
         thread_id: str,
         *,
         requester_id: str | None = None,
-        target_room: nio.MatrixRoom | None = None,
+        include_cross_room_forks: bool = True,
     ) -> ThreadHistoryResult:
         """Read one thread, and the parents it forks from, without waiting for the homeserver.
 
@@ -682,7 +719,7 @@ class ConversationResolver:
             thread_id,
             mode=ThreadReadMode.NONBLOCKING,
             requester_id=requester_id,
-            target_room=target_room,
+            include_cross_room_forks=include_cross_room_forks,
         )
 
     async def fetch_thread_history(
@@ -691,7 +728,7 @@ class ConversationResolver:
         thread_id: str,
         *,
         requester_id: str | None = None,
-        target_room: nio.MatrixRoom | None = None,
+        include_cross_room_forks: bool = True,
     ) -> ThreadHistoryResult:
         """Fetch complete thread history, and the parents it forks from, from the conversation projection."""
         return await self._with_fork_prefix(
@@ -699,7 +736,7 @@ class ConversationResolver:
             thread_id,
             mode=ThreadReadMode.STRICT,
             requester_id=requester_id,
-            target_room=target_room,
+            include_cross_room_forks=include_cross_room_forks,
         )
 
     async def consecutive_agent_messages(self, room_id: str, thread_id: str | None, *, limit: int) -> int:
@@ -722,21 +759,21 @@ async def read_fresh_thread_history(
     resolver: ConversationResolver,
     target: MessageTarget,
     *,
+    history_thread_id: str | None = None,
     strict: bool = False,
     requester_id: str | None = None,
+    include_cross_room_forks: bool = True,
 ) -> ThreadHistoryResult | None:
-    """Read a locked target's thread with its fork parents, or None in a room; ``strict`` refuses a degraded read."""
-    if target.resolved_thread_id is None:
+    """Read the source or locked target thread with its fork parents; ``strict`` refuses degraded history."""
+    thread_id = history_thread_id or target.resolved_thread_id
+    if thread_id is None:
         return None
-    history = (
-        await resolver.fetch_thread_history(target.room_id, target.resolved_thread_id)
-        if requester_id is None
-        else await resolver.fetch_thread_history(
-            target.room_id,
-            target.resolved_thread_id,
-            requester_id=requester_id,
-        )
+    history = await resolver.fetch_thread_history(
+        target.room_id,
+        thread_id,
+        requester_id=requester_id,
+        include_cross_room_forks=include_cross_room_forks,
     )
     if strict and is_thread_history_degraded(history):
-        raise DegradedThreadHistoryError(target.resolved_thread_id)
+        raise DegradedThreadHistoryError(thread_id)
     return history

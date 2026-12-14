@@ -9,12 +9,13 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import ContinueText, StopText
-from mindroom.llm.messages import Message, MessageMeta, is_queued_notice_message
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message, is_queued_notice_message
 from mindroom.logging_config import get_logger
 from mindroom.mid_turn import MidTurnOutcome
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Awaitable, Callable, Generator, Sequence
 
     from mindroom.agent_loop.model_loop import AfterToolBatchHook, ContinueAfterTextHook, LoopState, TextContinuation
     from mindroom.judgment.state import JudgmentMessage
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "EMPTY_RESPONSE_NOTICE",
+    "accept_pre_output_steer",
     "bind_mid_turn_conversation_context",
     "bind_mid_turn_gate",
     "queued_message_signal_context",
@@ -30,6 +32,7 @@ __all__ = [
     "queued_notice_on_resume_entry",
     "queued_notice_on_text_continuation",
     "reply_ended_for_follow_up",
+    "requester_steer_waiter",
     "told_to_pause",
 ]
 
@@ -49,6 +52,8 @@ class _SupportsQueuedMessageState(Protocol):
     def queued_snapshot(self) -> tuple[QueuedMessage, ...]: ...
 
     def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]: ...
+
+    async def wait_for_requester_steer(self) -> None: ...
 
 
 @dataclass
@@ -142,16 +147,16 @@ def _append_queued_notice_if_needed(
         logger.info("queued_message_notice_injected", response_turn_id=response_turn_id)
 
 
-def told_to_pause(messages: Sequence[Message]) -> bool:
-    """Return whether the request ``messages[-1]`` answers carried this reply's notice, and its newer message waits.
+def told_to_pause(request_messages: Sequence[Message]) -> bool:
+    """Return whether the request carried this reply's notice and its newer message still waits.
 
-    Only a notice after that request's last assistant message counts, so a run that never read the notice, such as a
-    subagent of a paused batch or a run whose queue emptied, is not told to pause by another run's notice or by history.
+    Exclude the response to this request. Only a notice after the request's last assistant message counts, so a run
+    that never read the notice, such as a subagent of a paused batch, is not told to pause by another run's notice.
     """
     context = _queued_message_notice_context.get()
     if context is None or context.state is None or not context.state.has_interrupting_messages():
         return False
-    for message in reversed(messages[:-1]):
+    for message in reversed(request_messages):
         if message.role == "assistant":
             return False
         if _is_response_notice(message, context.response_turn_id):
@@ -188,6 +193,23 @@ def _ends_with_completed_tool_batch(
 
 def _requester_steers(context: _QueuedMessageNoticeContext) -> bool:
     return context.state is not None and bool(context.state.requester_steer_snapshot())
+
+
+def requester_steer_waiter() -> Callable[[], Awaitable[None]] | None:
+    """Look up the running reply's side-effect-free Steer waiter, if this run has one bound."""
+    context = _queued_message_notice_context.get()
+    return context.state.wait_for_requester_steer if context is not None and context.state is not None else None
+
+
+def accept_pre_output_steer() -> bool:
+    """End the owning reply for a Steer that still waits at the model stream's arbitration point."""
+    context = _queued_message_notice_context.get()
+    if context is None or not _requester_steers(context):
+        return False
+    if context.mid_turn_gate is not None:
+        context.mid_turn_gate.report_stop()
+    _end_for_follow_up(context)
+    return True
 
 
 type _WaitingDecision = Literal["continue", "pause", "end"]
@@ -288,10 +310,12 @@ def queued_notice_on_text_continuation(
     async def continue_after_text(state: LoopState, turn: TurnCompleted) -> TextContinuation:
         decision = await hook(state, turn)
         context = _queued_message_notice_context.get()
-        if not isinstance(decision, ContinueText) or not state.can_request or context is None:
+        if not isinstance(decision, ContinueText) or context is None:
             return decision
-        if told_to_pause(state.messages):
+        if told_to_pause(state.messages[:-1]):
             return StopText()
+        if not state.can_request:
+            return decision
         # Without a judge an owning reply yields at the accepted answer, rather than requesting another wrap-up.
         if (
             steering
@@ -301,14 +325,11 @@ def queued_notice_on_text_continuation(
         ):
             _end_for_follow_up(context)
             return StopText()
-        match await _waiting_decision(context, steering=steering):
-            case "end":
-                return StopText()
-            case "pause":
-                _append_queued_notice_if_needed(context, state.messages, notice_text)
-                return ContinueText()
-            case "continue":
-                return decision
+        waiting = await _waiting_decision(context, steering=steering)
+        if waiting == "pause":
+            _append_queued_notice_if_needed(context, state.messages, notice_text)
+            return ContinueText()
+        return StopText() if waiting == "end" else decision
 
     return continue_after_text
 

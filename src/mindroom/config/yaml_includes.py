@@ -37,6 +37,17 @@ from yaml.tokens import DirectiveToken, DocumentStartToken, TagToken
 
 from mindroom.yaml_io import SafeLoader
 
+__all__ = [
+    "ConfigIncludeError",
+    "ConfigRootTypeError",
+    "attach_partial_source_files",
+    "load_yaml_config_source",
+    "load_yaml_config_source_with_digests",
+    "partial_source_files",
+    "partial_source_uses_includes",
+    "source_files_fingerprint",
+]
+
 _YAML_SUFFIXES = (".yaml", ".yml")
 
 
@@ -52,7 +63,7 @@ class ConfigRootTypeError(ConfigIncludeError):
         self.tree_fingerprint = tree_fingerprint
 
 
-class _IncludeLoader(SafeLoader):  # ty: ignore[unsupported-base] - both safe loader variants have the same interface
+class _IncludeLoader(SafeLoader):
     """SafeLoader that resolves include tags relative to the file being parsed."""
 
     def __init__(

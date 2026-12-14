@@ -19,21 +19,12 @@ from mindroom import reply_lifecycle as rl
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
-from mindroom.constants import (
-    DURABLE_DELIVERY_ID_KEY,
-    INLINE_MEDIA_CONTENT_KEY,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    STREAM_VISIBLE_BODY_KEY,
-)
 from mindroom.custom_tools.matrix_conversation_operations import _message_payload
 from mindroom.custom_tools.matrix_user_reads import _message_lines
 from mindroom.delivery_gateway import SendTextRequest, _reply_row_wire_content
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
-from mindroom.event_journal import DeliveryStage, MatrixDelivery, matrix_delivery_payload
-from mindroom.event_journal.models import ConversationPage, ReplyRowFacts, VisibleMessage
+from mindroom.event_journal.models import ConversationPage, MatrixDelivery, ReplyRowFacts, VisibleMessage
+from mindroom.event_journal.outbox import matrix_delivery_payload
 from mindroom.execution_preparation import _context_body_from_visible_message
 from mindroom.judgment.conversation import conversation_context_before_sources, message_judgment_text
 from mindroom.matrix import large_messages
@@ -47,7 +38,7 @@ from mindroom.matrix.client_delivery import (
 )
 from mindroom.matrix.client_visible_messages import (
     ResolvedVisibleMessage,
-    bundled_replacement_body,
+    _bundled_replacement_body,
     extract_visible_edit_body,
     resolve_visible_event_source,
     thread_root_body_preview,
@@ -73,8 +64,18 @@ from mindroom.matrix.room_history_reads import (
     missing_outbox_delivery_copy_indices_via_room_messages,
 )
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import (
+    DURABLE_DELIVERY_ID_KEY,
+    INLINE_MEDIA_CONTENT_KEY,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    STREAM_VISIBLE_BODY_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Presentation
 from mindroom.reply_scope import initial_write, terminal_write
 from mindroom.tool_system import events
@@ -87,10 +88,10 @@ from mindroom.tool_system.events import (
     tool_markers_in_text,
     tool_markers_out_of_text,
 )
-from tests.conftest import bind_runtime_paths, make_matrix_client_mock, test_runtime_paths
 from tests.cpu_budget_helpers import cpu_budget
 from tests.identity_helpers import persist_entity_accounts
 from tests.reply_span_helpers import reply_span
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, test_runtime_paths
 from tests.test_matrix_api_tool import _make_context
 from tests.test_mentions import _default_runtime_paths, _make_config, _runtime_paths_for
 from tests.test_response_delivery_gateway import _delivered_event_response, _gateway
@@ -112,7 +113,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.delivery_gateway import DeliveryGateway
-    from mindroom.event_journal import EventJournalStore, PrincipalStore, ProjectedEvent
+    from mindroom.event_journal.projection import ProjectedEvent
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.judgment.state import JudgmentMessage
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
@@ -1018,7 +1020,10 @@ async def test_a_read_puts_markers_back_for_just_the_accounts_a_send_takes_them_
     An agent with a username of its own sends its reply as it was built, so positions in its trace are its own writing.
     """
     paths = test_runtime_paths(tmp_path)
-    agents = {"general": AgentConfig(display_name="General"), "helper": AgentConfig(display_name="Helper")}
+    agents = {
+        "general": AgentConfig(display_name="General"),
+        "helper": AgentConfig(display_name="Helper", matrix_username="helper"),
+    }
     config = bind_runtime_paths(Config(agents=agents, mindroom_user=MindRoomUserConfig()), paths)
     persist_entity_accounts(config, paths, usernames={"helper": "helper"})
     registry = entity_identity_registry(config, paths)
@@ -1032,14 +1037,14 @@ async def test_a_read_puts_markers_back_for_just_the_accounts_a_send_takes_them_
     wire_edit = tool_markers_out_of_text(edit)
     assert wire_edit["m.new_content"] == wire
 
-    async def sends_without_markers(sender: str) -> bool:
+    async def send(sender: str) -> dict[str, Any]:
         client = _client()
         client.user_id = sender
         await send_message_result(client, _ROOM, sent, provenance=SYSTEM_OUTPUT)
-        return _on_the_wire(client) == wire
+        return _on_the_wire(client)
 
-    async def read(sender: str) -> list[object]:
-        event, its_edit = _event(wire, sender=sender), _event(wire_edit, "$edit", sender)
+    async def read(sender: str, reply: dict[str, Any], replacement: dict[str, Any]) -> list[object]:
+        event, its_edit = _event(reply, sender=sender), _event(replacement, "$edit", sender)
         edited = {**_event({"msgtype": "m.text", "body": "Before."}, sender=sender)}
         edited["unsigned"] = {"m.relations": {"m.replace": {"latest_event": its_edit}}}
         views = ingestion_timeline_views(
@@ -1057,18 +1062,19 @@ async def test_a_read_puts_markers_back_for_just_the_accounts_a_send_takes_them_
             (await resolve_event_source_content(event))["content"],
             source["content"],
             edit_content,
-            await bundled_replacement_body(edited, client=_client(), **known),
+            await _bundled_replacement_body(edited, client=_client(), **known),
             await thread_root_body_preview(nio.RoomMessage.parse_event(event), client=_client(), **known),
             _message_lines([event, its_edit]),
         ]
 
     built = [sent, sent, sent, sent, "After.", "After.", _message_lines([_event(sent), _event(edit, "$edit")])]
     for sender in (agent, _INTERNAL_USER, _ELSEWHERE, _FORMER):
-        assert await sends_without_markers(sender)
-        assert await read(sender) == [*built[:6], [line.replace(_AGENT, sender) for line in built[6]]]
+        assert await send(sender) == wire
+        assert await read(sender, wire, wire_edit) == [*built[:6], [line.replace(_AGENT, sender) for line in built[6]]]
     for sender in (own_name, _PERSON):
-        assert not await sends_without_markers(sender)
-        assert all(content == wire for content in (await read(sender))[:4])
+        assert await send(sender) == sent
+        assert (await read(sender, sent, edit))[:4] == built[:4]
+        assert (await read(sender, wire, wire_edit))[:4] == [wire] * 4
 
 
 @pytest.mark.asyncio
@@ -1103,7 +1109,17 @@ async def test_a_reply_of_calls_alone_by_an_agent_this_runtime_does_not_run_leav
         assert views is not None
         projected = views[1]
         assert projected is not None
-        return VisibleMessage(event_id, _ROOM, "$root", sender, ts, event_id, ts, projected.content)
+        return VisibleMessage(
+            event_id,
+            _ROOM,
+            "$root",
+            sender,
+            ts,
+            event_id,
+            ts,
+            projected.content,
+            event_type=projected.event_type,
+        )
 
     async def judged(reply: dict[str, Any]) -> tuple[MidTurnOutcome, int]:
         """Return what a message queued in the turn after ``reply`` comes to, and how often the judge was asked."""

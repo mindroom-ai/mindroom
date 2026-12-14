@@ -31,7 +31,7 @@ from mindroom.approval.tool_approval import (
 )
 from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths
-from mindroom.event_journal import BackgroundApprovalDecision
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.config_updates import ConfigUpdatePlan, build_config_update_plan
 from mindroom.orchestration.runtime import cancel_task
@@ -89,16 +89,14 @@ from mindroom.turn_restrictions import (
     TurnRestrictions,
 )
 from mindroom.workers.backend import WorkerBackendError
+from mindroom.workers.backends._lifecycle import WorkerLocks
 from mindroom.workers.models import ConfiguredWorkerBackend, WorkerHandle, WorkerSpec
+from mindroom.workflow_runs.models import WorkflowRunState
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    bound_worker_launch_config,
-    initialize_approval_store_for_test,
-    loop_runs_while_blocked,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-)
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.approvals import initialize_approval_store_for_test
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, loop_runs_while_blocked
+from tests.support.turn_inputs import bound_worker_launch_config
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -117,6 +115,7 @@ def _manager_stub(**fields: object) -> SimpleNamespace:
             "begin_shutdown": AsyncMock(),
             "begin_startup_reconciliation": AsyncMock(),
             "end_startup_reconciliation": AsyncMock(),
+            "is_run_busy": lambda _run_id: False,
             **fields,
         },
     )
@@ -263,14 +262,49 @@ class _Backend:
         del include_idle, now
         return list(self.handles)
 
-    def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
         del now
-        self.actions.append(f"touch:{worker_key}")
         return next((handle for handle in self.handles if handle.worker_key == worker_key), None)
+
+    def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        self.actions.append(f"touch:{worker_key}")
+        return self.get_worker(worker_key, now=now)
 
     def retire_worker(self, worker_key: str) -> None:
         self.actions.append(f"retire:{worker_key}")
         self.handles = [handle for handle in self.handles if handle.worker_key != worker_key]
+
+
+class _ColdStartBackend(_Backend):
+    """Hold the starting check's worker lock while fleet operations and touches try to acquire it."""
+
+    def __init__(self, running: WorkerHandle, starting_key: str) -> None:
+        super().__init__([running])
+        self.starting_key = starting_key
+        self.locks = WorkerLocks()
+        self.event_loop_thread = threading.get_ident()
+        self.in_cold_start = threading.Event()
+        self.release_start = threading.Event()
+
+    def ensure_worker(self, spec: WorkerSpec) -> None:
+        with self.locks.for_key(spec.worker_key):
+            self.in_cold_start.set()
+            assert self.release_start.wait(timeout=SETTLE_TIMEOUT_SECONDS)
+
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        del now
+        assert threading.get_ident() != self.event_loop_thread
+        with self.locks.for_key(worker_key):
+            return next((handle for handle in self.handles if handle.worker_key == worker_key), None)
+
+    def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:
+        self.actions.append("list_workers")
+        with self.locks.for_key(self.starting_key):
+            return super().list_workers(include_idle=include_idle, now=now)
+
+    def touch_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        self.actions.append(f"touch:{worker_key}")
+        return self.get_worker(worker_key, now=now)
 
 
 @dataclass
@@ -557,6 +591,100 @@ def _stored_run_pinned_to_worker(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["workflow-tool", "observe", "reconcile", "maintenance-pass"])
+async def test_active_script_operations_dont_wait_for_an_unrelated_cold_start(tmp_path: Path, operation: str) -> None:
+    """A script check still allocating a worker cannot block an active workflow's tools or exit observation."""
+    paths = _runtime_paths(tmp_path)
+    config = Config(
+        agents={"watcher": {"display_name": "Watcher", "tools": ["workflow", "calculator"], "worker_tools": []}},
+        defaults={"tools": []},
+        tool_approval={"rules": [{"match": "calculate", "action": "auto_approve"}]},
+    )
+    store = ScriptRunStore(paths)
+    run = _run(paths, run_id=f"script-{'a' * 32}", state=ScriptRunState.STARTING)
+    starting = _run(paths, run_id=f"script-{'b' * 32}", state=ScriptRunState.STARTING)
+    assert run.worker_key is not None
+    assert starting.worker_key is not None
+    store.create_run(
+        replace(run, worker_key=script_worker_key_for_run(run.worker_key, run.run_id), workflow_run_id="workflow-1"),
+    )
+    run = store.transition_run(run.run_id, state=ScriptRunState.RUNNING, worker_id=run.worker_id)
+    starting_key = script_worker_key_for_run(starting.worker_key, starting.run_id)
+    store.create_run(replace(starting, worker_key=starting_key, worker_id=None, script_check_rule_uid="check-1"))
+
+    context = make_test_tool_runtime_context(
+        agent_name=run.agent_name,
+        requester_id=run.owner_user_id,
+        target=MessageTarget.resolve(run.room_id, run.thread_root_event_id, None),
+        config=config,
+        runtime_paths=paths,
+        client=MagicMock(),
+        relations=make_relation_lookup(),
+        conversation_reader=make_conversation_reader_mock(),
+    )
+    bot = SimpleNamespace(
+        running=True,
+        config=config,
+        first_sync_complete=True,
+        client=SimpleNamespace(rooms={run.room_id: object()}),
+        orchestrator=SimpleNamespace(agent_reply_memberships=context.agent_reply_memberships),
+        tool_runtime_support=SimpleNamespace(context_for_identity=MagicMock(return_value=context)),
+    )
+    backend = _ColdStartBackend(_worker(run), starting_key)
+    resolver = _LiveScriptRuntimeResolver(paths, lambda _name: bot, lambda record: manager.worker_backend_for(record))
+    broker = ScriptToolBroker(store=store, runtime_resolver=resolver)
+    broker.open_call_admission()
+    status = AsyncMock(return_value=WorkerScriptStatus(state="running"))
+    manager = ScriptRunManager(
+        store=store,
+        broker=broker,
+        worker_backend=backend,
+        worker_client=SimpleNamespace(status=status),
+        gateway_url="http://primary.test/api/script-gateway",
+    )
+    runtime = _lifecycle(
+        paths,
+        manager=manager,
+        resolver=resolver,
+        config_provider=lambda: config,
+        pass_timeout_seconds=_LOADED_HOST_PASS_TIMEOUT_SECONDS,
+    )
+    runtime._publish_worker_lease(_Lease(backend))
+
+    cold_start = asyncio.create_task(asyncio.to_thread(backend.ensure_worker, WorkerSpec(starting_key)))
+    try:
+        assert await asyncio.to_thread(backend.in_cold_start.wait, SETTLE_TIMEOUT_SECONDS)
+        async with asyncio.timeout(2 * runtime.pass_timeout_seconds):
+            if operation == "workflow-tool":
+                receipt = await broker.execute_for_workflow(
+                    run,
+                    call_id="call-1",
+                    grant=ScriptToolGrant("calculator", "calculate"),
+                    arguments={"action": "add", "a": 1, "b": 2},
+                )
+                assert receipt.state is ScriptCallState.COMPLETED, receipt.error
+            else:
+                if operation == "observe":
+                    assert await manager.observe_process_exit(run.run_id) is None
+                elif operation == "reconcile":
+                    assert await manager.reconcile_durable(run_id=run.run_id) == run
+                else:
+                    with (
+                        broker.check_tick(starting.run_id, source="", source_digest="digest", initial_state={}),
+                        capture_logs() as logs,
+                    ):
+                        await runtime._run_complete_pass()
+                    assert "script_maintenance_pass_timeout" not in {entry["event"] for entry in logs}, backend.actions
+                status.assert_awaited_once_with(_worker(run), run_id=run.run_id)
+        assert "list_workers" not in backend.actions
+        assert f"touch:{starting_key}" not in backend.actions
+    finally:
+        backend.release_start.set()
+        await cold_start
+        await runtime._release_current_worker_lease()
+
+
 def _process_authority_change_scenario(
     tmp_path: Path,
     *,
@@ -657,8 +785,8 @@ async def test_effective_worker_script_mode_requires_reachable_gateway_with_dedi
     backend: str,
     execution_mode: str | None,
 ) -> None:
-    """Explicit worker modes and implicit dedicated backends require a reachable gateway."""
-    process_env = {"MINDROOM_WORKER_BACKEND": backend}
+    """A listener port alone does not give worker scripts a reachable callback URL."""
+    process_env = {"MINDROOM_WORKER_BACKEND": backend, "MINDROOM_SCRIPT_GATEWAY_PORT": "8767"}
     if execution_mode is not None:
         process_env["MINDROOM_SANDBOX_EXECUTION_MODE"] = execution_mode
     runtime_paths = _runtime_paths(tmp_path, **process_env)
@@ -677,6 +805,86 @@ async def test_static_runner_workers_require_an_explicit_reachable_gateway(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hostname", ["host.docker.internal", "HOST.DOCKER.INTERNAL"])
+async def test_explicit_docker_gateway_skips_primary_dns_for_host_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hostname: str,
+) -> None:
+    """Managed Docker workers get a hosts entry the primary does not have."""
+    configured_url = f"http://{hostname}:8767/api/script-gateway"
+    runtime_paths = _runtime_paths(
+        tmp_path,
+        MINDROOM_WORKER_BACKEND="docker",
+        MINDROOM_SCRIPT_GATEWAY_URL=configured_url,
+    )
+    resolve = MagicMock(side_effect=socket.gaierror)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
+    assert await _script_gateway_url(runtime_paths, host="127.0.0.1", port=8765) == configured_url
+    resolve.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured_url",
+    [
+        "http://host.docker.internal:8767/api/script-gateway?token=x",
+        "http://host.docker.internal:8767/api/script-gateway#fragment",
+        "http://user:password@host.docker.internal:8767/api/script-gateway",
+        "http://host.docker.internal:65536/api/script-gateway",
+    ],
+)
+async def test_explicit_docker_gateway_host_alias_still_requires_valid_url(tmp_path: Path, configured_url: str) -> None:
+    """The Docker alias exemption applies to DNS, not syntax."""
+    runtime_paths = _runtime_paths(
+        tmp_path,
+        MINDROOM_WORKER_BACKEND="docker",
+        MINDROOM_SCRIPT_GATEWAY_URL=configured_url,
+    )
+
+    with pytest.raises(ValueError, match=r"valid HTTP\(S\) URL"):
+        await _script_gateway_url(runtime_paths, host="127.0.0.1", port=8765)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backend", "environment_name", "hostname"),
+    [
+        ("docker", "MINDROOM_PUBLIC_URL", "host.docker.internal"),
+        ("static_runner", "MINDROOM_SCRIPT_GATEWAY_URL", "host.docker.internal"),
+        ("kubernetes", "MINDROOM_SCRIPT_GATEWAY_URL", "host.docker.internal"),
+        ("docker", "MINDROOM_SCRIPT_GATEWAY_URL", "gateway.test"),
+        ("docker", "MINDROOM_SCRIPT_GATEWAY_URL", "host.docker.internal."),
+    ],
+)
+async def test_worker_gateway_requires_primary_dns_outside_explicit_docker_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    environment_name: str,
+    hostname: str,
+) -> None:
+    """Every other worker callback must still resolve on the primary."""
+    backend_env = _STATIC_RUNNER_ENV if backend == "static_runner" else {"MINDROOM_WORKER_BACKEND": backend}
+    configured_url = f"http://{hostname}:8767"
+    if environment_name == "MINDROOM_SCRIPT_GATEWAY_URL":
+        configured_url += "/api/script-gateway"
+    runtime_paths = _runtime_paths(tmp_path, **backend_env, **{environment_name: configured_url})
+    resolve = MagicMock(side_effect=socket.gaierror)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
+    with pytest.raises(ValueError, match="non-loopback"):
+        await _script_gateway_url(runtime_paths, host="127.0.0.1", port=8765)
+    resolve.assert_called_once_with(hostname, 8767, type=socket.SOCK_STREAM)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend_env",
+    [_STATIC_RUNNER_ENV, {"MINDROOM_WORKER_BACKEND": "docker"}],
+    ids=["static-runner", "docker"],
+)
 @pytest.mark.parametrize(
     ("environment_name", "configured_url"),
     [
@@ -686,11 +894,12 @@ async def test_static_runner_workers_require_an_explicit_reachable_gateway(tmp_p
 )
 async def test_worker_gateway_rejects_explicit_loopback_urls(
     tmp_path: Path,
+    backend_env: dict[str, str],
     environment_name: str,
     configured_url: str,
 ) -> None:
     """An explicit callback URL must still be reachable outside the primary process."""
-    runtime_paths = _runtime_paths(tmp_path, **_STATIC_RUNNER_ENV, **{environment_name: configured_url})
+    runtime_paths = _runtime_paths(tmp_path, **backend_env, **{environment_name: configured_url})
 
     with pytest.raises(ValueError, match="non-loopback"):
         await _script_gateway_url(runtime_paths, host="0.0.0.0", port=8765)  # noqa: S104
@@ -2533,6 +2742,100 @@ async def test_reconciliation_touches_live_worker_before_status_check(tmp_path: 
 
 
 @pytest.mark.asyncio
+async def test_reconciliation_defers_in_flight_launch_but_cleans_abandoned_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workflow cold start cannot delay follow-up maintenance or cleanup of an abandoned launch."""
+    paths = _runtime_paths(tmp_path)
+    store = ScriptRunStore(paths)
+    backend = _LaunchingBackend(runtime_paths=paths)
+    broker = ScriptToolBroker(store=store, runtime_resolver=_ApprovalSettlementResolver())
+    manager = ScriptRunManager(
+        store=store,
+        broker=broker,
+        worker_backend=backend,
+        worker_client=_LaunchingWorkerClient(),
+        gateway_url="http://primary.test/api/script-gateway",
+    )
+    runtime = _lifecycle(paths, manager=manager, pass_timeout_seconds=_LOADED_HOST_PASS_TIMEOUT_SECONDS)
+    runtime._publish_worker_lease(_Lease(backend))
+    after_reconcile = runtime.after_reconcile = AsyncMock()
+    abandoned = _run(paths, run_id=f"script-{'a' * 32}", state=ScriptRunState.STARTING)
+    assert abandoned.worker_key is not None
+    abandoned_key = script_worker_key_for_run(abandoned.worker_key, abandoned.run_id)
+    store.create_run(replace(abandoned, worker_key=abandoned_key, worker_id=None))
+    context = make_test_tool_runtime_context(
+        agent_name=abandoned.agent_name,
+        requester_id=abandoned.owner_user_id,
+        target=MessageTarget.resolve(abandoned.room_id, abandoned.thread_root_event_id, None),
+        config=_config(),
+        runtime_paths=paths,
+        client=SimpleNamespace(),
+        relations=make_relation_lookup(),
+        conversation_reader=make_conversation_reader_mock(),
+    )
+    in_cold_start = threading.Event()
+    release_start = threading.Event()
+    ensure_worker = backend.ensure_worker
+
+    def blocked_ensure_worker(spec: WorkerSpec) -> WorkerHandle:
+        in_cold_start.set()
+        assert release_start.wait(timeout=SETTLE_TIMEOUT_SECONDS)
+        return ensure_worker(spec)
+
+    monkeypatch.setattr(backend, "ensure_worker", blocked_ensure_worker)
+    launch = asyncio.create_task(manager.run(context, source="print('ok')\n", workflow_run_id="workflow-1"))
+    try:
+        assert await asyncio.to_thread(in_cold_start.wait, SETTLE_TIMEOUT_SECONDS)
+        [starting] = [run for run in store.list_runs(include_finished=False) if run.workflow_run_id == "workflow-1"]
+        assert starting.state is ScriptRunState.STARTING
+        assert starting.worker_id is None
+
+        with capture_logs() as logs:
+            await runtime._run_complete_pass()
+
+        assert "script_maintenance_pass_timeout" not in {entry["event"] for entry in logs}
+        after_reconcile.assert_awaited_once_with()
+        assert store.get_run(starting.run_id) == starting
+        assert store.get_run(abandoned.run_id).state is ScriptRunState.INTERRUPTED
+        assert backend.actions == [f"retire:{abandoned_key}"]
+    finally:
+        release_start.set()
+        launched = await launch
+        await runtime._release_current_worker_lease()
+    assert launched.state is ScriptRunState.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_limits_concurrent_worker_touches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The keepalive phase obeys the pass budget before handing work to the executor."""
+    paths = _runtime_paths(tmp_path)
+    store = ScriptRunStore(paths)
+    runs = [_stored_run_pinned_to_worker(store, paths, run_id=f"script-{digit * 32}") for digit in "ab"]
+    backend = _Backend([_worker(run) for run in runs])
+    runtime = _lifecycle(paths, store=store, manager=_manager_stub(reconcile_durable=AsyncMock()), pass_concurrency=1)
+    runtime._publish_worker_lease(_Lease(backend))
+    in_flight = peak = 0
+    touched: set[str] = set()
+
+    async def touch_worker(_runtime: ScriptRuntimeLifecycle, _backend: WorkerBackend, worker_key: str) -> None:
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0)  # Yield while this touch is in flight so any unbounded sibling can also enter.
+        touched.add(worker_key)
+        in_flight -= 1
+
+    monkeypatch.setattr(ScriptRuntimeLifecycle, "_touch_worker", touch_worker)
+
+    await runtime._reconcile_pass()
+
+    assert touched == {run.worker_key for run in runs}
+    assert peak == 1
+
+
+@pytest.mark.asyncio
 async def test_failed_nested_preparation_keeps_the_earlier_reload_fence(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3788,8 +4091,8 @@ async def test_stalled_workflow_maintenance_never_skips_script_pruning(tmp_path:
         await asyncio.Event().wait()
 
     # An engine with one unfinished run, whose look at that run's ended attempt never returns.
-    run = SimpleNamespace(run_id="wf-1", job_id=None, owner=None, attempt=1)
-    runs = SimpleNamespace(list_runs=lambda **_filters: [run], get_run=lambda _run_id: run)
+    run = SimpleNamespace(run_id="wf-1", job_id=None, owner=None, attempt=1, state=WorkflowRunState.RUNNING)
+    runs = SimpleNamespace(is_postgres=False, list_runs=lambda **_filters: [run], get_run=lambda _run_id: run)
     engine = SimpleNamespace(settle=stall, store=runs, started_at="")
     workflows = WorkflowRuntimeLifecycle(engine=engine, script_runtime=runtime)  # type: ignore[arg-type]
     await workflows.start()

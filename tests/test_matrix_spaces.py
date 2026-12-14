@@ -11,22 +11,17 @@ import yaml
 
 from mindroom import constants
 from mindroom.config.main import Config
-from mindroom.constants import ROUTER_AGENT_NAME, resolve_avatar_path
+from mindroom.constants import OWNER_MATRIX_USER_ID_PLACEHOLDER, ROUTER_AGENT_NAME, resolve_avatar_path
 from mindroom.matrix import client_room_admin
 from mindroom.matrix import rooms as matrix_rooms
 from mindroom.matrix.client_room_admin import RoomJoinOutcome
 from mindroom.matrix.state import MatrixState, matrix_state_for_runtime
 from mindroom.matrix_identifiers import managed_space_alias_localpart
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    load_config_yaml,
-    orchestrator_runtime_paths,
-    published_config_load,
-    runtime_paths_for,
-)
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
+from tests.support.common import TEST_PASSWORD
+from tests.support.config_reload import load_config_yaml, orchestrator_runtime_paths, published_config_load
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -71,6 +66,7 @@ def test_matrix_space_defaults() -> None:
 
     assert config.matrix_space.enabled is True
     assert config.matrix_space.name == "MindRoom"
+    assert config.matrix_space.include_personal_rooms is False
 
 
 def test_matrix_space_yaml_null_uses_defaults(tmp_path) -> None:  # noqa: ANN001
@@ -196,7 +192,8 @@ def test_config_allows_colliding_room_key_when_space_disabled() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("child_cached", [True, False])
-async def test_add_room_to_space_is_idempotent_when_child_link_matches(child_cached: bool) -> None:
+@pytest.mark.parametrize("personal", [True, False])
+async def test_add_room_to_space_is_idempotent_when_child_link_matches(child_cached: bool, personal: bool) -> None:
     """Existing child links are verified against `m.space.child` state whether or not the cached space lists them."""
     client = AsyncMock()
     space = nio.MatrixRoom("!space:example.com", "@router:example.com")
@@ -204,7 +201,7 @@ async def test_add_room_to_space_is_idempotent_when_child_link_matches(child_cac
         space.children.add("!room:example.com")
     client.rooms = {"!space:example.com": space}
     client.room_get_state_event.return_value = nio.RoomGetStateEventResponse(
-        content={"via": ["example.com"], "suggested": True},
+        content={"via": ["example.com"], "suggested": not personal},
         event_type="m.space.child",
         state_key="!room:example.com",
         room_id="!space:example.com",
@@ -215,6 +212,7 @@ async def test_add_room_to_space_is_idempotent_when_child_link_matches(child_cac
         "!space:example.com",
         "!room:example.com",
         "example.com",
+        personal_room=personal,
     )
 
     assert result is True
@@ -227,13 +225,37 @@ async def test_add_room_to_space_is_idempotent_when_child_link_matches(child_cac
 
 
 @pytest.mark.asyncio
-async def test_add_room_to_space_writes_child_link_when_missing() -> None:
-    """Missing child state should be written with the expected `via` payload."""
+@pytest.mark.parametrize(
+    ("personal", "child", "success", "rewrite"),
+    [
+        pytest.param(False, {"via": ["other.example"], "order": "A"}, True, True, id="managed"),
+        pytest.param(False, "M_NOT_FOUND", True, True, id="managed-missing"),
+        pytest.param(
+            True,
+            {"via": ["other.example", "third.example"], "order": "A", "suggested": True, "example.extra": 1},
+            True,
+            False,
+            id="manual-personal-link",
+        ),
+        pytest.param(True, {}, True, True, id="tombstone"),
+        pytest.param(True, {"via": []}, True, True, id="empty-routing"),
+        pytest.param(True, {"via": "other.example"}, True, True, id="invalid-routing"),
+        pytest.param(True, "M_NOT_FOUND", True, True, id="missing"),
+        pytest.param(True, "M_LIMIT_EXCEEDED", False, False, id="transient-read"),
+    ],
+)
+async def test_add_room_to_space_preserves_valid_personal_child_state(
+    personal: bool,
+    child: str | dict[str, object],
+    success: bool,
+    rewrite: bool,
+) -> None:
+    """Personal-room reconciliation repairs missing routing but leaves manual links and unreadable state alone."""
     client = AsyncMock()
-    client.room_get_state_event.return_value = nio.RoomGetStateEventError(
-        "missing",
-        status_code="M_NOT_FOUND",
-        room_id="!space:example.com",
+    client.room_get_state_event.return_value = (
+        nio.RoomGetStateEventError("read failed", child, room_id="!space:example.com")
+        if isinstance(child, str)
+        else nio.RoomGetStateEventResponse(child, "m.space.child", "!room:example.com", "!space:example.com")
     )
     client.room_put_state.return_value = nio.RoomPutStateResponse.from_dict(
         {"event_id": "$state"},
@@ -245,13 +267,17 @@ async def test_add_room_to_space_writes_child_link_when_missing() -> None:
         "!space:example.com",
         "!room:example.com",
         "example.com",
+        personal_room=personal,
     )
 
-    assert result is True
+    assert result is success
+    if not rewrite:
+        client.room_put_state.assert_not_awaited()
+        return
     client.room_put_state.assert_awaited_once_with(
         room_id="!space:example.com",
         event_type="m.space.child",
-        content={"via": ["example.com"], "suggested": True},
+        content={"via": ["example.com"], "suggested": not personal},
         state_key="!room:example.com",
     )
 
@@ -305,11 +331,18 @@ async def test_ensure_room_admin_power_levels_promotes_missing_and_underpowered_
 
 
 @pytest.mark.asyncio
-async def test_ensure_room_admin_power_levels_is_idempotent_when_admins_already_powered() -> None:
+@pytest.mark.parametrize(
+    "levels",
+    [{"users": {"@owner:example.com": 100}}, {"users_default": 150}],
+    ids=["explicit", "inherited"],
+)
+async def test_ensure_room_admin_power_levels_is_idempotent_when_admins_already_powered(
+    levels: dict[str, object],
+) -> None:
     """No power-level write should happen when every target user is already an admin."""
     client = AsyncMock()
     client.room_get_state_event.return_value = nio.RoomGetStateEventResponse(
-        content={"users": {"@owner:example.com": 100}},
+        content=levels,
         event_type="m.room.power_levels",
         state_key="",
         room_id="!space:example.com",
@@ -719,6 +752,112 @@ async def test_orchestrator_ensure_root_space_invites_authorized_user_without_in
         "!space:localhost",
         "@owner:example.com",
     )
+
+
+@pytest.mark.asyncio
+async def test_root_space_admins_and_invitees_use_separate_rosters(tmp_path: Path) -> None:
+    """Only concrete default admins get Space power, and only room invitees get Space invitations."""
+    owner = "@owner:localhost"
+    config = Config(
+        administrators=[owner, "@platform-admin:localhost"],
+        room_defaults={
+            "invite_users": [owner],
+            "admins": [owner, "@admin-only:localhost", OWNER_MATRIX_USER_ID_PLACEHOLDER],
+        },
+        rooms={
+            "lobby": {"admins": ["@room-admin:localhost"]},
+            "project": {"invite_users": ["@collaborator:localhost"]},
+        },
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=config)
+    client = AsyncMock(spec=nio.AsyncClient)
+    client.room_get_state.return_value = _space_member_state({})
+    client.room_invite.return_value = nio.RoomInviteResponse()
+    orchestrator.fleet.add(ROUTER_AGENT_NAME, MagicMock(running=True, client=client))
+    room_ids = {"lobby": "!lobby:localhost", "project": "!project:localhost"}
+
+    with patch(
+        "mindroom.orchestration.rooms.ensure_root_space",
+        new=AsyncMock(return_value="!space:localhost"),
+    ) as space:
+        await orchestrator._rooms.link_root_space(room_ids)
+
+    space.assert_awaited_once()
+    assert space.await_args.kwargs["admin_user_ids"] == {owner, "@admin-only:localhost"}
+    assert {invite.args for invite in client.room_invite.await_args_list} == {
+        ("!space:localhost", owner),
+        ("!space:localhost", "@collaborator:localhost"),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_joined", [False, True], ids=["new-space", "existing-space"])
+async def test_root_space_reconciles_admin_power_before_inviting_owner(tmp_path: Path, owner_joined: bool) -> None:
+    """Promote the owner before any invitation without lowering existing admins' power."""
+    owner, router = "@owner:localhost", "@router:localhost"
+    inherited_admin = "@inherited-admin:localhost"
+    space_id = "!space:localhost"
+    admins = [owner, router, inherited_admin] if owner_joined else [owner, router]
+    config = Config(rooms={"lobby": {}}, room_defaults={"invite_users": [owner], "admins": admins})
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=config)
+
+    client = AsyncMock(spec=nio.AsyncClient, homeserver="http://localhost:8008", user_id=router, rooms={})
+    orchestrator.fleet.add(ROUTER_AGENT_NAME, MagicMock(running=True, client=client))
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse([space_id] if owner_joined else [])
+    client.room_resolve_alias.return_value = nio.RoomResolveAliasError("not found", status_code="M_NOT_FOUND")
+    client.room_create.return_value = nio.RoomCreateResponse(space_id)
+    if owner_joined:
+        save_matrix_state(MatrixState(space_room_id=space_id), orchestrator.runtime_paths)
+
+    memberships = {router: "join"}
+    users: dict[str, int] = {}
+    levels: dict[str, object] = {"users": users, "users_default": 0}
+    if owner_joined:
+        memberships.update({owner: "join", inherited_admin: "join"})
+        users.update({owner: 0, "@existing-admin:localhost": 150})
+        levels.update(users_default=150, events={"m.space.child": 150})
+    state = _space_member_state(memberships)
+    state.events.extend(
+        [
+            {
+                "type": "m.room.create",
+                "state_key": "",
+                "sender": router,
+                "content": {"room_version": "12", "type": "m.space"},
+            },
+            {"type": "m.room.name", "state_key": "", "content": {"name": config.matrix_space.name}},
+            {"type": "m.room.power_levels", "state_key": "", "content": levels},
+        ],
+    )
+    client.room_get_state.return_value = state
+
+    async def get_state_event(room_id: str, event_type: str, state_key: str = "") -> nio.RoomGetStateEventResponse:
+        content = {"m.room.power_levels": levels, "m.room.avatar": {"url": "mxc://localhost/space"}}[event_type]
+        return nio.RoomGetStateEventResponse(content, event_type, state_key, room_id)
+
+    client.room_get_state_event.side_effect = get_state_event
+    client.room_put_state.return_value = nio.RoomPutStateResponse("$state", space_id)
+    client.room_invite.return_value = nio.RoomInviteResponse()
+
+    await orchestrator._rooms.link_root_space({"lobby": "!lobby:localhost"})
+
+    power_write = call(
+        room_id=space_id,
+        event_type="m.room.power_levels",
+        content={**levels, "users": {**users, owner: 100}},
+    )
+    assert [
+        write for write in client.room_put_state.await_args_list if write.kwargs["event_type"] == "m.room.power_levels"
+    ] == [power_write]
+    if owner_joined:
+        client.room_create.assert_not_awaited()
+        client.room_invite.assert_not_awaited()
+    else:
+        client.room_create.assert_awaited_once()
+        client.room_invite.assert_awaited_once_with(space_id, owner)
+        assert client.mock_calls.index(call.room_put_state(**power_write.kwargs)) < client.mock_calls.index(
+            call.room_invite(space_id, owner),
+        )
 
 
 @pytest.mark.asyncio

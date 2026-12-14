@@ -27,11 +27,14 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.reactive_triggers.store import ReactiveTriggerStore
 
+__all__ = ["ScriptCheckPoller", "ScriptCheckTickOutcome", "ScriptCheckTickRunner"]
+
 logger = get_logger(__name__)
 
 _MAX_BACKOFF_SECONDS = 3600.0
 _DEFERRED_RETRY_SECONDS = 30.0
 _UNAUTHORIZED_RECHECK_CAP_SECONDS = 300.0
+_FAILURE_NOTICE_THRESHOLD = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,9 +98,13 @@ class ScriptCheckPoller:
         """Allow new script_check admissions after a previous stop."""
         self._stopped = False
 
+    def close_admission(self) -> None:
+        """Stop admitting ticks, including from scans already in flight."""
+        self._stopped = True
+
     async def stop(self) -> None:
         """Cancel active poller tasks and drain tracked runner cleanup tasks."""
-        self._stopped = True
+        self.close_admission()
         while tasks := list(self._active_tasks):
             for task in tasks:
                 task.cancel()
@@ -336,6 +343,7 @@ class ScriptCheckPoller:
                 "state": next_state,
                 "next_poll_at": now + delay,
                 "consecutive_errors": 0,
+                "auto_wake_count": 0,
                 "last_error_code": None,
                 "last_error_message": None,
                 "active_error_streak_id": None,
@@ -395,6 +403,7 @@ class ScriptCheckPoller:
             error_message=sanitized,
             expected_rule_uid=rule.rule_uid,
             expected_revision=cp.revision,
+            open_streak=errors >= _FAILURE_NOTICE_THRESHOLD,
         )
         if queued and self._on_enqueued is not None:
             self._on_enqueued()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -66,7 +66,8 @@ def _decode_model_stamp(raw: object) -> ModelProvenance | InvalidStamp:
     return InvalidStamp(raw)
 
 
-type _RuntimeEvent = Literal["notice", "handoff", "wake", "continuation"]
+type _RuntimeEvent = Literal["notice", "handoff", "wake", "continuation", "workflow_peer"]
+_RUNTIME_EVENTS: tuple[str, ...] = get_args(_RuntimeEvent.__value__)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -113,7 +114,7 @@ class MessageMeta:
             compaction_summary = None
         raw_event = pd.get("mindroom_runtime_event")
         runtime_event = None
-        if raw_event in ("notice", "handoff", "wake", "continuation"):
+        if raw_event in _RUNTIME_EVENTS:
             del pd["mindroom_runtime_event"]
             runtime_event = cast("_RuntimeEvent", raw_event)
         native: dict[str, Any] | InvalidStamp | None | Unset = UNSET

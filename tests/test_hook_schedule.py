@@ -15,14 +15,10 @@ import pytest
 
 from mindroom.config.main import Config
 from mindroom.constants import SOURCE_KIND_KEY
-from mindroom.hooks import (
-    EVENT_SCHEDULE_FIRED,
-    HookRegistry,
-    HookRegistryState,
-    ScheduleFiredContext,
-    build_hook_matrix_admin,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.matrix_admin import build_hook_matrix_admin
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import EVENT_SCHEDULE_FIRED
 from mindroom.logging_config import setup_logging
 from mindroom.scheduling.executor import execute_scheduled_workflow
 from mindroom.scheduling.tasks import (
@@ -31,16 +27,14 @@ from mindroom.scheduling.tasks import (
     ScheduledWorkflow,
 )
 from tests.bot_helpers import _hook_plugin as _plugin
-from tests.conftest import (
-    bind_runtime_paths,
-    delivered_matrix_side_effect,
-    runtime_paths_for,
-    test_runtime_paths,
-)
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.scheduling_helpers import run_cron_task, run_once_task
+from tests.support.delivery import delivered_matrix_side_effect
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.hooks.context import ScheduleFiredContext
 
 
 def _config(tmp_path: Path) -> Config:

@@ -13,6 +13,8 @@ from mindroom.tool_system.declarations import ConfigField, SetupType, ToolCatego
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tools.native_helpers import error_json, json_dumps, require_non_empty, safe_path_segment
 
+__all__ = ["bitbucket_tools"]
+
 _ReadAction = Literal[
     "list_repositories",
     "repository_details",

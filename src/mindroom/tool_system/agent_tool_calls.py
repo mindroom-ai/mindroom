@@ -27,9 +27,9 @@ from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.invocation import CallResult, model_tool_outcome, run_tool_call
 from mindroom.tool_system.progress import structured_result_requested
 from mindroom.tool_system.runtime_context import (
-    detached_authority_scope,
+    DetachedToolRuntime,
     note_call_refusal,
-    tool_runtime_context,
+    tool_execution_scope,
 )
 from mindroom.tool_system.tool_access import (
     InvalidToolArgumentsError,
@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.invocation import ToolMiddleware
-    from mindroom.tool_system.runtime_context import DetachedRequesterContext, ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolkitClose, ToolValue
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
@@ -147,14 +147,6 @@ class AgentToolCallMedia:
 type AgentToolCallEvent = AgentToolCallStep | AgentToolCallWaiting | AgentToolCallMedia
 
 
-@dataclass(frozen=True, slots=True)
-class HeadlessToolAuthority:
-    """The authenticated requester and roomless execution identity of a headless tool catalog."""
-
-    context: DetachedRequesterContext
-    execution_identity: ToolExecutionIdentity
-
-
 class UnknownToolkitError(UnknownToolError):
     """A toolkit is absent; only an authorizing caller may supply a suggestion."""
 
@@ -164,6 +156,15 @@ class UnknownToolkitError(UnknownToolError):
         if suggestion is not None:
             message += f"; did you mean {suggestion!r}?"
         super().__init__(message)
+
+
+class AmbiguousToolkitError(UnknownToolError):
+    """A toolkit-only selector cannot resolve to a single function."""
+
+    def __init__(self, toolkit: str, keys: tuple[ToolKey, ...]) -> None:
+        self.keys = tuple(sorted(keys, key=lambda key: key.function))
+        functions = ", ".join(key.function for key in self.keys)
+        super().__init__(f"Toolkit {toolkit!r} has multiple functions: {functions}; specify TOOLKIT.FUNCTION")
 
 
 @dataclass
@@ -180,7 +181,7 @@ class PreparedAgentToolCatalog:
     """
 
     run: RunContext
-    authority: ToolRuntimeContext | HeadlessToolAuthority
+    authority: ToolExecutionContext
     store: ConversationStore | None
     middleware: Sequence[ToolMiddleware]
     max_tool_calls_per_turn: int | None
@@ -202,8 +203,8 @@ class PreparedAgentToolCatalog:
         if isinstance(self.run.session, UnstoredSession):
             msg = "A tool catalog needs a run that belongs to a session"
             raise TypeError(msg)
-        if (detached := self.detached_authority) is not None:
-            context, identity = detached.context, detached.execution_identity
+        if isinstance(context := self.authority, DetachedToolRuntime):
+            identity = context.execution_identity
             if (
                 identity.channel != "headless"
                 or identity.room_id is not None
@@ -220,12 +221,7 @@ class PreparedAgentToolCatalog:
     @property
     def runtime_context(self) -> ToolRuntimeContext | None:
         """Return the catalog's Matrix context, if any."""
-        return None if isinstance(self.authority, HeadlessToolAuthority) else self.authority
-
-    @property
-    def detached_authority(self) -> HeadlessToolAuthority | None:
-        """Return the catalog's headless authority, if any."""
-        return self.authority if isinstance(self.authority, HeadlessToolAuthority) else None
+        return None if isinstance(self.authority, DetachedToolRuntime) else self.authority
 
     @property
     def agent_name(self) -> str:
@@ -235,14 +231,12 @@ class PreparedAgentToolCatalog:
     @property
     def config(self) -> Config:
         """Return the config snapshot under which the tools were prepared."""
-        authority = self.authority
-        return (authority.context if isinstance(authority, HeadlessToolAuthority) else authority).config
+        return self.authority.config
 
     @property
     def runtime_paths(self) -> RuntimePaths:
         """Return the paths of the runtime this catalog belongs to."""
-        authority = self.authority
-        return (authority.context if isinstance(authority, HeadlessToolAuthority) else authority).runtime_paths
+        return self.authority.runtime_paths
 
     @property
     def effective_execution_identity(self) -> ToolExecutionIdentity:
@@ -263,12 +257,7 @@ class PreparedAgentToolCatalog:
     @contextmanager
     def tool_scope(self) -> Iterator[None]:
         """Rebind this catalog's authority without manufacturing a Matrix conversation."""
-        authority = (
-            detached_authority_scope(detached.context, detached.execution_identity)
-            if (detached := self.detached_authority) is not None
-            else tool_runtime_context(self.runtime_context)
-        )
-        with authority, rebind_ai_policy_scope(self._ai_policy_scope):
+        with tool_execution_scope(self.authority), rebind_ai_policy_scope(self._ai_policy_scope):
             yield
 
     @property
@@ -394,35 +383,39 @@ class PreparedAgentToolCatalog:
         self._check_open()
         return tuple(self._bindings.values())
 
-    def metadata(self) -> list[dict[str, object]]:
+    def metadata(self, toolkit: str | None = None) -> list[dict[str, object]]:
         """Return discovery records without preparing deferred schemas."""
         self._check_open()
-        return [
+        records: list[dict[str, object]] = [
             {"toolkit": key.toolkit, "function": key.function, "description": binding.function.description or ""}
             for key, binding in self._bindings.items()
-        ] + [
+            if toolkit is None or key.toolkit == toolkit
+        ]
+        records.extend(
             {"toolkit": item.name, "description": item.description, "deferred": True}
             for item in self._deferred.values()
-        ]
+            if toolkit is None or item.name == toolkit
+        )
+        return records
 
-    def prepared_single_key(self, toolkit: str) -> ToolKey | None:
-        """Return the sole already-prepared key for ``toolkit``, or None if deferred, missing, or multi-function."""
+    def prepared_keys(self, toolkit: str) -> tuple[ToolKey, ...]:
+        """Return the already-prepared function keys for this toolkit without loading it."""
         self._check_open()
-        if toolkit in self._deferred:
-            return None
-        matches = [known for known in self._bindings if known.toolkit == toolkit]
-        return matches[0] if len(matches) == 1 else None
+        return tuple(key for key in self._bindings if key.toolkit == toolkit)
+
+    def is_deferred(self, toolkit: str) -> bool:
+        """Check whether a toolkit still needs materialization."""
+        self._check_open()
+        return toolkit in self._deferred
 
     def _lookup_binding(self, key: ToolKey | str) -> PreparedAgentToolBinding:
         if isinstance(key, str):
-            matches = [binding for known, binding in self._bindings.items() if known.toolkit == key]
+            matches = self.prepared_keys(key)
             if len(matches) == 1:
-                return matches[0]
+                return self._bindings[matches[0]]
             if not matches:
                 raise UnknownToolkitError(key)
-            functions = sorted(binding.key.function for binding in matches)
-            msg = f"Toolkit {key!r} has multiple functions: {', '.join(functions)}; specify TOOLKIT.FUNCTION"
-            raise UnknownToolError(msg)
+            raise AmbiguousToolkitError(key, matches)
         binding = self._bindings.get(key)
         if binding is None:
             functions = sorted(known.function for known in self._bindings if known.toolkit == key.toolkit)
@@ -629,14 +622,8 @@ def _admit_call(
     limit = catalog.max_tool_calls_per_turn
     if limit is not None and catalog._call_count >= limit:
         return _failure(binding, call_id, arguments, "Tool call limit reached")
-    authority = catalog.authority
-    restrictions = (
-        authority.context.turn_restrictions
-        if isinstance(authority, HeadlessToolAuthority)
-        else authority.turn_restrictions
-    )
     denial = check_turn_restrictions(
-        restrictions,
+        catalog.authority.turn_restrictions,
         function=binding.function,
         arguments=arguments,
         runtime_context=catalog.runtime_context,
@@ -704,7 +691,10 @@ async def _execute_agent_tool_call(
         with catalog.tool_scope():
             async with owned_sync_tool_completion(JOB_CALL_EXECUTOR if job_owns_execution() else None):
                 with cli_dispatch_scope():
-                    context = catalog.run.call_context(call_id)
+                    context = catalog.run.call_context(
+                        call_id,
+                        human_approved=requirement is not None and requirement.tool_execution.human_approved,
+                    )
                     result = await run_tool_call(function, arguments, context, middleware=catalog.middleware)
                     if (error := result.error) is not None:
                         params = function.parameters if validation_parameters is None else validation_parameters
@@ -732,8 +722,8 @@ __all__ = [
     "AgentToolCallMedia",
     "AgentToolCallStep",
     "AgentToolCallWaiting",
+    "AmbiguousToolkitError",
     "DeferredAgentToolkit",
-    "HeadlessToolAuthority",
     "PreparedAgentToolBinding",
     "PreparedAgentToolCatalog",
     "UnknownToolkitError",

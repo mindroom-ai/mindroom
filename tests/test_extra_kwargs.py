@@ -15,7 +15,7 @@ from mindroom.config.main import Config, ConfigRuntimeValidationError, iter_conf
 from mindroom.config.models import DebugConfig, ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
-from mindroom.hooks import render_transient_context
+from mindroom.hooks.enrichment import render_transient_context
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.providers.anthropic import messages as claude_messages
@@ -1043,14 +1043,14 @@ def test_copilot_rejects_unknown_efforts_without_revealing_credentials() -> None
 
 
 _MODELS_DOC = Path(__file__).resolve().parents[1] / "docs" / "configuration" / "models.md"
-_CHAT_COMPLETIONS_KEYS_ROW = "`zai`, `llama_cpp` (standard Chat Completions keys)"
+_CHAT_COMPLETIONS_KEYS_ROW = "`zai` (standard Chat Completions keys)"
 
 
 @pytest.mark.parametrize(
     ("row", "provider"),
     [
         (_CHAT_COMPLETIONS_KEYS_ROW, "zai"),
-        (_CHAT_COMPLETIONS_KEYS_ROW, "llama_cpp"),
+        ("`llama_cpp`", "llama_cpp"),
         ("`openai` with Chat Completions", "openai"),
         ("`groq`", "groq"),
         ("`cerebras`", "cerebras"),
@@ -1068,7 +1068,7 @@ def test_the_models_page_lists_the_keys_each_provider_accepts(tmp_path: Path, ro
         return cell
 
     keys = keys_cell(row)
-    if provider == "openai":
+    if provider in {"llama_cpp", "openai"}:
         prefix = "The Chat Completions keys, plus "
         assert keys.startswith(prefix)
         keys = f"{keys_cell(_CHAT_COMPLETIONS_KEYS_ROW)}, {keys.removeprefix(prefix)}"

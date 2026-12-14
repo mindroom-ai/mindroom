@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+__all__ = ["group_listens", "group_sockets", "listening_sockets", "workers_sockets"]
+
 _PROC = Path("/proc")
 # The network namespace's tables, read apart from the process table.
 _PROC_NET = Path("/proc/net")

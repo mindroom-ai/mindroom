@@ -14,12 +14,8 @@ from structlog.testing import capture_logs
 
 from mindroom import constants
 from mindroom import response_turn as response_turn_module
+from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
-from mindroom.constants import (
-    MATRIX_EVENT_ID_METADATA_KEY,
-    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
-    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
-)
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationChild, DelegationPendingTool, DelegationState
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history import storage as history_storage
@@ -27,7 +23,8 @@ from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persis
 from mindroom.history.session_context import ScopeSessionContext, load_scrubbed_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.participation import ParticipationGate
@@ -51,12 +48,17 @@ from mindroom.response_turn import (
     replays_as_turn,
     stream_response_turn,
 )
+from mindroom.run_metadata_keys import (
+    MATRIX_EVENT_ID_METADATA_KEY,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
+)
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.events import FailedReply, ToolTraceEntry
 from tests.approval_continuation_helpers import answered_calls
-from tests.conftest import seed_session
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -79,6 +81,7 @@ class _FakeTurnRecorder(TurnRecorder):
         run_metadata: Mapping[str, Any] | None,
         assistant_text: str,
         completed_tools: Sequence[ToolTraceEntry],
+        model_call_limit_reached: bool = False,
     ) -> None:
         self.completed_calls.append(
             {
@@ -92,6 +95,7 @@ class _FakeTurnRecorder(TurnRecorder):
             run_metadata=run_metadata,
             assistant_text=assistant_text,
             completed_tools=completed_tools,
+            model_call_limit_reached=model_call_limit_reached,
         )
 
     def record_interrupted(
@@ -990,7 +994,7 @@ async def test_interrupted_record_is_stored_off_the_event_loop(monkeypatch: pyte
     async def _attempt(_run: TurnRunState, _c: TurnContinuationRunState) -> CompletedAttempt:
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(response_turn_module.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
     monkeypatch.setattr(response_turn_module, "persist_interrupted_replay_snapshot", _persist)
     with pytest.raises(asyncio.CancelledError):
         await _collect_turn(_streamed(_attempt))
@@ -1261,7 +1265,7 @@ def test_empty_run_grants_one_retry_then_notice() -> None:
         return CompletedAttempt(
             is_empty=True,
             run_id=f"run-{attempts}",
-            usage=RunMetrics(tokens=TokenCounts(output_tokens=attempts)),
+            record=RunRecord(run_id=f"run-{attempts}", metrics=RunMetrics(tokens=TokenCounts(output_tokens=attempts))),
         )
 
     with capture_logs() as logs:
@@ -1482,6 +1486,24 @@ def test_streaming_external_cancel_without_recorder_persists_snapshot(
     [(run_id, snapshot)] = persisted
     assert snapshot.partial_text == "live partial"
     assert run_id == "run-live"
+
+
+def test_tool_request_guard_does_not_bypass_the_empty_reply_policy() -> None:
+    """The tool guard is not an explicit caller stop; an empty reply still retries."""
+    seen: list[str | None] = []
+
+    async def attempt(_run: TurnRunState, continuation: TurnContinuationRunState) -> CompletedAttempt:
+        seen.append(continuation.active_run_id)
+        if len(seen) == 1:
+            return CompletedAttempt(is_empty=True, run_id="empty")
+        return CompletedAttempt(response_text="Recovered")
+
+    chunks = _run_turn(
+        _streamed(attempt),
+        sinks=TurnSinks(model_call_budget=ModelCallBudget(stop_reason="max_tool_calls")),
+    )
+    assert chunks == ["notice:Recovered"]
+    assert len(seen) == 2
 
 
 def test_streaming_no_report_empty_run_completes_without_retry_or_notice() -> None:
@@ -1738,7 +1760,18 @@ def test_streaming_unexpected_error_yields_its_shaped_error_text() -> None:
     )
 
     assert chunks == ["chunk", FailedReply("shaped: boom", error)]
-    assert failures == [HandledAttempt(FailedReply("shaped: boom", error))]
+    assert failures == [
+        HandledAttempt(
+            FailedReply("shaped: boom", error),
+            error_info={
+                "kind": "runtime_error",
+                "title": "Reply failed",
+                "summary": "boom",
+                "retryable": False,
+                "fallback": "shaped: boom",
+            },
+        ),
+    ]
 
 
 def test_streaming_completed_response_text_is_emitted_after_settle() -> None:

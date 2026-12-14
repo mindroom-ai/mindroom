@@ -20,22 +20,18 @@ from mindroom.agents import create_agent
 from mindroom.ai import ai_response
 from mindroom.approval.resume import resume_inputs
 from mindroom.config.agent import AgentConfig
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.dispatch_source import ScheduledHistoryBudget
-from mindroom.history.storage import (
-    remove_history_of_redacted_events,
-    update_pruned_tool_outputs,
-    with_pruned_tool_outputs,
-)
+from mindroom.history.storage import remove_history_of_redacted_events, update_pruned_tool_outputs
 from mindroom.history.tool_output_lookup import PrunedToolOutputLookupResult, ToolOutputReader, bind_tool_output_reader
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
-from mindroom.history.types import HistoryScope
+from mindroom.history.types import HistoryScope, with_pruned_tool_outputs
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.tool_search import portable_tool_search_request, resolve_call_tool_calls
 from mindroom.loop_hooks import offered_tool_output_version
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
@@ -47,10 +43,11 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.workers.models import WorkerSandboxConfig
-from tests.conftest import install_model_providers, make_turn_context, record_store_threads, seed_session
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import TEST_AGENT_SCOPE, _make_config, _session, seed_folded_tool_output
 from tests.session_storage.test_store import _summary
+from tests.support.sessions import record_store_threads, seed_session
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.team_turn_helpers import SESSION_ID, TEAM_SCOPE, squad_turn
 from tests.test_agent_cli_authority import _runtime_context as _cli_runtime
 from tests.test_dynamic_toolkits import _base_config_data, _build_prompt, _code_agent, _validated_config
@@ -125,21 +122,18 @@ def _lookup(
     return ("ok", found[0]) if len(found) == 1 else ("ambiguous", None)
 
 
-def test_lookup_never_creates_or_follows_links(tmp_path: Path, store: ConversationStore) -> None:
-    """Only the existing database at the store's real sessions directory is eligible."""
+def test_lookup_never_creates_storage_and_refuses_non_regular_files(tmp_path: Path, store: ConversationStore) -> None:
+    """Lookup neither creates missing storage nor opens a directory as a database."""
     missing = tmp_path / "absent" / "sessions" / "code.db"
     assert _lookup(ConversationStore(missing), "call-a") == _MISS
     assert not missing.parent.parent.exists()
     assert _lookup(store, "call-a") == _MISS
     assert not store.has_session("s1")
 
-    link = store.path.with_name("link.db")
-    link.symlink_to(store.path)
-    sessions = tmp_path / "sessions-link"
-    sessions.symlink_to(store.path.parent, target_is_directory=True)
-    for path in (link, sessions / store.path.name):
-        with pytest.raises(ValueError, match="link"):
-            _lookup(ConversationStore(path), "call-a")
+    directory = store.path.with_name("directory.db")
+    directory.mkdir()
+    with pytest.raises(ValueError, match="non-regular conversation database"):
+        _lookup(ConversationStore(directory), "call-a")
 
 
 def test_lookup_respects_scope_and_summary_boundary(tmp_path: Path, store: ConversationStore) -> None:
@@ -262,11 +256,11 @@ def test_lookup_uses_one_sqlite_snapshot(store: ConversationStore, monkeypatch: 
     with closing(sqlite3.connect(store.path)) as connection:
         assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
     _seed(store, _run("a", _result("a")), marks={"a": 2})
-    real_connect = store_module._connect_read_only_by_name
+    real_connect = store_module.connect_read_only_conversation_database
     commits: list[int] = []
 
-    def connect(path: Path) -> sqlite3.Connection | None:
-        connection = real_connect(path)
+    def connect(path: Path, *, timeout: float = store_module.BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection | None:
+        connection = real_connect(path, timeout=timeout)
         assert connection is not None
 
         def before_query(action: int, table: str | None, *_details: str | None) -> int:
@@ -277,7 +271,7 @@ def test_lookup_uses_one_sqlite_snapshot(store: ConversationStore, monkeypatch: 
         connection.set_authorizer(before_query)
         return connection
 
-    monkeypatch.setattr(store_module, "_connect_read_only_by_name", connect)
+    monkeypatch.setattr(store_module, "connect_read_only_conversation_database", connect)
     assert _lookup(store, "call-a")[0] == "ok"
     assert commits
     assert _lookup(store, "call-a") == _MISS
@@ -530,7 +524,7 @@ def test_lookup_reserves_its_runtime_name(tmp_path: Path, monkeypatch: pytest.Mo
     assert _NAME not in _build_prompt(build)
 
 
-@pytest.mark.parametrize("surface", ["empty", "filtered", "disabled", "narrowed", "deferred-removed"])
+@pytest.mark.parametrize("surface", ["empty", "filtered", "narrowed", "deferred-removed"])
 def test_lookup_and_mark_version_follow_the_surface(tmp_path: Path, store: ConversationStore, surface: str) -> None:
     """A reduced build advertises v1 if it cannot offer lookup, without rewriting existing marks."""
     raw = _base_config_data()
@@ -541,7 +535,6 @@ def test_lookup_and_mark_version_follow_the_surface(tmp_path: Path, store: Conve
     build = _code_agent(
         _validated_config(tmp_path, raw),
         tmp_path,
-        disable_runtime_capabilities=surface == "disabled",
         tool_function_filter=lambda function: function.name != blocked,
         tool_names=("sleep",) if surface == "narrowed" else None,
         delegation_depth=int(surface == "narrowed"),
@@ -551,7 +544,7 @@ def test_lookup_and_mark_version_follow_the_surface(tmp_path: Path, store: Conve
     assert not build.request_template.deferred_tools.names
     version = offered_tool_output_version(build.spec)
     assert version == (2 if offered else 1)
-    if surface == "disabled":
+    if surface == "empty":
         session = _seed(store, marks={"a": 1, "b": 2})
         marks = update_pruned_tool_outputs(
             store,
@@ -613,11 +606,12 @@ async def test_lookup_is_discoverable_without_prompt_hint(
     )
 
 
-def test_team_and_not_voice_get_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+async def test_team_and_not_voice_get_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Team members can recall their own folds; calls do not offer the tool."""
     config, paths = _pair_config(tmp_path)
     config.agents["alpha"].tools = ["calculator"]
-    team = _build_pair(config, paths, monkeypatch, configured_team_name=None)
+    team = await _build_pair(config, paths, monkeypatch, configured_team_name=None)
     assert _NAME in team.spec.leader.functions
     member = next(member for member in team.spec.members if member.id == "alpha").build()
     assert "calculate" in member.spec.functions

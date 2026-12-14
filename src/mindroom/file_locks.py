@@ -136,14 +136,6 @@ def advisory_file_lock(lock_path: Path, *, exclusive: bool = True) -> Iterator[N
         lock_file.close()
 
 
-def touch_file_version(path: Path, version: os.stat_result, *, now: float) -> None:
-    """Advance a sidecar's mtime only if it still holds the captured version, never a replacement."""
-    with suppress(OSError), advisory_file_lock(path.parent / ".lock"):
-        current = path.stat()
-        if current.st_ino == version.st_ino and version.st_mtime_ns == current.st_mtime_ns and current.st_mtime <= now:
-            os.utime(path, (now, now))
-
-
 def acquire_shared_file_lock(lock_path: Path) -> TextIO:
     """Take a shared advisory lock and return the handle that keeps holding it.
 
@@ -160,13 +152,14 @@ def acquire_shared_file_lock(lock_path: Path) -> TextIO:
     return lock_file
 
 
-def try_exclusive_file_lock(lock_path: Path) -> TextIO | None:
+def try_exclusive_file_lock(lock_path: Path, *, create: bool = True) -> TextIO | None:
     """Take an exclusive advisory lock without waiting; return the handle that holds it, or ``None`` when it is held.
 
     Like :func:`acquire_shared_file_lock`, for claims that outlive a block; the
     operating system withdraws the claim if the process dies.
+    With ``create=False``, a missing lock raises ``FileNotFoundError``.
     """
-    lock_file = _open_lock_file(lock_path)
+    lock_file = _open_lock_file(lock_path) if create else lock_path.open("r+", encoding="utf-8")
     try:
         if _try_lock_exclusive(lock_file.fileno()):
             return lock_file
@@ -198,6 +191,22 @@ def wait_for_exclusive_lock(descriptor: int, *, timeout_seconds: float) -> bool:
             return False
         time.sleep(_DEFAULT_POLL_SECONDS)
     return True
+
+
+def touch_file_version(path: Path, version: os.stat_result, *, now: float, allow_newer_touch: bool = False) -> None:
+    """Advance a sidecar's version, skipping a lock held for more than a second.
+
+    A foreground request may also advance an mtime another completed request already refreshed on the same inode.
+    """
+    with suppress(OSError), _open_lock_file(path.parent / ".lock") as lock_file:
+        if not wait_for_exclusive_lock(lock_file.fileno(), timeout_seconds=1.0):
+            return
+        current = path.stat()
+        same_version = version.st_mtime_ns == current.st_mtime_ns or (
+            allow_newer_touch and version.st_mtime_ns < current.st_mtime_ns
+        )
+        if current.st_ino == version.st_ino and same_version and current.st_mtime <= now:
+            os.utime(path, (now, now))
 
 
 def file_lock_is_held(lock_path: Path) -> bool:

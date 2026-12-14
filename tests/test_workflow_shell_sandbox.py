@@ -8,12 +8,14 @@ from contextlib import contextmanager
 from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 
 from mindroom import workflow as sdk
 from mindroom.config.agent import AgentPrivateConfig
+from mindroom.runtime_env_policy import KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system import sandbox_proxy
@@ -28,14 +30,13 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.tools.shell import shell_tools as build_shell_tools
 from mindroom.workers import named as named_module
-from mindroom.workers.backends.kubernetes_config import KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY
 from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.named import named_worker_owner
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.replay import node_digest
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_named_workers import _FakeBackend
 from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
 
@@ -180,6 +181,40 @@ def test_sdk_shell_forwarding_matches_direct_call(monkeypatch: pytest.MonkeyPatc
             "workdir": "src",
         },
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service", [True, "true"])
+async def test_workflow_shell_refuses_service_without_reserving_a_worker(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    service: object,
+) -> None:
+    """Reject an impossible service call before it persists the named worker's settings."""
+    with _k8s_shell_harness(stack, monkeypatch) as (_backend, requests, _workspace):
+        with pytest.raises(NodeFailed) as error:
+            await stack.result(
+                "@0",
+                "tool",
+                _shell_call("true", service=service, worker="box", resource_profile="small"),
+            )
+        assert _persisted_lock(stack.store, stack.run_id, "box") is None
+        assert not requests
+        message = "requires a managed top-level" if service is True else "service must be a boolean"
+        assert message in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_workflow_shell_without_worker_options_refuses_service_before_quota(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workflow shell request for a service must not enter the quota queue or dispatch."""
+    enter = AsyncMock(side_effect=AssertionError("Invalid service call entered quota"))
+    monkeypatch.setattr(stack.engine, "enter", enter)
+    with pytest.raises(NodeFailed, match="requires a managed top-level"):
+        await stack.result("@0", "tool", _shell_call("true", service=True))
+    enter.assert_not_awaited()
 
 
 @pytest.mark.asyncio

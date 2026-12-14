@@ -35,7 +35,6 @@ if TYPE_CHECKING:
 __all__ = [
     "PrimaryWorkerManagerLease",
     "bind_worker_launch_config_source",
-    "build_worker_launch_config",
     "configured_primary_worker_manager_identity",
     "current_worker_launch_config",
     "idle_worker_cleanup_owner",
@@ -44,7 +43,6 @@ __all__ = [
     "lease_primary_worker_manager",
     "reset_primary_worker_manager",
     "reset_worker_launch_config",
-    "serialized_dedicated_worker_validation_snapshot",
     "shutdown_primary_worker_manager",
     "worker_cleanup_interval_seconds",
     "worker_config_snapshot",
@@ -131,7 +129,7 @@ def reset_worker_launch_config() -> None:
         _WORKER_LAUNCH_CONFIG_SOURCE.epoch += 1
 
 
-def serialized_dedicated_worker_validation_snapshot(
+def _serialized_dedicated_worker_validation_snapshot(
     runtime_paths: RuntimePaths,
     *,
     runtime_config: Config,
@@ -192,9 +190,9 @@ def current_worker_launch_config(runtime_paths: RuntimePaths) -> WorkerLaunchCon
         epoch = _WORKER_LAUNCH_CONFIG_SOURCE.epoch
     from mindroom.tool_system.plugins import worker_preload_plugin_paths  # noqa: PLC0415 - as the snapshot's imports.
 
-    launch = build_worker_launch_config(
+    launch = _build_worker_launch_config(
         config,
-        tool_validation_snapshot=serialized_dedicated_worker_validation_snapshot(runtime_paths, runtime_config=config),
+        tool_validation_snapshot=_serialized_dedicated_worker_validation_snapshot(runtime_paths, runtime_config=config),
         worker_preload_plugins=worker_preload_plugin_paths(config, runtime_paths),
     )
     with _WORKER_LAUNCH_CONFIG_LOCK:
@@ -204,7 +202,7 @@ def current_worker_launch_config(runtime_paths: RuntimePaths) -> WorkerLaunchCon
     return launch
 
 
-def build_worker_launch_config(
+def _build_worker_launch_config(
     config: Config,
     *,
     tool_validation_snapshot: dict[str, dict[str, object]],

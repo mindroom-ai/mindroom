@@ -17,7 +17,7 @@ from evals.memory_recall.rerank_cache import CachedReranker, RerankCache
 from mindroom.constants import resolve_runtime_paths
 from mindroom.judgment import rerank as judgment_rerank
 from mindroom.judgment.client import JudgmentClient
-from mindroom.memory._shared import MemoryResult
+from mindroom.memory.shared import MemoryResult
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
 from tests.evals.test_memory_recall_run import (
     _cli_argv,

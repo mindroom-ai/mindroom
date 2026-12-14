@@ -18,15 +18,19 @@ import uvicorn
 from fastapi import FastAPI, Request
 
 from mindroom.api import main as api_main
-from mindroom.api.api_socket_holder import _probe_control_socket, borrow_listening_sockets
+from mindroom.api import socket_holder_cli
+from mindroom.api.api_socket_holder import borrow_listening_sockets
+from mindroom.api.socket_holder_cli import probe_control_socket
 from mindroom.api.startup_probes import serve_startup_probes
 from mindroom.config.main import Config
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.orchestrator import _MultiAgentOrchestrator, _run_api_server, _SignalAwareUvicornServer
 from mindroom.runtime_state import clear_api_server_address, get_api_server_address
+from mindroom.startup_errors import PermanentStartupError
 
 _HOST = "127.0.0.1"
-_COMMAND = (sys.executable, "-P", "-s", "-m", "mindroom.api.api_socket_holder")
+_COMMAND = (sys.executable, "-I", "-S", str(Path(socket_holder_cli.__file__)))
+_LEGACY_COMMAND = (sys.executable, "-P", "-s", "-m", "mindroom.api.api_socket_holder")
 pytestmark = pytest.mark.asyncio
 
 
@@ -37,9 +41,15 @@ def control_socket() -> Iterator[Path]:
         yield Path(directory) / "holder.sock"
 
 
-async def _start_holder(control_socket: Path, port: int, host: str = _HOST) -> asyncio.subprocess.Process:
+async def _start_holder(
+    control_socket: Path,
+    port: int,
+    host: str = _HOST,
+    *,
+    command: tuple[str, ...] = _COMMAND,
+) -> asyncio.subprocess.Process:
     return await asyncio.create_subprocess_exec(
-        *_COMMAND,
+        *command,
         "--listen-host",
         host,
         "--listen-port",
@@ -57,7 +67,7 @@ async def _wait_for_control_socket(process: asyncio.subprocess.Process, control_
                 _, stderr = await process.communicate()
                 pytest.fail(stderr.decode())
             try:
-                _probe_control_socket(control_socket)
+                probe_control_socket(control_socket)
             except (FileNotFoundError, ConnectionRefusedError):
                 await asyncio.sleep(0.01)
             else:
@@ -84,6 +94,79 @@ async def holder(control_socket: Path, unused_tcp_port: int) -> AsyncIterator[tu
         yield process, unused_tcp_port
     finally:
         await _terminate(process)
+
+
+async def test_holder_and_probe_start_without_heavy_imports(control_socket: Path, unused_tcp_port: int) -> None:
+    """Measure actual CLI imports, including the interpreter and daemon setup."""
+    command = (_COMMAND[0], "-X", "importtime", *_COMMAND[1:])
+    process = await _start_holder(control_socket, unused_tcp_port, command=command)
+    try:
+        await _wait_for_control_socket(process, control_socket)
+        probe = await asyncio.create_subprocess_exec(
+            *command,
+            "--probe",
+            str(control_socket),
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, probe_imports = await asyncio.wait_for(probe.communicate(), timeout=5)
+        assert probe.returncode == 0, probe_imports.decode()
+    finally:
+        await _terminate(process)
+    _, holder_imports = await process.communicate()
+    heavy = {
+        "site",
+        "mindroom",
+        "asyncio",
+        "argparse",
+        "dataclasses",
+        "pathlib",
+        "tempfile",
+        "typing",
+        "ssl",
+        "inspect",
+    }
+    for mode, trace in (("holder", holder_imports), ("probe", probe_imports)):
+        modules = {line.rpartition("|")[2].strip().partition(".")[0] for line in trace.decode().splitlines()}
+        assert "socket" in modules, trace.decode()  # Make sure import tracing was active.
+        assert not (heavy & modules), f"{mode} unexpectedly imported {sorted(heavy & modules)}"
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        ((), b"are required without --probe"),
+        (("--probe",), b"--probe: expected one argument"),
+        (("--probe", "sock", "--listen-host", _HOST), b"--probe cannot be combined with listener options"),
+        (("--listen-host", _HOST, "--listen-port=no", "--control-socket", "sock"), b"invalid int value"),
+        (("--unknown",), b"unrecognized argument"),
+    ],
+)
+async def test_holder_rejects_invalid_cli(args: tuple[str, ...], error: bytes) -> None:
+    """Reject invalid mode/argument combinations with a usage error instead of starting the holder."""
+    process = await asyncio.create_subprocess_exec(*_COMMAND, *args, stderr=asyncio.subprocess.PIPE)
+    _, stderr = await asyncio.wait_for(process.communicate(), timeout=5)
+    assert process.returncode == 2
+    assert b"usage:" in stderr
+    assert error in stderr
+
+
+async def test_publish_control_socket_preserves_error_when_scratch_cleanup_fails(
+    control_socket: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An rmdir failure must not replace the error explaining why publication failed."""
+    control_socket.touch()
+
+    def fail_rmdir(_path: str) -> None:
+        raise PermissionError(errno.EACCES, "Could not remove scratch directory")
+
+    with (
+        monkeypatch.context() as patch,
+        socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
+    ):
+        patch.setattr(os, "rmdir", fail_rmdir)
+        with pytest.raises(OSError, match="Control path must not be a symlink or other non-socket file"):
+            socket_holder_cli._publish_control_socket(listener, str(control_socket))
 
 
 def _assert_reserved(port: int) -> None:
@@ -220,14 +303,16 @@ async def test_holder_replaces_stale_control_socket(control_socket: Path, unused
     assert not control_socket.exists()
 
 
+@pytest.mark.parametrize("probe_command", [_COMMAND, _LEGACY_COMMAND], ids=["standalone", "legacy-module"])
 async def test_holder_leases_to_one_borrower_without_blocking_probes(
     holder: tuple[asyncio.subprocess.Process, int],
     control_socket: Path,
+    probe_command: tuple[str, ...],
 ) -> None:
     """A probe cannot steal an active lease, and the next borrower need not retry after it closes."""
     _, port = holder
     with borrow_listening_sockets(control_socket):
-        probe = await asyncio.create_subprocess_exec(*_COMMAND, "--probe", str(control_socket))
+        probe = await asyncio.create_subprocess_exec(*probe_command, "--probe", str(control_socket))
         assert await asyncio.wait_for(probe.wait(), timeout=5) == 0
         with pytest.raises(OSError, check=lambda exc: exc.errno == errno.EBUSY):
             borrow_listening_sockets(control_socket)
@@ -245,7 +330,7 @@ async def test_probe_cannot_succeed_on_a_dead_holder(
     await process.wait()
     assert control_socket.is_socket()
     with pytest.raises(ConnectionRefusedError):
-        _probe_control_socket(control_socket)
+        probe_control_socket(control_socket)
     probe = await asyncio.create_subprocess_exec(
         *_COMMAND,
         "--probe",
@@ -289,3 +374,38 @@ async def test_embedded_api_releases_listener_when_holder_dies(
         if not api.done():
             shutdown.set()
             await asyncio.wait_for(api, timeout=5)
+
+
+async def test_loopback_startup_rejects_a_wildcard_holder(
+    control_socket: Path,
+    unused_tcp_port: int,
+    tmp_path: Path,
+) -> None:
+    """Neither the health probes nor the dashboard may borrow an external listener for a loopback bind."""
+    host = "0.0.0.0"  # noqa: S104
+    process = await _start_holder(control_socket, unused_tcp_port, host)
+    try:
+        await _wait_for_control_socket(process, control_socket)
+        mismatch = r"--api-host 127\.0\.0\.1 is loopback, but the API socket holder"
+        with (
+            pytest.raises(PermanentStartupError, match=mismatch),
+            serve_startup_probes(_HOST, unused_tcp_port, detail="Waiting for pairing", socket_holder=control_socket),
+        ):
+            pytest.fail("Started probes on the wildcard listener")
+
+        paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+        api_main.initialize_api_app(api_main.app, paths)
+        runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=Config())
+        with pytest.raises(PermanentStartupError, match=mismatch):
+            await _run_api_server(
+                _HOST,
+                unused_tcp_port,
+                "ERROR",
+                runtime,
+                asyncio.Event(),
+                api_socket_holder=control_socket,
+            )
+        with borrow_listening_sockets(control_socket, api_host=host) as borrowed:
+            assert borrowed.sockets[0].getsockname() == (host, unused_tcp_port)
+    finally:
+        await _terminate(process)

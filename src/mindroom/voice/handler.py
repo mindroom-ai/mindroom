@@ -36,7 +36,7 @@ from mindroom.dispatch_source import VOICE_SOURCE_KIND
 from mindroom.entity_resolution import EntityIdentityRegistry, entity_identity_registry
 from mindroom.helper_usage import record_system_usage
 from mindroom.llm.media import Audio, canonical_mime_type
-from mindroom.llm.messages import ModelProvenance
+from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.provider import RequestOverrides
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.logging_config import get_logger
@@ -62,6 +62,15 @@ if TYPE_CHECKING:
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+
+__all__ = [
+    "prepare_raw_voice_fallback_message",
+    "prepare_voice_message",
+    "require_voice_message_stt_allowed",
+    "resolve_stt_connection",
+    "room_voice_ai_policy_scope",
+    "transcribe_speech",
+]
 
 logger = get_logger(__name__)
 # Allow slow transcription without giving an unavailable service a second attempt.
@@ -833,7 +842,7 @@ async def _process_transcription(
             transcription=transcription,
         )
 
-        provider = provider_registry.build_model_provider(
+        provider = await provider_registry.abuild_model_provider(
             config,
             runtime_paths,
             config.voice.intelligence.model,
@@ -954,8 +963,4 @@ def _voice_mention_entity_name(
             return None
         return registry.current_entity_name_for_user_id(user_id, include_router=False)
 
-    return resolve_entity_name_for_mention_localpart(
-        localpart,
-        config,
-        allow_generated_agent_localparts=False,
-    )
+    return resolve_entity_name_for_mention_localpart(localpart, config)

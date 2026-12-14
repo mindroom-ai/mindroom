@@ -16,9 +16,9 @@ from pathlib import Path
 
 import pytest
 
-from mindroom.desktop.command_journal import controller_journal_key
 from mindroom.desktop.native_config import (
     NativeBrowserConfig,
+    NativeCaptureConfig,
     NativeConfigError,
     NativeControllerEntry,
     NativeDesktopConfig,
@@ -28,6 +28,7 @@ from mindroom.desktop.native_config import (
     native_config_path,
     save_native_config,
 )
+from mindroom.durable_write import write_json_file_durable
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 
@@ -61,6 +62,32 @@ def test_native_config_round_trip_and_owner_only_mode(tmp_path: Path) -> None:
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
 
 
+@pytest.mark.parametrize("legacy_path", [None, "relative/path", "/existing/profile", {"unexpected": True}])
+@pytest.mark.parametrize("version", [1, 2])
+def test_legacy_browser_user_data_dir_is_ignored_on_load_and_edit(
+    tmp_path: Path,
+    legacy_path: object,
+    version: int,
+) -> None:
+    """An old user-data setting does not authorize a launch, even after selecting profile mode."""
+    path = native_config_path(tmp_path)
+    path.parent.mkdir(mode=0o700)
+    browser = {"enabled": True, "executable_path": None, "timeout_seconds": 90, "user_data_dir": legacy_path}
+    payload = _payload(browser=browser) if version == 1 else _v2_payload([], enabled=False, browser=browser)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    path.chmod(0o600)
+
+    loaded = load_native_config(path)
+    edited = loaded.with_browser_config({"enabled": True, "mode": "profile", "user_data_dir": str(tmp_path)})
+    assert edited.browser.profile_dir is None
+    assert edited.browser.mode == "profile"
+    saved = save_native_config(path, edited, expected_revision=0)
+    written = json.loads(path.read_text(encoding="utf-8"))
+    assert written["v"] == version
+    assert written["browser"]["user_data_dir"] is None
+    assert load_native_config(path) == saved
+
+
 def _extended(roots: object, *, enabled: object = False, **updates: object) -> dict[str, object]:
     payload = _payload(**updates)
     payload["files"] = {"roots": roots}
@@ -85,11 +112,76 @@ def test_old_config_loads_disabled_local_access_and_saves_complete_extended_payl
     assert load_native_config(path) == saved
 
 
+@pytest.mark.parametrize(
+    "app_id",
+    [
+        "chat.mindroom.control-hud",
+        "chat.mindroom.update-hud",
+        "CHAT.MINDROOM.CONTROL-HUD",
+        "chat.mindroom.future-helper",
+    ],
+)
+def test_native_config_rejects_reserved_bundle_ids(app_id: str) -> None:
+    with pytest.raises(NativeConfigError, match="control MindRoom itself"):
+        NativeDesktopConfig.from_payload(_payload(allowed_app_ids=["com.example.Editor", app_id]))
+
+
+@pytest.mark.parametrize(
+    ("app_ids", "message"),
+    [
+        (("chat.mindroom.control-hud",), "control MindRoom itself"),
+        (("CHAT.MINDROOM.CONTROL-HUD",), "control MindRoom itself"),
+        (("",), "non-empty text"),
+        (("com.example.Editor", "com.example.Editor"), "must not contain duplicates"),
+    ],
+)
+def test_native_config_constructor_validates_allowed_apps(app_ids: tuple[str, ...], message: str) -> None:
+    with pytest.raises(NativeConfigError, match=message) as caught:
+        NativeDesktopConfig(
+            revision=0,
+            enabled=False,
+            allowed_app_ids=app_ids,
+            capture=NativeCaptureConfig(),
+            browser=NativeBrowserConfig(),
+        )
+    assert caught.value.code == "invalid_request"
+
+
+def test_native_config_replace_rejects_reserved_bundle_ids() -> None:
+    config = NativeDesktopConfig.from_payload(_payload())
+    with pytest.raises(NativeConfigError, match="control MindRoom itself") as caught:
+        replace(config, allowed_app_ids=("CHAT.MINDROOM.CONTROL-HUD",))
+    assert caught.value.code == "invalid_request"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_save_rejects_reserved_bundle_ids_without_writing(tmp_path: Path, existing: bool) -> None:
+    path = native_config_path(tmp_path)
+    config = NativeDesktopConfig.from_payload(_payload())
+    if existing:
+        config = save_native_config(path, config, expected_revision=0)
+    before = path.read_bytes() if existing else None
+
+    # Simulate an invalid config that bypassed the frozen dataclass initializer.
+    object.__setattr__(config, "allowed_app_ids", ("CHAT.MINDROOM.CONTROL-HUD",))
+    with pytest.raises(NativeConfigError, match="control MindRoom itself") as caught:
+        save_native_config(path, config, expected_revision=config.revision)
+    assert caught.value.code == "invalid_request"
+    assert path.parent.exists() is existing
+    assert (path.read_bytes() if path.exists() else None) == before
+
+
 def test_saved_config_that_allows_mindroom_itself_loads_and_saves_without_it(tmp_path: Path) -> None:
     """Earlier releases saved MindRoom's own app IDs; those setups must stay usable and editable, while edits refuse them."""
     path = native_config_path(tmp_path)
     path.parent.mkdir(mode=0o700)
-    apps = ["chat.mindroom.menubar", "com.example.Editor", "chat.mindroom.desktophelper"]
+    apps = [
+        "chat.mindroom.menubar",
+        "com.example.Editor",
+        "chat.mindroom.desktophelper",
+        "CHAT.MINDROOM.UPDATE-HUD",
+        "chat.mindroom.future-helper",
+    ]
     path.write_text(json.dumps(_payload(revision=3, allowed_app_ids=apps)), encoding="utf-8")
     path.chmod(0o600)
     loaded = load_native_config(path)
@@ -182,7 +274,7 @@ def test_simultaneous_app_and_terminal_saves_have_one_winner(tmp_path: Path, mon
     from mindroom.desktop import native_config  # noqa: PLC0415
 
     path = native_config_path(tmp_path)
-    original_write = native_config.write_json_file_durable
+    original_write = write_json_file_durable
     ready = threading.Barrier(2)
 
     def slow_write(*args: object, **kwargs: object) -> None:
@@ -225,7 +317,6 @@ def test_simultaneous_app_and_terminal_saves_have_one_winner(tmp_path: Path, mon
             "browser": {
                 "enabled": True,
                 "executable_path": "relative",
-                "user_data_dir": None,
                 "timeout_seconds": 90,
             },
         },
@@ -280,26 +371,35 @@ def test_owned_malformed_config_can_be_repaired(tmp_path: Path, content: bytes) 
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
-def test_exposed_config_repair_preserves_revision_and_rejects_stale_editor(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("mode", "writable"), [(0o644, False), (0o664, True), (0o646, True)])
+def test_exposed_config_requires_owner_only_permissions_before_saving(
+    tmp_path: Path,
+    mode: int,
+    writable: bool,
+) -> None:
     path = native_config_path(tmp_path)
     path.parent.mkdir(parents=True)
-    original = json.dumps(_payload(revision=7))
+    payload = _payload(revision=7)
+    original = json.dumps(payload)
     path.write_text(original)
-    path.chmod(0o644)
+    path.chmod(mode)
     with pytest.raises(NativeConfigError) as caught:
         load_native_config(path)
-    assert caught.value.code == "configuration_repair_required"
+    assert caught.value.code == "configuration_permissions"
     assert caught.value.revision == 7
-    with pytest.raises(NativeConfigError, match="changed"):
-        save_native_config(path, NativeDesktopConfig.from_payload(_payload()), expected_revision=0)
-    with pytest.raises(NativeConfigError, match="does not match the edit"):
-        save_native_config(path, NativeDesktopConfig.from_payload(_payload()), expected_revision=7)
+    assert ("restore it from a trusted copy" in str(caught.value)) is writable
+    config = NativeDesktopConfig.from_payload(payload)
+    with pytest.raises(NativeConfigError, match="chmod 600"):
+        save_native_config(path, config, expected_revision=7)
     assert path.read_text() == original
-    assert stat.S_IMODE(path.stat().st_mode) == 0o644
-    saved = save_native_config(path, NativeDesktopConfig.from_payload(_payload(revision=7)), expected_revision=7)
+    assert stat.S_IMODE(path.stat().st_mode) == mode
+
+    path.chmod(0o600)
+    with pytest.raises(NativeConfigError, match="changed"):
+        save_native_config(path, config, expected_revision=0)
+    saved = save_native_config(path, config, expected_revision=7)
     assert saved.revision == 8
     assert load_native_config(path) == saved
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 @pytest.mark.parametrize("mode", [0o600, 0o644])
@@ -365,7 +465,6 @@ def _v2_payload(controllers: list[dict[str, object]], **updates: object) -> dict
         "browser": {
             "enabled": False,
             "executable_path": None,
-            "user_data_dir": None,
             "timeout_seconds": 90,
         },
     }
@@ -405,6 +504,8 @@ def test_v1_payload_loads_into_single_controller_entry(tmp_path: Path, pairing_i
     )
     assert loaded.controllers == (expected_entry,)
     assert loaded.controller == expected_entry.controller
+    assert loaded.controller_user_id == "@controller:example.org"
+    assert loaded.controller_device_id == "DEVICE"
     assert loaded.allowed_requester_ids == expected_entry.allowed_requester_ids
     assert loaded.allowed_agent_names == expected_entry.allowed_agent_names
     payload = loaded.to_payload()
@@ -471,14 +572,14 @@ def test_v2_roundtrip_and_upsert_remove_controller(tmp_path: Path) -> None:
     assert reupserted.controllers[0].pairing_id not in {None, first_id, second_id}
     assert reupserted.controllers[1] == second
 
-    one_left = upserted.with_removed_controller(controller_journal_key(first.controller))
+    one_left = upserted.with_removed_controller(first.controller)
     assert one_left.enabled is True
     assert one_left.controllers == (second,)
     assert one_left.controller == second.controller
     assert one_left.to_payload()["v"] == 1
     assert one_left.to_payload()["pairing_id"] == second_id
 
-    empty = one_left.with_removed_controller(controller_journal_key(second.controller))
+    empty = one_left.with_removed_controller(second.controller)
     assert empty.enabled is False
     assert empty.controllers == ()
     assert empty.allowed_requester_ids == ()
@@ -493,7 +594,7 @@ def test_v2_roundtrip_and_upsert_remove_controller(tmp_path: Path) -> None:
     assert load_native_config(path) == saved_empty
 
     with pytest.raises(NativeConfigError) as unknown_remove:
-        saved.with_removed_controller("unknown-controller-key")
+        saved.with_removed_controller(PinnedMatrixDevice("@unknown:example.org", "DEVICE", "key"))
     assert unknown_remove.value.code == "invalid_request"
 
 
@@ -546,7 +647,6 @@ def test_browser_modes_profile_and_cdp_round_trip(tmp_path: Path) -> None:
             browser={
                 "enabled": True,
                 "executable_path": None,
-                "user_data_dir": None,
                 "timeout_seconds": 60,
                 "mode": "profile",
                 "profile_dir": str(profile_dir),
@@ -567,7 +667,6 @@ def test_browser_modes_profile_and_cdp_round_trip(tmp_path: Path) -> None:
             browser={
                 "enabled": True,
                 "executable_path": None,
-                "user_data_dir": None,
                 "timeout_seconds": 90,
                 "mode": "cdp",
                 "cdp_url": "http://127.0.0.1:9222",
@@ -599,7 +698,6 @@ def test_browser_mode_validation_rejects_invalid_settings(browser_updates: dict[
     base_browser = {
         "enabled": False,
         "executable_path": None,
-        "user_data_dir": None,
         "timeout_seconds": 90,
         **browser_updates,
     }
@@ -617,7 +715,6 @@ def test_browser_profile_dir_rejects_existing_regular_file(tmp_path: Path) -> No
                 browser={
                     "enabled": True,
                     "executable_path": None,
-                    "user_data_dir": None,
                     "timeout_seconds": 90,
                     "mode": "profile",
                     "profile_dir": str(regular_file),
@@ -638,7 +735,6 @@ def test_browser_allow_loopback_defaults_false_and_round_trips(tmp_path: Path) -
             browser={
                 "enabled": True,
                 "executable_path": None,
-                "user_data_dir": None,
                 "timeout_seconds": 60,
                 "mode": "profile",
                 "allow_loopback": True,
@@ -668,7 +764,6 @@ def test_browser_allow_loopback_defaults_false_and_round_trips(tmp_path: Path) -
                 browser={
                     "enabled": False,
                     "executable_path": None,
-                    "user_data_dir": None,
                     "timeout_seconds": 90,
                     "allow_loopback": "yes",
                 },

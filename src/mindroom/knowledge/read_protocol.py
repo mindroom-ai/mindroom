@@ -5,6 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+__all__ = [
+    "DISTANCE_KEY",
+    "SOURCE_DIGEST_KEY",
+    "SOURCE_MTIME_NS_KEY",
+    "SOURCE_PATH_KEY",
+    "SOURCE_SIZE_KEY",
+    "SearchHit",
+]
+
 #: The stored chunk metadata key, and so the hit ``meta_data`` key, naming the chunk's source file relative to its base.
 SOURCE_PATH_KEY = "source_path"
 #: Source signature every indexed chunk carries beside its ``SOURCE_PATH_KEY``, so a collection doubles as an

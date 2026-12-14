@@ -15,7 +15,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast, override
 
-from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.delegation.execution import _persist_delegation_state
 from mindroom.history.interrupted_replay import persist_interrupted_replay_snapshot
 from mindroom.history.storage import (
@@ -29,6 +28,7 @@ from mindroom.history.storage import (
     set_force_compaction,
 )
 from mindroom.llm.runs import RunStatus
+from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.codec import run_kind
 from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames, agno_runs_sql
@@ -40,7 +40,6 @@ from mindroom.session_storage.schema import quote_identifier, usage_table_sql
 from mindroom.session_storage.store import connect_conversation_database, save_compaction_usage
 from mindroom.session_storage.summary_rows import Fold, latest_row
 from mindroom.session_storage.types import session_state_snapshot
-from tests.conftest import delete_runs, seed_session_state
 from tests.session_storage.agno_layout import replacing_database
 from tests.storage_oracle.backend import (
     REQUESTER_ID,
@@ -51,6 +50,7 @@ from tests.storage_oracle.backend import (
     FoldBasisView,
 )
 from tests.storage_oracle.observe import observe
+from tests.support.sessions import delete_runs, seed_session_state
 
 if TYPE_CHECKING:
     import sqlite3
@@ -59,10 +59,10 @@ if TYPE_CHECKING:
 
     from mindroom.delegation.state import DelegationState
     from mindroom.history.interrupted_replay import InterruptedReplaySnapshot
-    from mindroom.history.storage import ChunkBasis, FoldBasis
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore, SaveOutcome
+    from mindroom.session_storage.summary_rows import FoldBasis, StoredPrefixProof
     from mindroom.session_storage.types import ConversationSession
     from tests.storage_oracle.actions import Action, ScenarioKind
     from tests.storage_oracle.backend import FoldInput
@@ -324,14 +324,18 @@ class StoreBackend(Driver):
 
     @override
     def chunk_basis(self, session: ConversationSession, run_ids: Sequence[str], previous_summary: str | None) -> object:
-        return read_chunk_basis(self.store, session, run_ids, previous_summary=previous_summary)
+        by_id = {run.run_id: run for run in session.runs}
+        runs = [by_id[run_id] for run_id in run_ids if run_id in by_id]
+        if len(runs) != len(run_ids):
+            return None
+        return read_chunk_basis(self.store, session, runs, previous_summary=previous_summary)
 
     @override
     def append_chunk(self, session: ConversationSession, basis: object, run_ids: Sequence[str], summary: str) -> bool:
         return append_compaction_chunk(
             self.store,
             session=session,
-            basis=cast("ChunkBasis", basis),
+            basis=cast("StoredPrefixProof", basis),
             included_run_ids=run_ids,
             summary=summary,
         )

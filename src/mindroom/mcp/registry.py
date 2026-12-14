@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from mindroom.mcp.types import MCPServerCatalog
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["mcp_tool_entries", "mcp_tool_name", "with_catalog_function_names"]
+
 logger = get_logger(__name__)
 
 _MCP_TOOL_PREFIX = "mcp_"

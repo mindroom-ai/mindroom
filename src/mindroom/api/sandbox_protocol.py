@@ -7,6 +7,15 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+__all__ = [
+    "SandboxSubprocessEnvelope",
+    "extract_response_json",
+    "extract_timing",
+    "parse_subprocess_envelope",
+    "response_marker_payload",
+    "serialize_subprocess_envelope",
+]
+
 _RESPONSE_MARKER = "__SANDBOX_RESPONSE__"
 _TIMING_MARKER = "__SANDBOX_TIMING__"
 

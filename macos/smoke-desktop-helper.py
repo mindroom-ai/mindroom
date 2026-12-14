@@ -8,13 +8,16 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+EXPECTED_PROTOCOL_VERSION = 2
 EXPECTED_EXTENSION_ID = "jihdpbhkelcipolllkdcioljjlipmjfo"
+EXPECTED_CHROME_WEB_STORE_EXTENSION_ID = "fhemaejefdfpeohidegklmbpbnbbinij"
 
 
 def _compute_extension_id(public_key_b64: str) -> str:
@@ -26,7 +29,7 @@ def _compute_extension_id(public_key_b64: str) -> str:
 def _run_status(executable: Path, state: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run one stdio status request against the packaged helper and return all parsed messages and the reply."""
     request_id = str(uuid4())
-    request = {"v": 1, "request_id": request_id, "action": "status", "parameters": {}}
+    request = {"v": EXPECTED_PROTOCOL_VERSION, "request_id": request_id, "action": "status", "parameters": {}}
     result = subprocess.run(
         [
             str(executable),
@@ -36,6 +39,7 @@ def _run_status(executable: Path, state: Path) -> tuple[list[dict[str, Any]], di
             str(state / "storage"),
         ],
         input=json.dumps(request) + "\n",
+        env={**os.environ, "HOME": str(state)},
         capture_output=True,
         text=True,
         timeout=60,
@@ -47,7 +51,7 @@ def _run_status(executable: Path, state: Path) -> tuple[list[dict[str, Any]], di
     messages = [json.loads(line) for line in result.stdout.splitlines()]
     assert messages, result.stdout
     assert messages[0]["type"] == "hello", result.stdout
-    assert messages[0]["protocol_version"] == 1, messages[0]
+    assert messages[0]["protocol_version"] == EXPECTED_PROTOCOL_VERSION, messages[0]
     response = next(message for message in messages if message.get("request_id") == request_id)
     return messages, response
 
@@ -69,14 +73,10 @@ def _check_bundled_extension(helper_app: Path) -> None:
 
 def _check_native_messaging_cli(executable: Path) -> None:
     """Verify Native Messaging origin enforcement and immediate EOF clean exit."""
-    ok = subprocess.run(
-        [str(executable), f"chrome-extension://{EXPECTED_EXTENSION_ID}/"],
-        input=b"",
-        capture_output=True,
-        timeout=30,
-        check=False,
-    )
-    assert ok.returncode == 0, f"Expected clean EOF exit 0, got {ok.returncode}: {ok.stderr!r}"
+    for extension_id in (EXPECTED_CHROME_WEB_STORE_EXTENSION_ID, EXPECTED_EXTENSION_ID):
+        argv = [str(executable), f"chrome-extension://{extension_id}/"]
+        ok = subprocess.run(argv, input=b"", capture_output=True, timeout=30, check=False)
+        assert ok.returncode == 0, f"Expected clean EOF exit 0 for {extension_id}, got {ok.returncode}: {ok.stderr!r}"
 
     bad = subprocess.run(
         [str(executable), "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"],
@@ -103,17 +103,15 @@ def main() -> None:
         _, response = _run_status(executable, state)
         assert response["ok"] is True, response
         status = response["result"]["status"]
-        assert status["config"]["state"] == "missing", response
-        assert status["bridge"]["state"] == "stopped", response
-        assert status["browser"]["mode"] == "extension", response
-        assert status["browser"]["runtime"] == "available", response
-        assert status["browser"]["stable_targeting"] is True, response
+        assert status["accounts"] == {}, response
+        assert status["device"]["helper"]["state"] == "running", response
         for permission in ("accessibility", "screen_recording"):
-            assert status["permissions"][permission]["state"] in {"granted", "missing"}, response
+            assert status["device"]["permissions"][permission]["state"] in {"granted", "missing"}, response
 
     with tempfile.TemporaryDirectory(prefix="mindroom-helper-smoke-cdp-") as directory:
         cdp_state = Path(directory)
-        bridge_dir = cdp_state / "storage" / "desktop_bridge"
+        account_key = hashlib.sha256(b'["https://example.org","@desktop:example.org"]').hexdigest()
+        bridge_dir = cdp_state / "storage" / "accounts" / account_key / "desktop_bridge"
         bridge_dir.mkdir(parents=True, mode=0o700)
         native_config = bridge_dir / "native_config.json"
         native_config.write_text(
@@ -128,7 +126,6 @@ def main() -> None:
                     "browser": {
                         "enabled": True,
                         "executable_path": None,
-                        "user_data_dir": None,
                         "timeout_seconds": 90,
                         "mode": "cdp",
                         "cdp_url": "http://127.0.0.1:9222",
@@ -140,7 +137,7 @@ def main() -> None:
         native_config.chmod(0o600)
         _, cdp_response = _run_status(executable, cdp_state)
         assert cdp_response["ok"] is True, cdp_response
-        cdp_status = cdp_response["result"]["status"]
+        cdp_status = cdp_response["result"]["status"]["accounts"][account_key]
         assert cdp_status["config"]["state"] == "ready", cdp_response
         assert cdp_status["browser"]["configured"] is True, cdp_response
         assert cdp_status["browser"]["mode"] == "cdp", cdp_response

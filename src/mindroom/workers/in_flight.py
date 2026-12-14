@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
     from mindroom.workers.backend import WorkerBackend
 
+__all__ = ["acquire_worker_in_flight", "touch_workers_in_flight", "worker_call_in_flight"]
+
 logger = get_logger(__name__)
 
 _lock = threading.Lock()

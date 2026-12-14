@@ -13,14 +13,16 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.failure_text import failure_text
-from mindroom.llm.errors import ProviderError
+from mindroom.llm.errors import InvalidRequest, ProviderError
 from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.errors import (
+    IMAGE_DOWNLOAD_ERROR_CODES,
     classify_provider_error,
     media_ids,
     part_at,
     path_tokens,
     provider_failure,
+    quota_display_error,
     retry_after_seconds,
 )
 from mindroom.providers.openai.media import file_part_name
@@ -35,6 +37,7 @@ if TYPE_CHECKING:
 __all__ = [
     "body_retry_after",
     "provider_error",
+    "rejected_download_media",
     "rejected_media",
     "sdk_failures",
 ]
@@ -52,9 +55,9 @@ _PART_KINDS: dict[str, MediaKind] = {
 # How OpenAI names a rejected image whose ``param`` names no part. Recorded in October 2026: Chat's unreadable image
 # ("You uploaded an unsupported image. ...", ``invalid_image_format``) and its image URL it could not download ("Failed
 # to download file.", ``invalid_image_url``), and Responses' unreadable image ("The image data you provided does not
-# represent a valid image. ...", ``invalid_value`` with ``param: "input"``). The other codes are reported for images
-# OpenAI could not parse.
-_IMAGE_CODES = frozenset({"invalid_image_format", "invalid_image_url", "image_parse_error", "invalid_image"})
+# represent a valid image. ...", ``invalid_value`` with ``param: "input"``). The other codes identify image download
+# or parse failures.
+_IMAGE_CODES = IMAGE_DOWNLOAD_ERROR_CODES | {"invalid_image_format", "image_parse_error", "invalid_image"}
 _IMAGE_WORDING = ("does not represent a valid image",)
 # How OpenAI names a rejected file whose ``param`` names no part: Azure's ``unsupported_file`` code, Responses'
 # unreadable file, recorded in October 2026 without a code or ``param`` ("You uploaded an invalid file. Please try again
@@ -83,51 +86,63 @@ def _is_openrouter(provider: str, endpoint: str | None) -> bool:
     return provider.casefold() == "openrouter" or (endpoint or "").rstrip("/") == OPENROUTER_BASE_URL_DEFAULT
 
 
-def _upstream_error_detail(metadata: object) -> str | None:
-    """Extract a redacted, concise upstream error detail from OpenRouter's ``metadata.raw`` payload."""
-    if (
-        not isinstance(metadata, Mapping)
-        or not isinstance(raw := metadata.get("raw"), str)
-        or not (stripped := raw.strip())
-    ):
-        return None
-    detail: str | None = stripped
-    try:
-        parsed = json.loads(stripped)
-    except ValueError:
-        pass
-    else:
-        detail = None
-        if isinstance(parsed, list) and len(parsed) == 1:
-            parsed = parsed[0]
-        if isinstance(parsed, Mapping):
-            nested = parsed.get("error")
-            for candidate in (
-                nested.get("message") if isinstance(nested, Mapping) else None,
-                parsed.get("message"),
-            ):
-                if isinstance(candidate, str) and candidate.strip():
-                    detail = candidate.strip()
-                    break
-    if not detail:
-        return None
-    return redact_sensitive_text(detail, max_length=_MAX_UPSTREAM_DETAIL_CHARS)
-
-
-def _error_fields(body: object, *, openrouter: bool = False) -> tuple[str | None, str | None, str | None]:
-    """Return the message, code, and type of an error body the SDK already unwrapped from its ``error`` envelope."""
-    if not isinstance(body, Mapping):
-        return (body if isinstance(body, str) and body else None), None, None
-    fields = cast("Mapping[str, Any]", body)
-    message, code, error_type = fields.get("message"), fields.get("code"), fields.get("type")
-    text = message if isinstance(message, str) else None
-    if openrouter and text == _OPENROUTER_PROVIDER_ERROR and (detail := _upstream_error_detail(fields.get("metadata"))):
-        text = f"{text}: {detail}"
+def _upstream_error_fields(metadata: object) -> tuple[str | None, str | None, str | None]:
+    """Read the redacted message and structured fields from OpenRouter's ``metadata.raw`` payload."""
+    parsed = metadata.get("raw") if isinstance(metadata, Mapping) else None
+    if isinstance(parsed, str):
+        if not (stripped := parsed.strip()):
+            return None, None, None
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            return redact_sensitive_text(stripped, max_length=_MAX_UPSTREAM_DETAIL_CHARS), None, None
+    if isinstance(parsed, list) and len(parsed) == 1:
+        parsed = parsed[0]
+    if not isinstance(parsed, Mapping):
+        return None, None, None
+    nested = parsed.get("error")
+    fields = nested if isinstance(nested, Mapping) else parsed
+    message = fields.get("message")
+    if not isinstance(message, str) or not message.strip():
+        message = parsed.get("message")
+    detail = message.strip() if isinstance(message, str) else ""
+    code, error_type = fields.get("code"), fields.get("type")
     return (
-        text,
-        str(code) if code is not None else None,
-        error_type if isinstance(error_type, str) else None,
+        redact_sensitive_text(detail, max_length=_MAX_UPSTREAM_DETAIL_CHARS) if detail else None,
+        str(code).strip() if isinstance(code, str | int) and not isinstance(code, bool) else None,
+        error_type.strip() if isinstance(error_type, str) else None,
     )
+
+
+def _error_fields(
+    body: object,
+    *,
+    openrouter: bool = False,
+    has_http_status: bool = False,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Return the SDK error body's message, code, type, and numeric stream wrapper code, if any."""
+    if not isinstance(body, Mapping):
+        return (body if isinstance(body, str) and body else None), None, None, None
+    fields = cast("Mapping[str, Any]", body)
+    message, raw_code, raw_type = fields.get("message"), fields.get("code"), fields.get("type")
+    text = message if isinstance(message, str) else None
+    code = str(raw_code) if isinstance(raw_code, str | int) and not isinstance(raw_code, bool) else None
+    error_type = raw_type if isinstance(raw_type, str) else None
+    stream_code = None
+    if openrouter and isinstance(metadata := fields.get("metadata"), Mapping):
+        if not has_http_status and code and code.isdecimal():
+            stream_code = code
+        if isinstance(reasons := metadata.get("reasons"), list) and reasons and "flagged_input" in metadata:
+            code = "moderation_blocked"
+        else:
+            detail, upstream_code, upstream_type = _upstream_error_fields(metadata)
+            if detail and text == _OPENROUTER_PROVIDER_ERROR:
+                text = f"{text}: {detail}"
+            if code is None or not code.strip() or code.isdecimal():
+                code = upstream_code or code
+            if error_type is None or not error_type.strip() or error_type.isdecimal():
+                error_type = upstream_type or error_type
+    return text, code, error_type, stream_code
 
 
 def body_retry_after(body: object) -> float | None:
@@ -152,29 +167,58 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
         return failure
     openrouter = _is_openrouter(provider, endpoint)
     if isinstance(error, openai.APIStatusError):
-        message, code, error_type = _error_fields(error.body, openrouter=openrouter)
-        if message is None:
-            message = error.response.text or str(error)
+        message, code, error_type, _stream_code = _error_fields(error.body, openrouter=openrouter, has_http_status=True)
+        classify_text = message if message is not None else (error.response.text or str(error))
         retry_after = retry_after_seconds(error.response.headers)
-        return classify_provider_error(
-            message,
+        failure = classify_provider_error(
+            classify_text,
             provider=provider,
             status_code=error.status_code,
             code=code,
             error_type=error_type,
             retry_after_seconds=retry_after if retry_after is not None else body_retry_after(error.body),
         )
+        return quota_display_error(
+            failure,
+            message=message,
+            body=error.body if error.body is not None else (error.response.text or None),
+        )
     if isinstance(error, openai.APIError):
         # The SDK raises an error chunk inside a stream as an ``APIError`` that carries the chunk's ``error`` body.
-        message, code, error_type = _error_fields(error.body, openrouter=openrouter)
-        return classify_provider_error(
+        message, code, error_type, stream_code = _error_fields(error.body, openrouter=openrouter)
+        failure = classify_provider_error(
             message or error.message,
             provider=provider,
             code=code,
             error_type=error_type,
+            stream_code=stream_code,
             retry_after_seconds=body_retry_after(error.body),
         )
+        return quota_display_error(failure, message=message, body=error.body) if error.body is not None else failure
     return ProviderError(failure_text(error), provider=provider)
+
+
+def rejected_download_media(
+    failure: ProviderError,
+    messages: Sequence[Message],
+    *,
+    openrouter_error: Exception | None = None,
+    error_type: str | None = None,
+) -> frozenset[str]:
+    """Use structured download names when no trustworthy request path is available."""
+    import openai  # noqa: PLC0415 - keep the SDK out of module import time
+
+    if not isinstance(failure, InvalidRequest):
+        return frozenset()
+    code = failure.provider_code
+    if isinstance(openrouter_error, openai.APIError):
+        _, code, error_type, _ = _error_fields(
+            openrouter_error.body,
+            openrouter=True,
+            has_http_status=isinstance(openrouter_error, openai.APIStatusError),
+        )
+    names = {name.casefold() for name in (code, error_type) if name}
+    return media_ids(messages, "image") if names & IMAGE_DOWNLOAD_ERROR_CODES else frozenset()
 
 
 def rejected_media(  # noqa: PLR0911 - one return per rule
@@ -195,7 +239,7 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
        file, as for a model without file input.
     2. A download failure that quotes a URL names the media at that URL.
     3. Responses' "but got .md" names the files the body sent under a name with that extension.
-    4. An image code or wording names every image, and a file code or wording every file.
+    4. An image code, type, or wording names every image, and a file code, type, or wording every file.
 
     Anything else, an error without a body included, names none.
     """
@@ -203,7 +247,11 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
 
     if not isinstance(error, openai.APIError):
         return frozenset()
-    message, code, _error_type = _error_fields(error.body, openrouter=_is_openrouter(provider, endpoint))
+    message, code, error_type, _stream_code = _error_fields(
+        error.body,
+        openrouter=_is_openrouter(provider, endpoint),
+        has_http_status=isinstance(error, openai.APIStatusError),
+    )
     text = message or ""
     lowered = text.casefold()
     if isinstance(error.param, str):
@@ -218,9 +266,10 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
     if (extension := _REJECTED_EXTENSION.search(lowered)) is not None:
         names = {name for name, _type in _sent_files(body) if name.casefold().endswith(extension[1])}
         return _files_named(names, messages, chat=chat)
-    if code in _IMAGE_CODES or any(wording in lowered for wording in _IMAGE_WORDING):
+    names = {name.casefold() for name in (code, error_type) if name}
+    if names & _IMAGE_CODES or any(wording in lowered for wording in _IMAGE_WORDING):
         return media_ids(messages, "image")
-    if code in _FILE_CODES or any(wording in lowered for wording in _FILE_WORDING):
+    if names & _FILE_CODES or any(wording in lowered for wording in _FILE_WORDING):
         return media_ids(messages, "file")
     return frozenset()
 

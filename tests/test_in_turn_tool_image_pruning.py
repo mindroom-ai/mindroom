@@ -13,20 +13,15 @@ from mindroom.history.message_content import _IN_TURN_TRANSIENT_IMAGE_TRIGGER_BY
 from mindroom.history.run_checkpoint import CheckpointHooks
 from mindroom.history.types import HistoryScope
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, Image
-from mindroom.llm.messages import (
-    MEDIA_FOLLOW_UP_TEXT,
-    PRUNED_MEDIA_FOLLOW_UP_TEXT,
-    Message,
-    MessageMeta,
-    is_media_follow_up,
-)
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, PRUNED_MEDIA_FOLLOW_UP_TEXT, Message, is_media_follow_up
 from mindroom.llm.provider import DeferredTools
 from mindroom.loop_hooks import HookTurn, _prune_in_turn_tool_images_hook
 from mindroom.tool_system.tool_function import ToolValue
 from tests.agent_loop.helpers import run_loop, spec, toolkit
-from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -254,7 +249,6 @@ async def test_loop_hooks_prunes_before_compaction_and_checkpoint_without_mutati
         job_notices_for=None,
         queued_notices=False,
         steering=False,
-        skill_review_capture=None,
     )
 
     messages = [Message(role="system", content="You are Code."), Message(role="user", content="capture 11")]

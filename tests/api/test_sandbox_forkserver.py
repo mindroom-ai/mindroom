@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import resource
 import signal
 import socket
 import subprocess
@@ -24,7 +26,7 @@ from mindroom.api.sandbox_forkserver import (
     ForkserverError,
     ForkserverStartupError,
     ForkserverTimeoutError,
-    _SandboxForkserver,
+    SandboxForkserver,
 )
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.workers.protocol import ExecuteResponse
@@ -122,7 +124,7 @@ sandbox_runner._run_forkserver_template()
 
 
 @pytest.fixture
-def stub_manager(tmp_path: Path) -> Iterator[tuple[_SandboxForkserver, list[str]]]:
+def stub_manager(tmp_path: Path) -> Iterator[tuple[SandboxForkserver, list[str]]]:
     """Manager whose template runs a fast stub instead of the full runtime import."""
     script = tmp_path / "stub_template.py"
     script.write_text(_STUB_TEMPLATE, encoding="utf-8")
@@ -132,13 +134,13 @@ def stub_manager(tmp_path: Path) -> Iterator[tuple[_SandboxForkserver, list[str]
         spawned.append(socket_path)
         return [python_executable, str(script), socket_path]
 
-    manager = _SandboxForkserver(template_command=_command)
+    manager = SandboxForkserver(template_command=_command)
     yield manager, spawned
     manager.shutdown()
 
 
 def _stub_execute(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     *,
     template_env: dict[str, str] | None = None,
     request_env: dict[str, str] | None = None,
@@ -166,7 +168,7 @@ def _template_pid(completed: subprocess.CompletedProcess[str]) -> int:
 
 
 def test_execute_round_trips_and_reuses_one_template(
-    stub_manager: tuple[_SandboxForkserver, list[str]],
+    stub_manager: tuple[SandboxForkserver, list[str]],
     tmp_path: Path,
 ) -> None:
     """Repeated calls must fork the same warm template instead of respawning it."""
@@ -192,7 +194,7 @@ def test_execute_round_trips_and_reuses_one_template(
 
 
 def test_a_forked_child_sends_its_progress_before_its_response(
-    stub_manager: tuple[_SandboxForkserver, list[str]],
+    stub_manager: tuple[SandboxForkserver, list[str]],
 ) -> None:
     """Progress the child reports reaches the runner in order, and the response still arrives."""
     manager, _spawned = stub_manager
@@ -205,7 +207,7 @@ def test_a_forked_child_sends_its_progress_before_its_response(
 
 
 def test_a_request_without_a_timeout_runs_past_any_limit(
-    stub_manager: tuple[_SandboxForkserver, list[str]],
+    stub_manager: tuple[SandboxForkserver, list[str]],
 ) -> None:
     """A job's request has no deadline, while the same request with one times out."""
     manager, _spawned = stub_manager
@@ -217,7 +219,7 @@ def test_a_request_without_a_timeout_runs_past_any_limit(
 
 
 def test_stop_after_its_request_ended_never_signals_the_reaped_child(
-    stub_manager: tuple[_SandboxForkserver, list[str]],
+    stub_manager: tuple[SandboxForkserver, list[str]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The template reaps finished children, so a late stop must not signal a process that reuses the PID."""
@@ -227,8 +229,8 @@ def test_stop_after_its_request_ended_never_signals_the_reaped_child(
     completed = _stub_execute(manager, bind_stop=stops.append)
     signals: list[tuple[int, int]] = []
     with monkeypatch.context() as patched:
-        patched.setattr(sandbox_forkserver_module.os, "kill", lambda pid, sig: signals.append((pid, sig)))
-        patched.setattr(sandbox_forkserver_module.os, "killpg", lambda pid, sig: signals.append((pid, sig)))
+        patched.setattr(os, "kill", lambda pid, sig: signals.append((pid, sig)))
+        patched.setattr(os, "killpg", lambda pid, sig: signals.append((pid, sig)))
         stops[0]()
 
     assert completed.returncode == 0
@@ -236,7 +238,7 @@ def test_stop_after_its_request_ended_never_signals_the_reaped_child(
 
 
 def test_stopping_a_request_kills_its_child_and_hangs_up(
-    stub_manager: tuple[_SandboxForkserver, list[str]],
+    stub_manager: tuple[SandboxForkserver, list[str]],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -254,8 +256,8 @@ def test_stopping_a_request_kills_its_child_and_hangs_up(
             time.sleep(0.05)
         child_pid = int(pid_file.read_text(encoding="utf-8"))
         with monkeypatch.context() as patched:
-            patched.setattr(sandbox_forkserver_module.os, "kill", lambda pid, sig: signals.append((pid, sig)))
-            patched.setattr(sandbox_forkserver_module.os, "killpg", lambda pid, sig: signals.append((pid, sig)))
+            patched.setattr(os, "kill", lambda pid, sig: signals.append((pid, sig)))
+            patched.setattr(os, "killpg", lambda pid, sig: signals.append((pid, sig)))
             stops[0]()
             with pytest.raises(ForkserverError):
                 running.result(timeout=10)
@@ -272,7 +274,7 @@ def test_stopping_a_request_kills_its_child_and_hangs_up(
 
 
 def test_stopping_a_request_kills_a_child_whose_tool_holds_the_gil(
-    stub_manager: tuple[_SandboxForkserver, list[str]],
+    stub_manager: tuple[SandboxForkserver, list[str]],
     tmp_path: Path,
 ) -> None:
     """A stop reaches a child busy in one long C call, which the child's own hang-up watcher cannot interrupt."""
@@ -314,7 +316,7 @@ def test_stopping_a_request_kills_a_child_whose_tool_holds_the_gil(
 
 @pytest.mark.parametrize("ending", ["stop", "timeout"])
 def test_ending_a_request_kills_every_process_its_child_started(
-    stub_manager: tuple[_SandboxForkserver, list[str]],
+    stub_manager: tuple[SandboxForkserver, list[str]],
     tmp_path: Path,
     ending: str,
 ) -> None:
@@ -359,7 +361,7 @@ def test_ending_a_request_kills_every_process_its_child_started(
 
 
 def test_request_stopped_before_dispatch_never_runs_and_keeps_the_template(
-    stub_manager: tuple[_SandboxForkserver, list[str]],
+    stub_manager: tuple[SandboxForkserver, list[str]],
     tmp_path: Path,
 ) -> None:
     """A stop accepted while the template warmed up keeps the request from starting, without retiring the template."""
@@ -375,53 +377,81 @@ def test_request_stopped_before_dispatch_never_runs_and_keeps_the_template(
     assert len(spawned) == 1
 
 
-def test_child_never_runs_a_request_whose_runner_hung_up(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A child whose runner hung up while handing the request over never starts it."""
-    # The watcher would end this test process; the check before the payload must refuse on its own.
-    monkeypatch.setattr(sandbox_forkserver_module, "_exit_when_runner_hangs_up", lambda _conn, _answered: None)
+@pytest.fixture(params=["default-fd", "high-fd"])
+def runner_child_sockets(request: pytest.FixtureRequest) -> Iterator[tuple[socket.socket, socket.socket]]:
+    """Provide a socket pair, optionally with a child descriptor too high for select()."""
     runner_end, child_end = socket.socketpair()
-    runner_end.close()
-    ran: list[str] = []
-    try:
-        returncode = sandbox_forkserver_module._run_child_request(
-            child_end,
-            sandbox_forkserver_module._ChildRequest(env=None, cwd=None, envelope="payload", timeout_seconds=1.0),
-            lambda envelope: ran.append(envelope) or (0, "", ""),
-        )
-    finally:
-        signal.alarm(0)
-        child_end.close()
+    with runner_end, child_end:
+        if request.param == "default-fd":
+            yield runner_end, child_end
+            return
 
-    assert returncode == 1
-    assert ran == []
+        min_fd = 1024  # FD_SETSIZE on Linux and macOS.
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft <= min_fd:
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (min_fd + 1, hard))
+            except (OSError, ValueError):
+                pytest.skip("Cannot raise RLIMIT_NOFILE above FD_SETSIZE")
+        try:
+            high_fd = fcntl.fcntl(child_end.fileno(), fcntl.F_DUPFD_CLOEXEC, min_fd)
+            with socket.socket(fileno=high_fd) as high_child_end:
+                child_end.close()
+                yield runner_end, high_child_end
+        finally:
+            if soft <= min_fd:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+@pytest.mark.parametrize("runner_hung_up", [False, True])
+def test_child_checks_for_runner_hang_up_before_running_request(
+    monkeypatch: pytest.MonkeyPatch,
+    runner_child_sockets: tuple[socket.socket, socket.socket],
+    runner_hung_up: bool,
+) -> None:
+    """A child only starts a request if its runner is still connected."""
+    # The watcher would end this test process; exercise only the check before the payload.
+    monkeypatch.setattr(sandbox_forkserver_module, "_exit_when_runner_hangs_up", lambda _conn, _answered: None)
+    runner_end, child_end = runner_child_sockets
+    if runner_hung_up:
+        runner_end.close()
+    ran: list[str] = []
+
+    def run_payload(envelope: str, _report: Callable[[str], None]) -> tuple[int, str, str]:
+        ran.append(envelope)
+        return 0, "", ""
+
+    request = sandbox_forkserver_module._ChildRequest(env=None, cwd=None, envelope="payload", timeout_seconds=None)
+    returncode = sandbox_forkserver_module._run_child_request(child_end, request, run_payload)
+
+    assert returncode == (1 if runner_hung_up else 0)
+    assert ran == ([] if runner_hung_up else ["payload"])
 
 
 @pytest.mark.parametrize(("answered", "group_killed"), [(False, True), (True, False)])
 def test_a_hang_up_kills_the_childs_group_only_before_it_answered(
     monkeypatch: pytest.MonkeyPatch,
+    runner_child_sockets: tuple[socket.socket, socket.socket],
     answered: bool,
     group_killed: bool,
 ) -> None:
     """A stopped request takes what its tool started with it; once it answered, what the tool left running stays."""
     calls: list[tuple[object, ...]] = []
-    monkeypatch.setattr(sandbox_forkserver_module.os, "killpg", lambda pgid, sig: calls.append(("killpg", pgid, sig)))
-    monkeypatch.setattr(sandbox_forkserver_module.os, "_exit", lambda code: calls.append(("exit", code)))
-    runner_end, child_end = socket.socketpair()
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: calls.append(("killpg", pgid, sig)))
+    monkeypatch.setattr(os, "_exit", lambda code: calls.append(("exit", code)))
+    runner_end, child_end = runner_child_sockets
     runner_end.close()
     response_sent = threading.Event()
     if answered:
         response_sent.set()
-    try:
-        sandbox_forkserver_module._exit_when_runner_hangs_up(child_end, response_sent)
-    finally:
-        child_end.close()
+    sandbox_forkserver_module._exit_when_runner_hangs_up(child_end, response_sent)
 
     group_kill = [("killpg", 0, signal.SIGKILL)] if group_killed else []
     assert calls == [*group_kill, ("exit", 1)]
 
 
 def test_template_recycled_when_env_fingerprint_changes(
-    stub_manager: tuple[_SandboxForkserver, list[str]],
+    stub_manager: tuple[SandboxForkserver, list[str]],
 ) -> None:
     """A changed template env must terminate the old template and spawn a fresh one."""
     manager, spawned = stub_manager
@@ -437,7 +467,7 @@ def test_template_recycled_when_env_fingerprint_changes(
 
 
 def test_crashed_template_respawns_transparently(
-    stub_manager: tuple[_SandboxForkserver, list[str]],
+    stub_manager: tuple[SandboxForkserver, list[str]],
 ) -> None:
     """A killed template must be detected and replaced on the next call."""
     manager, spawned = stub_manager
@@ -460,7 +490,7 @@ def test_crashed_template_respawns_transparently(
 
 
 def test_timeout_kills_child_and_keeps_template_alive(
-    stub_manager: tuple[_SandboxForkserver, list[str]],
+    stub_manager: tuple[SandboxForkserver, list[str]],
     tmp_path: Path,
 ) -> None:
     """A timed-out request must SIGKILL the fork child without recycling the template."""
@@ -502,7 +532,7 @@ def test_template_startup_failure_pins_fingerprint() -> None:
         attempts.append(socket_path)
         return [python_executable, "-c", "import sys; sys.exit(3)"]
 
-    manager = _SandboxForkserver(template_command=_command)
+    manager = SandboxForkserver(template_command=_command)
     try:
         with pytest.raises(ForkserverStartupError):
             _stub_execute(manager)
@@ -530,7 +560,7 @@ def test_slow_template_warmup_survives_request_timeouts(tmp_path: Path) -> None:
         spawned.append(socket_path)
         return [python_executable, str(script), socket_path, str(release_file)]
 
-    manager = _SandboxForkserver(template_command=_command)
+    manager = SandboxForkserver(template_command=_command)
     try:
         with pytest.raises(ForkserverTimeoutError):
             _stub_execute(manager, timeout_seconds=0.05)
@@ -548,7 +578,7 @@ def _manager_whose_launch_waits(
     waits_for: str,
     *,
     template_preload: str | None = None,
-) -> tuple[_SandboxForkserver, threading.Event, threading.Event]:
+) -> tuple[SandboxForkserver, threading.Event, threading.Event]:
     """Return a stub manager whose template launch for interpreter ``waits_for`` stalls until it is released."""
     script = tmp_path / "stub_template.py"
     script.write_text(_STUB_TEMPLATE, encoding="utf-8")
@@ -561,7 +591,7 @@ def _manager_whose_launch_waits(
             may_launch.wait(timeout=6)
         return [python_executable, str(script), socket_path]
 
-    manager = _SandboxForkserver(template_command=_command, template_preload=template_preload)
+    manager = SandboxForkserver(template_command=_command, template_preload=template_preload)
     return manager, launching, may_launch
 
 
@@ -600,13 +630,13 @@ def test_a_preloading_template_launched_while_its_manager_shut_down_is_ended(
     """Giving a preload up never waits for a launch in progress, and ends the template that launch brings."""
     manager, launching, may_launch = _manager_whose_launch_waits(tmp_path, sys.executable, template_preload="{}")
     launched: list[sandbox_forkserver_module._Template] = []
-    spawn = _SandboxForkserver._spawn_template
+    spawn = SandboxForkserver._spawn_template
 
-    def recording_spawn(self: _SandboxForkserver, **kwargs: object) -> sandbox_forkserver_module._Template:
+    def recording_spawn(self: SandboxForkserver, **kwargs: object) -> sandbox_forkserver_module._Template:
         launched.append(spawn(self, **kwargs))
         return launched[-1]
 
-    monkeypatch.setattr(_SandboxForkserver, "_spawn_template", recording_spawn)
+    monkeypatch.setattr(SandboxForkserver, "_spawn_template", recording_spawn)
     errors: list[BaseException] = []
 
     def warm() -> None:
@@ -641,7 +671,7 @@ def test_template_startup_failure_retries_after_cooldown() -> None:
         attempts.append(socket_path)
         return [python_executable, "-c", "import sys; sys.exit(3)"]
 
-    manager = _SandboxForkserver(template_command=_command, startup_failure_cooldown_seconds=0.0)
+    manager = SandboxForkserver(template_command=_command, startup_failure_cooldown_seconds=0.0)
     try:
         with pytest.raises(ForkserverStartupError):
             _stub_execute(manager)
@@ -666,7 +696,7 @@ def test_pinned_fingerprint_leaves_healthy_template_of_other_fingerprint_alone(t
             return [python_executable, "-c", "import sys; sys.exit(3)"]
         return [python_executable, str(script), socket_path]
 
-    manager = _SandboxForkserver(template_command=_command)
+    manager = SandboxForkserver(template_command=_command)
     healthy_env = dict(os.environ)
     broken_env = {**healthy_env, "FORKSERVER_FINGERPRINT": "broken"}
     try:
@@ -721,7 +751,7 @@ def test_forkserver_mode_reuses_one_template_across_tool_calls(
         spawned.append(socket_path)
         return sandbox_forkserver_module._default_template_command(python_executable, socket_path)
 
-    manager = _SandboxForkserver(template_command=_command)
+    manager = SandboxForkserver(template_command=_command)
     monkeypatch.setattr(sandbox_forkserver_module, "get_sandbox_forkserver", lambda: manager)
     try:
         for _ in range(2):
@@ -773,7 +803,7 @@ def test_forkserver_template_ignores_package_planted_in_its_cwd(
         encoding="utf-8",
     )
     monkeypatch.chdir(planted_cwd)
-    manager = _SandboxForkserver()
+    manager = SandboxForkserver()
     monkeypatch.setattr(sandbox_forkserver_module, "get_sandbox_forkserver", lambda: manager)
     try:
         response = sandbox_runner_module._execute_request_subprocess_sync(

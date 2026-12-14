@@ -25,13 +25,9 @@ from mindroom.contacts.store import _contacts_path, update_contacts
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalDecision,
-    ApprovalFailure,
-    DeliveryStage,
-    replies,
-)
+from mindroom.event_journal import replies
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.final_delivery import (
     AwaitingApproval,
@@ -45,6 +41,7 @@ from mindroom.final_delivery import (
     TurnProgress,
 )
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind, ReplyState
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Presentation, Segment, encode_presentation
 from tests.approval_continuation_helpers import (
     admit_approval_source,
@@ -55,18 +52,20 @@ from tests.approval_continuation_helpers import (
     resumed_approval,
 )
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import message_origin, unwrap_extracted_collaborator
 from tests.contacts.test_store import _record as _contact_record
 from tests.identity_helpers import persist_entity_accounts
 from tests.reply_span_helpers import paused_for_approval
 from tests.response_runner_helpers import _bot, _target
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import ApprovalContinuation, PrincipalStore
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.message_target import MessageTarget
     from mindroom.response_runner import ResponseRunner
     from mindroom.turn_restrictions import TurnRestrictions
@@ -139,6 +138,7 @@ def _observed(bot: AgentBot) -> Iterator[_Observer]:
         model_name: str | None = None,
         error_info: Mapping[str, Any] | None = None,
         turn_restrictions: TurnRestrictions | None = None,
+        silent_schedule: Mapping[str, str] | None = None,
     ) -> bool:
         observer.notes.append((note, text if note is NoteKind.ERROR else None))
         return await write_note(
@@ -151,6 +151,7 @@ def _observed(bot: AgentBot) -> Iterator[_Observer]:
             model_name=model_name,
             error_info=error_info,
             turn_restrictions=turn_restrictions,
+            silent_schedule=silent_schedule,
         )
 
     with (

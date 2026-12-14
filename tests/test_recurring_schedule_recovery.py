@@ -18,15 +18,17 @@ from structlog.testing import capture_logs
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import ROUTER_AGENT_NAME
-from mindroom.hooks import EVENT_SCHEDULE_FIRED, HookRegistry, HookRegistryState, ScheduleFiredContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import EVENT_SCHEDULE_FIRED
 from mindroom.matrix import client_delivery
 from mindroom.matrix.large_messages import MatrixEventTooLargeError
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling import recurring_schedule
 from mindroom.scheduling import runtime as scheduling
+from mindroom.scheduling.recurring_schedule import prepare_recurring_delivery
 from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow, scheduled_cron_timezone
-from tests.conftest import delivered_matrix_event, delivered_matrix_side_effect
-from tests.conftest import test_runtime_paths as runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths
 from tests.scheduling_helpers import (
     persist_schedule_writer,
     run_cron_task,
@@ -34,11 +36,15 @@ from tests.scheduling_helpers import (
     scheduling_bot,
     serve_task_state_events,
 )
+from tests.support.delivery import delivered_matrix_event, delivered_matrix_side_effect
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
-    from mindroom.hooks import HookCallback, HookRegistryLifetime
+    from mindroom.hooks.context import ScheduleFiredContext
+    from mindroom.hooks.registry import HookRegistryLifetime
+    from mindroom.hooks.types import HookCallback
     from mindroom.scheduling.recurring_schedule import RecurringOccurrence
 
 
@@ -139,6 +145,8 @@ async def run_until_wait(
     tmp_path: Path,
     config: Config | None = None,
     hooks: HookRegistryLifetime | None = None,
+    *,
+    complete_occurrence: Callable[..., Awaitable[None]] = recurring_schedule.complete_recurring_occurrence,
 ) -> None:
     """Run the production scheduler until it sleeps or finishes a delivery."""
     paths = runtime_paths(tmp_path)
@@ -152,6 +160,7 @@ async def run_until_wait(
             paths,
             AsyncMock(),
             hooks=hooks,
+            complete_occurrence=complete_occurrence,
         )
 
 
@@ -160,7 +169,7 @@ async def test_restart_catches_recent_daily_run_once(tmp_path: Path, monkeypatch
     """Recomputing from restart time would lose the due run; losing its ACK would duplicate it."""
     clock = Clock()
     monkeypatch.setattr(scheduling, "datetime", type("Time", (datetime,), {"now": staticmethod(clock.utcnow)}))
-    monkeypatch.setattr(scheduling.asyncio, "sleep", clock.sleep)
+    monkeypatch.setattr(asyncio, "sleep", clock.sleep)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
     monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     task = workflow()
@@ -190,7 +199,7 @@ def controlled_clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
     """Control scheduler time while leaving its persistence and delivery real."""
     clock = Clock()
     monkeypatch.setattr(scheduling, "datetime", type("Time", (datetime,), {"now": staticmethod(clock.utcnow)}))
-    monkeypatch.setattr(scheduling.asyncio, "sleep", clock.sleep)
+    monkeypatch.setattr(asyncio, "sleep", clock.sleep)
     return clock
 
 
@@ -309,10 +318,12 @@ async def test_crash_after_send_before_checkpoint_does_not_duplicate(
     monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     await run_until_wait(task, client, tmp_path)
     controlled_clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
-    complete = scheduling.complete_recurring_occurrence
-    monkeypatch.setattr(scheduling, "complete_recurring_occurrence", AsyncMock(side_effect=asyncio.CancelledError))
-    await run_until_wait(task, client, tmp_path)
-    monkeypatch.setattr(scheduling, "complete_recurring_occurrence", complete)
+    await run_until_wait(
+        task,
+        client,
+        tmp_path,
+        complete_occurrence=AsyncMock(side_effect=asyncio.CancelledError),
+    )
     await run_until_wait(task, client, tmp_path)
     await run_until_wait(task, client, tmp_path)
     assert sent.await_count == 2
@@ -393,7 +404,7 @@ async def test_live_timer_fires_with_catch_up_disabled(
     async def reach_due_time(_delay: float) -> None:
         controlled_clock.now = datetime(2026, 1, 15, 7, 0, tzinfo=UTC)
 
-    monkeypatch.setattr(scheduling.asyncio, "sleep", reach_due_time)
+    monkeypatch.setattr(asyncio, "sleep", reach_due_time)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
     monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     task = workflow()
@@ -426,7 +437,7 @@ async def test_an_owner_restart_before_planning_counts_against_the_catch_up_wind
             controlled_clock.now = due + timedelta(seconds=5)
         return identity
 
-    monkeypatch.setattr(scheduling.asyncio, "sleep", reach_due_time_once)
+    monkeypatch.setattr(asyncio, "sleep", reach_due_time_once)
     monkeypatch.setattr(scheduling._TaskRunner, "_checkpoint_identity", owner_restarts_while_planning)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
     monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
@@ -501,7 +512,7 @@ async def test_live_stall_rechecks_grace_before_send(
             raise asyncio.CancelledError
         controlled_clock.now = datetime(2026, 1, 15, 9, 0, tzinfo=UTC)
 
-    monkeypatch.setattr(scheduling.asyncio, "sleep", stalled_sleep)
+    monkeypatch.setattr(asyncio, "sleep", stalled_sleep)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$trigger"))
     monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
     task = workflow()
@@ -605,7 +616,7 @@ async def test_owner_stopped_after_the_freeze_leaves_the_frozen_trigger_without_
     )
     runtime = scheduled_task_runtime(runtime_paths(tmp_path), scheduling_bot(old_client), config=Config())
     runner = scheduling._TaskRunner(runtime, ROUTER_AGENT_NAME, "!room:example.org", "daily")
-    freeze = scheduling_executor.prepare_recurring_delivery
+    freeze = prepare_recurring_delivery
 
     async def freeze_then_stop(*args: object) -> RecurringOccurrence:
         frozen = await freeze(*args)
@@ -816,7 +827,7 @@ async def test_checkpoint_io_failure_keeps_runner_alive(
 
     monkeypatch.setattr(recurring_schedule, "_plan", flaky_plan)
     monkeypatch.setattr(recurring_schedule, "_save", flaky_save)
-    monkeypatch.setattr(scheduling.asyncio, "sleep", retry_pause)
+    monkeypatch.setattr(asyncio, "sleep", retry_pause)
     await run_until_wait(task, client, tmp_path)
     assert failed
     assert pauses == 1
@@ -891,7 +902,7 @@ async def test_checkpoint_retry_rechecks_time_and_task_state(
 
     monkeypatch.setattr(recurring_schedule, "_plan", fail_plan_of_due_occurrence)
     monkeypatch.setattr(recurring_schedule, "_save", fail_preparation)
-    monkeypatch.setattr(scheduling.asyncio, "sleep", change_during_retry)
+    monkeypatch.setattr(asyncio, "sleep", change_during_retry)
     await run_until_wait(task, client, tmp_path)
     assert pauses >= 1
     assert sent.await_count == 0
@@ -1242,7 +1253,7 @@ async def test_runtime_run_cron_uses_workflow_cron_timezone(
     clock = Clock()
     clock.now = datetime(2026, 3, 7, 16, 59, tzinfo=UTC)
     monkeypatch.setattr(scheduling, "datetime", type("Time", (datetime,), {"now": staticmethod(clock.utcnow)}))
-    monkeypatch.setattr(scheduling.asyncio, "sleep", clock.sleep)
+    monkeypatch.setattr(asyncio, "sleep", clock.sleep)
     sent = AsyncMock(side_effect=delivered_matrix_side_effect("$e1"))
     monkeypatch.setattr(client_delivery, "send_frozen_outcome", sent)
 

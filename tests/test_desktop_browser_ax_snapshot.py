@@ -10,41 +10,59 @@ import os
 import shutil
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from PIL import Image
-from playwright.async_api import async_playwright
 
 from mindroom.browser import browser_ax_snapshot as bas
 from mindroom.browser import browser_dom_snapshot as bds
+from mindroom.browser import page_act, page_act_schema
 from mindroom.browser import page_controller as pc
-from mindroom.browser.browser_ax_snapshot import (
+from mindroom.browser import page_snapshot as ps
+from mindroom.browser.browser_ax_snapshot import capture_cdp_ax_snapshot
+from mindroom.browser.browser_dom_snapshot import index_dom_snapshot_documents
+from mindroom.browser.browser_snapshot_models import (
+    _MAX_SNAPSHOT_NAME_CHARS,
     REDACTED_VALUE,
+    FrameAXContext,
     SnapshotElement,
-    capture_cdp_ax_snapshot,
-    is_luhn_valid,
+    _is_luhn_valid,
+    extract_ax_elements,
     is_sensitive_field,
     redact_secrets,
 )
-from mindroom.browser.browser_dom_snapshot import index_dom_snapshot_documents
-from mindroom.browser.browser_snapshot_models import FrameAXContext, extract_ax_elements
 from mindroom.browser.browser_state_diff import compute_snapshot_diff
-from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_fill, dispatch_select
-from mindroom.browser.page_snapshot import BrowserTabState, capture_snapshot, give_chromium_a_short_tmpdir
+from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_click, dispatch_drag, dispatch_fill, dispatch_select
+from mindroom.browser.input_authority import (
+    BROWSER_INPUT_GUARD,
+    BrowserInputDeniedError,
+    BrowserInputGuard,
+    dispatch_atomic_browser_gesture,
+)
+from mindroom.browser.page_act import execute_act
+from mindroom.browser.page_snapshot import ActiveDialog, BrowserTabState, capture_snapshot
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.local_browser_actions import ACTION_HANDLERS
+from tests.support.playwright_browser import (  # noqa: F401
+    SharedChromium,
+    playwright_driver_only,
+    shared_chromium_fixture,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
     from pathlib import Path
 
-    from playwright.async_api import Browser, BrowserContext, Page
+    from playwright.async_api import BrowserContext, Page
+
+
+pytestmark = pytest.mark.usefixtures("playwright_driver_only")
 
 
 def _find_chromium_executable() -> str | None:
@@ -86,30 +104,20 @@ class _LocalHtmlServer:
 
 
 @asynccontextmanager
-async def _launch_headless_chromium(
-    tmp_path: Path,
+async def _headless_chromium_page(
+    chromium: SharedChromium,
     *,
     extra_args: Sequence[str] = (),
-) -> AsyncIterator[tuple[Browser, BrowserContext, Page]]:
-    chromium = _find_chromium_executable()
-    if chromium is None:
+) -> AsyncIterator[tuple[BrowserContext, Page]]:
+    executable = _find_chromium_executable()
+    if executable is None:
         pytest.skip("Chromium binary required for real CDP AX snapshot integration tests")
-    launch_kwargs: dict[str, Any] = {
-        "executable_path": chromium,
-        "headless": True,
-        "args": ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", *extra_args],
-    }
-    give_chromium_a_short_tmpdir(launch_kwargs)
-    _ = tmp_path
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(**launch_kwargs)
-        context = await browser.new_context(viewport={"width": 1280, "height": 720})
-        page = await context.new_page()
-        try:
-            yield browser, context, page
-        finally:
-            await context.close()
-            await browser.close()
+    async with chromium.context(
+        executable,
+        args=("--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", *extra_args),
+        viewport={"width": 1280, "height": 720},
+    ) as context:
+        yield context, await context.new_page()
 
 
 # ---------------------------------------------------------------------------
@@ -136,11 +144,11 @@ def test_sensitive_field_detection_covers_password_otp_card_and_ax_flags() -> No
 
 def test_secret_pattern_redaction_and_luhn_validation() -> None:
     """Bearer tokens, AWS keys, sk- API keys, and Luhn-valid cards are redacted without over-redacting."""
-    assert is_luhn_valid("4111111111111111")
-    assert is_luhn_valid("4532015112830366")
-    assert not is_luhn_valid("4111111111111112")
-    assert not is_luhn_valid("0000000000000000")
-    assert not is_luhn_valid("12345")
+    assert _is_luhn_valid("4111111111111111")
+    assert _is_luhn_valid("4532015112830366")
+    assert not _is_luhn_valid("4111111111111112")
+    assert not _is_luhn_valid("0000000000000000")
+    assert not _is_luhn_valid("12345")
 
     sample = (
         "Auth: Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig "
@@ -449,11 +457,14 @@ async def test_snapshot_diff_defaults_opt_in_and_resets_on_limit_depth_and_trunc
     # Truncated baseline must force full snapshot on subsequent diff=True
     s3 = await capture_snapshot(tab, max_chars=80)
     assert str(s3["snapshot"]).endswith("…")
+    assert len(s3["snapshot"]) == 80
     assert tab.snapshot_baseline is not None
     assert tab.snapshot_baseline.truncated is True
     s4 = await capture_snapshot(tab, diff=True)
     assert s4["diff"] is False
     assert "[e6] button: Long Button Label 6" in str(s4["snapshot"])
+    assert (await capture_snapshot(tab, max_chars=1))["snapshot"] == "…"
+    assert (await capture_snapshot(tab, max_chars=0))["snapshot"] == s1["snapshot"]
 
 
 # ---------------------------------------------------------------------------
@@ -495,7 +506,7 @@ async def test_main_frame_ax_timeout_falls_back_to_dom_walk_instead_of_zero_elem
         ),
     )
 
-    # Direct CDP call returns None and cleanly detaches
+    # Direct CDP capture reports a timeout and cleanly detaches
     cdp_result = await capture_cdp_ax_snapshot(
         page,
         limit=50,
@@ -505,15 +516,13 @@ async def test_main_frame_ax_timeout_falls_back_to_dom_walk_instead_of_zero_elem
         per_frame_timeout_s=0.05,
         total_timeout_s=0.1,
     )
-    assert cdp_result is None
+    assert cdp_result == "timeout"
     assert detached is True
 
     # End-to-end capture_snapshot falls back to SNAPSHOT_JS instead of returning 0 elements
     detached = False
     tab = BrowserTabState(target_id="tab-timeout", page=page)
-    from mindroom.browser import page_snapshot as ps  # noqa: PLC0415
-
-    orig = ps.capture_cdp_ax_snapshot
+    orig = capture_cdp_ax_snapshot
 
     async def _fast_timeout_cdp(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         return await orig(*args, **kwargs, main_frame_timeout_s=0.05, per_frame_timeout_s=0.05, total_timeout_s=0.1)
@@ -525,13 +534,18 @@ async def test_main_frame_ax_timeout_falls_back_to_dom_walk_instead_of_zero_elem
         ps.capture_cdp_ax_snapshot = orig  # type: ignore[assignment]
 
     assert detached is True
+    assert snap["status"] == "ok"
     assert snap["refCount"] == 1
     assert "[e1] button: Recovered Button" in str(snap["snapshot"])
+    assert snap["warning"] == (
+        "Accessibility snapshot unavailable (timeout). Frames, shadow DOM, and expanded/collapsed states "
+        "may be missing. A re-read may return the full tree."
+    )
 
 
 @pytest.mark.asyncio
 async def test_empty_cdp_ax_on_non_empty_dom_falls_back_to_dom_walk() -> None:
-    """If CDP returns 0 AX elements while DOMSnapshot sees real DOM content, return None to trigger DOM fallback."""
+    """An empty AX result on a non-empty page reports why DOM fallback was needed."""
 
     class _EmptyAXCDP:
         async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -570,7 +584,7 @@ async def test_empty_cdp_ax_on_non_empty_dom_falls_back_to_dom_walk() -> None:
         url="https://spa.example/",
         title=AsyncMock(return_value="SPA"),
     )
-    assert await capture_cdp_ax_snapshot(page, limit=50, depth=12, interactive_only=True) is None
+    assert await capture_cdp_ax_snapshot(page, limit=50, depth=12, interactive_only=True) == "empty"
 
 
 @pytest.mark.asyncio
@@ -592,21 +606,29 @@ async def test_cdp_unavailable_falls_back_cleanly_and_detaches_on_error() -> Non
         title=AsyncMock(return_value="Fallback"),
         url="https://fallback.example/",
     )
-    assert await capture_cdp_ax_snapshot(no_cdp_page, limit=50, depth=12, interactive_only=True) is None
+    assert await capture_cdp_ax_snapshot(no_cdp_page, limit=50, depth=12, interactive_only=True) == "error"
     tab = BrowserTabState(target_id="t-fb", page=no_cdp_page)
     fallback_snap = await capture_snapshot(tab)
     assert fallback_snap["refCount"] == 1
     assert "AKIAIOSFODNN7EXAMPLE" not in str(fallback_snap["snapshot"])
     assert "secret" not in str(fallback_snap["snapshot"])
     assert REDACTED_VALUE in str(fallback_snap["snapshot"])
+    observation = await page_act_schema.capture_observation_snapshot(tab)
+    assert observation is not None
+    assert observation["snapshotWarning"] == fallback_snap["warning"]
+    with pytest.raises(page_act_schema.BrowserRefError, match="Fresh page snapshot") as stale:
+        await execute_act(tab, {"kind": "click", "ref": "e999"})
+    assert f"Warning: {fallback_snap['warning']}" in str(stale.value)
 
     detached = False
 
     class _FailingCDP:
         async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-            _ = (method, params)
-            msg = "CDP failed"
-            raise RuntimeError(msg)
+            _ = params
+            if method == "Page.getFrameTree":
+                msg = "CDP failed"
+                raise RuntimeError(msg)
+            return {}
 
         async def detach(self) -> None:
             nonlocal detached
@@ -614,7 +636,7 @@ async def test_cdp_unavailable_falls_back_cleanly_and_detaches_on_error() -> Non
 
     failing_ctx = SimpleNamespace(new_cdp_session=AsyncMock(return_value=_FailingCDP()))
     failing_page: Any = SimpleNamespace(context=failing_ctx, url="https://fail.example/")
-    assert await capture_cdp_ax_snapshot(failing_page, limit=50, depth=12, interactive_only=True) is None
+    assert await capture_cdp_ax_snapshot(failing_page, limit=50, depth=12, interactive_only=True) == "error"
     assert detached is True
 
 
@@ -676,7 +698,7 @@ async def test_cdp_per_frame_timeout_skips_slow_child_frame_and_keeps_main_frame
         total_timeout_s=0.4,
     )
     assert detached is True
-    assert captured is not None
+    assert not isinstance(captured, str)
     assert len(captured.elements) == 1
     assert captured.elements[0].name == "Still Works"
     assert captured.elements[0].backend_dom_node_id == 42
@@ -821,8 +843,8 @@ async def test_cdp_snapshot_offloads_cpu_work_to_thread_and_bounds_detach_timeou
     loop_thread_id = threading.get_ident()
     index_thread_ids: list[int] = []
     extract_thread_ids: list[int] = []
-    orig_index = bas.index_dom_snapshot_documents
-    orig_extract = bas.extract_ax_elements
+    orig_index = index_dom_snapshot_documents
+    orig_extract = extract_ax_elements
 
     def _wrapped_index(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         index_thread_ids.append(threading.get_ident())
@@ -834,7 +856,7 @@ async def test_cdp_snapshot_offloads_cpu_work_to_thread_and_bounds_detach_timeou
 
     monkeypatch.setattr(bas, "index_dom_snapshot_documents", _wrapped_index)
     monkeypatch.setattr(bas, "extract_ax_elements", _wrapped_extract)
-    monkeypatch.setattr("mindroom.browser.cdp_session.CDP_DETACH_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr("mindroom.browser.cdp_session._CDP_DETACH_TIMEOUT_SECONDS", 0.05)
 
     class _HangingDetachCDP:
         async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -893,7 +915,7 @@ async def test_cdp_snapshot_offloads_cpu_work_to_thread_and_bounds_detach_timeou
     captured = await capture_cdp_ax_snapshot(page, limit=50, depth=12, interactive_only=True)
     elapsed = time.perf_counter() - start
 
-    assert captured is not None
+    assert not isinstance(captured, str)
     assert [el.name for el in captured.elements] == ["Submit"]
     assert elapsed < 1.0
     assert index_thread_ids == [tid for tid in index_thread_ids if tid != loop_thread_id]
@@ -1083,7 +1105,7 @@ async def test_browser_read_forwards_opt_in_diff_and_upload_forwards_resolved_re
         ),
     )
     attach_mock = AsyncMock()
-    monkeypatch.setattr(pc, "attach_staged_upload", attach_mock)
+    monkeypatch.setattr(ps, "attach_staged_upload", attach_mock)
 
     upload_res = await tool._upload(
         profile_name="mindroom",
@@ -1104,8 +1126,8 @@ async def test_browser_read_forwards_opt_in_diff_and_upload_forwards_resolved_re
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_chromium_shadow_dom_discovered_and_clicked_and_filled_by_ref(tmp_path: Path) -> None:
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chromium_shadow_dom_discovered_and_clicked_and_filled_by_ref(shared_chromium: SharedChromium) -> None:
     """Real Chromium CDP AX snapshot discovers open Shadow DOM elements and clicks/fills them by ref."""
     server = _LocalHtmlServer(
         {
@@ -1130,7 +1152,7 @@ async def test_chromium_shadow_dom_discovered_and_clicked_and_filled_by_ref(tmp_
         },
     )
     try:
-        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        async with _headless_chromium_page(shared_chromium) as (_, page):
             await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-shadow", page=page)
             snap = await capture_snapshot(tab, snapshot_format="ai")
@@ -1158,8 +1180,8 @@ async def test_chromium_shadow_dom_discovered_and_clicked_and_filled_by_ref(tmp_
             assert tab.ref_targets[btn_ref].needs_cdp_targeting is True
             assert tab.ref_targets[input_ref].needs_cdp_targeting is True
 
-            await pc.execute_act(tab, {"kind": "click", "ref": btn_ref}, on_close=lambda: None)
-            await pc.execute_act(
+            await page_act.execute_act(tab, {"kind": "click", "ref": btn_ref}, on_close=lambda: None)
+            await page_act.execute_act(
                 tab,
                 {"kind": "fill", "fields": [{"ref": input_ref, "value": "hello shadow"}]},
                 on_close=lambda: None,
@@ -1175,8 +1197,10 @@ async def test_chromium_shadow_dom_discovered_and_clicked_and_filled_by_ref(tmp_
         server.close()
 
 
-@pytest.mark.asyncio
-async def test_chromium_contenteditable_filled_by_ref_in_main_dom_and_shadow_dom(tmp_path: Path) -> None:
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chromium_contenteditable_filled_by_ref_in_main_dom_and_shadow_dom(
+    shared_chromium: SharedChromium,
+) -> None:
     """Real Chromium assigns refs to <div contenteditable='true'> itself (not StaticText) and fills it cleanly."""
     server = _LocalHtmlServer(
         {
@@ -1192,7 +1216,7 @@ async def test_chromium_contenteditable_filled_by_ref_in_main_dom_and_shadow_dom
         },
     )
     try:
-        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        async with _headless_chromium_page(shared_chromium) as (_, page):
             await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-ce", page=page)
             snap = await capture_snapshot(tab, snapshot_format="ai")
@@ -1209,12 +1233,12 @@ async def test_chromium_contenteditable_filled_by_ref_in_main_dom_and_shadow_dom
                 if target.in_shadow_dom and f"[{ref}] textbox: Shadow Editor" in text
             )
 
-            await pc.execute_act(
+            await page_act.execute_act(
                 tab,
                 {"kind": "fill", "fields": [{"ref": main_ref, "value": "Updated main content"}]},
                 on_close=lambda: None,
             )
-            await pc.execute_act(
+            await page_act.execute_act(
                 tab,
                 {"kind": "fill", "fields": [{"ref": shadow_ref, "value": "Updated shadow content"}]},
                 on_close=lambda: None,
@@ -1234,8 +1258,8 @@ async def test_chromium_contenteditable_filled_by_ref_in_main_dom_and_shadow_dom
         server.close()
 
 
-@pytest.mark.asyncio
-async def test_chromium_same_origin_cross_origin_and_nested_oopif_iframes(tmp_path: Path) -> None:
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chromium_same_origin_cross_origin_and_nested_oopif_iframes(shared_chromium: SharedChromium) -> None:
     """Real Chromium discovers and clicks elements in same-origin, cross-origin, and nested OOPIF iframes."""
     server_b = _LocalHtmlServer(
         {
@@ -1270,7 +1294,7 @@ async def test_chromium_same_origin_cross_origin_and_nested_oopif_iframes(tmp_pa
         },
     )
     try:
-        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        async with _headless_chromium_page(shared_chromium) as (_, page):
             await page.goto(f"http://127.0.0.1:{server_a.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-iframes", page=page)
             snap = await capture_snapshot(tab, snapshot_format="ai")
@@ -1305,14 +1329,14 @@ async def test_chromium_same_origin_cross_origin_and_nested_oopif_iframes(tmp_pa
                 if target.is_oopif and f"[{ref}] button: Deep Nested Button" in text
             )
 
-            await pc.execute_act(tab, {"kind": "click", "ref": same_ref}, on_close=lambda: None)
-            await pc.execute_act(tab, {"kind": "click", "ref": oopif_btn_ref}, on_close=lambda: None)
-            await pc.execute_act(
+            await page_act.execute_act(tab, {"kind": "click", "ref": same_ref}, on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "click", "ref": oopif_btn_ref}, on_close=lambda: None)
+            await page_act.execute_act(
                 tab,
                 {"kind": "type", "ref": oopif_in_ref, "text": "cross-site-ok"},
                 on_close=lambda: None,
             )
-            await pc.execute_act(tab, {"kind": "click", "ref": deep_btn_ref}, on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "click", "ref": deep_btn_ref}, on_close=lambda: None)
 
             same_frame = next(f for f in page.frames if "/same" in f.url)
             cross_frame = next(f for f in page.frames if "/cross" in f.url)
@@ -1326,8 +1350,33 @@ async def test_chromium_same_origin_cross_origin_and_nested_oopif_iframes(tmp_pa
         server_b.close()
 
 
-@pytest.mark.asyncio
-async def test_chromium_password_otp_and_secret_redaction_in_snapshot(tmp_path: Path) -> None:
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("dom_fallback", [False, True])
+@pytest.mark.parametrize(
+    ("secret", "visible_chars"),
+    [("sk-live-1234567890abcdef1234", 10), ("4532015112830366 12/29", 16)],
+)
+async def test_chromium_snapshot_redacts_names_at_clip_boundary(
+    shared_chromium: SharedChromium,
+    monkeypatch: pytest.MonkeyPatch,
+    dom_fallback: bool,
+    secret: str,
+    visible_chars: int,
+) -> None:
+    """Check both a secret split by clipping and a card exposed only after clipping."""
+    if dom_fallback:
+        monkeypatch.setattr("mindroom.browser.page_snapshot.capture_cdp_ax_snapshot", AsyncMock(return_value="timeout"))
+    prefix = "x" * (_MAX_SNAPSHOT_NAME_CHARS - visible_chars - 1) + " "
+    label = prefix + secret
+    async with _headless_chromium_page(shared_chromium) as (_, page):
+        await page.set_content(f'<button aria-label="{label}">Go</button>')
+        result = await capture_snapshot(BrowserTabState(target_id="tab-label", page=page), snapshot_format="aria")
+    button = next(el for el in result["elements"] if el["role"] == "button")
+    assert button["name"] == prefix + REDACTED_VALUE
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chromium_password_otp_and_secret_redaction_in_snapshot(shared_chromium: SharedChromium) -> None:
     """Real Chromium masks password inputs, OTP autocomplete inputs, and secret tokens as [REDACTED]."""
     server = _LocalHtmlServer(
         {
@@ -1341,7 +1390,7 @@ async def test_chromium_password_otp_and_secret_redaction_in_snapshot(tmp_path: 
         },
     )
     try:
-        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        async with _headless_chromium_page(shared_chromium) as (_, page):
             await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-redact", page=page)
 
@@ -1366,8 +1415,8 @@ async def test_chromium_password_otp_and_secret_redaction_in_snapshot(tmp_path: 
         server.close()
 
 
-@pytest.mark.asyncio
-async def test_chromium_opt_in_incremental_diff_and_navigation_reset(tmp_path: Path) -> None:
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chromium_opt_in_incremental_diff_and_navigation_reset(shared_chromium: SharedChromium) -> None:
     """Real Chromium returns full snapshots by default, compact deltas with diff=True, and full snapshot on navigation."""
     buttons_html = "\n".join(f'<button id="btn-{i}">Action Button {i}</button>' for i in range(1, 11))
     server = _LocalHtmlServer(
@@ -1385,7 +1434,7 @@ async def test_chromium_opt_in_incremental_diff_and_navigation_reset(tmp_path: P
         },
     )
     try:
-        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        async with _headless_chromium_page(shared_chromium) as (_, page):
             await page.goto(f"http://127.0.0.1:{server.port}/page1", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-diff", page=page)
 
@@ -1441,8 +1490,10 @@ async def test_chromium_opt_in_incremental_diff_and_navigation_reset(tmp_path: P
         server.close()
 
 
-@pytest.mark.asyncio
-async def test_chromium_shadow_select_evaluate_screenshot_selector_and_non_interactive(tmp_path: Path) -> None:
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chromium_shadow_select_evaluate_screenshot_selector_and_non_interactive(
+    shared_chromium: SharedChromium,
+) -> None:
     """Real Chromium supports CDP select/evaluate/screenshot inside Shadow DOM, selector scoping, and interactive=False."""
     server = _LocalHtmlServer(
         {
@@ -1467,7 +1518,7 @@ async def test_chromium_shadow_select_evaluate_screenshot_selector_and_non_inter
         },
     )
     try:
-        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        async with _headless_chromium_page(shared_chromium) as (_, page):
             await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-ext", page=page)
 
@@ -1485,15 +1536,19 @@ async def test_chromium_shadow_select_evaluate_screenshot_selector_and_non_inter
                 for ref, target in tab.ref_targets.items()
                 if target.in_shadow_dom and "Shadow Plan" in text and f"[{ref}]" in text
             )
-            await pc.execute_act(tab, {"kind": "select", "ref": select_ref, "values": ["pro"]}, on_close=lambda: None)
-            _, eval_extra = await pc.execute_act(
+            await page_act.execute_act(
+                tab,
+                {"kind": "select", "ref": select_ref, "values": ["pro"]},
+                on_close=lambda: None,
+            )
+            _, eval_extra = await page_act.execute_act(
                 tab,
                 {"kind": "evaluate", "ref": select_ref, "fn": "el => el.value"},
                 on_close=lambda: None,
             )
             assert eval_extra["result"] == "pro"
 
-            png_bytes, img_type, display = await pc.capture_screenshot(tab, ref=select_ref, image_type="png")
+            png_bytes, img_type, display = await ps.capture_screenshot(tab, ref=select_ref, image_type="png")
             assert img_type == "png"
             assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
             assert display == f"ref:{select_ref}"
@@ -1501,9 +1556,9 @@ async def test_chromium_shadow_select_evaluate_screenshot_selector_and_non_inter
         server.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_chromium_deep_top_form_preserved_before_250_shallow_footer_links_at_default_limit(
-    tmp_path: Path,
+    shared_chromium: SharedChromium,
 ) -> None:
     """Real Chromium emits a 6-level-deep top form ahead of 250 shallow footer links under the default limit=200."""
     footer_links = "\n".join(f'<a href="#footer-{i}">Footer Link {i}</a>' for i in range(1, 251))
@@ -1529,7 +1584,7 @@ async def test_chromium_deep_top_form_preserved_before_250_shallow_footer_links_
         },
     )
     try:
-        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        async with _headless_chromium_page(shared_chromium) as (_, page):
             await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-order", page=page)
 
@@ -1592,7 +1647,7 @@ async def test_large_dom_snapshot_exceeding_node_cap_skips_indexing_and_ax_tree(
     """When DOMSnapshot reports more than _MAX_CDP_AX_DOM_NODES nodes, skip indexing and getFullAXTree."""
     called_methods: list[str] = []
     index_called = False
-    orig_index = bas.index_dom_snapshot_documents
+    orig_index = index_dom_snapshot_documents
 
     def _spy_index(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         nonlocal index_called
@@ -1631,7 +1686,7 @@ async def test_large_dom_snapshot_exceeding_node_cap_skips_indexing_and_ax_tree(
     )
 
     result = await capture_cdp_ax_snapshot(page, limit=200, depth=12, interactive_only=True)
-    assert result is None
+    assert result == "size limit"
     assert "DOMSnapshot.captureSnapshot" in called_methods
     assert "Accessibility.getFullAXTree" not in called_methods
     assert index_called is False
@@ -1676,7 +1731,7 @@ async def test_ax_timeout_detaches_cdp_session_asynchronously_without_stalling_f
     )
     elapsed = time.perf_counter() - start
 
-    assert result is None
+    assert result == "timeout"
     assert elapsed < 0.8
 
 
@@ -1723,10 +1778,10 @@ async def test_untargetable_ref_skipped_when_interactive_and_rejected_cleanly_by
         {"kind": "evaluate", "ref": "e9", "fn": "el => el.tagName"},
     ):
         with pytest.raises(ValueError, match="not targetable"):
-            pc.validate_act_request(tab, request)
+            page_act_schema.validate_act_request(tab, request)
 
     with pytest.raises(ValueError, match="not targetable"):
-        await pc.capture_screenshot(tab, ref="e9")
+        await ps.capture_screenshot(tab, ref="e9")
 
     host: Any = SimpleNamespace(
         require_bound_tab=AsyncMock(return_value=("tab-untargetable", tab)),
@@ -1736,7 +1791,7 @@ async def test_untargetable_ref_skipped_when_interactive_and_rejected_cleanly_by
 
 
 @pytest.mark.asyncio
-async def test_chromium_below_fold_bordered_padded_cross_origin_iframe_first_click(tmp_path: Path) -> None:
+async def test_chromium_below_fold_bordered_padded_cross_origin_iframe_first_click() -> None:
     """Real Chromium (--site-per-process) hits a below-the-fold bordered+padded OOPIF button on the very first click."""
     server_b = _LocalHtmlServer(
         {
@@ -1765,7 +1820,10 @@ async def test_chromium_below_fold_bordered_padded_cross_origin_iframe_first_cli
         },
     )
     try:
-        async with _launch_headless_chromium(tmp_path, extra_args=("--site-per-process",)) as (_, _, page):
+        async with (
+            AsyncExitStack() as isolated,
+            _headless_chromium_page(SharedChromium(isolated), extra_args=("--site-per-process",)) as (_, page),
+        ):
             await page.goto(f"http://127.0.0.1:{server_a.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-below-oopif", page=page)
             snap = await capture_snapshot(tab, snapshot_format="ai")
@@ -1782,17 +1840,17 @@ async def test_chromium_below_fold_bordered_padded_cross_origin_iframe_first_cli
             # Confirm page is still at top before the very first act click.
             assert await page.evaluate("() => window.scrollY") == 0
 
-            await pc.execute_act(tab, {"kind": "click", "ref": below_ref}, on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "click", "ref": below_ref}, on_close=lambda: None)
             assert await cross_frame.evaluate("() => window.__clicked") == 1
 
             # Reset scroll to top and verify hover + element screenshot also scroll and hit content-box origin.
             await page.evaluate("() => window.scrollTo(0, 0)")
             await page.mouse.move(0, 0)
-            await pc.execute_act(tab, {"kind": "hover", "ref": below_ref}, on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "hover", "ref": below_ref}, on_close=lambda: None)
             assert (await cross_frame.evaluate("() => window.__hovered || 0")) >= 1
 
             await page.evaluate("() => window.scrollTo(0, 0)")
-            png_bytes, img_type, display = await pc.capture_screenshot(tab, ref=below_ref, image_type="png")
+            png_bytes, img_type, display = await ps.capture_screenshot(tab, ref=below_ref, image_type="png")
             assert img_type == "png"
             assert display == f"ref:{below_ref}"
             assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
@@ -1805,10 +1863,25 @@ async def test_chromium_below_fold_bordered_padded_cross_origin_iframe_first_cli
         server_b.close()
 
 
-@pytest.mark.asyncio
-async def test_chromium_dom_fallback_selectors_and_depth(tmp_path: Path) -> None:
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chromium_dom_fallback_redacts_card_after_long_bearer_token(
+    shared_chromium: SharedChromium,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Removing a long token must not reveal a partial card introduced by a transfer cap."""
+    monkeypatch.setattr("mindroom.browser.page_snapshot.capture_cdp_ax_snapshot", AsyncMock(return_value="timeout"))
+    label = f"Bearer {'x' * 260} 4532015112830366"
+    async with _headless_chromium_page(shared_chromium) as (_, page):
+        await page.set_content(f"<button>{label}</button>")
+        result = await capture_snapshot(BrowserTabState(target_id="tab-label", page=page), snapshot_format="aria")
+    button = next(el for el in result["elements"] if el["role"] == "button")
+    assert button["name"] == f"Bearer {REDACTED_VALUE} {REDACTED_VALUE}"
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chromium_dom_fallback_selectors_and_depth(shared_chromium: SharedChromium) -> None:
     """The JS fallback preserves selectors and depth, including through non-HTML ancestors."""
-    async with _launch_headless_chromium(tmp_path) as (_, _, page):
+    async with _headless_chromium_page(shared_chromium) as (_, page):
         await page.set_content(
             """<section id="panel:actions">
               <button>First</button><span></span><button>Second</button>
@@ -1830,9 +1903,9 @@ async def test_chromium_dom_fallback_selectors_and_depth(tmp_path: Path) -> None
         ]
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_chromium_large_5000_row_page_skips_get_full_ax_tree_and_completes_fast(
-    tmp_path: Path,
+    shared_chromium: SharedChromium,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify the large-page CDP fast path and guard against catastrophic slowdowns."""
@@ -1848,7 +1921,7 @@ async def test_chromium_large_5000_row_page_skips_get_full_ax_tree_and_completes
         },
     )
     try:
-        async with _launch_headless_chromium(tmp_path) as (_, context, page):
+        async with _headless_chromium_page(shared_chromium) as (context, page):
             await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="load")
             tab = BrowserTabState(target_id="tab-5k", page=page)
 
@@ -1971,7 +2044,8 @@ def _make_fake_warm_cdp_factory(
 
 
 def _make_fake_warm_page(new_cdp: Any) -> Any:  # noqa: ANN401
-    return SimpleNamespace(
+    # Playwright Page handles are hashable by identity, unlike SimpleNamespace.
+    return MagicMock(
         context=SimpleNamespace(new_cdp_session=new_cdp),
         evaluate=AsyncMock(return_value=[]),
         title=AsyncMock(return_value="Warm"),
@@ -2015,6 +2089,7 @@ async def test_warm_cdp_session_reuses_recovers_releases_objects_and_cleans_up()
         warm_cdp=tab.cdp_session,
     )
     assert snap1["refCount"] == 1
+    assert "warning" not in snap1
     assert snap2["diff"] is True
     assert eval_val == "eval-result"
     assert len(created_sessions) == 1
@@ -2135,10 +2210,10 @@ async def test_warm_cdp_skips_retry_for_side_effects_and_releases_thrown_excepti
     assert "thrown-err-4" in released
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_chromium_warm_cdp_reused_across_snapshot_and_click_and_closed_cleanly(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    shared_chromium: SharedChromium,
 ) -> None:
     """Real Chromium opens only one warm CDP session across snapshot -> click -> snapshot and detaches cleanly on close."""
     from mindroom.browser.cdp_targeting import dispatch_click  # noqa: PLC0415
@@ -2155,7 +2230,7 @@ async def test_chromium_warm_cdp_reused_across_snapshot_and_click_and_closed_cle
         },
     )
     try:
-        async with _launch_headless_chromium(tmp_path) as (_, context, page):
+        async with _headless_chromium_page(shared_chromium) as (context, page):
             await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="load")
             tab = BrowserTabState(target_id="tab-warm", page=page)
 
@@ -2242,7 +2317,7 @@ async def test_capture_snapshot_short_circuits_on_active_dialog_redacts_secrets_
     e1 = tab.ref_targets["e1"]
     assert e1.dialog_action == "accept"
     assert e1.is_targetable is True
-    assert e1.has_cdp_target is False
+    assert e1._has_cdp_target is False
     assert e1.needs_cdp_targeting is False
 
     # 2. Confirm and beforeunload -> 2 refs (accept, dismiss).
@@ -2299,6 +2374,117 @@ async def test_capture_snapshot_short_circuits_on_active_dialog_redacts_secrets_
     assert '[e1] textbox: Prompt input = "Bearer [REDACTED] [REDACTED]"' in staged_secret_ai["snapshot"]
     assert staged_secret_aria["elements"][0]["value"] == "Bearer [REDACTED] [REDACTED]"
     assert tab.snapshot_baseline is baseline
+
+
+@pytest.mark.asyncio
+async def test_prompt_type_checks_freshness_before_staging_without_dispatch() -> None:
+    """Typing a draft checks freshness while the prior draft is still present."""
+    active = ActiveDialog(dialog=object(), dialog_type="prompt", message="", default_value="", staged_prompt_text="old")
+    tab = BrowserTabState(
+        target_id="tab-prompt",
+        page=cast("Page", object()),
+        ref_targets={"e1": ResolvedRef(ref="e1", selector=None, dialog_action="prompt_input")},
+        active_dialog=active,
+    )
+    checked_drafts: list[str | None] = []
+    guard = BrowserInputGuard(
+        check=lambda: checked_drafts.append(active.staged_prompt_text),
+        stopping=lambda: False,
+        park=lambda _task: None,
+    )
+    token = BROWSER_INPUT_GUARD.set(guard)
+    try:
+        result = await execute_act(
+            tab,
+            {"kind": "type", "ref": "e1", "text": "new"},
+            on_close=lambda: None,
+            observation="none",
+            settle_ms=0,
+        )
+    finally:
+        BROWSER_INPUT_GUARD.reset(token)
+
+    assert result == ("type", {"text": "new"})
+    assert checked_drafts == ["old"]
+    assert active.staged_prompt_text == "new"
+    assert guard.dispatches == 0
+
+
+@pytest.mark.asyncio
+async def test_guarded_coordinate_drag_refuses_before_center_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pre-denied split drag must not look up or scroll either target."""
+    center = AsyncMock(return_value=(5, 6))
+    monkeypatch.setattr("mindroom.browser.cdp_targeting._target_center", center)
+
+    def deny() -> None:
+        msg = "Preparation denied."
+        raise BrowserInputDeniedError(msg)
+
+    guard = BrowserInputGuard(deny, lambda: False, lambda _task: None)
+    token = BROWSER_INPUT_GUARD.set(guard)
+    try:
+        with pytest.raises(BrowserInputDeniedError, match="Preparation denied"):
+            await dispatch_drag(
+                cast("Page", object()),
+                ResolvedRef(ref="e1", selector=None, backend_dom_node_id=1),
+                ResolvedRef(ref=None, selector="#end"),
+            )
+    finally:
+        BROWSER_INPUT_GUARD.reset(token)
+    center.assert_not_called()
+    assert guard.dispatches == 0
+
+
+@pytest.mark.asyncio
+async def test_atomic_gesture_preserves_escape_at_dispatch() -> None:
+    """Esc in the dispatch guard is not an independent provider cancellation."""
+    reason = "physical-Esc"
+
+    def escape() -> None:
+        raise asyncio.CancelledError(reason)
+
+    gesture = AsyncMock()
+    guard = BrowserInputGuard(escape, lambda: False, lambda _: None)
+    token = BROWSER_INPUT_GUARD.set(guard)
+    try:
+        with pytest.raises(asyncio.CancelledError, match=reason):
+            await dispatch_atomic_browser_gesture(gesture)
+    finally:
+        BROWSER_INPUT_GUARD.reset(token)
+    gesture.assert_not_called()
+    assert guard.dispatches == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_kind", ["locator", "cdp"])
+async def test_click_preparation_preserves_input_denial(monkeypatch: pytest.MonkeyPatch, target_kind: str) -> None:
+    """Click preparation returns the same typed denial from either driver path."""
+    denied = BrowserInputDeniedError("Preparation denied")
+    preparation = AsyncMock(side_effect=denied)
+    page: object
+    if target_kind == "cdp":
+
+        async def run_main(
+            _page: object,
+            _warm: object,
+            probe: Callable[[object], Awaitable[object]],
+            **_kwargs: object,
+        ) -> object:
+            return await probe(object())
+
+        monkeypatch.setattr("mindroom.browser.cdp_targeting._run_with_main_cdp", run_main)
+        monkeypatch.setattr("mindroom.browser.cdp_targeting._cdp_send", preparation)
+        page = object()
+        target = ResolvedRef(ref="e1", selector=None, backend_dom_node_id=1)
+    else:
+        locator = SimpleNamespace(count=AsyncMock(return_value=1), evaluate=preparation, click=AsyncMock())
+        page = SimpleNamespace(locator=lambda _selector: SimpleNamespace(first=locator))
+        target = ResolvedRef(ref=None, selector="#target")
+
+    with pytest.raises(BrowserInputDeniedError) as caught:
+        await dispatch_click(cast("Page", page), target, {})
+    assert caught.value is denied
+    preparation.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -2545,12 +2731,12 @@ def test_extract_ax_elements_interleaves_child_frames_and_extracts_dom_frame_own
     assert bds.extract_dom_frame_owners(owner_payload) == {"child-fid": ("main-fid", 20)}
 
     dom_nodes = {
-        1: bds.DomNodeInfo(1, "button", "", "", None, True, (0, 0, 60, 24), False),
-        20: bds.DomNodeInfo(20, "iframe", "", "", None, True, (0, 30, 200, 80), True),
-        21: bds.DomNodeInfo(21, "iframe", "", "", None, False, (0, 30, 200, 80), True),
-        22: bds.DomNodeInfo(22, "iframe", "", "", None, True, (0, 30, 200, 80), True),
-        23: bds.DomNodeInfo(23, "iframe", "", "", None, True, (0, 30, 200, 80), True),
-        2: bds.DomNodeInfo(2, "button", "", "", None, True, (0, 120, 60, 24), False),
+        1: bds.DomNodeInfo("button", "", "", None, True, (0, 0, 60, 24), False),
+        20: bds.DomNodeInfo("iframe", "", "", None, True, (0, 30, 200, 80), True),
+        21: bds.DomNodeInfo("iframe", "", "", None, False, (0, 30, 200, 80), True),
+        22: bds.DomNodeInfo("iframe", "", "", None, True, (0, 30, 200, 80), True),
+        23: bds.DomNodeInfo("iframe", "", "", None, True, (0, 30, 200, 80), True),
+        2: bds.DomNodeInfo("button", "", "", None, True, (0, 120, 60, 24), False),
     }
     ax_nodes = [
         {"nodeId": "r", "role": {"value": "RootWebArea"}, "childIds": ["b1", "f_ok", "f_hid", "f_ign", "f_out", "b2"]},
@@ -2611,8 +2797,8 @@ def test_extract_ax_elements_interleaves_child_frames_and_extracts_dom_frame_own
     assert [el.name for el in elements_all] == ["Before", "Inside Iframe", "After"]
 
 
-@pytest.mark.asyncio
-async def test_chromium_todomvc_opacity_zero_controls_snapshot_and_click(tmp_path: Path) -> None:
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chromium_todomvc_opacity_zero_controls_snapshot_and_click(shared_chromium: SharedChromium) -> None:
     """Real Chromium surfaces own-opacity:0 TodoMVC checkboxes/radios/files/switches, clicks them, and keeps hidden ones out."""
     from mindroom.browser.cdp_targeting import dispatch_click  # noqa: PLC0415
 
@@ -2654,7 +2840,7 @@ async def test_chromium_todomvc_opacity_zero_controls_snapshot_and_click(tmp_pat
         },
     )
     try:
-        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        async with _headless_chromium_page(shared_chromium) as (_, page):
             await page.goto(f"http://127.0.0.1:{server.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-todo", page=page)
 
@@ -2694,9 +2880,14 @@ async def test_chromium_todomvc_opacity_zero_controls_snapshot_and_click(tmp_pat
             pro_ref = next(ref for ref in tab.ref_targets if f"[{ref}] radio: Pro Plan" in snap_text)
             sw_ref = next(ref for ref in tab.ref_targets if f"[{ref}] switch: Dark Mode" in snap_text)
 
-            await pc.execute_act(tab, {"kind": "click", "ref": t1_ref}, observation="none", on_close=lambda: None)
-            await pc.execute_act(tab, {"kind": "click", "ref": pro_ref}, observation="none", on_close=lambda: None)
-            await pc.execute_act(tab, {"kind": "click", "ref": sw_ref}, observation="none", on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "click", "ref": t1_ref}, observation="none", on_close=lambda: None)
+            await page_act.execute_act(
+                tab,
+                {"kind": "click", "ref": pro_ref},
+                observation="none",
+                on_close=lambda: None,
+            )
+            await page_act.execute_act(tab, {"kind": "click", "ref": sw_ref}, observation="none", on_close=lambda: None)
             await dispatch_click(page, ResolvedRef(ref=None, selector="#todo-2"), {"kind": "click", "ref": "#todo-2"})
 
             assert await page.evaluate("() => document.getElementById('todo-1').checked") is True
@@ -2710,14 +2901,19 @@ async def test_chromium_todomvc_opacity_zero_controls_snapshot_and_click(tmp_pat
             # A modal overlay covering the opacity:0 TodoMVC checkbox must still block clicks cleanly.
             await page.evaluate("() => { document.getElementById('modal').style.display = 'block'; }")
             with pytest.raises(RuntimeError, match="intercepts pointer events"):
-                await pc.execute_act(tab, {"kind": "click", "ref": t1_ref}, observation="none", on_close=lambda: None)
+                await page_act.execute_act(
+                    tab,
+                    {"kind": "click", "ref": t1_ref},
+                    observation="none",
+                    on_close=lambda: None,
+                )
             assert await page.evaluate("() => document.getElementById('todo-1').checked") is True
     finally:
         server.close()
 
 
-@pytest.mark.asyncio
-async def test_chromium_shadow_root_same_origin_and_cross_origin_oopif_iframes(tmp_path: Path) -> None:
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chromium_shadow_root_same_origin_and_cross_origin_oopif_iframes(shared_chromium: SharedChromium) -> None:
     """Real Chromium pierces same-origin and cross-site OOPIF iframes inside Shadow Roots under limit & selector scoping."""
     server_b = _LocalHtmlServer(
         {
@@ -2790,7 +2986,7 @@ async def test_chromium_shadow_root_same_origin_and_cross_origin_oopif_iframes(t
         },
     )
     try:
-        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        async with _headless_chromium_page(shared_chromium) as (_, page):
             await page.goto(f"http://127.0.0.1:{server_a.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-shadow-oopif", page=page)
 
@@ -2826,7 +3022,12 @@ async def test_chromium_shadow_root_same_origin_and_cross_origin_oopif_iframes(t
                 if target.is_oopif and f"[{ref}] button: Nested Shadow OOPIF" in text
             )
             for ref in (same_ref, closed_ref, nested_ref):
-                await pc.execute_act(tab, {"kind": "click", "ref": ref}, observation="none", on_close=lambda: None)
+                await page_act.execute_act(
+                    tab,
+                    {"kind": "click", "ref": ref},
+                    observation="none",
+                    on_close=lambda: None,
+                )
 
             # 2. Selector-scoped snapshot on the Shadow Host pierces ONLY its Shadow Root & cross-site OOPIF.
             scoped = await capture_snapshot(tab, snapshot_format="ai", selector="#runner")
@@ -2850,8 +3051,13 @@ async def test_chromium_shadow_root_same_origin_and_cross_origin_oopif_iframes(t
                 for ref, target in tab.ref_targets.items()
                 if target.is_oopif and f"[{ref}] textbox: Runner Input" in scoped_text
             )
-            await pc.execute_act(tab, {"kind": "click", "ref": fav_ref}, observation="none", on_close=lambda: None)
-            await pc.execute_act(
+            await page_act.execute_act(
+                tab,
+                {"kind": "click", "ref": fav_ref},
+                observation="none",
+                on_close=lambda: None,
+            )
+            await page_act.execute_act(
                 tab,
                 {"kind": "type", "ref": in_ref, "text": "shadow-oopif-ok"},
                 observation="none",
@@ -2861,7 +3067,12 @@ async def test_chromium_shadow_root_same_origin_and_cross_origin_oopif_iframes(t
             # 3. Shadow-internal overlay covering the OOPIF cleanly refuses clicks.
             await page.evaluate("() => window.__toggleRunnerCover(true)")
             with pytest.raises(RuntimeError, match=r"<div#sh-cover>.*intercepts pointer events"):
-                await pc.execute_act(tab, {"kind": "click", "ref": fav_ref}, observation="none", on_close=lambda: None)
+                await page_act.execute_act(
+                    tab,
+                    {"kind": "click", "ref": fav_ref},
+                    observation="none",
+                    on_close=lambda: None,
+                )
 
             runner_frame = next(f for f in page.frames if "/runner" in f.url)
             closed_frame = next(f for f in page.frames if "/closed" in f.url)
@@ -2878,9 +3089,9 @@ async def test_chromium_shadow_root_same_origin_and_cross_origin_oopif_iframes(t
         server_b.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_chromium_transparent_checkbox_in_same_process_child_of_oopif_blocked_by_static_modal(
-    tmp_path: Path,
+    shared_chromium: SharedChromium,
 ) -> None:
     """Transparent checkbox in a same-process child of an OOPIF keeps session/doc frames separate and honors static modals."""
     server_b = _LocalHtmlServer(
@@ -2910,7 +3121,7 @@ async def test_chromium_transparent_checkbox_in_same_process_child_of_oopif_bloc
         },
     )
     try:
-        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        async with _headless_chromium_page(shared_chromium) as (_, page):
             await page.goto(f"http://127.0.0.1:{server_a.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-child-in-oopif", page=page)
             snap = await capture_snapshot(tab, snapshot_format="ai")
@@ -2929,28 +3140,38 @@ async def test_chromium_transparent_checkbox_in_same_process_child_of_oopif_bloc
 
             # 1. Static modal covering only inner's offset (leaving outer's top-left uncovered) must block the click.
             with pytest.raises(RuntimeError, match=r"<div#static-modal>.*intercepts pointer events"):
-                await pc.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
+                await page_act.execute_act(
+                    tab,
+                    {"kind": "click", "ref": cb_ref},
+                    observation="none",
+                    on_close=lambda: None,
+                )
             assert await inner_frame.evaluate("() => document.getElementById('inner-op0-cb').checked") is False
 
             # 2. Removing the main modal and enabling an intra-OOPIF overlay over inner must also block the click.
             await page.evaluate("() => { document.getElementById('static-modal').style.display = 'none'; }")
             await outer_frame.evaluate("() => { document.getElementById('outer-cover').style.display = 'block'; }")
             with pytest.raises(RuntimeError, match=r"<div#outer-cover>.*intercepts pointer events"):
-                await pc.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
+                await page_act.execute_act(
+                    tab,
+                    {"kind": "click", "ref": cb_ref},
+                    observation="none",
+                    on_close=lambda: None,
+                )
             assert await inner_frame.evaluate("() => document.getElementById('inner-op0-cb').checked") is False
 
             # 3. Clearing both overlays lets the transparent checkbox in inner toggle cleanly.
             await outer_frame.evaluate("() => { document.getElementById('outer-cover').style.display = 'none'; }")
-            await pc.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
             assert await inner_frame.evaluate("() => document.getElementById('inner-op0-cb').checked") is True
     finally:
         server_a.close()
         server_b.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_chromium_hidden_nested_cross_site_iframe_excluded_in_full_and_scoped_snapshots(
-    tmp_path: Path,
+    shared_chromium: SharedChromium,
 ) -> None:
     """Nested cross-site OOPIFs resolve ownership in their parent renderer so opacity:0/aria-hidden stay excluded and order holds."""
     routes_a: dict[str, str] = {}
@@ -2984,7 +3205,7 @@ async def test_chromium_hidden_nested_cross_site_iframe_excluded_in_full_and_sco
       </div>
     </body></html>"""
     try:
-        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        async with _headless_chromium_page(shared_chromium) as (_, page):
             await page.goto(f"http://127.0.0.1:{server_a.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-nested-oopif", page=page)
 
@@ -3005,7 +3226,7 @@ async def test_chromium_hidden_nested_cross_site_iframe_excluded_in_full_and_sco
                 for ref, target in tab.ref_targets.items()
                 if target.is_oopif and f"[{ref}] button: Visible Nested OOPIF" in text
             )
-            await pc.execute_act(tab, {"kind": "click", "ref": nv_ref}, observation="none", on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "click", "ref": nv_ref}, observation="none", on_close=lambda: None)
             nv_frame = next(f for f in page.frames if "/nested-visible" in f.url)
             assert await nv_frame.evaluate("() => window.__nvClicks") == 1
     finally:
@@ -3047,7 +3268,7 @@ def test_scoped_assembly_never_appends_unresolved_child_frames() -> None:
                         "backendDOMNodeId": 1,
                     },
                 ],
-                dom_nodes={1: bds.DomNodeInfo(1, "button", "", "", None, True, (0, 0, 80, 30), False)},
+                dom_nodes={1: bds.DomNodeInfo("button", "", "", None, True, (0, 0, 80, 30), False)},
             ),
             "unresolved": bas._FrameRecord(
                 frame_id="unresolved",
@@ -3066,7 +3287,7 @@ def test_scoped_assembly_never_appends_unresolved_child_frames() -> None:
                         "backendDOMNodeId": 2,
                     },
                 ],
-                dom_nodes={2: bds.DomNodeInfo(2, "button", "", "", None, True, (0, 0, 80, 30), False)},
+                dom_nodes={2: bds.DomNodeInfo("button", "", "", None, True, (0, 0, 80, 30), False)},
             ),
         },
     )
@@ -3074,9 +3295,9 @@ def test_scoped_assembly_never_appends_unresolved_child_frames() -> None:
     assert [el.name for el in elements] == ["Scoped Button"]
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_chromium_duplicate_url_same_process_children_of_oopif_survives_removing_hidden_sibling(
-    tmp_path: Path,
+    shared_chromium: SharedChromium,
 ) -> None:
     """Removing a hidden duplicate-URL child iframe inside an OOPIF does not break clicking the visible sibling."""
     server_b = _LocalHtmlServer(
@@ -3105,7 +3326,7 @@ async def test_chromium_duplicate_url_same_process_children_of_oopif_survives_re
         },
     )
     try:
-        async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        async with _headless_chromium_page(shared_chromium) as (_, page):
             await page.goto(f"http://127.0.0.1:{server_a.port}/", wait_until="networkidle")
             tab = BrowserTabState(target_id="tab-dup-child-oopif", page=page)
             snap = await capture_snapshot(tab, snapshot_format="ai")
@@ -3121,8 +3342,13 @@ async def test_chromium_duplicate_url_same_process_children_of_oopif_survives_re
             outer_frame = next(f for f in page.frames if "/outer" in f.url)
             await outer_frame.evaluate("() => { document.getElementById('hidden-dup').remove(); }")
 
-            await pc.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
-            await pc.execute_act(tab, {"kind": "click", "ref": btn_ref}, observation="none", on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
+            await page_act.execute_act(
+                tab,
+                {"kind": "click", "ref": btn_ref},
+                observation="none",
+                on_close=lambda: None,
+            )
 
             visible_frame = next(f for f in page.frames if f.url.endswith("/dup") and not f.is_detached())
             assert await visible_frame.evaluate("() => document.getElementById('dup-cb').checked") is True
@@ -3131,7 +3357,12 @@ async def test_chromium_duplicate_url_same_process_children_of_oopif_survives_re
             # Removing the actual visible sibling must cleanly reject subsequent clicks on its ref.
             await outer_frame.evaluate("() => { document.getElementById('visible-dup').remove(); }")
             with pytest.raises(RuntimeError):
-                await pc.execute_act(tab, {"kind": "click", "ref": btn_ref}, observation="none", on_close=lambda: None)
+                await page_act.execute_act(
+                    tab,
+                    {"kind": "click", "ref": btn_ref},
+                    observation="none",
+                    on_close=lambda: None,
+                )
     finally:
         server_a.close()
         server_b.close()

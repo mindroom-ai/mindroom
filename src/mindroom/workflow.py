@@ -16,7 +16,6 @@ import math
 import os
 import sys
 import threading
-import time
 import traceback
 import types
 import urllib.parse
@@ -24,14 +23,22 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Literal, Never, Self, TypedDict, Unpack, cast, overload
 
-from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
+from mindroom.script_runs.launch_contract import (
+    ENTRY_ENV,
+    RUN_ID_ENV,
+    WORKFLOW_FINISH_ACK_LOST_EXIT_CODE,
+    WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE,
+    WORKFLOW_SUPERSEDED_EXIT_CODE,
+)
 from mindroom.script_runs.transport import (
     GatewayDecodeError,
     GatewayHTTPError,
+    GatewayRetryBudget,
     GatewayTransportError,
     ScriptGatewayTransport,
+    warn_gateway_retry,
 )
 from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
 
@@ -44,6 +51,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AgentError",
+    "AgentResult",
     "PartialFailure",
     "Session",
     "ShellResult",
@@ -70,18 +78,24 @@ __all__ = [
     "sleep_until",
     "spawn",
     "state",
+    "status",
     "tool",
 ]
 
 _CLI_TOKEN_ENV = "MINDROOM_AGENT_CLI_TOKEN"  # noqa: S105 - environment variable name
 _NODE_WAIT_SECONDS = 25
 _HTTP_TIMEOUT_SECONDS = 40.0
-_RETRY_SECONDS = 1.0
+_INITIAL_HANDSHAKE_GRACE_SECONDS = 40.0
+_INITIAL_HANDSHAKE_PROBE_TIMEOUT_SECONDS = 10.0
 _MAX_SERVER_FAULTS = 5
-_SUPERSEDED_EXIT_CODE = 3
 _ERROR_BYTES = 4096
 _SETTLED_STATES = frozenset({"completed", "failed", "cancelled", "indeterminate"})
-_OPTION_ALIASES = {"system_prompt": "system", "agent_name": "agent", "task": "prompt"}
+_OPTION_ALIASES = {
+    "prompt": "task",
+    "agent": "agent_name",
+    "system": "system_prompt",
+    "mindroom_output_path": "output_path",
+}
 _MODULE_LEVEL_CALL = "Call agent() inside main(args). MindRoom calls main; remove your own call."
 _RAW_THREAD_CALL = (
     "Call agent() from main or inside foreach()/parallel(). "
@@ -97,6 +111,10 @@ _MAX_NAMED_FAILURES = 5
 _NOT_FUNCTIONS = (
     "parallel() takes functions. Write parallel([lambda: agent(a), lambda: agent(b)]) or use foreach(items, fn)."
 )
+_NOT_FUNCTIONS_INLINE = (
+    "parallel() takes zero-arg callables. "
+    "Write parallel([lambda: tool('a.x'), lambda: tool('b.y')]) or use foreach(items, fn)."
+)
 _SAME_LOOP_VARIABLE = (
     "These functions capture the same loop variable, so each would see its last value. "
     "Use foreach(prompts, lambda p: agent(p))."
@@ -105,11 +123,16 @@ _BAD_LIMIT = "max_concurrent must be a whole number of at least 1."
 
 
 class WorkflowError(RuntimeError):
-    """Base error; `kind` is a stable word and the message says what to do next."""
+    """Base error; `kind` governs replay safety and the message says what to do next.
 
-    def __init__(self, message: str, *, kind: str = "failed") -> None:
+    `cause` is optional diagnostic metadata: `"timeout"` on an indeterminate agent call explains why it stopped.
+    With `kind == "indeterminate"`, always check for side effects before retrying, regardless of `cause`.
+    """
+
+    def __init__(self, message: str, *, kind: str = "failed", cause: str | None = None) -> None:
         super().__init__(message)
         self.kind = kind
+        self.cause = cause
 
 
 class AgentError(WorkflowError):
@@ -128,10 +151,11 @@ class ToolError(WorkflowError):
         message: str,
         *,
         kind: str = "failed",
+        cause: str | None = None,
         call_id: str | None = None,
         status: str | None = None,
     ) -> None:
-        super().__init__(message, kind=kind)
+        super().__init__(message, kind=kind, cause=cause)
         self.call_id = call_id
         self.status = status
 
@@ -139,9 +163,12 @@ class ToolError(WorkflowError):
 class PartialFailure(WorkflowError):  # noqa: N818 - the name the workflow's author catches.
     """Some calls of a foreach() or parallel() failed.
 
-    ok: the results that succeeded, in order.
-    results: one entry per position; a failed position holds None, so check `errors`, since None can also be a real result.
-    errors: {position: exception}. items: the foreach items.
+    `ok` is a list of succeeded results in input order.
+    `results` is a list in input order with None at failed positions. None can also be a real result, so check
+    `i in e.errors`. `errors` is a `dict[int, BaseException]` keyed by 0-based position for failures only;
+    iterate `for i, exc in e.errors.items()`, not `zip(e.items, e.errors)`.
+    `items` is the original foreach() input list in input order, retaining the original items at failed positions,
+    or None for parallel().
     """
 
     def __init__(self, results: list[object], errors: dict[int, BaseException], items: list[object] | None) -> None:
@@ -159,8 +186,21 @@ def _describe(error: BaseException) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class AgentResult:
+    """An agent answer and its persisted stop reason, if one was recorded for the call."""
+
+    answer: object
+    stop_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ShellResult:
-    """How a `shell()` command ended: `ok` is `exit_code == 0`, `output` its last lines."""
+    """How a `shell()` command ended: `ok` is `exit_code == 0`; `exit_code` is the integer exit status.
+
+    `output` is combined formatted text (last 50 KiB per stream, subject to tailing): stdout then `Stderr:` on
+    exit 0; `Exit code N` then `Output:`/`Stderr:` on non-zero exit; `Stopped after Ns.` followed by any output
+    sections on timeout. Empty streams are omitted and tail notices may appear.
+    """
 
     ok: bool
     exit_code: int
@@ -225,6 +265,11 @@ class _Gateway:
     def __init__(self) -> None:
         self._transport = ScriptGatewayTransport(timeout_seconds=_HTTP_TIMEOUT_SECONDS)
         self._prefix = f"workflow/{urllib.parse.quote(self._transport.run_id, safe='')}"
+        self._retry_lock = threading.Lock()
+        self._stopped = threading.Event()
+        self._exit_code: int | None = None
+        # A successful reply in one lane needn't end another lane's failure streak.
+        self._next_warning_at = -math.inf
 
     def _request(
         self,
@@ -233,30 +278,87 @@ class _Gateway:
         body: dict[str, object] | None = None,
         *,
         state: str | None = None,
+        wait: int | None = None,
+        initial_handshake: bool = False,
     ) -> object:
         headers = None if state is None else {"X-Workflow-State": state}
         faults = 0
+        diagnosis: str | None = None
+        retry = (
+            GatewayRetryBudget(grace_seconds=_INITIAL_HANDSHAKE_GRACE_SECONDS)
+            if initial_handshake
+            else GatewayRetryBudget()
+        )
+        probe_timeout = _INITIAL_HANDSHAKE_PROBE_TIMEOUT_SECONDS if initial_handshake else _HTTP_TIMEOUT_SECONDS
         while True:
+            with self._retry_lock:
+                self._raise_if_stopped()
+                if (remaining := retry.remaining) <= 0:
+                    self._stop(route, diagnosis or "reconnect deadline elapsed", initial_handshake=initial_handshake)
+            path = f"{self._prefix}/{route}"
+            if wait is not None:
+                # Probe for a receipt without spending the reconnect deadline on a healthy long poll.
+                poll_wait = wait if diagnosis is None and remaining >= _HTTP_TIMEOUT_SECONDS else 0
+                path += f"?wait={poll_wait}"
             try:
-                return self._transport.request_json(method, f"{self._prefix}/{route}", body, headers=headers)
+                result = self._transport.request_json(
+                    method,
+                    path,
+                    body,
+                    headers=headers,
+                    timeout_seconds=min(probe_timeout, remaining),
+                )
             except GatewayHTTPError as exc:
                 # A plain 500 that repeats is a fault of MindRoom, not a restart: any other 5xx says to try again.
                 faults = faults + 1 if exc.status == 500 else 0
                 if exc.status < 500 or faults > _MAX_SERVER_FAULTS:
                     raise _refusal(exc, route=route) from None
-            except GatewayTransportError:
-                pass
+                diagnosis = f"HTTP {exc.status}"
+            except GatewayTransportError as exc:
+                faults = 0
+                diagnosis = str(exc)
             except GatewayDecodeError:
                 msg = "MindRoom returned an invalid JSON response."
                 raise WorkflowError(msg) from None
+            else:
+                with self._retry_lock:
+                    self._raise_if_stopped()
+                return result
             # A restarting gateway looks like this; the node's outcome is saved there, so asking again is safe.
-            time.sleep(_RETRY_SECONDS)
+            with self._retry_lock:
+                self._raise_if_stopped()
+                if retry.remaining <= 0:
+                    self._stop(route, diagnosis, initial_handshake=initial_handshake)
+                self._next_warning_at = warn_gateway_retry(diagnosis, self._next_warning_at)
+            retry.pause(self._stopped.wait)
 
-    def run_info(self) -> dict[str, object]:
-        return cast("dict[str, object]", self._request("GET", "run"))
+    def _raise_if_stopped(self) -> None:
+        if (code := self._exit_code) is not None:
+            raise SystemExit(code)
 
-    def source(self, name: str) -> tuple[bytes, str]:
-        payload = cast("dict[str, object]", self._request("GET", f"sources/{urllib.parse.quote(name, safe='')}"))
+    def _stop(self, route: str, diagnosis: str, *, initial_handshake: bool) -> Never:
+        """Fence all lanes and report the terminal failure once, under the retry lock."""
+        self._exit_code = (
+            WORKFLOW_FINISH_ACK_LOST_EXIT_CODE if route == "finish" else WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE
+        )
+        self._stopped.set()
+        message = (
+            "Initial workflow gateway handshake timed out"
+            if initial_handshake
+            else "Script gateway reconnect deadline exhausted"
+        )
+        terminal = f"{message}: {diagnosis}"
+        print(terminal, file=sys.stderr, flush=True)
+        # Also end stdout with this diagnostic, even if user code left an unfinished line there.
+        print(f"\n{terminal}", flush=True)
+        raise SystemExit(self._exit_code)
+
+    def run_info(self, *, fresh_attempt: bool = False) -> dict[str, object]:
+        return cast("dict[str, object]", self._request("GET", "run", initial_handshake=fresh_attempt))
+
+    def source(self, name: str, *, key: str) -> tuple[bytes, str]:
+        route = f"sources/{urllib.parse.quote(name, safe='')}?{urllib.parse.urlencode({'key': key})}"
+        payload = cast("dict[str, object]", self._request("GET", route))
         raw = base64.b64decode(str(payload["source_b64"]))
         sha256 = str(payload["sha256"])
         if hashlib.sha256(raw).hexdigest() != sha256:
@@ -270,14 +372,17 @@ class _Gateway:
 
     def poll(self, node_id: str, *, state: str | None = None) -> dict[str, object]:
         """Return the node's receipt, held by the gateway until the node changes or the wait is over."""
-        route = f"nodes/{urllib.parse.quote(node_id, safe='')}?wait={_NODE_WAIT_SECONDS}"
-        return cast("dict[str, object]", self._request("GET", route, state=state))
+        route = f"nodes/{urllib.parse.quote(node_id, safe='')}"
+        return cast("dict[str, object]", self._request("GET", route, state=state, wait=_NODE_WAIT_SECONDS))
 
     def result(self, node_id: str) -> object:
         return self._request("GET", f"results/{urllib.parse.quote(node_id, safe='')}")
 
     def log(self, text: str) -> None:
         self._request("POST", "log", {"text": text})
+
+    def status(self, text: str | None) -> None:
+        self._request("POST", "status", {"text": text})
 
     def finish(self, *, result: object = None, error: str | None = None) -> None:
         self._request("POST", "finish", {"result": result} if error is None else {"error": error})
@@ -286,7 +391,7 @@ class _Gateway:
 def _refusal(exc: GatewayHTTPError, *, route: str) -> BaseException:
     """Turn a refusal into what the script should see; a superseded attempt must stop acting."""
     if exc.status == 409:
-        return SystemExit(_SUPERSEDED_EXIT_CODE)
+        return SystemExit(WORKFLOW_SUPERSEDED_EXIT_CODE)
     details = exc.payload or {}
     if exc.status == 413:
         raw_size = details.get("bytes")
@@ -320,6 +425,7 @@ def _call(
     name: str | None = None,
     cached: bool = True,
     timeout: float | None = None,
+    include_stop_reason: bool = False,
 ) -> object:
     """Run one node: submit it under *key* or the lane's next key, wait until it settles, return its result or raise."""
     lane = _current_lane()
@@ -339,7 +445,13 @@ def _call(
         if receipt["state"] not in _SETTLED_STATES:
             receipt = gateway.poll(node_id, state=str(receipt["state"]))
     if receipt["state"] == "completed":
-        return gateway.result(node_id) if receipt.get("result_ref") else receipt.get("result")
+        result = gateway.result(node_id) if receipt.get("result_ref") else receipt.get("result")
+        if kind in {"agent", "turn"} and "schema" not in args:
+            result = str(result)
+        if include_stop_reason:
+            raw = receipt.get("stop_reason")
+            return AgentResult(answer=result, stop_reason=raw if isinstance(raw, str) and raw else None)
+        return result
     errs = {"agent": AgentError, "turn": AgentError, "session": AgentError, "tool": ToolError}
     raise _failure(receipt, errs.get(kind, WorkflowError))
 
@@ -348,7 +460,12 @@ def _failure(receipt: dict[str, object], error_type: type[WorkflowError]) -> Wor
     """Return what a call whose node ended without a result raises: its message, and its kind to branch on."""
     details = cast("dict[str, object]", receipt.get("error") or {})
     message = str(details.get("message") or f"The call ended {receipt['state']}.")
-    return error_type(message, kind=str(details.get("kind") or receipt["state"]))
+    raw_cause = details.get("cause")
+    return error_type(
+        message,
+        kind=str(details.get("kind") or receipt["state"]),
+        cause=raw_cause if isinstance(raw_cause, str) and raw_cause else None,
+    )
 
 
 def _check_options(function: str, given: Iterable[str], allowed: frozenset[str]) -> None:
@@ -363,59 +480,105 @@ def _check_options(function: str, given: Iterable[str], allowed: frozenset[str])
         raise WorkflowError(msg)
 
 
+def _check_include_stop_reason(include_stop_reason: bool) -> None:
+    """Reject non-bool flags before starting a node or consuming a session turn."""
+    if not isinstance(include_stop_reason, bool):
+        msg = "include_stop_reason must be a bool."
+        raise WorkflowError(msg)
+
+
+class _AgentCallOptions(TypedDict, total=False):
+    """Optional agent keywords shared by the overloads."""
+
+    agent_name: str | None
+    title: str | None
+    name: str | None
+    model: str | None
+    system_prompt: str | None
+    schema: object
+    tools: list[str] | None
+    skills: list[str] | None
+    knowledge: list[str] | None
+    profile: str | None
+    minimal: bool
+    timeout: float | None
+    max_cost_usd: float | None
+    output_path: str | None
+    dedicated_worker: bool | None
+    resource_profile: str | None
+    sandbox: bool | None
+    mount_dir: str | None
+    mount_read_only: bool | None
+
+
+@overload
+def agent(task: str, *, include_stop_reason: Literal[True], **options: Unpack[_AgentCallOptions]) -> AgentResult: ...
+
+
+@overload
+def agent(task: str, *, include_stop_reason: bool = False, **options: Unpack[_AgentCallOptions]) -> object: ...
+
+
 def agent(
-    prompt: str,
+    task: str,
     *,
-    schema: object = None,
+    agent_name: str | None = None,
+    title: str | None = None,
     name: str | None = None,
-    agent: str | None = None,
     model: str | None = None,
-    system: str | None = None,
+    system_prompt: str | None = None,
+    schema: object = None,
     tools: list[str] | None = None,
     skills: list[str] | None = None,
     knowledge: list[str] | None = None,
     profile: str | None = None,
     minimal: bool = False,
     timeout: float | None = None,
+    max_cost_usd: float | None = None,
     output_path: str | None = None,
     dedicated_worker: bool | None = None,
     resource_profile: str | None = None,
     sandbox: bool | None = None,
     mount_dir: str | None = None,
     mount_read_only: bool | None = None,
+    include_stop_reason: bool = False,
     **unknown: object,
 ) -> object:
-    """Run one agent turn and return its answer.
+    """Give a fresh agent the `task` and return its answer.
 
     Returns text, or parsed JSON matching `schema` (a JSON Schema dict).
+    With `include_stop_reason=True`, returns an `AgentResult` containing the answer and persisted stop reason.
     With `schema` the agent is asked again, up to 5 turns, until its answer matches; then AgentError(kind="schema"),
     or kind "indeterminate" when one of its turns started a tool call. `schema` excludes `output_path`.
-    The agent is a fresh copy of the workflow's owner with all its tools, unless `agent` names another configured agent.
-    `system`, `tools`, `skills`, `knowledge` or `profile` (a `subagents/<profile>.md` file) shape a copy of the owner.
-    `model` is any configured model name, such as "haiku" or "opus@high".
-    `name` labels the node and is the address other agents message; it does not select an agent.
+    The agent is a fresh copy of the workflow's owner with its tools, unless `agent_name` selects another agent.
+    `system_prompt`, `tools`, `skills`, `knowledge` or `profile` (a `subagents/<profile>.md` file) shape the copy.
+    `model` is a configured model name, optionally with a reasoning level (`name@level`).
+    `max_cost_usd` limits known spend for the node, including schema retries and any subagents.
+    `title` labels the node; `name` is its peer address and fallback label. Neither selects an agent.
     `output_path` also writes the returned answer to that caller-workspace file on the primary;
     `dedicated_worker`, `resource_profile`, `sandbox`, `mount_dir`, and `mount_read_only` match run_subagent.
     Raises AgentError when the turn fails, is cancelled, is denied, or times out after `timeout` seconds.
     """
+    _check_options("agent", unknown, _AGENT_OPTIONS)
     lane = _current_lane("agent")
-    given = _agent_options("agent", locals(), unknown, extra=frozenset({"name", "schema", "timeout"}))
-    call = {"prompt": str(prompt), **given}
-    label = lane.branch_label if name is None else None
-    if schema is None:
-        return str(_call("agent", call, label=label, name=name, timeout=timeout))
-    return _call("agent", {**call, "schema": schema}, label=label, name=name, timeout=timeout)
+    call = {"prompt": str(task), **_agent_options(locals(), named=True)}
+    label = (_clean_label(str(title)) if title is not None else None) or (lane.branch_label if name is None else None)
+    if schema is not None:
+        call["schema"] = schema
+    _check_include_stop_reason(include_stop_reason)
+    return _call("agent", call, label=label, name=name, timeout=timeout, include_stop_reason=include_stop_reason)
 
 
 _SHARED_OPTIONS = (
-    "agent",
+    "agent_name",
     "model",
-    "system",
+    "system_prompt",
     "tools",
     "skills",
     "knowledge",
     "profile",
     "minimal",
+    "max_cost_usd",
     "output_path",
     "dedicated_worker",
     "resource_profile",
@@ -424,23 +587,23 @@ _SHARED_OPTIONS = (
     "mount_read_only",
 )
 
+_SPAWN_OPTIONS = frozenset((*_SHARED_OPTIONS, "name"))
+_AGENT_OPTIONS = _SPAWN_OPTIONS | {"task", "title", "schema", "timeout", "include_stop_reason"}
+_WIRE_OPTION_NAMES = {"agent_name": "agent", "system_prompt": "system"}
+
 
 def _agent_options(
-    function: str,
     values: dict[str, object],
-    unknown: dict[str, object],
     *,
-    extra: frozenset[str] = frozenset(),
+    named: bool = False,
 ) -> dict[str, object]:
-    """Validate *unknown* and return the non-default agent options from *values*; empty lists are kept.
+    """Return the non-default wire options from *values*; empty lists are kept.
 
     Existing defaults (`minimal=False`, lone `dedicated_worker=False`, lone `sandbox=False`/`mount_read_only=False`)
     are omitted so replay digests stay unchanged, while contradictory combinations (such as
     `dedicated_worker=False, sandbox=True` or `sandbox=False, mount_dir="repo"`) travel to the engine and are refused.
     """
-    allowed = frozenset(_SHARED_OPTIONS) | extra
-    _check_options(function, unknown, allowed)
-    keys = (*_SHARED_OPTIONS, "name") if "name" in extra else _SHARED_OPTIONS
+    keys = (*_SHARED_OPTIONS, "name") if named else _SHARED_OPTIONS
     has_mount = values.get("mount_dir") is not None
     keep_false = {
         "minimal": False,
@@ -454,7 +617,7 @@ def _agent_options(
     for key in keys:
         value = values[key]
         if value is not None and (value is not False or keep_false.get(key, True)):
-            out[key] = value
+            out[_WIRE_OPTION_NAMES.get(key, key)] = value
     return out
 
 
@@ -464,29 +627,58 @@ class Session:
     def __init__(self, key: str, name: str) -> None:
         self._key, self._name, self._turn, self._lock = key, name, 0, threading.Lock()
 
-    def ask(self, message: str, *, schema: object = None, timeout: float | None = None) -> object:
-        """Send the next message to this agent and return its answer; it remembers the earlier turns."""
+    @overload
+    def ask(
+        self,
+        message: str,
+        *,
+        schema: object = None,
+        timeout: float | None = None,
+        include_stop_reason: Literal[True],
+    ) -> AgentResult: ...
+
+    @overload
+    def ask(
+        self,
+        message: str,
+        *,
+        schema: object = None,
+        timeout: float | None = None,
+        include_stop_reason: bool = False,
+    ) -> object: ...
+
+    def ask(
+        self,
+        message: str,
+        *,
+        schema: object = None,
+        timeout: float | None = None,
+        include_stop_reason: bool = False,
+    ) -> object:
+        """Send the next message and return its answer, or an `AgentResult` with `include_stop_reason=True`."""
         _current_lane()
+        _check_include_stop_reason(include_stop_reason)
         with self._lock:
             self._turn += 1
             turn = self._turn
         call: dict[str, object] = {"session": self._key, "turn": turn, "message": str(message)}
-        if schema is None:
-            return str(_call("turn", call, name=self._name, timeout=timeout))
-        return _call("turn", {**call, "schema": schema}, name=self._name, timeout=timeout)
+        if schema is not None:
+            call["schema"] = schema
+        return _call("turn", call, name=self._name, timeout=timeout, include_stop_reason=include_stop_reason)
 
 
 def spawn(
     name: str,
     *,
-    agent: str | None = None,
+    agent_name: str | None = None,
     model: str | None = None,
-    system: str | None = None,
+    system_prompt: str | None = None,
     tools: list[str] | None = None,
     skills: list[str] | None = None,
     knowledge: list[str] | None = None,
     profile: str | None = None,
     minimal: bool = False,
+    max_cost_usd: float | None = None,
     output_path: str | None = None,
     dedicated_worker: bool | None = None,
     resource_profile: str | None = None,
@@ -495,9 +687,14 @@ def spawn(
     mount_read_only: bool | None = None,
     **unknown: object,
 ) -> Session:
-    """Create an agent that keeps its conversation; takes the options of agent() except prompt, schema and timeout."""
+    """Create a session that remembers its conversation across `ask()` turns.
+
+    `name` is the session's peer address and label. The agent, persona, output and worker options
+    match `agent()`; `max_cost_usd` applies to each `ask()` node. Supply the message, schema and timeout to each turn.
+    """
+    _check_options("spawn", unknown, _SPAWN_OPTIONS)
     _current_lane("spawn")
-    given = _agent_options("spawn", locals(), unknown)
+    given = _agent_options(locals())
     label, key = str(name), _next_key()
     _call("session", {"name": label, **given}, key=key, name=label)
     return Session(key, label)
@@ -543,21 +740,19 @@ def foreach(
 
 
 def parallel(
-    fns: Iterable[Callable[[], object]],
-    *,
+    fns: Iterable[Callable[[], object]] | Callable[[], object],
+    *extra: Callable[[], object],
     max_concurrent: int | None = None,
     name: str | None = None,
 ) -> list[object]:
-    """Call each function in parallel; return results in order or raise PartialFailure like foreach.
+    """Run zero-arg callables from an iterable or as separate arguments (`parallel(fn1, fn2)`).
 
-    `name` labels the group in the run view.
+    Returns results in order or raises PartialFailure like foreach. `name` labels the group in the run view.
     """
     durable = _durable_mode()
     if durable:
         _current_lane()
-    calls = list(fns)
-    if not all(callable(call) for call in calls):
-        raise WorkflowError(_NOT_FUNCTIONS)
+    calls = _parallel_calls(fns, extra, _NOT_FUNCTIONS if durable else _NOT_FUNCTIONS_INLINE)
     captured: dict[tuple[object, ...], object] = {}
     for call in calls:
         # Two functions with one body, the very same variables and no value bound to either differ in nothing.
@@ -570,6 +765,30 @@ def parallel(
     names = [f"p{position}" for position in range(len(calls))]
     labels = _parallel_branch_labels(calls)
     return _fan_out("parallel", calls, names, None, max_concurrent, name=name, branch_labels=labels)
+
+
+def _parallel_calls(
+    fns: Iterable[Callable[[], object]] | Callable[[], object],
+    extra: tuple[Callable[[], object], ...],
+    not_functions: str,
+) -> list[Callable[[], object]]:
+    if extra:
+        if not callable(fns):
+            raise WorkflowError(not_functions)
+        calls = [fns, *extra]
+    elif callable(fns):
+        calls = [fns]
+    elif isinstance(fns, (str, bytes, bytearray)):
+        raise WorkflowError(not_functions)
+    else:
+        try:
+            iterator = iter(fns)
+        except TypeError:
+            raise WorkflowError(not_functions) from None
+        calls = list(iterator)
+    if not all(callable(call) for call in calls):
+        raise WorkflowError(not_functions)
+    return calls
 
 
 def _clean_label(value: str) -> str | None:
@@ -741,7 +960,10 @@ class _Lanes:
             if not isinstance(error, (AgentError, ToolError, PartialFailure)):
                 # No call of the lane shows this failure, so a node of its own does.
                 report: dict[str, object] = {"type": type(error).__name__, "message": str(error)[:_ERROR_BYTES]}
-                _gateway().submit(_next_key(), "error", report, {"phase": lane.phase} if lane.phase else {})
+                try:
+                    _gateway().submit(_next_key(), "error", report, {"phase": lane.phase} if lane.phase else {})
+                except SystemExit as stop:
+                    self.stopped.append(stop)
         finally:
             was_parked, _local.parked = _local.parked, False
             self.park(finished=True, was_parked=was_parked)
@@ -803,10 +1025,11 @@ def shell(
 ) -> ShellResult:
     """Run a command with the owner's shell tool; returns ShellResult(ok, exit_code, output) and never raises on a non-zero exit.
 
-    `output` is the last `tail` lines. With cached=False the command runs again on every resume.
+    See ShellResult for the combined stdout/stderr layout. To keep stderr out of successful output, redirect it
+    in the command with `2>/tmp/err.log` or `2>/dev/null`. Redirect stdout to a file if you need more than the tail.
+    With cached=False the command runs again on every resume.
     `workdir` changes only this command's starting directory, not the workspace.
     `name` labels the command in the run view and is ignored outside durable workflows.
-    shell() returns at most the last 50 KiB of output; redirect to a file and read it for more.
     """
     extra = {
         key: value
@@ -846,8 +1069,9 @@ def tool(
     cached: bool = True,
     **arguments: object,
 ) -> object:
-    """Call an owner's tool and return its JSON result. Inline only: TOOLKIT.FUNCTION or a single-function TOOLKIT.
+    """Call an owner's tool by `tool("kit.fn", ...)` or `tool("kit", "fn", ...)` and return its JSON result.
 
+    Inline Python also accepts a bare toolkit name when it has only one function.
     Keyword `cached` controls durable replay and is ignored inline and in background scripts.
     Use the optional third positional mapping for a tool argument named `cached` in any mode.
     Other keys cannot be repeated in both the mapping and tool keywords.
@@ -861,8 +1085,11 @@ def tool(
     if mode == "inline":
         return _inline_backend().tool(toolkit, function, arguments)
     if function is None:
-        msg = "tool() requires separate toolkit and function arguments outside inline Python"
-        raise TypeError(msg)
+        kit, dot, fn = toolkit.rpartition(".")
+        if not (dot and kit and fn):
+            msg = 'tool() requires "toolkit.function" or separate toolkit and function arguments outside inline Python'
+            raise TypeError(msg)
+        toolkit, function = kit, fn
     if mode == "durable":
         return _tool_call(toolkit, function, arguments, cached=cached)
     try:
@@ -922,20 +1149,20 @@ def _inline_backend(*, discovery: bool = False) -> CliBackend:
     return CliBackend(ToolError)
 
 
-def list_tools(*, limit: int = 100) -> list[dict[str, object]]:
-    """List up to limit tools in the inline/CLI catalog."""
-    return _inline_backend(discovery=True).list_tools(limit=limit)
+def list_tools(toolkit: str | None = None, *, limit: int = 100) -> list[dict[str, object]]:
+    """List up to limit tools in the inline/CLI catalog, optionally from just one toolkit."""
+    return _inline_backend(discovery=True).list_tools(toolkit, limit=limit)
 
 
 def search_tools(query: str, *, toolkit: str | None = None, limit: int = 20) -> list[dict[str, object]]:
-    """Search the inline/CLI catalog by name or description."""
+    """Search the inline/CLI catalog by name or description (limit clamped to 100)."""
     return _inline_backend(discovery=True).search_tools(query, toolkit=toolkit, limit=limit)
 
 
-def describe_tool(toolkit: str, function: str | None = None) -> dict[str, object]:
-    """Read a tool's description and schema.
+def describe_tool(toolkit: str, function: str | None = None) -> dict[str, object] | list[dict[str, object]]:
+    """Read one tool's description and schema, or all descriptors for a multi-function toolkit.
 
-    Pass TOOLKIT.FUNCTION or TOOLKIT with a separate function; a single-function TOOLKIT can stand alone.
+    Pass TOOLKIT.FUNCTION or TOOLKIT with a separate function for one descriptor; a single-function TOOLKIT can stand alone.
     """
     return _inline_backend(discovery=True).describe_tool(toolkit, function)
 
@@ -967,6 +1194,13 @@ def log(text: str) -> None:
     _gateway().log(str(text))
 
 
+def status(text: str | None) -> None:
+    """Replace the run's live progress text, or clear it with None or an empty string."""
+    _current_lane("status")
+    normalized = None if text is None else str(text).strip() or None
+    _gateway().status(normalized)
+
+
 def now() -> datetime:
     """Return the current UTC time, remembered across resume."""
     _require_durable("now")
@@ -994,22 +1228,53 @@ def inbox(wait_seconds: float = 0) -> dict[str, object]:
     return cast("dict[str, object]", _call("inbox", {"wait_seconds": wait}))
 
 
-class state:  # noqa: N801 - public SDK namespace matching the spec (`state.get` / `state.set`).
+class _VersionedState(TypedDict):
+    found: bool
+    value: object
+    version: int
+
+
+class state:  # noqa: N801 - public SDK namespace.
     """The run's shared values, also readable and writable by its agents."""
 
     @staticmethod
     def get(key: str, default: object = None) -> object:
-        """Return the shared JSON value stored under *key* directly, or *default* when absent (unlike agent get_shared_state, which returns {key, found, value})."""
+        """Return the shared JSON value stored under *key* directly, or *default* when absent."""
         _current_lane("state")
         entry = cast("dict[str, object]", _call("state", {"op": "get", "key": str(key)}))
         return entry["value"] if entry.get("found") else default
 
     @staticmethod
-    def set(key: str, value: object) -> None:
-        """Store any JSON value (pass the value directly; don't json.dumps it) under *key* in shared state; last write wins, so pick one writer per key."""
+    def get_versioned(key: str) -> _VersionedState:
+        """Return {found, value, version}; an absent key has value None and version 0."""
+        _current_lane("state")
+        # A distinct call digest prevents replaying a historical state.get result that has no version.
+        return cast("_VersionedState", _call("state", {"op": "get_versioned", "key": str(key)}))
+
+    @staticmethod
+    @overload
+    def set(key: str, value: object, *, expected_version: None = None) -> None: ...
+
+    @staticmethod
+    @overload
+    def set(key: str, value: object, *, expected_version: int) -> dict[str, object]: ...
+
+    @staticmethod
+    def set(key: str, value: object, *, expected_version: int | None = None) -> dict[str, object] | None:
+        """Write a JSON value under *key* and return None when unconditional.
+
+        With *expected_version*, create only if absent (0) or update only on a match (>0).
+        Return {key, saved, version} on success or {key, saved: False, conflict: True, version} on conflict.
+        On conflict, call state.get_versioned(key) again before retrying.
+        """
         _current_lane("state")
         json.dumps(value, allow_nan=False)
-        _call("state", {"op": "set", "key": str(key), "value": value})
+        # A distinct operation makes older gateways reject CAS instead of writing unconditionally.
+        args = {"op": "set" if expected_version is None else "set_versioned", "key": str(key), "value": value}
+        if expected_version is not None:
+            args["expected_version"] = expected_version
+        result = _call("state", args)
+        return None if expected_version is None else cast("dict[str, object]", result)
 
 
 def _submit_group(
@@ -1056,7 +1321,8 @@ def run(name: str, args: object = None) -> object:
     if lane.path.count(":run") >= _MAX_RUN_DEPTH:
         msg = f"Nested run() depth limit ({_MAX_RUN_DEPTH}) exceeded."
         raise WorkflowError(msg)
-    raw, sha256 = _gateway().source(name)
+    planned_key = f"{lane.path}@{lane.next_index}"
+    raw, sha256 = _gateway().source(name, key=planned_key)
     key = _next_key()
     child_path = f"{lane.path}/{key.rpartition('@')[2]}:run"
     _submit_group(key, {"op": "run", "name": name, "source_sha256": sha256}, lane, [child_path])
@@ -1071,7 +1337,7 @@ def run(name: str, args: object = None) -> object:
         sys.modules.pop(module_name, None)
 
 
-def run_workflow(source_path: str) -> None:
+def run_workflow(source_path: str, *, fresh_attempt: bool = False) -> None:
     """Load the script as the module `__workflow__`, call its `main(args)` and report what it returned or raised.
 
     MindRoom's launcher calls this once per attempt; a script never does.
@@ -1079,7 +1345,7 @@ def run_workflow(source_path: str) -> None:
     gateway = _gateway()
     try:
         main = _load_main(Path(source_path).read_bytes(), source_path, "__workflow__")
-        args = gateway.run_info()["args"]
+        args = gateway.run_info(fresh_attempt=fresh_attempt)["args"]
         _local.lane = _Lane("")
         try:
             result = main(args)

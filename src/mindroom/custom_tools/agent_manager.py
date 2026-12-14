@@ -12,8 +12,8 @@ import yaml
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.main import config_validation_summary
-from mindroom.custom_tools.attachments import read_context_attachment
-from mindroom.media_delivery import MAX_SOURCE_BYTES
+from mindroom.custom_tools.attachments import AttachmentReadError, read_context_attachment
+from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
 from mindroom.personal_agents import (
     delete_created_agent,
     generated_agent_settings,
@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
+
+__all__ = ["AgentManagerTools"]
 
 _WRITE_ACTION_FIELDS: dict[str, str] = {
     "create": "name display_name role instructions tools",
@@ -86,7 +88,7 @@ class AgentManagerTools(Toolkit):
         return result
 
     async def agent_settings(self) -> str:
-        """Show this agent's editable settings and the toolkit names `tools` may use (`allowed_tools`).
+        """Show editable settings, current tools, and `allowed_tools` for tool additions.
 
         Takes no arguments. Call it before `agent_manager_write(action="update", ...)`. Only this agent's owners may ask.
         """
@@ -113,7 +115,7 @@ class AgentManagerTools(Toolkit):
 
         Actions:
         - `create`: Create an agent for the person asking with `name`, `display_name`, `role`, and optional `instructions` and `tools` (toolkit names you have, such as `calculator`, never function names; omit to inherit yours).
-        - `update`: Change this agent's `display_name`, `role`, `instructions`, or `tools` (plus `co_owners` for a created agent) via `changes`; call `agent_settings` first, send only changed fields, and pass null to restore the base value.
+        - `update`: Change `display_name`, `role`, `instructions`, or `co_owners` (created agents only) via `changes`. Use `add_tools` and `remove_tools` lists for tool changes; `tools: null` restores base tools instead. Call `agent_settings` first; null restores any edited field.
         - `set_avatar`: Set this agent's Matrix profile picture from an attached PNG, JPEG, GIF, or WebP image (`attachment_id`, such as `att_...`), cropped to its center square.
         - `delete`: Delete this created agent (only its owner may do this; its Matrix account stays, so the name stays taken).
         """
@@ -163,13 +165,13 @@ class AgentManagerTools(Toolkit):
             if not changes:
                 return "Error: no changes given"
             try:
-                await self._run(update_generated_agent, agent_name=self.agent_name, changes=changes)
+                summary = await self._run(update_generated_agent, agent_name=self.agent_name, changes=changes)
             except ValueError as exc:
                 return f"Error: {config_validation_summary(exc)}"
-            return f"Updated {self.agent_name}: {', '.join(changes)}."
+            return f"Updated {self.agent_name}: {', '.join(summary)}."
         try:
             if action == "create" and name is not None and display_name is not None and role is not None:
-                user_id = await self._run(
+                user_id, room_id = await self._run(
                     provision_created_agent,
                     creator=self.agent_name,
                     name=name,
@@ -179,7 +181,9 @@ class AgentManagerTools(Toolkit):
                     tools=tools,
                 )
                 message = (
-                    f"Created {user_id}. Invite {user_id} to a room to talk to it; it accepts invites from its owners."
+                    f"Created {user_id} and invited you to its private room {room_id}."
+                    if room_id is not None
+                    else f"Created {user_id}. Invite {user_id} to a room to talk to it; it accepts invites from its owners."
                 )
             elif action == "set_avatar" and attachment_id is not None:
                 context = require_tool_runtime_context()
@@ -205,13 +209,15 @@ class AgentManagerTools(Toolkit):
         if context.recipient != self.agent_name:
             msg = f"{self.agent_name} can change its avatar only when it answers as itself, not through {context.recipient}"
             raise ValueError(msg)
-        image, error = await asyncio.to_thread(
+        loaded = await asyncio.to_thread(
             read_context_attachment,
             context,
             attachment_id,
-            byte_limit=MAX_SOURCE_BYTES,
+            byte_limit=MAX_IMAGE_SOURCE_BYTES,
             limit_label="avatar",
         )
-        if image is None:
-            raise ValueError(error)
-        return image
+        match loaded:
+            case AttachmentReadError(message=message):
+                raise ValueError(message)
+            case (_, image):
+                return image

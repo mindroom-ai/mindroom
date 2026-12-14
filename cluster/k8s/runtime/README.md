@@ -250,7 +250,9 @@ knowledgeStorage:
 ```
 
 On an existing install, these volumes start empty, so copy the data first as described for [Runtime State Storage](#runtime-state-storage).
-Copy every `sessions/` directory, such as `agents/<name>/sessions/` and `teams/<name>/sessions/`, to the same relative path on the sessions volume; otherwise agents and teams start new, empty session databases while the old ones stay unused on `storage`.
+For storage format v2, copy `agent_state/agents/<name>/sessions/` and `agent_state/private_instances/<scope>/<name>/sessions/` from the primary volume to `agents/<name>/sessions/` and `private_instances/<scope>/<name>/sessions/` on the sessions volume. Omit the `agent_state/` prefix on the destination; volumes not yet relocated do not have that prefix on the source either.
+If another startup migration withheld the v2 stamp, check `tracking/agent_state_migrated.json` and `agent_state/` for completed relocation before copying sessions.
+Copy other `sessions/` directories, such as `teams/<name>/sessions/` and `system/sessions/`, to the same relative paths on the sessions volume. Without these copies, MindRoom starts new databases and leaves the old sessions unused on `storage`.
 Copy the contents of `knowledge_db/` to the root of the knowledge volume too, or MindRoom rebuilds each index from its sources and repeats every embedding call, as described in [Rebuildable data](../../../docs/deployment/kubernetes.md#rebuildable-data).
 
 ## Content Bundles
@@ -847,7 +849,9 @@ workers:
   Point it at a Secret the chart does not manage; the chart rejects `<fullname>-api-key`, which it stops rendering once the option is set.
   To keep the current key, copy it from `<fullname>-api-key` into that Secret before switching.
   A `MINDROOM_API_KEY` from `env.extra` or `env.envFrom` also takes precedence over the generated key, but the chart then still renders the unused generated Secret.
-  `apiAuth.allowUnauthenticatedPrimary: true` removes the key and is unsafe unless other primary API authentication is configured.
+  `apiAuth.allowUnauthenticatedPrimary: true` skips the chart-generated key and automatic non-loopback key generation.
+  It does not override credentials from `env.extra` or `env.envFrom`, or skip runtime checks for dedicated workers.
+  Enable it only when another authentication layer protects the primary API.
 - Set `workers.sandbox.credentialsEncryptionKey.existingSecret` when encrypted credential storage is enabled so the primary runtime receives the Secret-backed key.
 - `workers.backend: static_runner` adds a sandbox-runner sidecar to the runtime pod.
   It requires Kubernetes native sidecars (enabled by default in 1.29+), so the API port stays reserved across primary-container restarts and the primary still sees the original TCP peer address.

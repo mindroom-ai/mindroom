@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,7 +12,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import ROUTER_AGENT_NAME
-from mindroom.hooks import HookContext
+from mindroom.hooks.context import HookContext
 from mindroom.hooks.matrix_admin import build_hook_matrix_admin
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
@@ -22,14 +21,10 @@ from mindroom.matrix.invited_rooms_store import invited_rooms_path, load_invited
 from mindroom.matrix.room_cleanup import cleanup_all_orphaned_bots
 from mindroom.matrix.users import AgentMatrixUser
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    install_runtime_journal_support,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.identity_helpers import entity_ids, persist_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -68,14 +63,6 @@ def _router_user(user_id: str) -> AgentMatrixUser:
         display_name="Router",
         password=TEST_PASSWORD,
     )
-
-
-def test_hooks_package_reexports_hook_matrix_admin_api() -> None:
-    """The public hooks package should export the matrix admin hook API."""
-    hooks = importlib.import_module("mindroom.hooks")
-
-    assert hasattr(hooks, "HookMatrixAdmin")
-    assert hasattr(hooks, "build_hook_matrix_admin")
 
 
 @pytest.mark.asyncio

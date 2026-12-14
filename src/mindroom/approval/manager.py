@@ -20,32 +20,33 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.contacts.parties import party_name, resolve_target
 from mindroom.entity_resolution import owner_matrix_id
-from mindroom.event_journal import (
-    SCHEDULED_APPROVAL_WINDOW_NS,
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey
+from mindroom.event_journal.approval_cards import (
     TIMEOUT_REASON,
     ApprovalCardReservation,
     ApprovalCardView,
     ApprovalDecisionMetadata,
-    BackgroundApprovalDecision,
-    CallKey,
-    DeliveryStage,
+)
+from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
+from mindroom.event_journal.scheduled_approvals import (
+    SCHEDULED_APPROVAL_WINDOW_NS,
     ScheduledCall,
-    ScheduledCallBinding,
     ScheduledCallClaim,
     ScheduledCallOutcome,
     ScheduledCallRefusal,
 )
-from mindroom.event_journal.identity import journal_principal_id
-from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
 from mindroom.logging_config import get_logger
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.redaction import nests_beyond_redaction_depth, redact_sensitive_data, truncate_review_text
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import (
     AUTO_APPROVE_OPTIONS,
     EXACT_ARGUMENTS,
     SCHEDULED_SCOPE_OPTIONS,
     ApprovalGrantScope,
     ApprovalOperation,
+    ScheduledCallBinding,
     approval_timestamp,
     valid_auto_approve_seconds,
 )
@@ -59,14 +60,25 @@ if TYPE_CHECKING:
     from mindroom.approval.transport import ApprovalMatrixTransport
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import (
-        ApprovalDeliveryView,
-        DecisionStatus,
-        EventJournalStore,
-        RecordedApprovalDecision,
-        ScheduledApprovalArmState,
-    )
+    from mindroom.event_journal.approval_calls import DecisionStatus
+    from mindroom.event_journal.approval_cards import RecordedApprovalDecision
     from mindroom.event_journal.approval_signals import DecidedCard
+    from mindroom.event_journal.scheduled_approvals import ScheduledApprovalArmState
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.event_journal.views import ApprovalDeliveryView
+
+__all__ = [
+    "RUNTIME_NOT_READY_REASON",
+    "ApprovalActionResult",
+    "ApprovalManager",
+    "ToolApprovalTransportError",
+    "UnverifiableApprovalCardError",
+    "approval_card_store",
+    "exact_approval_preview",
+    "get_approval_store",
+    "initialize_approval_store",
+    "shutdown_approval_manager",
+]
 
 _ResolutionStatus = Literal["approved", "denied"]
 
@@ -195,6 +207,12 @@ def _build_event_arguments(arguments: dict[str, Any]) -> _EventArguments:
     placeholders: dict[str, str] = {}
     full = _build_full_event_arguments(arguments, placeholders)
     return _EventArguments(preview=_build_event_arguments_preview(arguments, placeholders), full=full)
+
+
+def exact_approval_preview(arguments: dict[str, object]) -> bool:
+    """Whether the generic card shows every review argument verbatim, without redaction or truncation."""
+    event_arguments = _build_event_arguments(arguments)
+    return event_arguments.preview == event_arguments.full == arguments
 
 
 def _contact_argument_labels(

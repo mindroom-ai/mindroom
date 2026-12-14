@@ -28,6 +28,10 @@ let
     at-spi2-atk
     at-spi2-core
 
+    # Required for native X11 desktop access
+    libx11
+    libxtst
+
     # Required for pip-installed native extensions (numpy, chromadb, etc.)
     stdenv.cc.cc.lib
     zlib
@@ -51,7 +55,7 @@ pkgs.mkShell {
     ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
       export PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
       export PUPPETEER_EXECUTABLE_PATH=${pkgs.chromium}/bin/chromium
-      export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.zlib ]}:$LD_LIBRARY_PATH"
+      export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.zlib pkgs.libx11 pkgs.libxtst ]}:$LD_LIBRARY_PATH"
       echo "Linux Chromium available: $PUPPETEER_EXECUTABLE_PATH"
     ''}
 

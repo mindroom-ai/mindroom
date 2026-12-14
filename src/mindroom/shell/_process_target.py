@@ -14,6 +14,15 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+__all__ = [
+    "ProcessScope",
+    "command_processes_exist",
+    "kill_command_processes",
+    "make_scope_unit_name",
+    "parse_probe_slice_cgroup_dir",
+    "signal_command",
+]
+
 _PROC_ROOT = Path("/proc")
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
 _SELF_CGROUP_PATH = Path("/proc/self/cgroup")

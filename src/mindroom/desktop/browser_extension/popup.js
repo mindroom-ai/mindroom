@@ -40,12 +40,16 @@ async function sendAction(action, extra = {}) {
   }
 }
 
+function renderReload(version) {
+  els.update.classList.toggle("hidden", !version);
+  els.updateText.textContent = version ? `Extension v${version} available` : "";
+}
+
 function render(status) {
   els.browser.textContent = status.browserName || "Chromium";
   const version = status.extensionVersion || manifestVersion;
   els.version.textContent = version ? `v${version}` : "";
-  els.update.classList.toggle("hidden", !status.outdated);
-  els.updateText.textContent = status.outdated ? `Extension v${status.bundledExtensionVersion} available` : "";
+  renderReload(status.reloadVersion);
 
   const online = Boolean(status.connected && status.relayConnected);
   els.pill.className = "pill";
@@ -65,9 +69,10 @@ function render(status) {
   els.activateBtn.disabled = !online || activeBrowser;
   els.activateBtn.textContent = activeBrowser ? "Active Browser" : "Use This Browser";
   const active = status.activeTab;
-  els.attachBtn.disabled = !online || status.paused || !active || !active.attachable || active.attached;
+  els.attachBtn.disabled = !online || status.paused || !active || active.agentPopup || !active.attachable || active.attached;
   const restricted = online && !status.paused && active && !active.attachable;
-  els.attachBtn.textContent = restricted ? "Restricted Page" : active?.attached ? "Active Tab Attached" : "Attach Active Tab";
+  els.attachBtn.textContent = active?.agentPopup ? "Refused Popup"
+    : restricted ? "Restricted Page" : active?.attached ? "Active Tab Attached" : "Attach Active Tab";
 
   const attached = status.attachedTabs || [];
   const agentCount =
@@ -127,3 +132,10 @@ chrome.runtime.onMessage?.addListener((message) => {
   if (message?.t === "hubInfoChanged") void sendAction("getStatus");
 });
 void sendAction("getStatus");
+// The installer may update files while this popup is open, without a relay reconnect.
+setInterval(async () => {
+  try {
+    const response = await chrome.runtime.sendMessage({ action: "checkReload" });
+    if (response?.ok) renderReload(response.status.reloadVersion);
+  } catch { /* The extension may be reloading. */ }
+}, 2000);

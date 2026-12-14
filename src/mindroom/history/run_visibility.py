@@ -10,6 +10,8 @@ if TYPE_CHECKING:
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import AnyRunRecord
 
+__all__ = ["NON_VISIBLE_RUN_STATUSES", "is_model_history_visible_run", "replays_in_scope", "run_in_scope"]
+
 # A paused, stopped, or failed run is not part of the conversation the model sees.
 NON_VISIBLE_RUN_STATUSES = frozenset({RunStatus.paused, RunStatus.cancelled, RunStatus.error})
 

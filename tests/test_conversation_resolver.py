@@ -22,34 +22,37 @@ from mindroom.constants import ATTACHMENT_IDS_KEY, FORK_CONTENT_KEY, ROUTER_AGEN
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal import (
+from mindroom.event_journal.models import (
     ConversationCursor,
     ConversationPage,
     EventClass,
-    EventJournalStore,
     EventKind,
     RefreshRequest,
     VisibleMessage,
 )
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.relation_lookup import RelationLookup
+from mindroom.matrix.thread_forks import has_deferred_cross_room_fork
+from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.message_target import MessageTarget
 from mindroom.thread_utils import get_agents_in_thread
 from mindroom.turn_origin import TurnTrust
-from tests.conftest import (
+from tests.identity_helpers import persist_entity_accounts
+from tests.matrix_state_helpers import room_state_from_room
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    make_ingress_facts,
     make_matrix_client_mock,
     make_relation_lookup,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import persist_entity_accounts
+from tests.support.turn_inputs import make_ingress_facts
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -156,6 +159,7 @@ def _resolver(
             matrix_id=registry.current_id("general"),
             relations=relations or make_relation_lookup(),
             conversation_reader=conversation_reader or _conversation_reader(),
+            claimed_command_events=AsyncMock(return_value=frozenset()),
         ),
     )
 
@@ -780,6 +784,7 @@ async def _resolver_on_a_cold_journal(
                 agent_name="general",
                 matrix_id=registry.current_id("general"),
                 relations=RelationLookup(store=principal, runtime=runtime),
+                claimed_command_events=store.command_events_among,
                 conversation_reader=ConversationReader(
                     store=principal,
                     hydrator=ConversationHydrator(
@@ -1224,103 +1229,73 @@ def _cross_room_fork_pages() -> dict[tuple[str, str], tuple[VisibleMessage, ...]
 
 
 @pytest.mark.asyncio
-async def test_cross_room_fork_authorized_denied_and_deferred_to_strict(config: Config) -> None:
-    """Authorized cross-room fork loads stamped prefix; denied omits without degrading; DEFERRED retries strictly."""
+@pytest.mark.parametrize("local_unread", [False, True])
+async def test_dispatch_defers_cross_room_fork_without_discarding_local_history(
+    config: Config,
+    *,
+    local_unread: bool,
+) -> None:
+    """Only an unhydrated local thread needs a strict read before planning."""
+    reader = _room_aware_reader(_cross_room_fork_pages())
+    reader.may_have_unread_history.return_value = local_unread  # type: ignore[attr-defined]
+    resolver = _resolver(config, conversation_reader=reader)
+    client = resolver.deps.runtime.client
+    assert client is not None
+    client.room_get_state = AsyncMock()
+    claims = resolver.deps.claimed_command_events
+    assert isinstance(claims, AsyncMock)
+    claims.return_value = frozenset({_FORK})
+
+    context = await resolver.extract_dispatch_context(
+        _room(),
+        _threaded_event(),
+        thread_id=_FORK,
+        requester_id=_HUMAN_USER_ID,
+    )
+
+    assert isinstance(context.thread_history, ThreadHistoryResult)
+    assert context.thread_history.is_full_history
+    assert has_deferred_cross_room_fork(context.thread_history)
+    assert context.requires_model_history_refresh
+    assert [m.event_id for m in context.planning_thread_history] == [_FORK]
+    assert not context.planning_thread_history_unavailable
+    assert context.command_event_ids == frozenset({_FORK})
+    claims.assert_awaited_once_with(_ROOM_ID, (_FORK,))
+    client.room_get_state.assert_not_awaited()
+    assert [
+        (call.kwargs["room_id"], call.kwargs["thread_id"])
+        for call in reader.read_strict.await_args_list  # type: ignore[attr-defined]
+    ] == ([(_ROOM_ID, _FORK)] if local_unread else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authorized", [True, False])
+async def test_strict_cross_room_fork_uses_authoritative_state(config: Config, *, authorized: bool) -> None:
+    """A strict read includes authorized history even with an unsynced cache, but never leaks a denied prefix."""
     reader = _room_aware_reader(_cross_room_fork_pages())
     resolver = _resolver(config, conversation_reader=reader)
     client = resolver.deps.runtime.client
     assert client is not None
     client.user_id = _BOT_USER_ID
-    client.room_get_state_event = AsyncMock(
-        side_effect=lambda room_id, event_type, state_key="": (
-            nio.RoomGetStateEventResponse(
-                {"history_visibility": client.rooms[room_id].history_visibility},
-                event_type,
-                state_key,
-                room_id,
-            )
-            if event_type == "m.room.history_visibility" and room_id in client.rooms
-            else nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND")
-        ),
-    )
-    client.room_get_state = AsyncMock(
-        side_effect=lambda room_id: (
-            nio.RoomGetStateResponse(
-                room_id=room_id,
-                events=[
-                    {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
-                    for user_id in client.rooms[room_id].users
-                ],
-            )
-            if room_id in client.rooms
-            else nio.RoomGetStateError("forbidden")
-        ),
-    )
+    joined = (_BOT_USER_ID, _HUMAN_USER_ID)
+    source = _cross_room_matrix_room(_SOURCE_ROOM_ID, joined=joined)
+    target = _cross_room_matrix_room(_ROOM_ID, joined=joined if authorized else (*joined, "@outsider:localhost"))
+    client.rooms = {
+        _SOURCE_ROOM_ID: _cross_room_matrix_room(_SOURCE_ROOM_ID, joined=(_BOT_USER_ID,), members_synced=False),
+        _ROOM_ID: target,
+    }
+    server_state = {_SOURCE_ROOM_ID: room_state_from_room(source), _ROOM_ID: room_state_from_room(target)}
+    client.room_get_state = AsyncMock(side_effect=server_state.__getitem__)
 
-    # 1) Authorized: source and target share the same human requester and agent.
-    source_room = _cross_room_matrix_room(_SOURCE_ROOM_ID, joined=(_BOT_USER_ID, _HUMAN_USER_ID))
-    target_room = _cross_room_matrix_room(_ROOM_ID, joined=(_BOT_USER_ID, _HUMAN_USER_ID))
-    client.rooms = {_SOURCE_ROOM_ID: source_room, _ROOM_ID: target_room}
-
-    event = _event({"body": "go on", "m.relates_to": {"rel_type": "m.thread", "event_id": _FORK}})
-    allowed_ctx = await resolver.extract_dispatch_context(
-        target_room,
-        event,
+    context = await resolver.extract_message_context(
+        target,
+        _threaded_event(),
         thread_id=_FORK,
         requester_id=_HUMAN_USER_ID,
     )
-    assert [(m.room_id, m.event_id) for m in allowed_ctx.thread_history] == [
-        (_SOURCE_ROOM_ID, _PARENT),
-        (_SOURCE_ROOM_ID, _AGENT_REPLY),
-        (None, _FORK),
-    ]
-    assert not allowed_ctx.requires_model_history_refresh
 
-    # 2) Denied (outsider joined in target room): zero parent messages, NOT degraded, parent never read.
-    reader.read.reset_mock()  # type: ignore[attr-defined]
-    reader.read_strict.reset_mock()  # type: ignore[attr-defined]
-    target_with_outsider = _cross_room_matrix_room(
-        _ROOM_ID,
-        joined=(_BOT_USER_ID, _HUMAN_USER_ID, "@outsider:localhost"),
-    )
-    client.rooms = {_SOURCE_ROOM_ID: source_room, _ROOM_ID: target_with_outsider}
-    denied_ctx = await resolver.extract_dispatch_context(
-        target_with_outsider,
-        event,
-        thread_id=_FORK,
-        requester_id=_HUMAN_USER_ID,
-    )
-    assert [m.event_id for m in denied_ctx.thread_history] == [_FORK]
-    assert not denied_ctx.requires_model_history_refresh
-    assert not denied_ctx.planning_thread_history_unavailable
-    assert [
-        (call.kwargs["room_id"], call.kwargs["thread_id"])
-        for call in reader.read_strict.await_args_list  # type: ignore[attr-defined]
-    ] == [(_ROOM_ID, _FORK)]
-
-    # 3) DEFERRED in NONBLOCKING (source room cache incomplete) upgrades to STRICT, reading authoritative room_get_state.
-    reader.read.reset_mock()  # type: ignore[attr-defined]
-    reader.read_strict.reset_mock()  # type: ignore[attr-defined]
-    source_unsynced = _cross_room_matrix_room(_SOURCE_ROOM_ID, joined=(_BOT_USER_ID,), members_synced=False)
-    client.rooms = {_SOURCE_ROOM_ID: source_unsynced, _ROOM_ID: target_room}
-    client.room_get_state = AsyncMock(
-        return_value=nio.RoomGetStateResponse(
-            room_id=_SOURCE_ROOM_ID,
-            events=[
-                {"type": "m.room.member", "state_key": _BOT_USER_ID, "content": {"membership": "join"}},
-                {"type": "m.room.member", "state_key": _HUMAN_USER_ID, "content": {"membership": "join"}},
-            ],
-        ),
-    )
-    upgraded_ctx = await resolver.extract_dispatch_context(
-        target_room,
-        event,
-        thread_id=_FORK,
-        requester_id=_HUMAN_USER_ID,
-    )
-    assert [(m.room_id, m.event_id) for m in upgraded_ctx.thread_history] == [
-        (_SOURCE_ROOM_ID, _PARENT),
-        (_SOURCE_ROOM_ID, _AGENT_REPLY),
-        (None, _FORK),
-    ]
-    assert reader.read_strict.await_count == 2  # type: ignore[attr-defined]
+    expected_prefix = [(_SOURCE_ROOM_ID, _PARENT), (_SOURCE_ROOM_ID, _AGENT_REPLY)] if authorized else []
+    assert [(m.room_id, m.event_id) for m in context.thread_history] == [*expected_prefix, (None, _FORK)]
+    assert not context.requires_model_history_refresh
+    assert not context.planning_thread_history_unavailable
+    assert reader.read_strict.await_count == (2 if authorized else 1)  # type: ignore[attr-defined]

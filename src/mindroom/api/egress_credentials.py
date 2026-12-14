@@ -17,6 +17,7 @@ from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Requ
 from pydantic import BaseModel, ValidationError
 
 from mindroom.api import config_lifecycle, oauth
+from mindroom.api.app_state import app_state
 from mindroom.api.auth import require_connections_user
 from mindroom.api.config_lifecycle import snapshot_oauth_providers
 from mindroom.api.connection_agents import (
@@ -88,8 +89,29 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.egress_broker.secrets import OAuthAccess, OAuthStatus
-    from mindroom.oauth import OAuthProvider
+    from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+__all__ = [
+    "EgressCredentialAgent",
+    "EgressCredentialService",
+    "EgressCredentialsResponse",
+    "OAuthLogin",
+    "allow_egress_account_reuse",
+    "connect_egress_account",
+    "delete_egress_secret",
+    "delete_user_service_route",
+    "disconnect_egress_account",
+    "egress_services_for_agent",
+    "get_personal_logs",
+    "get_presets",
+    "get_user_service",
+    "list_egress_credentials",
+    "put_egress_secret",
+    "put_user_service",
+    "router",
+    "stop_egress_account_reuse",
+]
 
 router = APIRouter(
     prefix="/api/connections/egress",
@@ -152,7 +174,7 @@ def _check_agent_eligibility(
         agent_name,
         config,
         runtime_paths,
-        config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
+        app_state(request.app).runtime.agent_reply_memberships,
     )
 
 
@@ -160,7 +182,7 @@ def _resolve_agent(request: Request, requester_id: str, agent_name: str) -> Agen
     """Resolve one agent for the requester, or 404 when it is unknown or the requester may not use it."""
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
     config = snapshot.runtime_config
-    memberships = config_lifecycle.app_state(request.app).runtime.agent_reply_memberships
+    memberships = app_state(request.app).runtime.agent_reply_memberships
     agent = (
         None
         if config is None
@@ -315,7 +337,14 @@ async def egress_services_for_agent(
     services = await asyncio.to_thread(agent_services, config, manager, target)
 
     async def row(name: str, service: EgressService) -> EgressCredentialService:
-        oauth_part = await _listed_oauth_status(request, name, service, target, can_manage=can_manage)
+        oauth_part = await _listed_oauth_status(
+            request,
+            name,
+            service,
+            target,
+            can_manage=can_manage,
+            offer_client_setup=True,
+        )
         sources = await egress_service_status(manager, target, service, name, oauth_part)
         return EgressCredentialService(
             name=name,
@@ -348,7 +377,7 @@ async def _listed_oauth_status(
     target: ResolvedWorkerTarget,
     *,
     can_manage: bool,
-    bootstrap: bool = True,
+    offer_client_setup: bool = False,
 ) -> OAuthStatus | None:
     """Return service `name`'s OAuth status as the personal listing shows it, read without a token refresh."""
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
@@ -369,8 +398,7 @@ async def _listed_oauth_status(
             request,
             resolve_oauth_credential_context(provider, runtime_paths, manager, target, config=config),
             refresh=False,
-            # Without `bootstrap`, only a stored OAuth client counts: none is provisioned over the network.
-            bootstrap_client=bootstrap,
+            offer_client_setup=offer_client_setup,
         ),
         reuse_target=lambda _provider: target,
     )
@@ -385,7 +413,7 @@ async def _oauth_logins(request: Request, target: ResolvedWorkerTarget) -> list[
     presets = {name: EgressService.model_validate({"preset": name}) for name in EGRESS_PRESETS}
     statuses = await load_concurrently(
         (
-            functools.partial(_listed_oauth_status, request, name, service, target, can_manage=True, bootstrap=False)
+            functools.partial(_listed_oauth_status, request, name, service, target, can_manage=True)
             for name, service in presets.items()
         ),
         limited=True,
@@ -758,6 +786,7 @@ async def connect_egress_account(
             provider.id,
             agent_name=agent_name,
             credential_service=_account_credential_service(egress_service, provider),
+            egress_flow=True,
         ),
         "Could not start account connection",
     )

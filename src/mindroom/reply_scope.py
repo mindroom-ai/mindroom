@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from mindroom import reply_lifecycle as rl
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS
 from mindroom.event_journal.replies import (
     AppliedTransition,
     ApprovalEnded,
@@ -31,15 +32,16 @@ from mindroom.event_journal.replies import (
     SourcesSettled,
     WakeApproval,
 )
-from mindroom.final_delivery import Cancelled, Failed, FailureCause
+from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_ai_run_progress import ReplyAiRunProgress
+from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_presentation import (
     AGENT_PLACEHOLDER,
-    NoteKind,
     Presentation,
+    ProgressPermission,
     Segment,
     after_restart,
     continued_by,
@@ -52,14 +54,12 @@ from mindroom.reply_presentation import (
 )
 from mindroom.response_sources import ResponseSources
 from mindroom.stop import SpanRegistry
-from mindroom.streaming import ProgressPermission, UnfinishedStreamedReply
-from mindroom.tool_system.call_record import recording_tool_calls
+from mindroom.tool_system.call_record import recording_tool_calls, tool_call_summary_only
+from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.events import (
-    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
     ToolTraceEntry,
     deserialize_tool_trace,
     format_tool_combined,
-    remap_visible_tool_marker_indices,
     serialize_tool_trace,
 )
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
@@ -69,11 +69,37 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 
     from mindroom.cancellation import CancelSource
-    from mindroom.event_journal import ApprovalContinuation, PrincipalStore
+    from mindroom.constants import ToolTracePreviewLimits
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.event_journal.matrix_delivery import ReplyRowEnqueuer
     from mindroom.event_journal.replies import PostCommitEffect
-    from mindroom.tool_system.events import ToolTracePreviewLimits
+    from mindroom.event_journal.store import PrincipalStore
+    from mindroom.final_delivery import TurnEnding
     from mindroom.turn_restrictions import TurnRestrictions
+
+__all__ = [
+    "ClaimRefused",
+    "ReplyRuntime",
+    "ReplyWrite",
+    "ReplyWriteRefusedError",
+    "SpanHandle",
+    "SpanSlot",
+    "approval_note_write",
+    "current_reply_event_id",
+    "current_slot",
+    "current_span",
+    "current_span_stopped",
+    "initial_write",
+    "interrupted_end",
+    "owed_note_write",
+    "pause_decision",
+    "pause_write",
+    "release_decision",
+    "replaced_for_config_change",
+    "suppress_decision",
+    "terminal_source_decision",
+    "terminal_write",
+]
 
 
 @dataclass
@@ -86,8 +112,6 @@ class SpanHandle:
     reply: rl.Reply
     # What earlier spans left above this span's answer.
     base: Presentation
-    # What a stopped attempt showed, for the streamer to continue below.
-    resumed: UnfinishedStreamedReply | None = None
     # The span's last direct progress edit that Matrix accepted and no durable
     # write has recorded yet.
     unconfirmed_progress: rl.ProgressConfirmation | None = None
@@ -102,11 +126,27 @@ class SpanHandle:
     # Live provisional, status-less io.mindroom.ai_run progress for this span's writes.
     ai_run_progress: ReplyAiRunProgress = field(default_factory=ReplyAiRunProgress, repr=False, compare=False)
 
+    silent_schedule: dict[str, str] | None = None
+    goal_effect: Callable[[TurnEnding], rl.SettleGoal | None] | None = None
+
     def __post_init__(self) -> None:
         """Know from the start whether the claimed reply already shows an event."""
         self.note_reply(self.reply)
         if self.reply_model is not None:
             self.ai_run_progress.set_model(self.reply_model)
+
+    def with_goal(self, decide: Decide, ending: TurnEnding) -> Decide:
+        """Snapshot the turn before crossing into the journal worker, and settle only on a winning exit."""
+        if self.goal_effect is None or (effect := self.goal_effect(ending)) is None:
+            return decide
+
+        def settle(reply: rl.Reply, span: rl.Span) -> rl.Transition:
+            transition = decide(reply, span)
+            if not transition.applied or reply.unapplied_stop:
+                return transition
+            return replace(transition, effects=(*transition.effects, effect))
+
+        return settle
 
     def set_reply_model(self, model: Mapping[str, str] | None) -> None:
         """Record the active model payload on this span and its provisional progress."""
@@ -154,36 +194,9 @@ class SpanHandle:
             # A durable write recorded the last progress edit's confirmation.
             self.unconfirmed_progress = None
 
-    def _answer_segment(
-        self,
-        text: str,
-        tool_trace: tuple[ToolTraceEntry, ...],
-        *,
-        team_state: Mapping[str, object] | None = None,
-    ) -> Segment:
-        """Return this span's answer as one segment, its markers counted from one.
-
-        A stream that continues a stopped attempt starts with what that attempt showed; a whole answer is the span's own.
-        """
-        resumed = self.resumed
-        own_text = text
-        own_trace = tool_trace
-        if resumed is not None and text.startswith(resumed.resumed_text):
-            own_text = text.removeprefix(resumed.resumed_text)
-            resumed_count = len(resumed.tool_trace)
-            own_trace = tool_trace[resumed_count:]
-            if resumed_count and own_trace:
-                own_text = remap_visible_tool_marker_indices(
-                    own_text,
-                    {index + resumed_count: index for index in range(1, len(own_trace) + 1)},
-                )
-        return Segment(
-            kind="answer",
-            text=own_text,
-            span_id=self.span.span_id,
-            tool_trace=own_trace,
-            team_state=team_state,
-        )
+    def stopped_work(self) -> Segment | None:
+        """Return the visible stopped work a replay continues below."""
+        return self.base.segments[0] if self.span.kind is rl.SpanKind.REPLAY and self.base.segments else None
 
     def presentation(
         self,
@@ -194,14 +207,14 @@ class SpanHandle:
         trailing_note: Segment | None = None,
     ) -> Presentation:
         """Return the whole reply as it would show with this span's answer so far."""
-        answer = self._answer_segment(text, tool_trace, team_state=team_state)
-        presentation = with_answer(self.base, answer) if answer.text.strip() or answer.tool_trace else self.base
+        answer = Segment(kind="answer", text=text, span_id=self.span_id, tool_trace=tool_trace, team_state=team_state)
+        presentation = with_answer(self.base, answer)
+        return self.with_live_ai_run(replace(presentation, trailing_note=trailing_note))
+
+    def with_live_ai_run(self, presentation: Presentation) -> Presentation:
+        """Overlay the active span's run metadata, or keep what's already shown."""
         ai_run = self.ai_run_progress.payload(fallback_model=self.reply_model)
-        return replace(
-            presentation,
-            trailing_note=trailing_note,
-            ai_run=ai_run if ai_run is not None else presentation.ai_run,
-        )
+        return replace(presentation, ai_run=ai_run) if ai_run is not None else presentation
 
 
 @dataclass
@@ -251,6 +264,10 @@ _RESTART_OUTCOMES = frozenset({rl.SpanOutcome.LOST, rl.SpanOutcome.RELEASED})
 
 def _entry_json(entry: ToolTraceEntry) -> str:
     """Return one tool call as the reply records store it, with whether it failed."""
+    call = current_tool_call()
+    if call is not None and call.function.name == entry.tool_name and not tool_call_summary_only():
+        # Keep the presentation identity in the payload, independently of the unique journal row ID.
+        entry = replace(entry, tool_call_id=call.context.call_id)
     (encoded,) = serialize_tool_trace((entry,), include_internal=True)
     return json.dumps(encoded)
 
@@ -400,6 +417,11 @@ class ReplyRuntime:
         """Return the tool calls these spans recorded, in the order they started."""
         stored = await self.store.replies.tool_calls(span_ids)
         return tuple(deserialize_tool_trace([json.loads(entry) for entry in stored]))
+
+    async def reply_tool_calls(self, reply_id: str) -> tuple[ToolTraceEntry, ...]:
+        """Read what this reply actually executed, including earlier attempts and approvals."""
+        spans = await self.store.replies.spans(reply_id)
+        return await self._span_tool_calls(tuple(span.span_id for span in spans))
 
     async def _interrupted(self, handle: SpanHandle) -> list[rl.Span]:
         """Return the attempts this span takes over, oldest first: the latest spans that left its turn unanswered.
@@ -815,31 +837,14 @@ def _handle_for(
     empty = empty.with_turn_restrictions(canonical.turn_restrictions, shown.turn_restrictions)
     if span.kind in {rl.SpanKind.TURN, rl.SpanKind.REGENERATION}:
         # A first answer starts empty; a regeneration replaces the answer with a fresh body.
-        return SpanHandle(runtime=runtime, span=span, reply=reply, base=replace(empty, segments=()))
+        return SpanHandle(runtime=runtime, span=span, reply=reply, base=empty)
     if span.kind is rl.SpanKind.APPROVAL_RESUME:
         base = continued_by(canonical, span.span_id).with_turn_restrictions(empty.turn_restrictions)
         return SpanHandle(runtime=runtime, span=span, reply=reply, base=base)
     # A replay continues below what the stopped attempt may have shown: its work, then the restart note.
     restarted = after_restart(shown, config_change=config_change)
-    work = restarted.segments[0] if restarted.segments else None
-    base = restarted if work is not None else replace(empty, segments=())
-    resumed = (
-        None
-        if work is None
-        else UnfinishedStreamedReply(work.text, work.tool_trace, restart_note=restarted.segments[-1].text)
-    )
-    return SpanHandle(
-        runtime=runtime,
-        span=span,
-        reply=reply,
-        base=replace(
-            base,
-            placeholder=empty.placeholder,
-            show_tool_calls=empty.show_tool_calls,
-            turn_restrictions=empty.turn_restrictions,
-        ),
-        resumed=resumed,
-    )
+    base = replace(empty, segments=restarted.segments, ai_run=restarted.ai_run)
+    return SpanHandle(runtime=runtime, span=span, reply=reply, base=base)
 
 
 # ---------------------------------------------------------------------------
@@ -873,6 +878,7 @@ class ReplyWrite:
     placeholder_only: bool = False
     # The running span that renders this write, which learns what it committed.
     handle: SpanHandle | None = None
+    silent_schedule: Mapping[str, str] | None = None
     create: ReplyCreation | None = None
     # Records the row coupled to another durable step instead of on its own.
     enqueue: ReplyRowEnqueuer | None = None
@@ -904,6 +910,7 @@ def pause_decision(
     *,
     in_place: bool,
     stage: rl.WriteStage | None,
+    frozen_display: Presentation | None = None,
 ) -> Decide:
     """Return the rule that pauses a span's reply for approval."""
     write = rl.PauseWrite(
@@ -911,6 +918,7 @@ def pause_decision(
         prepared_revision=handle.reply.revision,
         stage=stage,
         confirms=handle.unconfirmed_progress,
+        frozen_display=None if frozen_display is None else encode_presentation(frozen_display),
     )
     return lambda reply, span: rl.pause(
         reply,
@@ -950,6 +958,7 @@ def pause_write(
     *,
     in_place: bool,
     enqueue: ReplyRowEnqueuer,
+    frozen_display: Presentation | None = None,
 ) -> ReplyWrite:
     """Return a reply's pause row, recorded with the continuation that holds the paused run."""
     return ReplyWrite(
@@ -957,7 +966,13 @@ def pause_write(
         handle=handle,
         stage=rl.WriteStage.EDIT,
         shown=shown,
-        decide=pause_decision(handle, shown, in_place=in_place, stage=rl.WriteStage.EDIT),
+        decide=pause_decision(
+            handle,
+            shown,
+            in_place=in_place,
+            stage=rl.WriteStage.EDIT,
+            frozen_display=frozen_display,
+        ),
         enqueue=enqueue,
     )
 
@@ -988,10 +1003,12 @@ def terminal_write(
     shown: Presentation,
     *,
     state: rl.ReplyState,
+    ending: Cancelled | Failed | None = None,
     frozen_display: Presentation | None = None,
 ) -> ReplyWrite:
     """Return the span's terminal row for one reply state, as finish, stopped, or a delivery failure decides it.
 
+    An answer counts as completed at enqueue, even if delivery remains owed.
     ``ACTIVE`` is the note an interruption shows before delivery started: an
     edit that keeps the reply's sources pending.
     """
@@ -1018,7 +1035,7 @@ def terminal_write(
         shown=shown,
         # A note is not a placeholder: a later suppression must not redact it.
         placeholder_only=render_body(shown)[0] == shown.placeholder,
-        decide=decide,
+        decide=handle.with_goal(decide, ending or Completed()),
     )
 
 
@@ -1030,6 +1047,7 @@ def owed_note_write(reply: rl.Reply, span: rl.Span, shown: Presentation, *, span
         span=span,
         stage=rl.WriteStage.EDIT if span_has_final else rl.WriteStage.FINAL,
         shown=shown,
+        silent_schedule=None if reply.owed_write is None else reply.owed_write.silent_schedule,
         decide=lambda current, owner: rl.flush_owed_write(
             current,
             owner,
@@ -1048,6 +1066,7 @@ def approval_note_write(
     *,
     approval_id: str,
     state: rl.ReplyState,
+    silent_schedule: Mapping[str, str] | None = None,
 ) -> ReplyWrite:
     """Return the terminal note a failed approval shows on the reply it paused, before its finish ends the reply."""
     encoded = encode_presentation(shown)
@@ -1056,6 +1075,7 @@ def approval_note_write(
         span=span,
         stage=rl.WriteStage.FINAL,
         shown=shown,
+        silent_schedule=silent_schedule,
         decide=lambda current, owner: rl.approval_failure_note(
             current,
             owner,

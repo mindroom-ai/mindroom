@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["SpotifyTools"]
+
 logger = get_logger(__name__)
 
 _SearchAction = Literal["search", "recommendations", "album_tracks", "artist_top_tracks"]

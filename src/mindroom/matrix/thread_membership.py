@@ -67,6 +67,18 @@ from mindroom.matrix.event_info import EventInfo, event_type_supports_thread_rel
 from mindroom.matrix.thread_diagnostics import is_thread_history_source_degraded
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 
+__all__ = [
+    "RelatedEventUnavailableError",
+    "ThreadMembershipAccess",
+    "ThreadMembershipLookupError",
+    "ThreadResolution",
+    "ThreadResolutionState",
+    "resolve_event_thread_membership",
+    "resolve_related_event_thread_membership",
+    "thread_has_child",
+    "thread_messages_thread_membership_access",
+]
+
 type _ThreadIdLookup = Callable[[str, str], Awaitable[str | None]]
 type _EventInfoLookup = Callable[[str, str], Awaitable[EventInfo | None]]
 type _ThreadRootProofLookup = Callable[[str, str], Awaitable[ThreadResolution]]

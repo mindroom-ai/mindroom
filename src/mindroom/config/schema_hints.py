@@ -12,6 +12,14 @@ from mindroom.redaction import REDACTED, redact_config_text, redact_sensitive_da
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = [
+    "ENV_PLACEHOLDER_PATTERN",
+    "DashboardJsonSchema",
+    "dashboard_hint",
+    "redact_config_for_display",
+    "redaction_marker_location",
+]
+
 # Display redaction shows URL credentials as ``***@host`` instead of the marker.
 # Match a mask anywhere in the authority, so a masked password after a username (``user:***@host``) is refused too.
 _MASKED_URL_USERINFO = re.compile(r"://[^/?#\s]*\*\*\*@")

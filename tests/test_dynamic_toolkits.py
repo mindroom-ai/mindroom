@@ -23,10 +23,6 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools import update_awareness
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.delegation.state import SubagentPersona
-from mindroom.desktop.credentials import (
-    delete_desktop_credentials,
-    save_desktop_credentials,
-)
 from mindroom.llm.messages import system_text
 from mindroom.llm.provider import ToolSpec
 from mindroom.llm.tool_search import resolve_call_tool_calls
@@ -37,14 +33,16 @@ from mindroom.tool_system.agent_tools import resolve_agent_tools, room_turn_offe
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.dynamic_toolkits import DeferredToolkit, defer_toolkit
 from mindroom.tool_system.invocation import ToolCallContext, parse_tool_arguments, run_tool_call
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agent_tool_helpers import call_entrypoint, offered_function, source_toolkit, toolkit_offers
-from tests.conftest import register_test_tool, test_runtime_paths
+from tests.desktop_roster_helpers import disconnect_test_computer, seed_desktop_document
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.plugins import register_test_tool
 from tests.test_generated_agents import _created, _load, _personal, _with_template
 from tests.turn_model_helpers import turn_model
 
@@ -579,7 +577,7 @@ async def test_deferred_desktop_uses_only_requester_agent_credentials(tmp_path: 
     result = await alice_desktop.desktop_read("status")
     assert _tool_payload(result.content)["status"] == "setup_required"
 
-    save_desktop_credentials(
+    seed_desktop_document(
         credentials_manager,
         {
             "device_user_id": "@alice-desktop:example.org",
@@ -591,10 +589,10 @@ async def test_deferred_desktop_uses_only_requester_agent_credentials(tmp_path: 
     )
 
     paired = alice_desktop._current_configuration()
-    assert paired.target is not None
-    assert paired.target.user_id == "@alice-desktop:example.org"
+    assert len(paired.devices) == 1
+    assert paired.devices[0].pin.user_id == "@alice-desktop:example.org"
 
-    save_desktop_credentials(
+    seed_desktop_document(
         credentials_manager,
         {
             "device_user_id": "@alice-rotated:example.org",
@@ -605,15 +603,15 @@ async def test_deferred_desktop_uses_only_requester_agent_credentials(tmp_path: 
         agent_name="code",
     )
     rotated = alice_desktop._current_configuration()
-    assert rotated.target is not None
-    assert rotated.target.user_id == "@alice-rotated:example.org"
+    assert len(rotated.devices) == 1
+    assert rotated.devices[0].pin.user_id == "@alice-rotated:example.org"
 
-    delete_desktop_credentials(
+    disconnect_test_computer(
         credentials_manager,
         requester_id="@alice:example.org",
         agent_name="code",
     )
-    assert alice_desktop._current_configuration().target is None
+    assert alice_desktop._current_configuration().devices == ()
 
 
 @pytest.mark.asyncio
@@ -646,7 +644,7 @@ async def test_native_tool_search_keeps_unconfigured_desktop_safe(tmp_path: Path
     assert _tool_payload(result.content)["status"] == "setup_required"
     assert {"desktop_read", "desktop_control"} <= _native_deferred_names(unpaired)
 
-    save_desktop_credentials(
+    seed_desktop_document(
         get_runtime_credentials_manager(runtime_paths),
         {
             "device_user_id": "@alice-desktop:example.org",
@@ -667,8 +665,8 @@ async def test_native_tool_search_keeps_unconfigured_desktop_safe(tmp_path: Path
     )
     paired_desktop = cast("Any", source_toolkit(offered_function(paired, "desktop_read")))
     paired_configuration = paired_desktop._current_configuration()
-    assert paired_configuration.target is not None
-    assert paired_configuration.target.user_id == "@alice-desktop:example.org"
+    assert len(paired_configuration.devices) == 1
+    assert paired_configuration.devices[0].pin.user_id == "@alice-desktop:example.org"
     assert {"desktop_read", "desktop_control"} <= _native_deferred_names(paired)
 
 
@@ -1034,8 +1032,8 @@ def test_code_mode_only_catalog_normalizes_metadata_descriptions(
 
     assert (
         "Discover and call these toolkits only through `code_mode` (use `search_tools()` and `describe_tool()`):\n"
-        "- calculator\n"
-        "- mcp_demo - Search and read notes."
+        "- calculator [calculate]\n"
+        "- mcp_demo [demo_connection_status, demo_list_tools, demo_call_tool] - Search and read notes."
     ) in _build_prompt(agent)
 
 

@@ -17,6 +17,7 @@ sources no row names at all, for which the blob is the only record.
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -87,6 +88,16 @@ def _mapping(value: object) -> Mapping[str, Any] | None:
     return cast("Mapping[str, Any]", value) if isinstance(value, Mapping) else None
 
 
+def _decode_timestamp(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        timestamp = float(value)
+    except OverflowError:
+        return None
+    return timestamp if math.isfinite(timestamp) else None
+
+
 # LEGACY_COMPAT: Ledger records carrying redaction cleanup obligations.
 # Legacy format: A stored record with pending_redaction_cleanup_event_ids, and revision replay entries with
 # cleanup_pending, naming session cleanup still owed for its tombstoned sources.
@@ -124,7 +135,7 @@ def _decode(raw: object) -> _Decoded | None:
     raw_redacted = stored.get("redacted_source_event_ids", [])
     anchor_event_id = stored.get("anchor_event_id")
     completed = stored.get("completed")
-    timestamp = stored.get("timestamp")
+    timestamp = _decode_timestamp(stored.get("timestamp"))
     response_event_id = stored.get("response_event_id")
     if (
         not isinstance(raw_sources, list)
@@ -133,8 +144,7 @@ def _decode(raw: object) -> _Decoded | None:
         or not isinstance(anchor_event_id, str)
         or not anchor_event_id
         or not isinstance(completed, bool)
-        or not isinstance(timestamp, int | float)
-        or isinstance(timestamp, bool)
+        or timestamp is None
         or (response_event_id is not None and not isinstance(response_event_id, str))
     ):
         return None
@@ -202,7 +212,7 @@ def _decode(raw: object) -> _Decoded | None:
         deleted=frozenset(redacted) | redacted_sources,
         summary_revisions=MappingProxyType(dict(summary_revisions)),
         echo=canonical_optional_string(stored.get("visible_echo_event_id")),
-        timestamp=float(timestamp),
+        timestamp=timestamp,
     )
 
 
@@ -257,8 +267,8 @@ def upgrade_turn_records_to_rows(transaction: Transaction, inspector: SchemaInsp
     _refresh_statistics(transaction, inspector, _STATISTICS_BEFORE_CONVERSION)
     tombstones = _record_redaction_tombstones(transaction) if "redaction_tombstones" in existing_tables else ()
     if "turn_records" in existing_tables:
-        deliveries = _outstanding_final_deliveries(transaction)
-        logins = _agent_logins(transaction)
+        deliveries = outstanding_final_deliveries(transaction)
+        logins = agent_logins(transaction)
         agents = transaction.fetchall("SELECT agent_name FROM turn_records ORDER BY agent_name/*bytes*/")
         for agent_name in dict.fromkeys(str(row["agent_name"]) for row in agents):
             entries = transaction.fetchall(
@@ -266,11 +276,11 @@ def upgrade_turn_records_to_rows(transaction: Transaction, inspector: SchemaInsp
                 "WHERE agent_name = ? ORDER BY index_event_id/*bytes*/",
                 (agent_name,),
             )
-            groups = _groups(
+            groups = group_legacy_turn_records(
                 (str(entry["index_event_id"]), str(entry["anchor_event_id"]), str(entry["record_json"]))
                 for entry in entries
             )
-            converted = _convert(
+            converted = convert_legacy_turn_groups(
                 transaction,
                 agent_name,
                 groups,
@@ -340,7 +350,7 @@ def _forget_statistics(transaction: Transaction, inspector: SchemaInspector, tab
         transaction.execute(f"DELETE FROM sqlite_stat4 WHERE tbl IN ({placeholders})", tuple(tables))  # noqa: S608
 
 
-def _agent_logins(transaction: Transaction) -> dict[str, tuple[str, ...]]:
+def agent_logins(transaction: Transaction) -> dict[str, tuple[str, ...]]:
     """Return each agent's logins that admitted journal events, read once for every agent the upgrade converts."""
     logins: dict[str, list[str]] = {}
     for row in transaction.fetchall("SELECT DISTINCT principal_id FROM journal_events"):
@@ -376,7 +386,7 @@ def _apply_redaction(transaction: Transaction, agent_name: str, room_id: str, ev
     journal.redact_for_agent(transaction, agent_name, room_id=room_id, event_id=event_id, receipt_order=0)
 
 
-def _groups(entries: Iterable[tuple[str, str, str]]) -> list[_Group]:
+def group_legacy_turn_records(entries: Iterable[tuple[str, str, str]]) -> list[_Group]:
     """Group index entries by the exact blob they hold, decoding each blob once.
 
     An entry whose blob ``_decode`` rejects, or does not declare its event,
@@ -400,7 +410,7 @@ def _groups(entries: Iterable[tuple[str, str, str]]) -> list[_Group]:
     return groups
 
 
-def _convert(
+def convert_legacy_turn_groups(
     transaction: Transaction,
     agent_name: str,
     groups: Sequence[_Group],
@@ -640,7 +650,7 @@ def _selections_by_source(record: TurnRecord) -> dict[str, SourceEventRevision]:
     return selections
 
 
-def _outstanding_final_deliveries(transaction: Transaction) -> dict[str, dict[str, str]]:
+def outstanding_final_deliveries(transaction: Transaction) -> dict[str, dict[str, str]]:
     """Return, per agent, each unacknowledged non-AI FINAL delivery recovery can still send, with its room.
 
     A delivery two logins of one agent both hold is ambiguous and left out.
@@ -680,4 +690,11 @@ def _bind_outstanding_delivery(
         turn_rows.bind_final_delivery(transaction, agent_name, delivery_id=anchor, room_id=room_id, turn_key=turn_key)
 
 
-__all__ = ["drop_replaced_indexes", "upgrade_turn_records_to_rows"]
+__all__ = [
+    "agent_logins",
+    "convert_legacy_turn_groups",
+    "drop_replaced_indexes",
+    "group_legacy_turn_records",
+    "outstanding_final_deliveries",
+    "upgrade_turn_records_to_rows",
+]

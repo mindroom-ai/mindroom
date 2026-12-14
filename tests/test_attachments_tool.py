@@ -31,12 +31,12 @@ from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.message_target import MessageTarget
 from mindroom.session_ids import create_session_id
 from mindroom.tool_system.agent_tools import resolve_agent_tools
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
-    get_tool_runtime_context,
     list_tool_runtime_attachment_ids,
     register_tool_runtime_media_attachment,
     tool_runtime_context,
@@ -48,13 +48,8 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
-    bind_runtime_paths,
-    delivered_matrix_event,
-    make_latest_thread_event_id_mock,
-    make_relation_lookup,
-    patch_send_file_outcome,
-)
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_relation_lookup
+from tests.support.delivery import delivered_matrix_event, make_latest_thread_event_id_mock, patch_send_file_outcome
 from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:
@@ -1928,7 +1923,10 @@ async def test_inline_image_rejects_unusable_media(tmp_path: Path, case: str) ->
             "mindroom.custom_tools.attachments.upload_media_bytes_as_mxc_outcome",
             new=AsyncMock(return_value=upload_result),
         ) as upload,
-        patch("mindroom.custom_tools.attachments.MAX_SOURCE_BYTES", 1 if case == "read-limit" else 20 * 1024 * 1024),
+        patch(
+            "mindroom.custom_tools.attachments.MAX_IMAGE_SOURCE_BYTES",
+            1 if case == "read-limit" else 20 * 1024 * 1024,
+        ),
         tool_runtime_context(context),
     ):
         payload = json.loads(await AttachmentTools().attachment("inline_image", attachment_id=record.attachment_id))

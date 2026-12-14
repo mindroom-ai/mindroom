@@ -11,24 +11,20 @@ import pytest_asyncio
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
-from mindroom.event_journal import (
-    EventClass,
-    EventKind,
-    InboundEvent,
-    ProjectedEvent,
-)
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.users import AgentMatrixUser
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_matrix_client_mock,
     runtime_paths_for,
     test_runtime_paths,
-    wrap_extracted_collaborators,
 )
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import wrap_extracted_collaborators
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence

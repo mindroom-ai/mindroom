@@ -10,6 +10,8 @@ from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 if TYPE_CHECKING:
     import httpx
 
+__all__ = ["WorkerProtocolMismatch", "ready_worker_protocol_mismatch", "worker_health_payload"]
+
 
 @dataclass(frozen=True)
 class _WorkerHealthPayload:

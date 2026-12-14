@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import nio
 
+__all__ = ["StateFailure", "is_transient_homeserver_status", "response_http_status", "state_failure"]
+
 _FALLBACK_STATUS = {"M_FORBIDDEN": 403, "M_NOT_FOUND": 404}
 _TRANSIENT_HOMESERVER_HTTP_STATUSES = frozenset({502, 503, 504})
 

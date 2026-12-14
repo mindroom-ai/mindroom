@@ -9,6 +9,8 @@ from mindroom.matrix.large_messages import sidecar_upload_is_usable
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = ["card_approvable"]
+
 
 def card_approvable(content: Mapping[str, Any]) -> bool:
     """Return whether an approval of a prepared card can be honored: a reviewer can see every argument.

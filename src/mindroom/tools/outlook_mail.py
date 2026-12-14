@@ -17,6 +17,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.outlook_mail import OutlookMailTools
 
+__all__ = ["outlook_mail_tools"]
+
 
 @register_tool_with_metadata(
     name="outlook_mail",

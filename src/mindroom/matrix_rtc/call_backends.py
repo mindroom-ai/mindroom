@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from mindroom.matrix_rtc.events import CallMember
     from mindroom.matrix_rtc.focus import SfuGrant
 
+__all__ = ["ResolvedVoiceBackend", "fetch_sfu_grant", "resolve_livekit_service", "resolve_voice_backend"]
+
 logger = get_logger(__name__)
 
 

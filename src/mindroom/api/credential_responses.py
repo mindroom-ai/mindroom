@@ -7,6 +7,8 @@ from typing import Any
 from mindroom.api.credentials_oauth_policy import OAUTH_CLIENT_CONFIG_RESPONSE_FIELDS
 from mindroom.credentials.policy import filter_oauth_credential_fields, looks_like_oauth_credentials
 
+__all__ = ["filter_credentials_for_response", "filter_oauth_client_config_for_response"]
+
 
 def _filter_internal_keys(credentials: dict[str, Any]) -> dict[str, Any]:
     """Remove internal metadata keys (prefixed with _) from credentials."""

@@ -23,29 +23,21 @@ from typing import TYPE_CHECKING, Any
 
 import nio
 
-from mindroom.constants import (
-    ROUTE_EVENT_TYPE,
-    ROUTE_PROMPT_FILE_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
-    SOURCE_KIND_KEY,
-)
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import (
+from mindroom.dispatch_source import is_silent_wake_content
+from mindroom.event_journal.models import (
     RUNTIME_SOURCE_KINDS,
     TURN_BACKED_KINDS,
     EventKind,
+    JournalEvent,
     SemanticConsumer,
 )
 from mindroom.logging_config import get_logger
-from mindroom.matrix.journal_ingress import (
-    TEXTUAL_MESSAGE_EVENT_TYPE,
-    JournalCorruptionError,
-    parse_journal_event,
-)
+from mindroom.matrix.journal_ingress import TEXTUAL_MESSAGE_EVENT_TYPE, JournalCorruptionError, parse_journal_event
 from mindroom.matrix.media import MATRIX_MEDIA_EVENT_TYPES, MatrixMediaEvent
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, ROUTE_PROMPT_FILE_KEY, SILENT_SCHEDULE_EVENT_TYPE
 from mindroom.pending_event_worker import PendingEventWorker
 from mindroom.router.route_event import parse_route_payload, route_context_extra_content
 from mindroom.runtime_shutdown import GENERIC_SHUTDOWN
@@ -53,11 +45,10 @@ from mindroom.runtime_shutdown import GENERIC_SHUTDOWN
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from mindroom.event_journal import DispatchView, InteractiveSelection
+    from mindroom.event_journal.views import DispatchView
+    from mindroom.interactive_models import InteractiveSelection
     from mindroom.router.route_event import ParsedRoute
     from mindroom.runtime_shutdown import RuntimeShutdownIntent
-
-from mindroom.event_journal import JournalEvent
 
 logger = get_logger(__name__)
 
@@ -499,7 +490,7 @@ def _scheduled_trigger_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFor
     if not isinstance(content, dict):
         msg = "Schedule trigger content is not an object"
         raise TypeError(msg)
-    if content.get(SOURCE_KIND_KEY) != SILENT_SCHEDULE_SOURCE_KIND:
+    if not is_silent_wake_content(content):
         msg = "Schedule trigger has the wrong source marker"
         raise ValueError(msg)
     body = content.get("body")
@@ -510,6 +501,10 @@ def _scheduled_trigger_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFor
         msg = "Schedule trigger body is not a nonempty string"
         raise ValueError(msg)
 
+    relation = content.get("m.relates_to")
+    if isinstance(relation, dict) and relation.get("rel_type") == "m.reference":
+        # Dispatch consumes this in-memory message; the journal and Matrix keep the original reference.
+        content = {**content, "m.relates_to": {**relation, "rel_type": "m.thread"}}
     return _as_message(event, content)
 
 
@@ -624,7 +619,6 @@ def _turn_settles(outcome: TurnDispatchOutcome) -> bool:
 
 
 __all__ = [
-    "TURN_BACKED_KINDS",
     "JournalCallbacks",
     "JournalDispatcher",
 ]

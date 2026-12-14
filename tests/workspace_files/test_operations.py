@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 import pytest
 from fastapi import HTTPException
 
+from mindroom.path_safety import write_resolved_file
 from mindroom.workspace_files import operations
 from mindroom.workspace_files.operations import (
     StaleEtagError,
@@ -132,7 +133,7 @@ def test_a_file_swapped_for_a_pipe_while_it_is_read_answers_400(root: Path, monk
             os.mkfifo(root / "notes.md")
         return status
 
-    monkeypatch.setattr(operations.os, "stat", stat_then_swap)
+    monkeypatch.setattr(os, "stat", stat_then_swap)
 
     assert _status(lambda: read_file(root, "notes.md")) == 400
     assert swapped
@@ -634,7 +635,7 @@ def test_a_change_in_one_workspace_never_waits_for_another(tmp_path: Path, monke
             saved.append(saving.result(timeout=5))
             real_rmtree(*args, **kwargs)  # type: ignore[arg-type]
 
-        monkeypatch.setattr(operations.shutil, "rmtree", rmtree_while_saving)
+        monkeypatch.setattr(shutil, "rmtree", rmtree_while_saving)
         delete(first, "build")
 
     assert saved
@@ -656,7 +657,7 @@ def test_a_folder_made_during_a_delete_lands_after_it(root: Path, monkeypatch: p
                 makings[0].result(timeout=0.2)
             real_rmtree(*args, **kwargs)  # type: ignore[arg-type]
 
-        monkeypatch.setattr(operations.shutil, "rmtree", rmtree_while_making)
+        monkeypatch.setattr(shutil, "rmtree", rmtree_while_making)
         delete(root, "build")
         makings[0].result(timeout=5)
 
@@ -666,7 +667,7 @@ def test_a_folder_made_during_a_delete_lands_after_it(root: Path, monkeypatch: p
 def test_a_delete_during_a_save_lands_after_it(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A save that passed its etag check can't bring back a file deleted meanwhile: the delete waits for it."""
     etag = read_file(root, "notes.md").etag
-    real_write = operations.write_resolved_file
+    real_write = write_resolved_file
     deletions = []
 
     with ThreadPoolExecutor(1) as pool:

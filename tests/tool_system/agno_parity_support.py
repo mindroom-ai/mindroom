@@ -86,6 +86,7 @@ _URL = "https://golden.invalid"
 DUMMY_CREDENTIALS: dict[str, dict[str, object]] = {
     "agentql": {"api_key": _KEY},
     "bitbucket": {"username": _KEY, "token": _KEY, "workspace": _KEY, "repo_slug": _KEY},
+    "boxd": {"api_key": _KEY},
     "brightdata": {"api_key": _KEY},
     "browserbase": {"api_key": _KEY, "project_id": _KEY},
     "cartesia": {"api_key": _KEY},

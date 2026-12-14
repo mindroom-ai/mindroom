@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions
 
+__all__ = ["SYSTEM_OUTPUT", "TurnSource"]
+
 
 @dataclass(frozen=True, slots=True)
 class TurnSource:

@@ -9,41 +9,43 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
-from mindroom.constants import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
-from mindroom.final_delivery import FinalDeliveryOutcome, StreamTransportOutcome
-from mindroom.hooks import MessageEnvelope
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.message_target import MessageTarget
-from mindroom.orchestration.runtime import SYNC_RESTART_CANCEL_MSG
+from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE, Segment
+from mindroom.reply_presentation import INTERRUPTED_RESPONSE_NOTE as _INTERRUPTED_RESPONSE_NOTE
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
-from mindroom.streaming import _INTERRUPTED_RESPONSE_NOTE, build_restart_interrupted_body
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.streaming import StreamCompletion
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import (
     TEST_ACCESS_TOKEN,
-    TEST_PASSWORD,
     bind_runtime_paths,
-    install_runtime_journal_support,
     make_matrix_client_mock,
-    message_origin,
-    patch_response_runner_module,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import message_origin
+from tests.support.turn_mocks import patch_response_runner_module
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.final_delivery import FinalDeliveryOutcome
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
     from mindroom.teams.envelope import TeamTurnSpec
 
@@ -177,8 +179,8 @@ async def test_team_non_streaming_has_scheduler_context(tmp_path: Path) -> None:
     [
         pytest.param((), _INTERRUPTED_RESPONSE_NOTE, "corr-team-cancelled", id="cancellation"),
         pytest.param(
-            (SYNC_RESTART_CANCEL_MSG,),
-            build_restart_interrupted_body(""),
+            (_SYNC_RESTART_CANCEL_MSG,),
+            _RESTART_INTERRUPTED_RESPONSE_NOTE,
             "corr-team-restart",
             id="sync-restart",
         ),
@@ -224,13 +226,14 @@ async def test_team_streaming_has_scheduler_context(tmp_path: Path) -> None:
     """Team streaming flow should expose scheduler context to tool calls."""
     bot = _make_bot(tmp_path)
 
-    async def fake_send_streaming_response(*args: object, **_kwargs: object) -> StreamTransportOutcome:
+    async def fake_send_streaming_response(*args: object, **_kwargs: object) -> StreamCompletion:
         response_stream = args[4]
         chunks = [str(chunk) async for chunk in response_stream]
-        return StreamTransportOutcome(
-            last_physical_stream_event_id="$stream_event",
-            rendered_body="".join(chunks),
-            visible_body_state="visible_body",
+        return StreamCompletion(
+            span=Segment(kind="answer", text="".join(chunks)),
+            event_id="$stream_event",
+            acknowledged_body="".join(chunks),
+            acknowledged_visible_state="visible_body",
         )
 
     turns: list[tuple[bool, ResponseTurnContext]] = []

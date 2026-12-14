@@ -9,14 +9,14 @@ from dataclasses import dataclass
 from functools import cache, partial
 from typing import TYPE_CHECKING
 
+from mindroom.browser.destination_proxy import UpstreamTunnelRefusedError, is_loopback, open_upstream_tunnel
 from mindroom.logging_config import get_logger
 from mindroom.server_fetch_url import ServerFetchUrlError, validated_connect_addresses
-from mindroom.worker_computer.browser_proxy import UpstreamTunnelRefusedError, is_loopback, open_upstream_tunnel
 
 if TYPE_CHECKING:
     import ipaddress
 
-    from mindroom.worker_computer.browser_proxy import BrowserEgress
+    from mindroom.browser.destination_proxy import BrowserEgress
 
     _IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
     _IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network

@@ -28,6 +28,8 @@ from mindroom.background_tasks import drain_tasks
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = ["ThreadOffload", "settled"]
+
 
 async def settled[T](work: asyncio.Future[T]) -> T:
     """Await ``work``, never returning while it is still running.
@@ -63,7 +65,8 @@ class ThreadOffload:
     """Own the workers for one backend and every statement handed to them."""
 
     _executor: ThreadPoolExecutor = field(
-        default_factory=lambda: ThreadPoolExecutor(thread_name_prefix="mindroom-event-journal"),
+        # Bound both the thread count and SQLite's per-worker reader caches.
+        default_factory=lambda: ThreadPoolExecutor(max_workers=8, thread_name_prefix="mindroom-event-journal"),
     )
     _running: set[asyncio.Future[Any]] = field(default_factory=set)
 

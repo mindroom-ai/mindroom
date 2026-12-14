@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
     from types import ModuleType
 
+__all__ = ["get_hook_metadata", "hook", "iter_module_hooks"]
 
 _HOOK_METADATA_ATTR = "__mindroom_hook_metadata__"
 

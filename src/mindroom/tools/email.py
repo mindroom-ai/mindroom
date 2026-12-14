@@ -18,6 +18,8 @@ from mindroom.tool_system.declarations import (
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
 
+__all__ = ["email_tools"]
+
 
 class _EmailTools(Toolkit):
     """Send email to a configured recipient via Gmail SMTP."""

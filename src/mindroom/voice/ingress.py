@@ -10,9 +10,8 @@ from uuid import NAMESPACE_URL, uuid5
 
 from mindroom.ai_policy import AIPolicyError
 from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
-from mindroom.coalescing.gate import ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.coalescing.ingress_lanes import IngressRetryError
-from mindroom.coalescing.policy import submission_marker_from_source
 from mindroom.constants import VOICE_RAW_AUDIO_FALLBACK_KEY, VOICE_STT_POLICY_BLOCKED_MESSAGE
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -45,6 +44,7 @@ if TYPE_CHECKING:
     from mindroom.turns.facts import IngressFacts
     from mindroom.voice.readiness import VoiceReadiness
 
+__all__ = ["VoiceIngress", "VoiceIngressDeps"]
 
 _VOICE_HANDOFF_GRACE_SECONDS = 3.0
 
@@ -105,7 +105,6 @@ class VoiceIngress:
         if prepared is not None:
             voice_target = voice_target.with_thread_root(prepared.thread_id)
         admission_key = requester_coalescing_key(room.room_id, coalescing_thread_id, facts.lane_requester_id)
-        marker = submission_marker_from_source(event.source)
 
         ready_task = asyncio.create_task(
             self._ready_voice_event(
@@ -119,12 +118,7 @@ class VoiceIngress:
             ),
             name=f"voice_ready:{room.room_id}:{event.event_id}",
         )
-        ticket.admit_ready(
-            admission_key,
-            ready_task,
-            source_event_id=event.event_id,
-            submission_id=marker.submission_id if marker is not None else None,
-        )
+        ticket.admit_ready(admission_key, ready_task, source_event_id=event.event_id)
         return TurnDispatchOutcome.DEFERRED
 
     async def _ready_voice_event(

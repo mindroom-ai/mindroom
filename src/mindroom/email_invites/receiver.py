@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["register_email_invite_receiver", "revoke_orphaned_sends"]
+
 _CLAIM_EVENT_TYPE = "io.mindroom.email_invite.claim"
 _RESULT_EVENT_TYPE = "io.mindroom.email_invite.result"
 _CLAIM_KEYS = {"version", "request_id", "code"}

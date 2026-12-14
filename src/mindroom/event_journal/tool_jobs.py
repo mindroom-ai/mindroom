@@ -17,6 +17,33 @@ if TYPE_CHECKING:
     from .backend import Row, Transaction
     from .upgrades import SchemaInspector
 
+__all__ = [
+    "TERMINAL_STATUSES",
+    "ListableToolJob",
+    "SavedToolJob",
+    "ToolJobExistsError",
+    "ToolJobSnapshotUpdate",
+    "accept",
+    "delete",
+    "is_workflow_node_payload",
+    "job_delegation_id_from_payload",
+    "load_all",
+    "load_by_delegation_ids",
+    "load_by_id",
+    "load_by_prefix",
+    "load_cold_ids",
+    "load_ended_rooms",
+    "load_expirable",
+    "load_listable",
+    "load_payload",
+    "load_startup",
+    "require_ownership",
+    "save_many",
+    "take_ownership",
+    "tool_job_updated_at_us",
+    "upgrade_tool_jobs_metadata",
+]
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # Statuses after which execution has ended for good, with an outcome a reply can retrieve.
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "denied", "interrupted"})
@@ -48,7 +75,7 @@ class ToolJobExistsError(ValueError):
     """A job with this ID was already accepted."""
 
 
-class ToolJobOwnershipLostError(RuntimeError):
+class _ToolJobOwnershipLostError(RuntimeError):
     """A newer runtime took over the tool jobs, so this one may no longer change them."""
 
 
@@ -241,7 +268,7 @@ def require_ownership(transaction: Transaction, runtime_generation: str) -> None
     )
     if row is None:
         msg = "Another tool job runtime took over this journal."
-        raise ToolJobOwnershipLostError(msg)
+        raise _ToolJobOwnershipLostError(msg)
 
 
 def accept(transaction: Transaction, runtime_generation: str, job_id: str, job_json: str) -> None:
@@ -298,6 +325,12 @@ def load_startup(transaction: Transaction) -> tuple[SavedToolJob, ...]:
     return _saved_jobs(
         transaction.fetchall("SELECT job_id, job_json FROM tool_jobs WHERE NOT cold ORDER BY job_id/*bytes*/"),
     )
+
+
+def load_cold_ids(transaction: Transaction, *, length: int) -> set[str]:
+    """Return cold job IDs of the requested length without reading their snapshots."""
+    rows = transaction.fetchall("SELECT job_id FROM tool_jobs WHERE cold AND length(job_id) = ?", (length,))
+    return {str(row["job_id"]) for row in rows}
 
 
 def load_ended_rooms(transaction: Transaction) -> frozenset[tuple[str, str]]:

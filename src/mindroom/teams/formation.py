@@ -198,9 +198,15 @@ async def select_ad_hoc_team_mode(
         agent_names=", ".join(member_names),
     )
     try:
+        provider = await provider_registry.abuild_model_provider(
+            config,
+            runtime_paths,
+            config.router.model,
+            purpose="routing",
+        )
         result = await asyncio.wait_for(
             complete_prompt(
-                provider_registry.build_model_provider(config, runtime_paths, config.router.model, purpose="routing"),
+                provider,
                 prompt,
                 instructions=["Determine team mode"],
                 schema=_TeamModeDecision,

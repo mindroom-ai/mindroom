@@ -12,41 +12,38 @@ import pytest
 
 from mindroom import interactive
 from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner
-from mindroom.coalescing.gate import CoalescingGate, IngressAdmissionClosedError, LaneSlot, ReadyPendingEvent
-from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
+from mindroom.coalescing.ingress_lanes import LaneSlot, ReceiptLaneKey, _IngressAdmissionClosedError
 from mindroom.coalescing.ingress_ticket import IngressTicket
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, MESSAGE_SOURCE_KIND
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.run_metadata_keys import (
+    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
+    MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
+)
 from mindroom.streaming import send_streaming_response
 from mindroom.turns.dispatch import TurnDispatcher
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    bind_runtime_paths,
-    delivered_matrix_side_effect,
-    install_generate_response_mock,
-    live_turn_claim,
-    make_ingress_facts,
-    make_pending_event,
-    replace_turn_deps,
-    runtime_paths_for,
-    test_runtime_paths,
-    turn_claim_is_live,
-    wrap_extracted_collaborators,
-)
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.streaming_helpers import FakeReplyRecords
+from tests.support.delivery import delivered_matrix_side_effect
+from tests.support.turn_deps import replace_turn_deps, wrap_extracted_collaborators
+from tests.support.turn_inputs import live_turn_claim, make_ingress_facts, make_pending_event, turn_claim_is_live
+from tests.support.turn_mocks import install_generate_response_mock
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Sequence
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
 
 
 async def _wait_for(condition: Callable[[], bool], *, deadline_seconds: float = 0.5) -> None:
@@ -105,7 +102,7 @@ async def test_rejected_readiness_admission_releases_its_claim_once_readiness_en
     class RejectingGate:
         def submit_lane_slot(self, *_args: object, **_kwargs: object) -> None:
             msg = "closed"
-            raise IngressAdmissionClosedError(msg)
+            raise _IngressAdmissionClosedError(msg)
 
         def release_lane_slot(self, slot: LaneSlot) -> None:
             slot.released = True
@@ -117,7 +114,7 @@ async def test_rejected_readiness_admission_releases_its_claim_once_readiness_en
     ready_task = asyncio.create_task(ready())
     await asyncio.sleep(0)
 
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         ticket.admit_ready(
             CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost")),
             ready_task,
@@ -153,7 +150,7 @@ async def test_rejected_readiness_admission_cancelled_before_its_first_step_rele
     ticket = IngressTicket(gate=gate, slot=slot, turn_store=MagicMock(), claim=claim)
     ready_task = asyncio.create_task(ready())
 
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         ticket.admit_ready(
             CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost")),
             ready_task,
@@ -194,7 +191,7 @@ async def test_handle_interactive_selection_threaded_streaming_keeps_reply_targe
 
     room = MagicMock()
     room.room_id = "!test:localhost"
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Which option should I use?",
         selection_key="1",
@@ -219,7 +216,7 @@ async def test_handle_interactive_selection_threaded_streaming_keeps_reply_targe
 
     async def generate_response(
         prompt: str,
-        thread_history: list[object],
+        thread_history: Sequence[object],
         existing_event_id: str | None = None,
         user_id: str | None = None,  # noqa: ARG001
         media: object | None = None,  # noqa: ARG001
@@ -239,7 +236,7 @@ async def test_handle_interactive_selection_threaded_streaming_keeps_reply_targe
         assert response_envelope.target.room_id == room.room_id
         assert response_envelope.target.reply_to_event_id == selection.question_event_id
         assert response_envelope.target.resolved_thread_id == selection.thread_id
-        assert thread_history == []
+        assert not thread_history
         assert existing_event_id == "$ack:localhost"
 
         async def response_stream() -> AsyncIterator[str]:
@@ -256,12 +253,12 @@ async def test_handle_interactive_selection_threaded_streaming_keeps_reply_targe
                 response_stream=response_stream(),
                 existing_event_id=existing_event_id,
                 adopt_existing_placeholder=True,
-                **FakeReplyRecords(edit=mock_edit).hooks(),
+                **FakeReplyRecords().hooks(),
             )
 
         mock_edit.assert_awaited()
-        assert outcome.rendered_body == "Processed selection"
-        return outcome.last_physical_stream_event_id
+        assert outcome.span.text == "Processed selection"
+        return outcome.event_id
 
     generate_response_mock = AsyncMock(side_effect=generate_response)
     install_generate_response_mock(bot, generate_response_mock)
@@ -292,7 +289,7 @@ async def test_handle_interactive_selection_threaded_streaming_keeps_reply_targe
 
 async def _assert_interactive_turn_aliases(
     bot: AgentBot,
-    selection: interactive.InteractiveSelection,
+    selection: InteractiveSelection,
     selection_event_id: str,
 ) -> None:
     """Assert that question and selection IDs resolve to one canonical turn."""

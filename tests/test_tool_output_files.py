@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import os
 import stat
@@ -18,38 +19,33 @@ from structlog.testing import capture_logs
 
 import mindroom.tool_system.output_files as output_files_module
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, resolve_runtime_paths
 from mindroom.custom_tools.filesystem import FilesystemTools
-from mindroom.hooks import (
-    EVENT_TOOL_AFTER_CALL,
-    EVENT_TOOL_BEFORE_CALL,
-    HookRegistry,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.media import Image
 from mindroom.providers.openai.responses_wire import _tool_dicts
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.events import format_tool_combined
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.output_files import (
-    DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
-    OUTPUT_PATH_ARGUMENT,
     ToolOutputFileHandled,
     ToolOutputFilePolicy,
-    _with_optional_output_path,
     saved_tool_output_receipt,
     validate_output_path_syntax,
+    with_optional_output_path,
     write_bytes_to_output_path,
 )
 from mindroom.tool_system.progress import structured_tool_result
-from mindroom.tool_system.tool_function import ToolFunction, ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolFunction, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
 from tests.agent_tool_helpers import detached_policy
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
+
+    from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext
 
 
 def _policy(tmp_path: Path, *, max_bytes: int = 1024 * 1024) -> ToolOutputFilePolicy:
@@ -145,7 +141,7 @@ def _receipt(result: object) -> dict[str, object]:
 
 
 def test_an_optional_output_path_preserves_a_custom_schema_shape() -> None:
-    parameters = _with_optional_output_path(
+    parameters = with_optional_output_path(
         {
             "type": "object",
             "properties": {"attachment_id": {"type": "string", "description": "Context attachment."}},
@@ -999,7 +995,9 @@ def test_large_text_result_auto_saved_without_output_path(tmp_path: Path) -> Non
     assert marker in str(receipt["preview"])
     hint = str(receipt["hint"])
     assert "Do not read this whole file into the conversation." in hint
+    assert "If you have file or shell tools" in hint
     assert "inspect only the lines or fields you need" in hint
+    assert "sandboxed code execution cannot open host files directly" in hint
     assert all(name not in hint for name in ("read_file", "grep", "sed", "read_tool_output"))
     assert raw_output not in str(result.result)
     saved_path = tmp_path / cast("str", receipt["path"])
@@ -1196,7 +1194,7 @@ async def test_before_hook_decline_blocks_tool_execution_and_file_creation(tmp_p
 
 
 def test_workdir_output_path_schema_keeps_description_without_default() -> None:
-    parameters = _with_optional_output_path(
+    parameters = with_optional_output_path(
         {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
         tools_use_workdir=True,
     )
@@ -1324,7 +1322,7 @@ async def test_async_tool_small_result_without_output_path_has_zero_thread_hops(
     async def fail_to_thread(*_args: object, **_kwargs: object) -> object:
         pytest.fail("asyncio.to_thread must not be called on the async fast path")
 
-    monkeypatch.setattr(output_files_module.asyncio, "to_thread", fail_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", fail_to_thread)
 
     assert await function.entrypoint("small") == "small"
     assert await function.entrypoint("small", mindroom_output_path="   ") == "small"

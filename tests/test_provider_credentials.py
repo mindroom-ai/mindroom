@@ -24,7 +24,7 @@ from mindroom.providers.credentials import (
 from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS
 from mindroom.providers.registry import build_model_provider, configured_model
 from mindroom.topic_generator import generate_room_topic_ai
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -62,6 +62,22 @@ def test_missing_model_api_key_provider_honors_model_credentials(tmp_path: Path)
         "unkeyed",
     ]
     assert not model_uses_shared_provider_key("dashboard", config.models["dashboard"], runtime_paths)
+
+
+@pytest.mark.parametrize("nested_key", [None, ""])
+def test_anthropic_client_key_override_shadows_stored_keys(tmp_path: Path, nested_key: str | None) -> None:
+    """An explicit null SDK key only allows process discovery; an empty key suppresses even that."""
+    paths = test_runtime_paths(tmp_path)
+    manager = get_runtime_shared_credentials_manager(paths)
+    manager.save_credentials("anthropic", {"api_key": "stored-shared"})
+    manager.save_credentials("model:default", {"api_key": "stored-dashboard"})
+    model = ModelConfig(provider="anthropic", id="m", extra_kwargs={"client_params": {"api_key": nested_key}})
+    config = Config(models={"default": model})
+
+    assert missing_model_api_key_provider(config, paths, "default") == "anthropic"
+    assert not model_uses_shared_provider_key("default", model, paths)
+    sdk_paths = replace(paths, process_env={"ANTHROPIC_API_KEY": "native-key"})
+    assert missing_model_api_key_provider(config, sdk_paths, "default") == (None if nested_key is None else "anthropic")
 
 
 @pytest.mark.parametrize(

@@ -34,6 +34,20 @@ if TYPE_CHECKING:
     from .approval_continuations import ApprovalContinuation
     from .backend import Transaction
 
+__all__ = [
+    "ApprovalSignals",
+    "DecidedCard",
+    "EndedApproval",
+    "PausedReply",
+    "ShownCard",
+    "decided",
+    "ended",
+    "freed",
+    "load",
+    "paused",
+    "shown",
+]
+
 logger = get_logger(__name__)
 
 
@@ -64,6 +78,8 @@ class ShownCard:
     room_id: str
     # The card's pending content as sent.
     payload: Mapping[str, Any]
+    principal_id: str = ""
+    sender_principal_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +97,8 @@ class DecidedCard:
     created_grant: bool
     # The card's pending content as sent.
     payload: Mapping[str, Any]
+    principal_id: str = ""
+    sender_principal_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

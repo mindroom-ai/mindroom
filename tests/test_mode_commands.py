@@ -34,9 +34,9 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import build_agent_toolkit_worker_target
 from tests.authorization_helpers import make_test_command_handler_context
-from tests.conftest import unwrap_extracted_collaborator
 from tests.identity_helpers import persist_entity_accounts
 from tests.response_runner_helpers import _bot, _plain_request
+from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.test_agent_cli_authority import _runtime_context as _authority_runtime_context
 from tests.test_steward_room_state import ROOM_ID as THREAD_MODE_ROOM_ID
 from tests.test_steward_room_state import room_state as room_state  # noqa: PLC0414

@@ -10,7 +10,8 @@ from aiohttp import ClientError
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from mindroom.api.config_lifecycle import app_state, read_committed_runtime_config
+from mindroom.api.app_state import app_state
+from mindroom.api.config_lifecycle import read_committed_runtime_config
 from mindroom.entity_rooms import get_rooms_for_entity
 from mindroom.matrix.client_room_admin import get_joined_rooms, get_room_name
 from mindroom.matrix.media import MatrixMediaUpstreamError, fetch_matrix_thumbnail, matrix_profile_avatar_uri
@@ -20,14 +21,26 @@ from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix.users import create_agent_http_client
 from mindroom.room_steward import room_steward
 
-router = APIRouter(prefix="/api/matrix", tags=["matrix"])
-_AVATAR_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
-
-
 if TYPE_CHECKING:
     from mindroom import constants
     from mindroom.config.agent import AgentConfig, TeamConfig
     from mindroom.config.main import Config
+
+__all__ = [
+    "AgentRoomsResponse",
+    "AllAgentsRoomsResponse",
+    "RoomLeaveRequest",
+    "get_agent_avatar",
+    "get_agent_rooms",
+    "get_all_agents_rooms",
+    "get_room_avatar",
+    "leave_room_endpoint",
+    "leave_rooms_bulk",
+    "router",
+]
+
+router = APIRouter(prefix="/api/matrix", tags=["matrix"])
+_AVATAR_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 
 
 class RoomLeaveRequest(BaseModel):

@@ -20,6 +20,7 @@ from mindroom.matrix.rooms import (
     ensure_root_space,
     ensure_server_emoji_room,
     ensure_user_in_rooms,
+    is_dm_room,
     reconcile_managed_rooms,
 )
 from mindroom.matrix.state import load_rooms, matrix_state_for_runtime, resolve_room_aliases
@@ -37,11 +38,13 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 
+__all__ = ["RoomSetup", "invite_configured_user_to_managed_rooms", "warn_about_foreign_homeserver_authorities"]
+
 logger = get_logger(__name__)
 
 
 def _filter_concrete_matrix_user_ids(user_ids: set[str], *, warning_message: str) -> set[str]:
-    """Return inviteable Matrix user IDs and log skipped wildcard or placeholder entries."""
+    """Return concrete Matrix user IDs and log skipped wildcard or placeholder entries."""
     concrete_user_ids, skipped = split_concrete_matrix_user_ids(user_ids)
     if skipped:
         logger.warning(warning_message, user_ids=skipped)
@@ -83,6 +86,14 @@ def _root_space_user_ids_to_invite(config: Config) -> set[str]:
     )
 
 
+def _root_space_admin_user_ids(config: Config) -> set[str]:
+    """Return the default room admins eligible for power in the root Space."""
+    return _filter_concrete_matrix_user_ids(
+        set(config.room_defaults.admins),
+        warning_message="Skipping non-concrete membership root-space admin user IDs",
+    )
+
+
 async def invite_configured_user_to_managed_rooms(
     client: nio.AsyncClient,
     config: Config,
@@ -108,7 +119,7 @@ async def invite_configured_user_to_managed_rooms(
     for room_id in target_room_ids:
         try:
             # The joined-member roster does not include pending invites or bans.
-            snapshot = await read_room_state(client, room_id)
+            snapshot = await read_room_state(client, room_id, event_types=("m.room.member",))
             if snapshot is None:
                 continue
             membership = snapshot.events.get(("m.room.member", user_id), {}).get("membership")
@@ -119,13 +130,16 @@ async def invite_configured_user_to_managed_rooms(
 
 
 def warn_about_foreign_homeserver_authorities(config: Config, runtime_paths: RuntimePaths) -> None:
-    """Warn when administrators or managed-room invitees and admins live on another homeserver."""
+    """Warn about foreign platform administrators, room invitees and admins, and root Space admins."""
     server_name = config.get_domain(runtime_paths)
     room_policies = [resolve_room_policy(config, room_key) for room_key in config.managed_room_keys()]
     user_ids = [
         *config.administrators,
         *(user_id for policy in room_policies for user_id in (*policy.invite_users, *policy.admins)),
     ]
+    if config.matrix_space.enabled and room_policies:
+        # Per-room overrides do not change the root Space's admin roster.
+        user_ids.extend(config.room_defaults.admins)
     concrete_user_ids, _ = split_concrete_matrix_user_ids(user_ids)
     foreign_user_ids = sorted(
         user_id for user_id in concrete_user_ids if user_id.split(":", 1)[1].lower() != server_name.lower()
@@ -149,6 +163,8 @@ class RoomSetup:
     refresh_agent_reply_memberships: Callable[[], Awaitable[object]]
     reconcile_room_states: Callable[[], Awaitable[None]]
     publication_allowed: Callable[[], bool] = field(default=lambda: True)
+    excluded_unmanaged_room_ids: Callable[[], Awaitable[set[str] | None]] | None = None
+    on_root_space_ready: Callable[[], None] = field(default=lambda: None)
 
     async def setup(self, bots: list[AgentBot]) -> None:
         """Setup rooms and ensure all bots have correct memberships.
@@ -218,22 +234,41 @@ class RoomSetup:
         return room_ids
 
     async def link_root_space(self, room_ids: dict[str, str]) -> None:
-        """Ensure the optional root Matrix Space exists and link the current managed rooms."""
+        """Reconcile the optional root Space's child links, admins, and invitations."""
         client = self.owner_client()
         config = self.config_provider()
-        if client is None or not config.matrix_space.enabled or not room_ids:
+        if client is None or not config.matrix_space.enabled:
             return
-        root_space_id = await ensure_root_space(client, config, self.runtime_paths, room_ids, admin_user_ids=set())
+        root_space_id = None
+        try:
+            if room_ids:
+                root_space_id = await ensure_root_space(
+                    client,
+                    config,
+                    self.runtime_paths,
+                    room_ids,
+                    admin_user_ids=_root_space_admin_user_ids(config),
+                )
+        except Exception:
+            self._notify_saved_root_space(config)
+            raise
+        self._notify_saved_root_space(config)
+        if root_space_id is None:
+            return
         invite_user_ids = _root_space_user_ids_to_invite(config)
-        if root_space_id is None or not invite_user_ids:
+        if not invite_user_ids:
             return
         # Read members from room state: the durable client's member lookup fails when a sync
         # changes the new Space's membership mid-request, and nothing would retry this invite.
-        snapshot = await read_room_state(client, root_space_id)
+        snapshot = await read_room_state(client, root_space_id, event_types=("m.room.member",))
         if snapshot is None:
             logger.warning("room_invitations_skipped_members_unavailable", room_id=root_space_id)
             return
         await _invite_missing(client, root_space_id, invite_user_ids, snapshot.present_user_ids())
+
+    def _notify_saved_root_space(self, config: Config) -> None:
+        if config.matrix_space.include_personal_rooms and matrix_state_for_runtime(self.runtime_paths).space_room_id:
+            self.on_root_space_ready()
 
     async def ensure_server_emoji_room(self) -> None:
         """Create and maintain the optional server custom emoji room through the owner account."""
@@ -265,11 +300,23 @@ class RoomSetup:
             else None
         )
 
+        read_excluded_unmanaged = self.excluded_unmanaged_room_ids
+        excluded_unmanaged: set[str] | None = set()
         for room_id in joined_rooms:
             configured_bots = configured_bot_user_ids_for_room(config, room_id, self.runtime_paths)
             managed = bool(configured_bots) or is_configured_room(config, room_id, self.runtime_paths)
             if not managed and internal_user_id is None:
                 continue
+            if not managed:
+                if read_excluded_unmanaged is not None:
+                    excluded_unmanaged = await read_excluded_unmanaged()
+                    read_excluded_unmanaged = None
+                if (
+                    excluded_unmanaged is None
+                    or room_id in excluded_unmanaged
+                    or await is_dm_room(client, room_id) is not False
+                ):
+                    continue
 
             snapshot = snapshots.get(room_id)
             current_members = (

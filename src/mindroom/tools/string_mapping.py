@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+__all__ = ["parse_string_mapping"]
+
 
 def parse_string_mapping(value: dict[str, str] | str | None, *, field_name: str) -> dict[str, str] | None:
     """Parse one JSON-authored mapping while preserving native mappings."""

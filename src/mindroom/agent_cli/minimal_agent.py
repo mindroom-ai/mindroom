@@ -6,7 +6,10 @@ can also project tools directly beside Bash; sandboxed Bash has no CLI.
 
 from __future__ import annotations
 
+import json
+import shlex
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, NoReturn
 
 from mindroom.agent_cli.bash import minimal_bash_toolkit
@@ -16,36 +19,35 @@ from mindroom.agent_cli.response_owner import bind_response_owner, tool_catalog
 from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.build import prompt_for_turn
-from mindroom.agent_loop.prompt import join_sections
+from mindroom.agent_loop.prompt import CONTEXT_METER_INSTRUCTIONS, join_sections
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
-from mindroom.hooks import render_enrichment_block, render_system_enrichment_block, render_transient_context
-from mindroom.llm.messages import Message, system_text
-from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
-from mindroom.tool_system.runtime_context import (
-    current_execution_identity,
-    get_detached_requester_context,
-    get_tool_runtime_context,
+from mindroom.hooks.enrichment import (
+    render_enrichment_block,
+    render_system_enrichment_block,
+    render_transient_context,
 )
+from mindroom.llm.messages import Message, system_text
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import DetachedToolRuntime, current_execution_identity
 from mindroom.tool_system.tool_access import ToolKey
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from mindroom.agent_cli.turn import LiveTurnTools
+    from mindroom.agent_cli.turn import ContextDocument, LiveTurnTools
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.agent_loop.spec import AgentSpec, RunContext
     from mindroom.delegation.state import ChildResponseRunner
-    from mindroom.hooks import EnrichmentItem
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.run_storage import RunStorage
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
     from mindroom.tool_system.invocation import ToolMiddleware
-    from mindroom.tool_system.output_files import ToolOutputFilePolicy
-    from mindroom.tool_system.skills import Skill
+    from mindroom.tool_system.skills import SkillsToolkit
     from mindroom.tool_system.tool_function import AdaptedToolkit
 
 __all__ = [
@@ -59,23 +61,31 @@ __all__ = [
 ]
 
 
+_SKILL_TOOL = ToolKey("agent", "skill")
+
+
 @dataclass(frozen=True)
 class MinimalTurn:
     """One minimal turn's prompt: the system messages, the transient context, and the documents Bash can read."""
 
     system_messages: tuple[Message, ...]
     transient_context: str
-    context_documents: dict[str, str]
+    context_documents: dict[str, ContextDocument]
 
 
-def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
+def minimal_context_documents(
+    build: AgentBuild,
+    *,
+    memory: str = "",
+    enrichment: list[EnrichmentItem] | None = None,
+) -> dict[str, ContextDocument]:
     """Return the agent's context `mindroom-agent context` reads: what the standard prompt would hold, piece by piece.
 
     ``agent-context`` is the build's whole standard system prompt, its stable and turn system messages a blank line
-    apart, toolkit and skill guidance included.
+    apart, toolkit and skill guidance included. A supplied turn's enrichment is readable even when empty.
     """
     surface = build.surface
-    documents = {
+    documents: dict[str, ContextDocument] = {
         "role": build.prompt.role or "",
         "instructions": "\n\n".join(build.prompt.instructions),
         "interactive": surface.interactive_prompt,
@@ -83,25 +93,46 @@ def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
     }
     for index, document in enumerate(surface.context_documents):
         documents[f"context-{index + 1}"] = document
-    for skill in surface.skills:
-        documents[f"skill:{skill.name}"] = _skill_document(skill, surface.output_file_policy)
+    reader = build.spec.functions.get(_SKILL_TOOL.function)
+    has_skill_reader = (
+        reader is not None
+        and not reader.direct_only
+        and ToolKey(reader.registered_toolkit or "agent", reader.name) == _SKILL_TOOL
+    )
+    if (skills := surface.skill_toolkit) is not None:
+        for skill in skills.skills:
+            documents[f"skill:{skill.name}"] = partial(
+                _skill_document,
+                skills,
+                skill.name,
+                has_skill_reader=has_skill_reader,
+            )
     for index, toolkit in enumerate(build.spec.toolkits):
         if toolkit.guidance:
             documents[f"toolkit-{index + 1}"] = toolkit.guidance
     documents["agent-context"] = system_text(prompt_for_turn(build))
+    if memory:
+        documents["memory"] = memory
+    if enrichment is not None:
+        documents["enrichment"] = render_enrichment_block(enrichment)
     return documents
 
 
-def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None) -> str:
-    """Name a skill and the directory its files live in, then give its instructions.
-
-    A skill in the workspace is named relative to it, where Bash starts, because a worker mounts the workspace at
-    another path than the primary's.
-    """
-    directory = skill.source_path
-    if policy is not None and not policy.tools_use_workdir and directory.is_relative_to(policy.workspace_root):
-        directory = directory.relative_to(policy.workspace_root)
-    return f"{skill.name}\nDirectory: {directory.as_posix()}\n\n{skill.instructions}"
+def _skill_document(skills: SkillsToolkit, name: str, *, has_skill_reader: bool) -> str:
+    """Render skill context from the same payload as the tool, without redirecting paged context reads."""
+    payload = skills.instructions_payload(name)
+    lines = [name]
+    if (directory := payload.get("directory")) is not None:
+        lines.append(f"Directory: {directory}")
+    if files := payload["files"]:
+        lines.append("Files: " + ", ".join(map(repr, files)))
+    files_truncated = payload.get("files_truncated", False)
+    if files_truncated:
+        lines.append("File listing truncated.")
+    if has_skill_reader and (files or files_truncated):
+        arguments = json.dumps({"name": name, "path": "<file>"})
+        lines.append(f"Read with `mindroom-agent tools call agent.skill --json {shlex.quote(arguments)}`.")
+    return "\n".join([*lines, "", payload["content"]])
 
 
 def _minimal_sandbox_note(build: AgentBuild) -> str:
@@ -123,7 +154,6 @@ def minimal_turn(
     transient_memory: str,
     system_enrichment: Sequence[EnrichmentItem],
     transient_enrichment: Sequence[EnrichmentItem],
-    owner_enrichment: Sequence[EnrichmentItem] = (),
 ) -> MinimalTurn:
     """Keep optional current context discoverable and trusted runtime assignments inline.
 
@@ -142,9 +172,9 @@ def minimal_turn(
             sandbox_note=_minimal_sandbox_note(build),
             subagent_context=surface.subagent_context,
         )
-        turn = join_sections((build.prompt.turn_context, render_system_enrichment_block(owner_enrichment)))
+        turn = build.prompt.turn_context or ""
         return MinimalTurn(
-            system_messages=tuple(Message(role="system", content=text) for text in (bootstrap, turn) if text),
+            system_messages=_minimal_system_messages(bootstrap, turn),
             transient_context="",
             context_documents={},
         )
@@ -155,25 +185,30 @@ def minimal_turn(
         toolkit_names=surface.toolkit_names,
         instructions=surface.minimal_instructions,
         context_files=surface.context_files,
-        skill_names=[skill.name for skill in surface.skills],
+        skill_names=[skill.name for skill in surface.skill_toolkit.skills] if surface.skill_toolkit is not None else (),
         memory_root=surface.memory_root,
         runtime_context=surface.runtime_context,
         named_workers=surface.named_workers,
         subagent_context=surface.subagent_context,
     )
     required = [item for item in system_enrichment if item.minimal_required]
-    turn = join_sections((build.prompt.turn_context, render_system_enrichment_block((*required, *owner_enrichment))))
-    documents = minimal_context_documents(build)
-    if memory := render_transient_context((session_preamble, transient_memory)):
-        documents["memory"] = memory
-    documents["enrichment"] = render_enrichment_block([*system_enrichment, *transient_enrichment])
+    turn = join_sections((build.prompt.turn_context, render_system_enrichment_block(required)))
     return MinimalTurn(
-        system_messages=tuple(Message(role="system", content=text) for text in (bootstrap, turn) if text),
+        system_messages=_minimal_system_messages(bootstrap, turn),
         transient_context=render_transient_context(
             (render_enrichment_block([item for item in transient_enrichment if item.minimal_required]),),
         ),
-        context_documents=documents,
+        context_documents=minimal_context_documents(
+            build,
+            memory=render_transient_context((session_preamble, transient_memory)),
+            enrichment=[*system_enrichment, *transient_enrichment],
+        ),
     )
+
+
+def _minimal_system_messages(bootstrap: str, turn: str) -> tuple[Message, ...]:
+    stable = f"{bootstrap}\n\n{CONTEXT_METER_INSTRUCTIONS}"
+    return tuple(Message(role="system", content=text) for text in (stable, turn) if text)
 
 
 def _minimal_direct_toolkits(build: AgentBuild) -> tuple[AdaptedToolkit, ...]:
@@ -244,7 +279,7 @@ async def prepare_minimal_catalog(
         and run.user_id == detached.requester_id == identity.requester_id
         and headless_agent_cli_endpoint(identity) is not None
     ):
-        authority = HeadlessToolAuthority(detached, identity)
+        authority = DetachedToolRuntime(detached, identity)
     else:
         raise MinimalModeUnavailableError(
             _failure(build, delegation_depth, "Minimal catalog requires its authenticated requester"),
@@ -273,7 +308,7 @@ def bind_minimal_owner(
     catalog: PreparedAgentToolCatalog,
     *,
     response_context: ResponseTurnContext,
-    context_documents: Mapping[str, str],
+    context_documents: Mapping[str, ContextDocument],
     delegation_depth: int,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     run_child: ChildResponseRunner | None = None,
@@ -306,7 +341,7 @@ async def minimal_attempt(
     run: RunContext,
     storage: RunStorage,
     response_context: ResponseTurnContext,
-    context_documents: Mapping[str, str],
+    context_documents: Mapping[str, ContextDocument],
     delegation_depth: int,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     run_child: ChildResponseRunner | None = None,

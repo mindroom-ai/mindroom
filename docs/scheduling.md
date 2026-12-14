@@ -101,6 +101,9 @@ Set a positive integer `history_limit` to cap each run to recent messages, and p
 
 Schedules are visible by default.
 Pass `silent=True` to `scheduler(action="create", ...)` (or `action="edit"`) when the trigger and routine no-report results should stay out of the room timeline.
+For a visible wake sent directly to an agent or team, a successful response consisting solely of `NO_REPLY` (any case) still leaves a collapsed audit instead of a reply; reports arrive whole rather than streaming.
+If the wake paused for [tool approval](tool-approval.md), a no-report response instead finishes the approval message in place.
+There is no per-reply Stop button before an approval prompt or report appears.
 
 ```python
 scheduler(
@@ -124,7 +127,8 @@ After an approval, a team's run that reports nothing ends its waiting message wi
 With `new_thread=True`, a silent schedule posts any finding or failure as a new room-level message.
 Pass `silent=True` or `silent=False` to `scheduler(action="edit", ...)` or toggle silent delivery in the dashboard to change the mode.
 
-Silent delivery only hides messages from the room; the task text still travels through Matrix and is subject to homeserver retention.
+Outside contact rooms, a silent run with no visible reply records a room-readable `io.mindroom.scheduled.run` audit event when it has nothing to report or a hook suppresses its reply.
+The event can include bounded tool previews even when `show_tool_calls` is off; the task text and the audit travel through Matrix and are subject to homeserver retention.
 
 Each silent run writes a JSON receipt to `<agent-workspace>/.mindroom/scheduled_runs/`, so you can check what a silent run did.
 A receipt records the prompt, room, thread, `status` (`started` or `completed`), `result` (`reported`, `no_report`, or `suppressed`), the final response text, and UTC start and completion times.

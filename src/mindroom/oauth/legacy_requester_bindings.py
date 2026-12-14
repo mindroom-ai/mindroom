@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
     from mindroom.oauth.credential_store_types import OAuthCredentialStoreContext
 
+__all__ = ["compatible_legacy_worker_key"]
+
 
 def compatible_legacy_worker_key(
     context: OAuthCredentialStoreContext,

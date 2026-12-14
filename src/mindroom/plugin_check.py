@@ -12,19 +12,21 @@ from typing import TYPE_CHECKING, NoReturn
 
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
-from mindroom.hooks import get_hook_metadata
+from mindroom.hooks.decorators import get_hook_metadata
 from mindroom.oauth.registry import oauth_provider_registry
 from mindroom.tool_system import plugin_imports
 from mindroom.tool_system.authoring import Toolkit, tool_attributes
-from mindroom.tool_system.catalog import load_toolkit_class
 from mindroom.tool_system.plugins import ConfigPlugins, dispose_plugins, staged_plugins
+from mindroom.tool_system.settings import load_toolkit_class
 from mindroom.tool_system.toolkits import adapt_callable
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.catalog import ToolMetadata
+    from mindroom.tool_system.declarations import ToolMetadata
+
+__all__ = ["OutsideImport", "check_plugin", "imports_outside_plugin_api", "resolve_plugin_root"]
 
 # The plugin API, as docs/plugins.md documents it: the modules a plugin may import whole, and the names it may import
 # from other modules, plus the SDKs docs/tools/background-scripts.md offers to scripts, such as a skill's. Every other
@@ -62,9 +64,9 @@ class _PluginCheckResult:
     skill_directories: tuple[str, ...]
 
 
-def _raise_plugin_error(error: BaseException, *, tool_name: str | None = None) -> NoReturn:
+def _raise_plugin_error(error: BaseException) -> NoReturn:
     """Re-raise ``error``, replacing missing ``agno`` imports with an actionable migration message."""
-    if (migration_error := plugin_imports.agno_migration_error(error, tool_name=tool_name)) is not None:
+    if (migration_error := plugin_imports.agno_migration_error(error)) is not None:
         raise migration_error from error
     raise error
 
@@ -123,7 +125,7 @@ def resolve_plugin_root(plugin_path: str) -> Path:
     """Resolve a plugin argument in every form a ``plugins:`` entry takes, as one in the working directory would."""
     with TemporaryDirectory(prefix="mindroom-plugin-check-") as temporary_directory:
         runtime_paths = _throwaway_runtime_paths(Path(temporary_directory))
-        return plugin_imports._resolve_plugin_root(plugin_path, replace(runtime_paths, config_dir=Path.cwd()))
+        return plugin_imports.resolve_plugin_root(plugin_path, replace(runtime_paths, config_dir=Path.cwd()))
 
 
 def check_plugin(plugin_path: Path) -> _PluginCheckResult:
@@ -180,7 +182,7 @@ def _root_tests(plugin_root: Path) -> set[Path]:
     """Return the ``conftest.py`` and ``test_*.py`` files beside the plugin's manifest, except any it names as a module."""
     candidates = {plugin_root / "conftest.py", *plugin_root.glob("test_*.py")}
     try:
-        base = plugin_imports._load_plugin_base(plugin_root)
+        base = plugin_imports.load_plugin_base(plugin_root)
     except Exception:
         # `check_plugin` fails on this manifest, and the scan still lists the imports of every other file.
         return candidates
@@ -188,6 +190,7 @@ def _root_tests(plugin_root: Path) -> set[Path]:
         base.tools_module_path,
         base.hooks_module_path,
         base.oauth_module_path,
+        base.memory_module_path,
         base.routes_module_path,
         base.lifecycle_module_path,
         base.origin_module_path,
@@ -197,7 +200,7 @@ def _root_tests(plugin_root: Path) -> set[Path]:
 
 def imports_outside_plugin_api(plugin_root: Path) -> list[OutsideImport]:
     """Statically list each import from ``mindroom`` outside the plugin API in the plugin's Python files, by file and line."""
-    manifest = plugin_imports._PLUGIN_MANIFEST
+    manifest = plugin_imports.PLUGIN_MANIFEST
     if not (plugin_root / manifest).exists():
         # Not a plugin, such as an installed package a mistyped name resolved to: `check_plugin` fails on it at once.
         return []

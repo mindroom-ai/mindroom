@@ -26,7 +26,8 @@ from mindroom.coalescing.batch import (
     build_prepared_turn,
     requester_coalescing_key,
 )
-from mindroom.coalescing.gate import CoalescingGate, ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.commands.parsing import CommandType
 from mindroom.config.agent import AgentConfig
@@ -41,8 +42,6 @@ from mindroom.constants import (
     ROUTER_AGENT_NAME,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
     SUBMISSION_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
@@ -66,15 +65,10 @@ from mindroom.dispatch_source import (
     source_kind_bypasses_coalescing,
 )
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal import (
-    AdmissionResult,
-    EventClass,
-    EventKind,
-    JournalEvent,
-    PendingTurnView,
-    PrincipalStore,
-)
-from mindroom.hooks import MessageEnvelope
+from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, JournalEvent
+from mindroom.event_journal.store import PrincipalStore
+from mindroom.event_journal.views import PendingTurnView
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,
     DispatchPayload,
@@ -95,39 +89,36 @@ from mindroom.matrix.thread_diagnostics import (
 )
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.message_target import MessageTarget
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_payload_preparation import ResponsePayloadPreparer
 from mindroom.response_sources import Owned, SourceFate
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch
 from mindroom.turn_record import SourceEventMetadata, TurnRecord
 from mindroom.turns.dispatch import TurnDispatcher, _attachment_parts
 from mindroom.turns.facts import command_for
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    drain_coalescing,
-    install_generate_response_mock,
-    install_send_response_mock,
-    make_ingress_facts,
-    make_matrix_client_mock,
-    make_pending_event,
-    make_visible_message,
-    message_origin,
-    prepare_payload_via_seam,
-    replace_turn_deps,
-    runtime_paths_for,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-    wrap_extracted_collaborators,
-)
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.turn_deps import (
+    prepare_payload_via_seam,
+    replace_turn_deps,
+    unwrap_extracted_collaborator,
+    wrap_extracted_collaborators,
+)
+from tests.support.turn_inputs import drain_coalescing, make_ingress_facts, make_pending_event, message_origin
+from tests.support.turn_mocks import install_generate_response_mock, install_send_response_mock, make_visible_message
 from tests.threading_helpers import seed_hydrated_conversation, seed_unhydrated_room_event
 from tests.turn_dispatch_helpers import dispatch_test_turn, nothing_else_queued, prepared_turn_recorder
 
@@ -2010,7 +2001,7 @@ async def test_active_follow_ups_from_two_senders_run_tools_as_their_own_sender(
             for event in events:
                 await bot._turn_ingress.handle_text_event(room, event)
             follow_up_key = active_follow_up_coalescing_key(room.room_id, "$thread")
-            await _wait_for(lambda: len(bot._coalescing_gate.queued_pending_events(follow_up_key)) == len(events))
+            await _wait_for(lambda: len(bot._coalescing_gate._queued_pending_events(follow_up_key)) == len(events))
             assert runs == []
 
             queued_signal.finish_response_turn()
@@ -2116,12 +2107,12 @@ async def test_follow_up_run_is_superseded_only_when_no_other_requester_waits(
                 )
             follow_up_key = active_follow_up_coalescing_key(room.room_id, "$thread")
             await _wait_for(
-                lambda: len(bot._coalescing_gate.queued_pending_events(follow_up_key)) == len(dispatched_messages),
+                lambda: len(bot._coalescing_gate._queued_pending_events(follow_up_key)) == len(dispatched_messages),
             )
 
             queued_signal.finish_response_turn()
             lifecycle_lock.release()
-            await _wait_for(lambda: not bot._coalescing_gate.queued_pending_events(follow_up_key))
+            await _wait_for(lambda: not bot._coalescing_gate._queued_pending_events(follow_up_key))
             await bot._coalescing_gate.drain_all()
             await response_runner.inbox.drain_inbox_responses()
     finally:
@@ -2192,11 +2183,11 @@ async def test_follow_up_run_waits_for_an_agent_reply_written_for_the_same_reque
                         event.source["content"][ACTING_REQUESTER_KEY] = "@alice:localhost"
                 await bot._turn_ingress.handle_text_event(room, event)
             follow_up_key = active_follow_up_coalescing_key(room.room_id, "$thread")
-            await _wait_for(lambda: len(bot._coalescing_gate.queued_pending_events(follow_up_key)) == len(messages))
+            await _wait_for(lambda: len(bot._coalescing_gate._queued_pending_events(follow_up_key)) == len(messages))
 
             queued_signal.finish_response_turn()
             lifecycle_lock.release()
-            await _wait_for(lambda: not bot._coalescing_gate.queued_pending_events(follow_up_key))
+            await _wait_for(lambda: not bot._coalescing_gate._queued_pending_events(follow_up_key))
             await bot._coalescing_gate.drain_all()
             await response_runner.inbox.drain_inbox_responses()
     finally:
@@ -3715,7 +3706,7 @@ async def test_bypass_preserves_fifo_order_behind_existing_normal_work() -> None
         debounce_seconds=lambda: 0.02,
         is_shutting_down=lambda: False,
     )
-    key = CoalescingKey("!room:localhost", None, RequesterCoalescingOwner("@user:localhost"))
+    key = CoalescingKey("!room:localhost", "$thread", RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(gate, key, make_pending_event(first, room, source_kind="message"))
     await _admit_ready(gate, key, make_pending_event(hook, room, source_kind="hook"))
@@ -5767,6 +5758,7 @@ async def test_replay_guard_does_not_supersede_non_interactive_origin_turns() ->
         classify=lambda sender, _source: make_ingress_facts(sender, sender_entity_name="general"),
         is_handled=AsyncMock(return_value=frozenset()),
         for_another_participant=AsyncMock(return_value=False),
+        has_command_claim=AsyncMock(return_value=False),
         logger=MagicMock(),
     )
 
@@ -5815,6 +5807,7 @@ async def test_full_history_replay_guard_ignores_visible_router_voice_echo() -> 
         ),
         is_handled=AsyncMock(return_value=frozenset()),
         for_another_participant=AsyncMock(return_value=False),
+        has_command_claim=AsyncMock(return_value=False),
         logger=MagicMock(),
     )
 
@@ -7195,12 +7188,12 @@ async def test_gate_final_envelope_preserves_active_and_normal_media_sources(tmp
         ],
     )
 
-    assert [envelope.source_kind for envelope in envelopes] == ["image", "media"]
-    assert envelopes[0].dispatch_policy_source_kind == ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND
-    assert envelopes[1].dispatch_policy_source_kind is None
-    assert [[event.event_id for event in media_batch] for media_batch in media_batches] == [
-        ["$image-active"],
+    active, normal = sorted(envelopes, key=lambda envelope: envelope.source_kind)
+    assert (active.source_kind, active.dispatch_policy_source_kind) == ("image", ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND)
+    assert (normal.source_kind, normal.dispatch_policy_source_kind) == ("media", None)
+    assert sorted([event.event_id for event in media_batch] for media_batch in media_batches) == [
         ["$file-normal"],
+        ["$image-active"],
     ]
 
 
@@ -7345,12 +7338,13 @@ async def test_automation_and_relay_source_kinds_dispatch_solo_with_human_neighb
                 source_kind,
                 None,
                 {
+                    "coalescing_thread_id": "$thread",
                     "requester_user_id": "@requester:localhost",
                     "hook_source": "message_received" if source_kind.startswith("hook") else None,
                     "message_received_depth": 1 if source_kind.startswith("hook") else 0,
                 },
             ),
-            (human, "message", None, {"requester_user_id": "@requester:localhost"}),
+            (human, "message", None, {"coalescing_thread_id": "$thread", "requester_user_id": "@requester:localhost"}),
         ],
     )
 

@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import httpx2
 
 from mindroom.llm.errors import WarmCacheUnavailableError
-from mindroom.llm.messages import MessageMeta, system_texts
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import system_texts
 from mindroom.llm.provider import ToolCallReady, UsageReported
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
@@ -24,6 +25,10 @@ from mindroom.providers.extra_kwargs import force_prewarm_kwargs, sdk_request_bo
 from mindroom.providers.openai.adapter_common import (
     SDKClients,
     dynamic_routing_headers,
+    is_openrouter_endpoint,
+    native_tool_kind,
+    raw_stream,
+    reject_native_tools,
     request_settings,
     uses_openai_local_tokenizer,
     with_large_fields_untyped,
@@ -37,9 +42,11 @@ from mindroom.providers.openai.chat_wire import (
     chat_request_kwargs,
     chat_stop_reason,
     chat_turn_error,
+    folds_chat_tool_context_gauge,
+    is_empty_keepalive_chunk,
     wraps_openrouter_gemini_tool_results,
 )
-from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
+from mindroom.providers.openai.errors import provider_error, rejected_download_media, rejected_media, sdk_failures
 from mindroom.providers.openai.openrouter_cache import (
     openrouter_prompt_cache_control,
     request_kwargs_with_prompt_cache,
@@ -175,6 +182,8 @@ class ChatAdapter:
         )
         openrouter = self.wire.route == "openrouter"
         cache_key = settings.prompt_cache_key if self.wire.route == "kimi" else None
+        # Keep the persisted route key where the replay format did not change.
+        new_reasoning_replay = self.wire.route in {"openai", "llama_cpp"} and self.wire.replays_reasoning_content
         return v2_digest(
             (
                 self.identity.id,
@@ -182,6 +191,7 @@ class ChatAdapter:
                 self.identity.endpoint,
                 self.wire.route,
                 self.wire.system_role,
+                *(("replay_reasoning_content",) if new_reasoning_replay else ()),
                 azure_routing,
                 *settings.routing_parts(
                     self.identity.id,
@@ -212,16 +222,19 @@ class ChatAdapter:
             if wraps_openrouter_gemini_tool_results(self.wire, body, self.identity.id)
             else ()
         )
+        # Folding changes the wire prefix of stored meters without changing the canonical history.
+        folding = (
+            ("fold_tool_context_gauge",) if folds_chat_tool_context_gauge(self.wire, body, self.identity.id) else ()
+        )
         return wire_context_key(
             cache_route_key=self.cache_route_key,
             body={key: value for key, value in body.items() if key not in _NON_CONTEXT_FIELDS},
             request=request,
-            flags=(*wrapping, self._cache_control(probe)),
+            flags=(*wrapping, *folding, self._cache_control(probe)),
         )
 
     def _parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
-        # Each message renders alone, so the answer at ``start`` and what follows it render without the messages before
-        # them and count only themselves: the tools, authored ones included, went with the request before them too.
+        # A suffix starts at an assistant, so it renders in isolation. Count tool definitions only for the full request.
         rendered = replace(request, messages=request.messages[start:]) if start else request
         body = sdk_request_body(self._request_kwargs(rendered), SDK_OPTION_KEYS)
         chat_body_parts(body, rendered.messages, parts, static=not start)
@@ -261,27 +274,41 @@ class ChatAdapter:
             wire=self.wire,
             provider=self.identity.provider,
             fallback_model=request.fallback_model,
+            plain_text=request.overrides.plain_text,
         )
 
     def _request_kwargs(self, request: ModelRequest, *, for_dispatch: bool = False) -> dict[str, Any]:
         kwargs = self._chat_kwargs(request)
+        # The cache ladder runs on the final body.
+        cache_control = self._cache_control(request)
+        if for_dispatch and (request.prewarm or (cache_control is not None and request.overrides.warm_cache_only)):
+            if not takes_automatic_markers(kwargs):
+                reason = "authored_cache_markers"
+                raise WarmCacheUnavailableError(reason)
+            if request.prewarm and (not self.capabilities.prompt_cache_prewarm or cache_control is None):
+                reason = "prewarm_unsupported"
+                raise WarmCacheUnavailableError(reason)
         if request.prewarm:
             force_prewarm_kwargs(kwargs)
-        # The cache ladder runs on the final body.
-        if (cache_control := self._cache_control(request)) is None:
+        if cache_control is None:
             return kwargs
-        if for_dispatch and request.overrides.warm_cache_only and not takes_automatic_markers(kwargs):
-            reason = "authored_cache_markers"
-            raise WarmCacheUnavailableError(reason)
         return request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(request.messages))
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:  # noqa: C901, PLR0912
         """Send one Chat Completions request and yield its deltas, usage, and finished turn."""
-        timer = TurnTimer()
+        timer = TurnTimer(text_decode_only=self.wire.route == "openrouter")
         # Reading and encoding attachments can be slow, so the body is built off the event loop.
         kwargs, injected = apply_request_headers(
             await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True),
         )
+        native = native_tool_kind(
+            kwargs,
+            self.identity.id,
+            chat_completions=True,
+            openrouter=is_openrouter_endpoint(self.wire.route, self.wire.endpoint),
+        )
+        reject_native_tools(request.tool_choice, native, provider=self.identity.provider)
+        timer.decode_unreliable = native is not None
         dynamic = dynamic_routing_headers(kwargs, injected, tracked=self.settings.routing_headers()) if injected else {}
         cache_routing = (
             cache_route_stamp(
@@ -298,7 +325,8 @@ class ChatAdapter:
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
             sdk_kwargs = with_large_fields_untyped(kwargs, ("messages", "tools"))
             if request.prewarm:
-                parts = chat_completion_parts(await client.chat.completions.create(**sdk_kwargs))
+                reply = await client.chat.completions.create(**sdk_kwargs)
+                parts = chat_completion_parts(reply.model_dump(exclude_unset=True))
             else:
                 # Made as the request goes out: its reasoning's start is the send.
                 accumulator = ChatStream(self.wire, breakpoint_cache=self._cache_control(request) is not None)
@@ -308,8 +336,12 @@ class ChatAdapter:
                 body = _WatchedBody(cast("httpx2.AsyncByteStream", sdk_stream.response.stream))
                 sdk_stream.response.stream = body
                 try:
-                    async for chunk in sdk_stream:
-                        for event in timer.chunk(accumulator.add(chunk)):
+                    async for chunk in raw_stream(sdk_stream):
+                        # A chunk can update replay metadata without showing model progress.
+                        events = accumulator.add(chunk)
+                        if not events and is_empty_keepalive_chunk(chunk):
+                            continue
+                        for event in timer.chunk(events):
                             yield event
                 finally:
                     await sdk_stream.close()
@@ -319,8 +351,10 @@ class ChatAdapter:
                 parts = accumulator.parts
         except sdk_failures() as error:
             failure = provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint)
-            # OpenRouter's rejections index the body its upstream received, which it rewrote, so they name nothing here.
-            if self.wire.route != "openrouter":
+            # OpenRouter's upstream paths refer to its rewritten request; a download code or type can still name a kind.
+            if self.wire.route == "openrouter":
+                failure.rejected_media = rejected_download_media(failure, request.messages, openrouter_error=error)
+            else:
                 failure.rejected_media = rejected_media(
                     error,
                     kwargs,
@@ -330,15 +364,16 @@ class ChatAdapter:
                     endpoint=self.identity.endpoint,
                 )
             raise failure from error
+        final_deltas = accumulator.finish() if accumulator is not None else ()
         if request.prewarm and parts.usage is not None:
             yield UsageReported(parts.usage, final=False)
         stop_reason = self._resolve_terminal_stop(parts, prewarm=request.prewarm)
-        if accumulator is not None:
-            for event in accumulator.finish():
-                yield timer.output(event)
+        for event in final_deltas:
+            yield timer.output(event)
         # A stream assembles its tool calls from their pieces, so each is complete only now.
         for call in parts.tool_calls:
             yield timer.output(ToolCallReady(call))
+        timer.saw_reasoning |= bool(parts.provider_data.get("reasoning_details"))
         for event in finished_turn(
             self.identity,
             timer,
@@ -350,14 +385,16 @@ class ChatAdapter:
             usage=parts.usage,
             stop_reason=stop_reason,
             raw_stop_reason=(
-                parts.native_finish_reason or parts.finish_reason if stop_reason in ABNORMAL_STOP_REASONS else None
+                (parts.native_finish_reason or ("refusal" if stop_reason == "refusal" else parts.finish_reason))
+                if stop_reason in ABNORMAL_STOP_REASONS
+                else None
             ),
         ):
             yield event
 
     def _resolve_terminal_stop(self, parts: ChatTurnParts, *, prewarm: bool) -> StopReason | None:
         """Log abnormal finishes, raise provider turn errors, and return the normalized stop reason."""
-        stop_reason = chat_stop_reason(parts.finish_reason, parts.native_finish_reason)
+        stop_reason = chat_stop_reason(parts.finish_reason, parts.native_finish_reason, refused=parts.refused)
         turn_error = chat_turn_error(parts, provider=self.identity.provider)
         abnormal = stop_reason in ABNORMAL_STOP_REASONS and not (prewarm and stop_reason == "output_limit")
         if turn_error is not None or parts.finish_reason == "error" or abnormal:

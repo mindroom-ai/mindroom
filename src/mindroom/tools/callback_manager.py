@@ -10,6 +10,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.callback_manager import CallbackManagerTools
 
+__all__ = ["callback_manager_tools"]
+
 
 @register_tool_with_metadata(
     name="callback_manager",

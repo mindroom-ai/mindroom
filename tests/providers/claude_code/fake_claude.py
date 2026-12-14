@@ -307,8 +307,9 @@ class FakeClaude:
                 "name": call.get("raw_name") or f"mcp__mindroom__{call['name']}",
                 "input": call.get("input", {}),
             }
-            partial = {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
-            self.block(message, index, block, [partial])
+            fragments = call.get("input_deltas", [json.dumps(block["input"])])
+            deltas = [{"type": "input_json_delta", "partial_json": fragment} for fragment in fragments]
+            self.block(message, index, block, deltas, call.get("start"))
             index += 1
         self.run_calls(step, calls, usage)
         return text

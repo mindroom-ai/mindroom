@@ -14,13 +14,14 @@ from mindroom.approval.response import (
     plan_approval_calls,
     require_ordered_pause_presentation,
 )
-from mindroom.llm.events import ReportedCall, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.events import ReportedCall, RunFinished, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.response_turn import PausedAttempt
 from mindroom.tool_system.events import CollectedStreamPresentation, StructuredStreamChunk, ToolTraceEntry
 from tests.approval_continuation_helpers import approval_continuation
-from tests.conftest import unwrap_extracted_collaborator
 from tests.response_runner_helpers import _bot
+from tests.support.turn_deps import unwrap_extracted_collaborator
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

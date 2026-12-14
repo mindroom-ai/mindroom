@@ -33,7 +33,6 @@ __all__ = [
     "SCHEDULED_APPROVAL_WINDOW_NS",
     "ScheduledApprovalArmState",
     "ScheduledCall",
-    "ScheduledCallBinding",
     "ScheduledCallClaim",
     "ScheduledCallOutcome",
     "ScheduledCallRefusal",

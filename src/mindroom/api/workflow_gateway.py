@@ -1,4 +1,4 @@
-"""Capability-authenticated routes a workflow attempt's script calls: its run, its nodes, its log and its report."""
+"""Capability-authenticated routes for a workflow attempt: its run, its nodes, progress and report."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING, Annotated
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
@@ -21,9 +21,9 @@ from mindroom.script_runs.broker import (
 )
 from mindroom.script_runs.models import ScriptRunRecord
 from mindroom.workflow_runs import nodes
-from mindroom.workflow_runs.engine import SupersededAttemptError, WorkflowEngine
+from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.models import NodeRequest
-from mindroom.workflow_runs.store import WorkflowRunStoreError
+from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -37,6 +37,7 @@ __all__ = [
     "router",
     "run_info",
     "saved_source",
+    "set_status",
     "submit_node",
 ]
 
@@ -59,6 +60,10 @@ class _NodeBody(_WireModel):
 
 class _LogBody(_WireModel):
     text: str
+
+
+class _StatusBody(_WireModel):
+    text: str | None = None
 
 
 class _FinishBody(_WireModel):
@@ -137,11 +142,15 @@ async def run_info(authenticated: _Attempt) -> dict[str, object]:
 
 
 @router.get("/sources/{name}")
-async def saved_source(name: str, authenticated: _Attempt) -> dict[str, str]:
-    """Return a saved workflow's snapshotted bytes and SHA-256 for this attempt."""
+async def saved_source(
+    name: str,
+    authenticated: _Attempt,
+    key: Annotated[str | None, Query(pattern=r"^[^@]*@\d+$", max_length=4096)] = None,
+) -> dict[str, str]:
+    """Return a saved workflow's snapshotted bytes and SHA-256 for the planned call."""
     engine, attempt = authenticated
     with _refusals():
-        raw, sha256 = await nodes.saved_source(engine, attempt, name)
+        raw, sha256 = await nodes.saved_source(engine, attempt, name, key=key)
     return {"name": name, "source_b64": base64.b64encode(raw).decode("ascii"), "sha256": sha256}
 
 
@@ -184,11 +193,18 @@ async def node_receipt(
 
 @router.get("/results/{node_id}")
 async def node_result(node_id: str, authenticated: _Attempt) -> Response:
-    """Return a node's whole result as JSON, from its row or from the file a large one was moved to."""
+    """Return a node's whole result as JSON, streaming a spilled result."""
     engine, attempt = authenticated
     with _refusals():
         node = await nodes.node_record(engine, attempt, node_id)
     if node.result_file is not None:
+        if engine.store.is_postgres:
+            # Starlette iterates the synchronous generator in its thread pool; the size is already in the row.
+            return StreamingResponse(
+                engine.store.iter_result_bytes(node),
+                media_type="application/json",
+                headers={"Content-Length": str(engine.store.result_size(node))},
+            )
         return FileResponse(engine.store.directory / node.result_file, media_type="application/json")
     return JSONResponse(node.result)
 
@@ -202,6 +218,18 @@ async def append_log(request: Request, authenticated: _Attempt) -> Response:
         return body
     with _refusals():
         await nodes.append_log(engine, attempt, body.text)
+    return JSONResponse({})
+
+
+@router.post("/status")
+async def set_status(request: Request, authenticated: _Attempt) -> Response:
+    """Replace or clear the run's live progress text."""
+    engine, attempt = authenticated
+    body = await _read(request, _StatusBody, _MAX_REQUEST_BYTES)
+    if isinstance(body, Response):
+        return body
+    with _refusals():
+        await nodes.set_status(engine, attempt, body.text)
     return JSONResponse({})
 
 

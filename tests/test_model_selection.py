@@ -12,7 +12,7 @@ from mindroom.model_selection import MODEL_SELECTION_CONTENT_KEY, parse_model_se
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
 
 if TYPE_CHECKING:
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 _TARGET = MessageTarget.resolve("!room:localhost", None, "$command")
 

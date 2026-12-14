@@ -9,18 +9,15 @@ from threading import Lock
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
-from mindroom.agent_cli.client import (
-    MAX_LONG_POLL_SECONDS,
-    AgentCliClient,
-    AgentCliRefusedError,
-    AgentCliUnavailableError,
-)
+from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError, AgentCliUnavailableError
+from mindroom.agent_cli.json_io import MAX_LONG_POLL_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from mindroom.workflow import ToolError
 
+__all__ = ["CallRecorder", "CliBackend", "record_calls"]
 
 _OUTCOMES = ("completed", "failed", "cancelled", "indeterminate")
 
@@ -156,49 +153,56 @@ class CliBackend:
         if "." in selector:
             return self._split_selector(selector, "tool")
         # Even a paged descriptor names the tool in its first envelope.
-        descriptor = self._operation({"operation": "tools.describe", "toolkit": selector})
+        descriptor = self._operation({"operation": "tools.describe", "toolkit": selector, "require_single": True})
         match descriptor:
             case {"toolkit": str(toolkit), "function": str(function)} if toolkit and function:
                 return toolkit, function
         msg = "Agent CLI returned an invalid tool descriptor"
         raise self._error_type(msg, kind="unavailable")
 
-    def list_tools(self, *, limit: int = 100) -> list[dict[str, object]]:
-        """List up to limit tools in the inline/CLI catalog."""
+    def list_tools(self, toolkit: str | None = None, *, limit: int = 100) -> list[dict[str, object]]:
+        """List up to limit tools in the inline/CLI catalog, optionally from just one toolkit."""
         self._check_limit(limit)
         items: list[dict[str, object]] = []
+        payload: dict[str, object] = {"operation": "tools.list"}
+        if toolkit is not None:
+            payload["toolkit"] = toolkit
         cursor: object = None
         while True:
-            page = self._operation(
-                {"operation": "tools.list", "limit": min(1000, limit - len(items)), "cursor": cursor},
-            )
+            page = self._operation(payload | {"limit": min(1000, limit - len(items)), "cursor": cursor})
             items.extend(cast("list[dict[str, object]]", page["items"]))
             cursor = page.get("next_cursor")
             if cursor is None or len(items) >= limit:
                 return items
 
     def search_tools(self, query: str, *, toolkit: str | None = None, limit: int = 20) -> list[dict[str, object]]:
-        """Search the inline/CLI catalog by name or description."""
+        """Search the inline/CLI catalog by name or description (limit clamped to 100)."""
         self._check_limit(limit)
-        page = self._operation({"operation": "tools.search", "query": query, "toolkit": toolkit, "limit": limit})
+        page = self._operation(
+            {"operation": "tools.search", "query": query, "toolkit": toolkit, "limit": min(limit, 100)},
+        )
         return cast("list[dict[str, object]]", page["items"])
 
-    def describe_tool(self, toolkit: str, function: str | None = None) -> dict[str, object]:
-        """Read a tool's description and schema with a toolkit-only, dotted, or two-argument selector."""
+    def describe_tool(self, toolkit: str, function: str | None = None) -> dict[str, object] | list[dict[str, object]]:
+        """Read one tool's descriptor, or all descriptors for a multi-function toolkit."""
         if function is None and "." in toolkit:
             toolkit, function = self._split_selector(toolkit, "describe_tool")
         payload: dict[str, object] = {"operation": "tools.describe", "toolkit": toolkit}
         if function is not None:
             payload["function"] = function
         descriptor = self._operation(payload)
-        context = descriptor.get("context")
-        if not isinstance(context, dict):
-            return descriptor
+        if isinstance(context := descriptor.get("context"), dict):
+            descriptor = self._read_descriptor(context["name"])
+        if isinstance(functions := descriptor.get("functions"), list):
+            return cast("list[dict[str, object]]", functions)
+        return descriptor
+
+    def _read_descriptor(self, name: str) -> dict[str, object]:
         # Large authorized schemas use the CLI's paged context resources.
         parts: list[str] = []
         offset: object = 0
         while offset is not None:
-            page = self._operation({"operation": "context.read", "name": context["name"], "offset": offset})
+            page = self._operation({"operation": "context.read", "name": name, "offset": offset})
             parts.append(str(page["text"]))
             offset = page.get("next_offset")
         return cast("dict[str, object]", json.loads("".join(parts)))

@@ -145,12 +145,12 @@ export function Skills() {
 
   const handleCreate = async (name?: string): Promise<boolean> => {
     if (!name) return false;
-    const trimmed = name.trim().toLowerCase();
-    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(trimmed)) {
+    const trimmed = name.trim();
+    if (trimmed.length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(trimmed)) {
       toast({
         title: "Invalid skill name",
         description:
-          "Name must be alphanumeric with optional hyphens, starting and ending with a letter or digit.",
+          "Use 1–64 characters: lowercase letters and digits, separated by single hyphens.",
         variant: "destructive",
       });
       return false;

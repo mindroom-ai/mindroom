@@ -9,7 +9,6 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.history.compaction import compact_scope_history, scope_usage_recorder
 from mindroom.history.native_checkpoint import (
     compact_native_scope,
@@ -30,6 +29,7 @@ from mindroom.model_usage import message_context_tokens
 from mindroom.native_compaction import native_checkpoint_id
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.lanes import run_session_storage_operation
 
 if TYPE_CHECKING:
@@ -37,7 +37,6 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.config.models import IdleCompactionConfig, ModelConfig
-    from mindroom.history.compaction import CompactionCommitGuard
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.summary_fork import SummaryFork
     from mindroom.history.types import CompactionOutcome, HistoryPreparationInputs, ResolvedHistoryExecutionPlan
@@ -49,9 +48,21 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
 
+__all__ = [
+    "compact_idle_scope",
+    "fast_below_idle_threshold",
+    "idle_compaction_window",
+    "idle_policy_eligible",
+    "idle_session_blocked",
+    "latest_answer_window",
+    "latest_idle_anchor",
+    "resolve_idle_compaction_threshold",
+    "resolve_idle_prompt_cache_policy",
+]
 
 logger = get_logger(__name__)
 _PLAIN_ANSWER_WRAPPER_BYTES = 128  # Heuristic allowance for the serialized reply envelope.
+_IDLE_COMPACTION_MAX_TIMEOUT_SECONDS = 60.0
 
 
 def idle_session_blocked(session: ConversationSession) -> bool:
@@ -270,6 +281,26 @@ def _idle_replay_budget(
     return None
 
 
+def _observe_idle_dispatch(
+    fork: SummaryFork,
+    before_request: Callable[[], None] | None,
+    on_dispatch: Callable[[], None] | None,
+) -> SummaryFork:
+    """Mark dispatch only after the earlier send checks and the idle gate have succeeded."""
+    if before_request is not None or on_dispatch is not None:
+        on_send = fork.request.on_send
+
+        async def dispatch(body: Mapping[str, object]) -> None:
+            await on_send(body)
+            if before_request is not None:
+                before_request()
+            if on_dispatch is not None:
+                on_dispatch()
+
+        return replace(fork, request=replace(fork.request, on_send=dispatch))
+    return fork
+
+
 async def compact_idle_scope(  # noqa: C901 - share completion for native checkpoints and text summaries
     context: ScopeSessionContext,
     inputs: HistoryPreparationInputs,
@@ -277,8 +308,8 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
     config: Config,
     *,
     idle_threshold: int,
-    guard_commit: CompactionCommitGuard,
     before_request: Callable[[], None] | None = None,
+    on_dispatch: Callable[[], None] | None = None,
     clock: Callable[[], float] = time.time,
 ) -> CompactionOutcome | None:
     """Compact one eligible snapshot through the warm conversation model, never an XML summary provider."""
@@ -304,14 +335,7 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
     if budget is None:
         return None
     before, cap, request_tokens, static_tokens, history_budget = budget
-    if before_request is not None:
-        on_send = fork.request.on_send
-
-        async def on_dispatch(body: Mapping[str, object]) -> None:
-            await on_send(body)
-            before_request()
-
-        fork = replace(fork, request=replace(fork.request, on_send=on_dispatch))
+    fork = _observe_idle_dispatch(fork, before_request, on_dispatch)
     record_usage = scope_usage_recorder(storage, session.session_id)
     last_usage: MessageMetrics | None = None
 
@@ -357,7 +381,7 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
                 set_pending_idle_compaction(opened, session=session, pending=pending)
 
         try:
-            await run_session_storage_operation(lambda: storage, persist)
+            await run_session_storage_operation(lambda: storage, persist, session_id=session.session_id)
         except Exception:
             logger.exception("Could not persist idle compaction reply entry", session_id=session.session_id)
         tok = last_usage.tokens if last_usage is not None else None
@@ -379,17 +403,18 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
         )
         return outcome
 
+    timeout = min(plan.compaction_timeout_seconds, _IDLE_COMPACTION_MAX_TIMEOUT_SECONDS)
     native = fork.request.native_compaction is not None and model.capabilities.native_compaction_on_demand
     if native:
         outcome = await compact_native_scope(
             context,
-            plan,
+            replace(plan, compaction_timeout_seconds=timeout),
             fork,
             runs,
             before_tokens=request_tokens,
             threshold_tokens=idle_threshold,
             warm_clock=clock,
-            guard_commit=guard_commit,
+            before_request=before_request,
             on_usage=on_usage,
             complete=persist_pending_marker,
             max_after_tokens=static_tokens + cap,
@@ -411,13 +436,13 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
 
     summarizer = Summarizer(
         model=SummaryModel(fork.sizer.model, plan.active_model_name, fork.input_limit_tokens),
-        fallback=None,
         prompt=config.get_prompt("COMPACTION_SUMMARY_PROMPT"),
-        timeout_seconds=plan.compaction_timeout_seconds,
+        timeout_seconds=timeout,
         history_settings=inputs.history_settings,
         session_id=session.session_id,
         scope=owner_scope(session),
         on_usage=on_usage,
+        before_request=before_request,
         clock=clock,
     )
 
@@ -437,5 +462,4 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
         model=fork.sizer.model,
         fork=fork,
         require_unmodified_tail=True,
-        guard_commit=guard_commit,
     )

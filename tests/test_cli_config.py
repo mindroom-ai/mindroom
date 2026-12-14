@@ -9,6 +9,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +31,7 @@ import mindroom.constants as constants_module
 import mindroom.workspaces as workspaces_module
 from mindroom.agents import ensure_default_agent_workspaces
 from mindroom.cli import config as config_cli
+from mindroom.cli import setup_detection
 from mindroom.cli.agent_docs import ensure_config_agent_docs
 from mindroom.cli.config import activate_cli_runtime
 from mindroom.cli.doctor import _check_memory_llm, _validate_vertexai_claude_connection
@@ -42,6 +44,7 @@ from mindroom.cli.main import (
 from mindroom.cli.main import main as cli_main
 from mindroom.cli.service import _shell_service_keys
 from mindroom.cli.setup_detection import detect_single_provider
+from mindroom.cli.setup_wizard import PROVIDER_PRESETS, ProviderPreset
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.config.runtime import validate_config_with_runtime
@@ -54,15 +57,15 @@ from mindroom.logging_config import configure_default_logging, uses_default_logg
 from mindroom.matrix.health import MSC4186_UNSTABLE_FEATURE
 from mindroom.matrix.state import MatrixAccount, MatrixState
 from mindroom.model_defaults import (
+    _LOCAL_QWEN_CONTEXT_WINDOW,
+    _LOCAL_QWEN_PRESET_NAME,
+    _OPENAI_GPT_LUNA,
+    _OPENAI_GPT_SOL,
     CONFIG_INIT_MODEL_PRESETS,
     LLAMA_CPP_GEMMA,
     LLAMA_CPP_QWEN,
-    LOCAL_QWEN_CONTEXT_WINDOW,
-    LOCAL_QWEN_PRESET_NAME,
     OLLAMA_GEMMA,
     OLLAMA_QWEN,
-    OPENAI_GPT_LUNA,
-    OPENAI_GPT_SOL,
     llama_cpp_server_command,
 )
 from mindroom.providers import credentials as provider_credentials
@@ -70,14 +73,16 @@ from mindroom.providers.credentials import missing_model_api_key_provider
 from mindroom.providers.github_copilot.token import configured_copilot_token
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
+from mindroom.providers.openai.codex_auth import shared_codex_home, write_codex_auth
 from mindroom.services.config import InstallResult, ServiceManager, ServiceStatus
 from mindroom.startup_errors import MatrixSessionPoisonedError, PermanentStartupError
-from mindroom.thread_export import ThreadExportStats
-from mindroom.thread_export.models import ThreadExportRoom, failure_for_room, failure_for_target
+from mindroom.thread_export.models import ThreadExportRoom, ThreadExportStats, failure_for_room, failure_for_target
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
-from tests.conftest import load_config_yaml, normalize_console_output
 from tests.matrix_state_helpers import save_matrix_state
 from tests.providers.golden_support import httpx2_transport, streamed_reply
+from tests.providers.openai_family_support import unsigned_jwt
+from tests.support.common import normalize_console_output
+from tests.support.config_reload import load_config_yaml
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -330,8 +335,8 @@ def test_dashboard_key_warnings_print_the_address_and_env_path_whole_on_one_line
 
     config_cli.warn_dashboard_without_key("[fe80::1]:8765", env_path, ", or pass --api-host 127.0.0.1.")
     with patch.object(config_cli, "write_private_env_text", side_effect=OSError("read-only [mount]")):
-        config_cli.ensure_worker_dashboard_api_key(runtime_paths, dashboard_has_credential=False)
-    config_cli.ensure_worker_dashboard_api_key(runtime_paths, dashboard_has_credential=False)
+        config_cli.ensure_dashboard_api_key(runtime_paths, dashboard_has_credential=False, non_loopback=False)
+    config_cli.ensure_dashboard_api_key(runtime_paths, dashboard_has_credential=False, non_loopback=False)
 
     lines = capsys.readouterr().out.splitlines()
     assert (
@@ -343,10 +348,7 @@ def test_dashboard_key_warnings_print_the_address_and_env_path_whole_on_one_line
         "Warning: Dedicated workers can reach the dashboard API without MINDROOM_API_KEY, "
         f"and {env_path} could not be updated: read-only [mount]"
     ) in lines
-    assert (
-        f"Generated MINDROOM_API_KEY in {env_path} because dedicated workers can reach the dashboard API; "
-        "the dashboard login page asks for this key."
-    ) in lines
+    assert f"Generated MINDROOM_API_KEY in {env_path}; use this key to sign in to the dashboard." in lines
 
 
 def test_run_prints_the_dashboard_key_remedy_with_the_env_path_whole_on_one_line(
@@ -358,6 +360,7 @@ def test_run_prints_the_dashboard_key_remedy_with_the_env_path_whole_on_one_line
         monkeypatch.delenv(name, raising=False)
     cfg = narrow_markup_dir / "config.yaml"
     _write_minimal_runtime_config(cfg)
+    (narrow_markup_dir / ".env").write_text("MINDROOM_API_KEY=\n", encoding="utf-8")
 
     with patch("mindroom.orchestrator.main", AsyncMock()):
         result = _invoke_with_runtime(["run"], cfg)
@@ -606,10 +609,11 @@ class TestConfigInit:
         assert "models:" in content
         assert "access_model" not in content
         assert "authorization:" in content
-        assert "matrix_space:" in content
         assert "matrix_space:\n  enabled: true\n  name: MindRoom" in content
         assert OWNER_MATRIX_USER_ID_PLACEHOLDER in content
         config = yaml.safe_load(content)
+        assert config["matrix_space"]["include_personal_rooms"] is True
+        assert "personal_rooms" not in config
         assert config["administrators"] == [OWNER_MATRIX_USER_ID_PLACEHOLDER]
         assert config["room_defaults"]["invite_users"] == [OWNER_MATRIX_USER_ID_PLACEHOLDER]
         assert config["room_defaults"]["admins"] == [OWNER_MATRIX_USER_ID_PLACEHOLDER]
@@ -617,8 +621,6 @@ class TestConfigInit:
     @pytest.mark.parametrize(
         ("provider", "matrix_server", "hint"),
         [
-            ("codex", "mindroom.chat", "Run `codex login` before starting MindRoom (Matrix homeserver is prefilled)"),
-            ("codex", "self-hosted", "Set your Matrix homeserver and run `codex login` before starting MindRoom"),
             (
                 "claude_code",
                 "mindroom.chat",
@@ -1237,9 +1239,15 @@ class TestConfigInit:
         assert f"{OWNER_MATRIX_USER_ID_ENV} in the environment is not a valid Matrix user ID" in output
         assert ".env is not a valid" not in output
 
-    def test_init_mindroom_chat_codex_writes_hosted_codex_defaults(self, tmp_path: Path) -> None:
+    def test_init_mindroom_chat_codex_writes_hosted_codex_defaults(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Hosted Codex config should use Codex defaults and hosted Matrix settings."""
         target = tmp_path / "config.yaml"
+        monkeypatch.setattr(setup_detection, "_resolve_cli_path", lambda _: None)
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "absent-codex"))
         result = runner.invoke(
             app,
             ["config", "init", "--path", str(target), "--matrix-server", "mindroom.chat", "--provider", "codex"],
@@ -1256,7 +1264,8 @@ class TestConfigInit:
 
         env_content = (tmp_path / ".env").read_text()
         assert "MATRIX_HOMESERVER=https://mindroom.chat" in env_content
-        assert "Run `codex login` before starting MindRoom." in env_content
+        assert "Start MindRoom, then open Admin Dashboard → Credentials → Shared Model Connections" in env_content
+        assert "Optional host fallback: run `codex login`" in env_content
         assert "# CODEX_HOME=~/.codex" in env_content
         assert "\nANTHROPIC_API_KEY=" not in env_content
         assert "\nOPENAI_API_KEY=" not in env_content
@@ -1266,7 +1275,71 @@ class TestConfigInit:
         assert "mindroom run" in output
         assert "mindroom connect --pair-code" not in output
         assert "link to approve" in output
-        assert "codex login" in output
+        assert "Admin Dashboard → Credentials → Shared Model Connections and choose Connect Codex" in output
+        assert "codex login" not in output
+
+    @pytest.mark.parametrize("usable", [True, False])
+    def test_init_codex_noninteractive_respects_saved_dashboard_login(self, tmp_path: Path, *, usable: bool) -> None:
+        """Explicit Codex setup probes the saved login even without an interactive wizard."""
+        target = tmp_path / "config.yaml"
+        home = shared_codex_home(tmp_path / "mindroom_data")
+        if usable:
+            write_codex_auth(
+                home,
+                {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+            )
+        else:
+            home.mkdir(parents=True)
+            (home / "auth.json").write_bytes(b"invalid saved login")
+
+        result = runner.invoke(app, ["config", "init", "--path", str(target), "--provider", "codex", "--no-input"])
+        assert result.exit_code == 0, result.output
+        output = normalize_console_output(result.output)
+        recovery = "Reconnect or disconnect shared Codex in the Admin Dashboard"
+        assert (recovery in output) is not usable
+        assert "Connect Codex" not in output
+        assert "codex login" not in output
+
+    @pytest.mark.parametrize("force", [True, False], ids=["replace-env", "keep-env"])
+    def test_init_codex_checks_only_the_host_login_that_will_remain_configured(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        force: bool,
+    ) -> None:
+        """A login configured only in the old .env is not ready if setup replaces that file."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+        monkeypatch.delenv("CODEX_HOME_FILE", raising=False)
+        host = tmp_path / "host-codex"
+        write_codex_auth(host, {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}})
+        env_path = tmp_path / ".env"
+        env_path.write_text(f"CODEX_HOME={host}\n", encoding="utf-8")
+
+        args = ["config", "init", "--path", str(tmp_path / "config.yaml"), "--provider", "codex", "--no-input"]
+        result = runner.invoke(app, [*args, "--force"] if force else args)
+        assert result.exit_code == 0, result.output
+        assert (f"CODEX_HOME={host}\n" in env_path.read_text(encoding="utf-8")) is not force
+        assert ("Shared Model Connections and choose Connect Codex" in normalize_console_output(result.output)) is force
+
+    def test_init_piped_self_hosted_codex_checks_saved_dashboard_login(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The piped provider picker uses the same readiness probe as --provider codex."""
+        monkeypatch.setattr(config_cli, "terminal_is_interactive", lambda: False)
+        monkeypatch.setattr(config_cli, "select", lambda *_: "codex")
+        home = shared_codex_home(tmp_path / "mindroom_data")
+        home.mkdir(parents=True)
+        (home / "auth.json").write_bytes(b"unreadable login")
+        args = ["config", "init", "--path", str(tmp_path / "config.yaml"), "--matrix-server", "self-hosted"]
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+        output = normalize_console_output(result.output)
+        assert "Reconnect or disconnect shared Codex in the Admin Dashboard" in output
+        assert "choose Connect Codex" not in output
 
     def test_init_github_copilot_and_print_alias(self, tmp_path: Path) -> None:
         """Copilot starts with the portable `auto` model and documents its login and token options."""
@@ -1346,7 +1419,7 @@ class TestConfigInit:
                 "context_window": 32_768,
                 "extra_kwargs": {"options": {"num_ctx": 32_768}},
             },
-            LOCAL_QWEN_PRESET_NAME: {
+            _LOCAL_QWEN_PRESET_NAME: {
                 "provider": "ollama",
                 "id": OLLAMA_QWEN,
                 "context_window": 32_768,
@@ -1389,7 +1462,7 @@ class TestConfigInit:
         endpoints = {
             name: build_ollama_provider(model, runtime_paths).identity.endpoint for name, model in config.models.items()
         }
-        assert endpoints == {"default": "http://gpu.example:11434", LOCAL_QWEN_PRESET_NAME: "http://gpu.example:11434"}
+        assert endpoints == {"default": "http://gpu.example:11434", _LOCAL_QWEN_PRESET_NAME: "http://gpu.example:11434"}
 
     @pytest.mark.parametrize("provider_name", ["llama.cpp", "llama-cpp", "llama_cpp"])
     def test_init_mindroom_chat_llama_cpp_writes_hosted_openai_compatible_defaults(
@@ -1414,10 +1487,10 @@ class TestConfigInit:
             "api_key": "sk-no-key-required",
             "base_url": "http://localhost:8080/v1",
         }
-        assert config["models"][LOCAL_QWEN_PRESET_NAME]["provider"] == "llama_cpp"
-        assert config["models"][LOCAL_QWEN_PRESET_NAME]["id"] == LLAMA_CPP_QWEN
-        assert config["models"][LOCAL_QWEN_PRESET_NAME]["context_window"] == LOCAL_QWEN_CONTEXT_WINDOW
-        assert config["models"][LOCAL_QWEN_PRESET_NAME]["extra_kwargs"] == {
+        assert config["models"][_LOCAL_QWEN_PRESET_NAME]["provider"] == "llama_cpp"
+        assert config["models"][_LOCAL_QWEN_PRESET_NAME]["id"] == LLAMA_CPP_QWEN
+        assert config["models"][_LOCAL_QWEN_PRESET_NAME]["context_window"] == _LOCAL_QWEN_CONTEXT_WINDOW
+        assert config["models"][_LOCAL_QWEN_PRESET_NAME]["extra_kwargs"] == {
             "api_key": "sk-no-key-required",
             "base_url": "http://localhost:8080/v1",
         }
@@ -1440,7 +1513,7 @@ class TestConfigInit:
 
     def test_provider_menu_lists_every_preset_once(self) -> None:
         """Every preset `--provider` accepts can also be picked from the setup menu."""
-        assert set(config_cli._PROVIDER_PRESETS) == set(get_args(config_cli._ProviderPreset))
+        assert set(PROVIDER_PRESETS) == set(get_args(ProviderPreset))
 
     def test_init_help_separates_matrix_server_from_provider_presets(self) -> None:
         """Config init help should present Matrix server and model provider as separate choices."""
@@ -1485,7 +1558,7 @@ class TestConfigInit:
         config = yaml.safe_load(result.output)
         assert config["models"]["default"]["provider"] == "ollama"
         assert config["models"]["default"]["id"] == OLLAMA_GEMMA
-        assert config["models"][LOCAL_QWEN_PRESET_NAME]["id"] == OLLAMA_QWEN
+        assert config["models"][_LOCAL_QWEN_PRESET_NAME]["id"] == OLLAMA_QWEN
         assert not target.exists()
         assert not (tmp_path / ".env").exists()
         assert not (tmp_path / "mindroom_data").exists()
@@ -1866,7 +1939,11 @@ class TestConfigInit:
         )
 
         assert (
-            config_cli.ensure_worker_dashboard_api_key(runtime_paths, dashboard_has_credential=has_credential)
+            config_cli.ensure_dashboard_api_key(
+                runtime_paths,
+                dashboard_has_credential=has_credential,
+                non_loopback=False,
+            )
             is generated
         )
 
@@ -1907,9 +1984,9 @@ class TestConfigInit:
 
         config_text = target.read_text(encoding="utf-8")
         assert "# openai_sol:" in config_text
-        assert f"#   id: {OPENAI_GPT_SOL}" in config_text
+        assert f"#   id: {_OPENAI_GPT_SOL}" in config_text
         assert "# openai_luna:" in config_text
-        assert f"#   id: {OPENAI_GPT_LUNA}" in config_text
+        assert f"#   id: {_OPENAI_GPT_LUNA}" in config_text
         assert "access_model" not in config
         assert config["administrators"] == [OWNER_MATRIX_USER_ID_PLACEHOLDER]
         assert config["room_defaults"] == {
@@ -2010,7 +2087,7 @@ class TestConfigInit:
     ) -> None:
         """Provider .env templates should derive required keys from the canonical provider mapping."""
         monkeypatch.setattr(
-            config_cli.constants,
+            constants_module,
             "env_key_for_provider",
             lambda provider: "OPENAI_API_KEY" if provider == "openrouter" else None,
         )
@@ -2074,7 +2151,7 @@ class TestConfigInit:
             },
             "astra": {
                 "provider": "codex",
-                "id": "gpt-6.2-astra",
+                "id": "gpt-6.3-astra",
                 "display_name": "Astra",
                 "context_window": 258_000,
                 "extra_kwargs": {"reasoning_effort": "medium"},
@@ -2093,7 +2170,7 @@ class TestConfigInit:
         assert loaded_config.agents["mind"].model == "default"
 
         env_content = (tmp_path / ".env").read_text()
-        assert "Run `codex login` before starting MindRoom." in env_content
+        assert "Optional host fallback: run `codex login`" in env_content
         assert "# CODEX_HOME=~/.codex" in env_content
         assert "OPENAI_API_KEY=your-openai-key-here" not in env_content
 
@@ -3174,7 +3251,9 @@ class TestRunFirstRunSetup:
         assert "API key" in result.output
         assert typed_key not in result.output
         assert config_path.is_file()
-        assert "provider: openai" in config_path.read_text(encoding="utf-8")
+        content = config_path.read_text(encoding="utf-8")
+        assert "provider: openai" in content
+        assert yaml.safe_load(content)["matrix_space"]["include_personal_rooms"] is True
         env_content = env_path.read_text(encoding="utf-8")
         assert f"OPENAI_API_KEY={typed_key}\n" in env_content
         assert "your-openai-key-here" not in env_content
@@ -3229,7 +3308,7 @@ class TestRunFirstRunSetup:
         assert f"After editing {env_path}, run mindroom service restart." in result.output.splitlines()
         assert len(paired) == 1
         assert started == []
-        manager.install_service.assert_called_once_with()
+        manager.install_service.assert_called_once()
 
     @pytest.mark.parametrize("exported", ["", "your-openai-key-here"])
     def test_first_run_service_keeps_a_typed_key_over_an_unset_shell_value(
@@ -3307,7 +3386,7 @@ class TestRunFirstRunSetup:
         assert f"\n{name}={value}\n" in env_content
         if name.endswith("_FILE"):
             assert credential not in env_content
-        manager.install_service.assert_called_once_with()
+        manager.install_service.assert_called_once()
         assert started == []
 
     @pytest.mark.parametrize("name", ["COPILOT_GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN_FILE"])
@@ -3342,7 +3421,7 @@ class TestRunFirstRunSetup:
 
         result = cast("Result", raw)
         assert result.exit_code == 0, result.output
-        manager.install_service.assert_called_once_with()
+        manager.install_service.assert_called_once()
         assert started == []
         service_paths = resolve_runtime_paths(config_path=config_path, process_env={})
         if expected is None:
@@ -3350,7 +3429,7 @@ class TestRunFirstRunSetup:
             assert service_paths.env_file_values[name] == value
         else:
             assert configured_copilot_token(service_paths) == expected
-            assert env_path.read_text(encoding="utf-8") == env_content
+            assert env_path.read_text(encoding="utf-8").startswith(env_content)
 
     @pytest.mark.parametrize(
         "args",
@@ -3406,7 +3485,7 @@ class TestRunFirstRunSetup:
         assert "OPENAI_API_KEY=sk-agent\n" in env_path.read_text(encoding="utf-8")
         assert len(paired) == 1
         assert started == []
-        manager.install_service.assert_called_once_with()
+        manager.install_service.assert_called_once()
 
     @pytest.mark.parametrize("preset", ["codex", "openai"])
     def test_provider_flag_sets_up_without_a_terminal_and_runs_here(
@@ -3477,7 +3556,7 @@ class TestRunFirstRunSetup:
         assert result.exit_code == 0, result.output
         assert "[Y/n]" not in result.output
         assert "OPENAI_API_KEY=sk-agent\n" in (tmp_path / ".env").read_text(encoding="utf-8")
-        manager.install_service.assert_called_once_with()
+        manager.install_service.assert_called_once()
         assert started == []
 
     def test_service_flag_fails_before_setup_where_the_service_cannot_run(
@@ -3568,7 +3647,7 @@ class TestRunFirstRunSetup:
             ("azure", "Azure OpenAI key and endpoint", True),
             ("bedrock_claude", "AWS Bedrock region", True),
             ("vertexai_claude", "Vertex AI project", True),
-            ("codex", "codex login", False),
+            ("codex", "choose Connect Codex", False),
             ("kimi", "/login", False),
             ("ollama", f"ollama pull {OLLAMA_GEMMA}", False),
             ("llama_cpp", "llama.cpp server", False),
@@ -3612,7 +3691,7 @@ class TestRunFirstRunSetup:
         env_path = tmp_path / ".env"
         env_path.write_text("MINDROOM_LOCAL_CLIENT_ID=client\nMINDROOM_LOCAL_CLIENT_SECRET=secret\n", encoding="utf-8")
 
-        result, paired, started = self._invoke_run(config_path, "\nopenrouter\nsk-or-key\n")
+        result, paired, started = self._invoke_run(config_path, "\nopenrouter\nsk-or-key\n", args=("--no-service",))
 
         assert result.exit_code == 0, result.output
         env_content = env_path.read_text(encoding="utf-8")
@@ -3626,6 +3705,26 @@ class TestRunFirstRunSetup:
         dashboard_key = started[0].env_value("MINDROOM_API_KEY")
         assert dashboard_key
         assert f"MINDROOM_API_KEY={dashboard_key}\n" in env_content
+
+    @pytest.mark.parametrize(
+        ("args", "process_env"),
+        [((), {"MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD": "true"}), (("--api-host", "127.0.0.1"), {})],
+        ids=["explicit-open", "loopback"],
+    )
+    def test_first_run_does_not_generate_an_unneeded_dashboard_key(
+        self,
+        tmp_path: Path,
+        args: tuple[str, ...],
+        process_env: dict[str, str],
+    ) -> None:
+        """Creating a starter config does not bypass the run command's dashboard key policy."""
+        config_path = tmp_path / "config.yaml"
+
+        result, _, started = self._invoke_run(config_path, "\nopenai\nsk-typed\n", args=args, env=process_env)
+
+        assert result.exit_code == 0, result.output
+        assert started[0].env_value("MINDROOM_API_KEY") is None
+        assert "MINDROOM_API_KEY" not in started[0].env_file_values
 
     def test_existing_config_starts_without_prompts(self, tmp_path: Path) -> None:
         """An existing config goes straight to startup even in a terminal."""
@@ -4154,6 +4253,17 @@ class TestVersionAndHelp:
 class TestRunApiFlags:
     """Tests for --api/--no-api, --api-port, --api-host flags."""
 
+    @pytest.fixture(autouse=True)
+    def _clear_dashboard_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in (
+            "SUPABASE_URL",
+            "SUPABASE_ANON_KEY",
+            "MINDROOM_TRUSTED_UPSTREAM_AUTH_ENABLED",
+            "MINDROOM_WORKER_BACKEND",
+            "MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
     def test_run_help_shows_api_flags(self) -> None:
         """Run --help lists the new API server flags."""
         result = runner.invoke(app, ["run", "--help"])
@@ -4180,48 +4290,198 @@ class TestRunApiFlags:
         assert kwargs.kwargs["api_port"] == 8765
         assert kwargs.kwargs["api_host"] == "0.0.0.0"  # noqa: S104
 
+    @pytest.mark.parametrize("args", [(), ("--api-host", "192.0.2.10"), ("--api-host", "::")])
+    @pytest.mark.parametrize("original", [None, "# keep me\nMINDROOM_PORT=8765\n", "MINDROOM_API_KEY\n"])
     @pytest.mark.parametrize(
-        ("args", "env", "warning_address"),
-        [
-            ((), {}, "0.0.0.0:8765"),
-            (("--api-host", "192.0.2.10"), {}, "192.0.2.10:8765"),
-            (("--api-host", "::"), {}, "[::]:8765"),
-            ((), {"MINDROOM_API_KEY": "dashboard-key"}, None),
-            ((), {"SUPABASE_URL": "https://supabase.example.test", "SUPABASE_ANON_KEY": "anon-key"}, None),
-            (
-                (),
-                {"MINDROOM_TRUSTED_UPSTREAM_AUTH_ENABLED": "true"},
-                None,
-            ),
-            (("--api-host", "127.0.0.1"), {}, None),
-            (("--api-host", "::1"), {}, None),
-            (("--api-host", "localhost"), {}, None),
-            (("--no-api",), {}, None),
-        ],
+        "process_env",
+        [{}, {"MINDROOM_API_KEY": ""}],
+        ids=["unset", "exported-blank"],
     )
-    def test_run_warns_when_dashboard_api_listens_beyond_loopback_without_credential(
+    def test_run_generates_dashboard_key_for_non_loopback(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
         args: tuple[str, ...],
-        env: dict[str, str],
-        warning_address: str | None,
+        original: str | None,
+        process_env: dict[str, str],
     ) -> None:
-        """Without a dashboard credential, anyone who reaches a non-loopback bind address administers MindRoom."""
-        for name in ("MINDROOM_API_KEY", "SUPABASE_URL", "SUPABASE_ANON_KEY", "MINDROOM_TRUSTED_UPSTREAM_AUTH_ENABLED"):
-            monkeypatch.delenv(name, raising=False)
+        """An unconfigured non-loopback dashboard gets a persistent, private key before starting."""
         cfg = tmp_path / "config.yaml"
         _write_minimal_runtime_config(cfg)
+        env_path = tmp_path / ".env"
+        if original is not None:
+            env_path.write_text(original, encoding="utf-8")
+            env_path.chmod(0o644)
 
-        with patch("mindroom.orchestrator.main", AsyncMock()):
+        with patch("mindroom.orchestrator.main", AsyncMock()) as bot_main:
+            result = _invoke_with_runtime(["run", *args], cfg, env=process_env)
+
+        assert result.exit_code == 0, result.output
+        runtime_paths = bot_main.await_args.kwargs["runtime_paths"]
+        key = runtime_paths.env_value("MINDROOM_API_KEY")
+        assert key
+        assert len(key) >= 43
+        assert key not in result.output
+        assert f"Generated MINDROOM_API_KEY in {env_path.resolve()}" in result.output
+        content = env_path.read_text(encoding="utf-8")
+        assert f"MINDROOM_API_KEY={key}\n" in content
+        assert content.startswith(original or "")
+        assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
+
+    @pytest.mark.parametrize(
+        ("args", "env", "env_text", "warning_address"),
+        [
+            ((), {"MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD": "true"}, None, "0.0.0.0:8765"),
+            (("--api-host", "::"), {}, "MINDROOM_API_KEY=\n", "[::]:8765"),
+            ((), {"MINDROOM_API_KEY": "dashboard-key"}, None, None),
+            (
+                (),
+                {"MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD": "true", "MINDROOM_API_KEY": "dashboard-key"},
+                None,
+                None,
+            ),
+            ((), {}, "MINDROOM_API_KEY=dashboard-key\n", None),
+            (
+                (),
+                {
+                    "MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD": "true",
+                    "SUPABASE_URL": "https://supabase.example.test",
+                    "SUPABASE_ANON_KEY": "anon-key",
+                },
+                None,
+                None,
+            ),
+            (
+                (),
+                {"MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD": "true", "MINDROOM_TRUSTED_UPSTREAM_AUTH_ENABLED": "true"},
+                None,
+                None,
+            ),
+            (("--api-host", "127.0.0.1"), {}, None, None),
+            (("--api-host", "::1"), {}, None, None),
+            (("--api-host", "localhost"), {}, None, None),
+            (("--api-host", "LOCALHOST."), {}, None, None),
+            (("--no-api",), {}, None, None),
+        ],
+    )
+    def test_run_preserves_existing_credentials_and_open_access_choices(
+        self,
+        tmp_path: Path,
+        args: tuple[str, ...],
+        env: dict[str, str],
+        env_text: str | None,
+        warning_address: str | None,
+    ) -> None:
+        """Only a missing key on an otherwise unprotected exposed bind needs to be written."""
+        cfg = tmp_path / "config.yaml"
+        _write_minimal_runtime_config(cfg)
+        env_path = tmp_path / ".env"
+        if env_text is not None:
+            env_path.write_text(env_text, encoding="utf-8")
+
+        with patch("mindroom.orchestrator.main", AsyncMock()) as bot_main:
             result = _invoke_with_runtime(["run", *args], cfg, env=env)
 
         assert result.exit_code == 0, result.output
+        assert (env_path.read_text(encoding="utf-8") if env_path.exists() else None) == env_text
+        runtime_paths = bot_main.await_args.kwargs["runtime_paths"]
+        assert runtime_paths.env_value("MINDROOM_API_KEY") == (
+            env.get("MINDROOM_API_KEY") or (env_text or "").removeprefix("MINDROOM_API_KEY=").strip() or None
+        )
         output = normalize_console_output(result.output)
         assert ("without MINDROOM_API_KEY" in output) is (warning_address is not None)
         if warning_address is not None:
             assert f"listens on {warning_address} without" in output
-            assert str((tmp_path / ".env").resolve()) in output
+            assert str(env_path.resolve()) in output
+
+    def test_run_still_generates_dashboard_key_for_dedicated_workers_with_helm_opt_out(self, tmp_path: Path) -> None:
+        """The explicit setting only bypasses the new non-loopback rule, not worker protection."""
+        cfg = tmp_path / "config.yaml"
+        _write_minimal_runtime_config(cfg)
+        process_env = {"MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD": "true", "MINDROOM_WORKER_BACKEND": "docker"}
+
+        with patch("mindroom.orchestrator.main", AsyncMock()) as bot_main:
+            result = _invoke_with_runtime(["run"], cfg, env=process_env)
+
+        assert result.exit_code == 0, result.output
+        assert bot_main.await_args.kwargs["runtime_paths"].env_value("MINDROOM_API_KEY")
+        assert "Generated MINDROOM_API_KEY" in result.output
+
+    @pytest.mark.parametrize(
+        ("args", "api_enabled"),
+        [(("--no-api",), False), (("--api-host", "127.0.0.1"), True), ((), None)],
+        ids=["no-api", "loopback", "non-loopback"],
+    )
+    def test_run_with_unresolved_dashboard_key_and_dedicated_workers(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        args: tuple[str, ...],
+        api_enabled: bool | None,
+    ) -> None:
+        """An unresolved secret warns for worker-only checks but blocks non-loopback startup."""
+        monkeypatch.delenv("MISSING", raising=False)
+        cfg = tmp_path / "config.yaml"
+        _write_minimal_runtime_config(cfg)
+        env_path = cfg.with_name(".env")
+        env_text = "MINDROOM_API_KEY=${MISSING}\n"
+        env_path.write_text(env_text, encoding="utf-8")
+
+        with patch("mindroom.orchestrator.main", AsyncMock()) as bot_main:
+            result = _invoke_with_runtime(["run", *args], cfg, env={"MINDROOM_WORKER_BACKEND": "docker"})
+
+        output = normalize_console_output(result.output)
+        assert "resolves to an empty key" in output
+        assert env_path.read_text(encoding="utf-8") == env_text
+        if api_enabled is None:
+            assert result.exit_code == 1, result.output
+            assert "set 'MINDROOM_API_KEY=' in .env to explicitly opt out" in output
+            bot_main.assert_not_called()
+        else:
+            assert result.exit_code == 0, result.output
+            assert "Warning: Dedicated workers can reach the dashboard API without MINDROOM_API_KEY" in output
+            bot_main.assert_awaited_once()
+            assert bot_main.await_args.kwargs["api"] is api_enabled
+
+    @pytest.mark.parametrize("error", [PermissionError("denied"), OSError("read-only filesystem")])
+    def test_run_refuses_non_loopback_when_dashboard_key_cannot_be_written(
+        self,
+        narrow_markup_dir: Path,
+        error: OSError,
+    ) -> None:
+        """If the .env write fails, tell the operator how to proceed and do not start the server."""
+        cfg = narrow_markup_dir / "config.yaml"
+        _write_minimal_runtime_config(cfg)
+
+        with (
+            patch.object(config_cli, "write_private_env_text", side_effect=error),
+            patch("mindroom.orchestrator.main", AsyncMock()) as bot_main,
+        ):
+            result = _invoke_with_runtime(["run"], cfg)
+
+        assert result.exit_code == 1, result.output
+        assert f"could not write MINDROOM_API_KEY to {cfg.with_name('.env').resolve()} ({error})" in result.output
+        assert "Make .env and its directory writable for a standalone config" in result.output
+        assert (
+            "bind with --api-host 127.0.0.1, or set 'MINDROOM_API_KEY=' in .env to explicitly opt out" in result.output
+        )
+        bot_main.assert_not_called()
+
+    def test_run_does_not_replace_read_only_dotenv_in_writable_directory(self, tmp_path: Path) -> None:
+        """Directory writability must not allow the automatic key to replace a read-only .env."""
+        cfg = tmp_path / "config.yaml"
+        _write_minimal_runtime_config(cfg)
+        env_path = tmp_path / ".env"
+        env_path.write_text("# leave alone\n", encoding="utf-8")
+        env_path.chmod(0o444)
+
+        with patch("mindroom.orchestrator.main", AsyncMock()) as bot_main:
+            result = _invoke_with_runtime(["run"], cfg)
+
+        assert result.exit_code == 1, result.output
+        assert "Existing env file is not writable" in result.output
+        assert env_path.read_text(encoding="utf-8") == "# leave alone\n"
+        assert stat.S_IMODE(env_path.stat().st_mode) == 0o444
+        bot_main.assert_not_called()
 
     def test_run_no_api_flag(self, tmp_path: Path) -> None:
         """Run --no-api passes api=False to bot main."""
@@ -4592,7 +4852,7 @@ class TestDoctor:
         assert result.exit_code == 0
         assert "✓" in result.output
         assert "✗" not in result.output
-        assert "7 passed" in result.output
+        assert "8 passed" in result.output
         assert "0 failed" in result.output
         assert "1 warning" in result.output  # memory LLM not configured
         assert "Providers:" in result.output
@@ -4639,8 +4899,7 @@ class TestDoctor:
         assert "Encryption store missing for agent_general" in result.output
         assert "does not start until" in result.output
         assert "agent_user" not in result.output
-        assert "1 warning" not in result.output  # memory warning plus this one
-        assert "2 warnings" in result.output
+        assert "3 warnings" in result.output  # memory, unstamped existing storage, and encryption store
 
     def test_doctor_reports_disabled_memory_backend(
         self,
@@ -4706,7 +4965,8 @@ class TestDoctor:
 
         result = _invoke_with_runtime(["doctor"], cfg, storage_path=storage)
         assert result.exit_code == 0
-        assert len(status_messages) == 8
+        assert len(status_messages) == 9
+        assert "Checking storage format" in status_messages[0]
         assert any("Matrix homeserver" in msg for msg in status_messages)
         assert any("pairing" in msg for msg in status_messages)
         assert any("memory config" in msg for msg in status_messages)
@@ -4918,17 +5178,23 @@ class TestDoctor:
         cfg.write_text(_VALID_CONFIG)
         (narrow_markup_dir / "a-file").write_text("")
         unwritable_storage = narrow_markup_dir / "a-file" / "storage"
-        with patch("mindroom.cli.doctor.get_runtime_credentials_manager", side_effect=OSError(f"Cannot open {text}")):
+        with patch(
+            "mindroom.cli.doctor.get_runtime_credentials_manager",
+            side_effect=OSError(f"Cannot open {text}"),
+        ) as credentials:
             unwritable = _invoke_with_runtime(["doctor"], cfg, storage_path=unwritable_storage).output.splitlines()
+            credentials.assert_not_called()
+            credential_error = _invoke_with_runtime(["doctor"], cfg, storage_path=storage).output.splitlines()
 
         assert f"Config directory: {narrow_markup_dir}" in missing
         assert f"✗ Config file not found: {cfg}" in missing
         assert f"✓ Storage writable: {storage}/" in missing
         assert f"✗ Config path is not a file: {cfg}" in directory
         assert f"✓ Config file: {cfg}" in unwritable
-        assert f"! Could not open the credential store (Cannot open {text})" in unwritable
-        assert any(line.startswith(f"✗ Storage not writable: {unwritable_storage} (") for line in unwritable), (
-            unwritable
+        assert f"! Could not open the credential store (Cannot open {text})" in credential_error
+        assert any(line.startswith("✗ MindRoom cannot start with this storage:") for line in unwritable)
+        assert any(
+            line.startswith(f"storage at {unwritable_storage} failed storage format validation:") for line in unwritable
         )
 
     def test_doctor_prints_the_homeserver_whole_on_one_line(
@@ -5766,8 +6032,8 @@ app(["connect", "--path", sys.argv[1], "--force", "--graceful-cancel",
                 cancel()
             return responses.pop(0)
 
-        persist = cli_connect.persist_local_provisioning_env
-        replace = cli_connect.replace_owner_placeholders_in_config
+        persist = cli_connect._persist_local_provisioning_env
+        replace = cli_connect._replace_owner_placeholders_in_config
 
         def save(**_kwargs: object) -> object:
             if cancel_at in {"saving", "save_error"}:
@@ -5784,11 +6050,11 @@ app(["connect", "--path", sys.argv[1], "--force", "--graceful-cancel",
 
         monkeypatch.setattr(signal, "signal", install_handler)
         monkeypatch.setattr(cli_connect, "_httpx_post", post)
-        monkeypatch.setattr(cli_connect.time, "sleep", lambda _seconds: cancel() if cancel_at == "waiting" else None)
-        monkeypatch.setattr(cli_connect, "persist_local_provisioning_env", Mock(wraps=persist, side_effect=save))
+        monkeypatch.setattr(time, "sleep", lambda _seconds: cancel() if cancel_at == "waiting" else None)
+        monkeypatch.setattr(cli_connect, "_persist_local_provisioning_env", Mock(wraps=persist, side_effect=save))
         monkeypatch.setattr(
             cli_connect,
-            "replace_owner_placeholders_in_config",
+            "_replace_owner_placeholders_in_config",
             Mock(wraps=replace, side_effect=replace_owner),
         )
         result = _invoke_with_runtime(

@@ -33,25 +33,20 @@ from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import CompactionConfig, DefaultsConfig, ModelConfig, ModelPricing
 from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry, personal_agent_roster_path
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.constants import AI_RUN_METADATA_KEY, FORK_CONTENT_KEY, MATRIX_EVENT_ID_METADATA_KEY, SKIP_MENTIONS_KEY
+from mindroom.constants import FORK_CONTENT_KEY, SKIP_MENTIONS_KEY
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
-from mindroom.event_journal import EventClass, EventKind, InboundEvent, journal
+from mindroom.event_journal import journal
 from mindroom.event_journal.approval_signals import PausedReply
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.history import session_context as session_context_module
 from mindroom.history.runtime import _manual_summary_cap
 from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
-from mindroom.history.storage import has_queued_force_compaction, new_scope_session
+from mindroom.history.storage import has_queued_force_compaction, new_scope_session, remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
-    EVENT_COMPACTION_AFTER,
-    EVENT_COMPACTION_BEFORE,
-    EVENT_MESSAGE_RECEIVED,
-    CompactionHookContext,
-    HookRegistry,
-    MessageReceivedContext,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, EVENT_MESSAGE_RECEIVED
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -60,29 +55,17 @@ from mindroom.matrix.thread_diagnostics import THREAD_HISTORY_DEGRADED_DIAGNOSTI
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.providers import registry
 from mindroom.response_admission import ResponseAdmissionRefusedError
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN, SYNC_RESTART_SHUTDOWN
 from mindroom.session_storage import summary_rows
-from mindroom.session_storage.usage_reader import stored_usage
+from mindroom.session_storage.usage_reader import _stored_usage
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from tests import response_runner_helpers
 from tests.access_schema_support import refresh_memberships
 from tests.authorization_helpers import isolated_membership_index, make_test_command_handler_context
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    drain_coalescing,
-    install_model_providers,
-    make_conversation_reader_mock,
-    make_matrix_client_mock,
-    publish_hook_plugin,
-    seed_session,
-    seed_session_row,
-    serve_conversation_reader,
-    unwrap_extracted_collaborator,
-    wrap_extracted_collaborators,
-)
 from tests.fakes.scripted_model import Await, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
 from tests.history_helpers import _completed_run, _completed_team_run, _plugin, _runtime_paths, summary_rows_of
@@ -90,6 +73,14 @@ from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event, record_room_history_recovery
 from tests.journal_membership_helpers import admit_room_membership
 from tests.runtime_fakes import ReadyRuntime, ready_runtime
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_matrix_client_mock
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import serve_conversation_reader
+from tests.support.plugins import publish_hook_plugin
+from tests.support.sessions import seed_session, seed_session_row
+from tests.support.turn_deps import unwrap_extracted_collaborator, wrap_extracted_collaborators
+from tests.support.turn_inputs import drain_coalescing
+from tests.support.turn_mocks import install_model_providers
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 
@@ -98,6 +89,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import CompactionHookContext, MessageReceivedContext
     from mindroom.response_runner import ResponseRunner
 
 ALICE = "@alice:example.test"
@@ -650,7 +642,7 @@ async def test_pending_compaction_folds_only_after_target_sync(
     assert _summaries(config, paths, entity, requester=requester) == ["short summary"]
     storage = _storage(config, paths, entity, requester_id=requester)
     with storage.transaction(write=False) as connection:
-        [row] = stored_usage(connection, storage.names, _target().session_id, since=None)
+        [row] = _stored_usage(connection, storage.names, _target().session_id, since=None)
     assert isinstance(row, str)
     snapshot = json.loads(row)
     assert snapshot["kind"] == "compaction_summary"
@@ -890,7 +882,7 @@ async def test_revoked_compaction_grant_while_waiting_settles_silently(
     assert not fold.done()
     config.agents["code"].access = ResponderAccessConfig(users=[BOB])
     build, load, hook_called = MagicMock(return_value=summary_model("must not fold")), MagicMock(), AsyncMock()
-    monkeypatch.setattr(runner_module.provider_registry, "build_model_provider", build)
+    monkeypatch.setattr(registry, "build_model_provider", build)
     monkeypatch.setattr(runner_module, "load_scope_session", load)
 
     @hook(EVENT_COMPACTION_BEFORE, scope="agent", agents=["code"])
@@ -1052,7 +1044,7 @@ async def test_removed_target_settles_the_compaction_it_parked(tmp_path: Path, m
     await _hydrate(target)
     runner, store = target._response_runner, target.journal_principal()
     build = MagicMock(side_effect=AssertionError("a removed target folds nothing"))
-    monkeypatch.setattr(runner_module.provider_registry, "build_model_provider", build)
+    monkeypatch.setattr(registry, "build_model_provider", build)
     runner.lifecycle_coordinator._hold_for_approval(PausedReply(store.principal_id, "held", ROOM, THREAD))
     await _dispatch_message(target, room, command)
     waiting = await _start_fold(target)
@@ -1125,6 +1117,113 @@ async def test_stopping_during_final_append_drains_write_and_replays_as_no_op(
     assert _ROW_ID not in await replacement.journal_principal().unsettled_event_ids()
     assert len(model.requests) == 1
     assert not replacement.client.room_send.await_count
+
+
+@pytest.mark.asyncio
+async def test_shutdown_during_second_chunk_keeps_first_chunk_and_leaves_compact_queued_for_recovery(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _config(tmp_path, context_window=24_000)
+    observed: list[CompactionHookContext] = []
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(ctx: CompactionHookContext) -> None:
+        observed.append(ctx)
+
+    publish_hook_plugin(config, paths, "archive-compaction", [after])
+    runtime = ready_runtime(config, paths)
+    _, target = _live_bot(runtime, "docs"), _live_bot(runtime, "code")
+    room = _room_with_members(ALICE, target.matrix_id.full_id, room_id=ROOM)
+    room.members_synced = True
+    target.client.rooms[ROOM] = room
+    scope = _scope(config, "code")
+    session = new_scope_session(session_id=_target().session_id, scope=scope)
+    session.runs = [
+        replace(
+            _completed_run(run_id, agent_id="code"),
+            session_id=session.session_id,
+            model="test-model",
+            model_provider="openai",
+            messages=[
+                Message(role="user", content=f"{run_id}: " + "alpha " * 3_500),
+                Message(role="assistant", content="beta " * 1_000),
+            ],
+            metadata={MATRIX_EVENT_ID_METADATA_KEY: event_id},
+        )
+        for run_id, event_id in (("chunk-run-1", "$r1"), ("chunk-run-2", "$r2"))
+    ]
+    first_run, second_run = session.runs
+    storage = _storage(config, paths, "code")
+    seed_session(storage, session)
+
+    chunk2_started, release_chunk2 = asyncio.Event(), asyncio.Event()
+
+    async def block_chunk2() -> None:
+        chunk2_started.set()
+        await release_chunk2.wait()
+
+    model = summary_model(
+        "chunk 1 summary",
+        [Await(block_chunk2), *summary_steps("chunk 2 cancelled")],
+        "recovered chunk 2 summary",
+        model_id="test-model",
+        provider="openai",
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    command = _addressed(target, "/compact code", "$command")
+    await _hydrate(target)
+    await _dispatch_message(target, room, command)
+    fold = await _start_fold(target)
+    try:
+        await asyncio.wait_for(chunk2_started.wait(), 30)
+        # Chunk 1 has already committed before shutdown cancels chunk 2's summary generation.
+        assert [row.summary for row in summary_rows_of(storage, "agent:code", _target().session_id)] == [
+            "chunk 1 summary",
+        ]
+        target.begin_process_shutdown()
+        fold.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(fold, 30)
+    finally:
+        release_chunk2.set()
+
+    # Chunk 1 stays persisted, terminal success was not reported, and the queued /compact intent remains pending.
+    assert _queued(config, paths, "code")
+    assert _ROW_ID in await target.journal_principal().unsettled_event_ids()
+    assert [row.summary for row in summary_rows_of(storage, "agent:code", _target().session_id)] == [
+        "chunk 1 summary",
+    ]
+    loaded_mid = storage.load_session(_target().session_id)
+    assert loaded_mid is not None
+    assert [run.run_id for run in loaded_mid.runs] == ["chunk-run-2"]
+    edits = [
+        call.kwargs["content"]["m.new_content"]
+        for call in target.client.room_send.await_args_list
+        if "m.new_content" in call.kwargs["content"]
+    ]
+    assert not any((edit.get("io.mindroom.compaction") or {}).get("status") == "success" for edit in edits)
+    [first_event] = observed
+    assert first_event.compaction_summary == "chunk 1 summary"
+    assert first_event.compacted_run_count == 1
+    assert [line.text for line in first_event.transcript] == [msg.get_content_string() for msg in first_run.messages]
+
+    # Restart/reload recovery sees the still-queued intent and finishes compacting chunk 2.
+    replacement = _live_bot(target.orchestrator, "code")
+    replacement.client.rooms[ROOM] = room
+    await asyncio.wait_for(await _start_fold(replacement), 30)
+    assert not _queued(config, paths, "code")
+    assert _ROW_ID not in await replacement.journal_principal().unsettled_event_ids()
+    assert _summaries(config, paths, "code") == ["chunk 1 summary", "recovered chunk 2 summary"]
+    loaded_after = storage.load_session(_target().session_id)
+    assert loaded_after is not None
+    assert loaded_after.summary is not None
+    assert loaded_after.summary.text == "recovered chunk 2 summary"
+    assert loaded_after.runs == []
+    _, second_event = observed
+    assert second_event.compaction_summary == "recovered chunk 2 summary"
+    assert second_event.compacted_run_count == 1
+    assert [line.text for line in second_event.transcript] == [msg.get_content_string() for msg in second_run.messages]
 
 
 @pytest.mark.parametrize(("total", "history"), [(True, 0), (1000, False)])
@@ -1349,7 +1448,7 @@ async def test_flag_read_failure_defers_once_in_current_membership(
     read = MagicMock(side_effect=[OSError("temporary metadata read failure"), True])
     monkeypatch.setattr(runner_module, "has_queued_force_compaction", read)
     build = MagicMock()
-    monkeypatch.setattr(runner_module.provider_registry, "build_model_provider", build)
+    monkeypatch.setattr(registry, "build_model_provider", build)
     await asyncio.wait_for(await _start_fold(target), 30)
     assert await target._journal_dispatcher.drain_once() == 0
     read.assert_called_once()
@@ -1365,7 +1464,7 @@ async def test_pre_fold_provider_error_settles_without_retry(tmp_path: Path, mon
     _, target, room, command = _compact_pair(config, paths)
     await _hydrate(target)
     build = MagicMock(side_effect=RuntimeError("provider unavailable"))
-    monkeypatch.setattr(runner_module.provider_registry, "build_model_provider", build)
+    monkeypatch.setattr(registry, "build_model_provider", build)
     await _dispatch_message(target, room, command)
     await asyncio.wait_for(await _start_fold(target), 30)
     assert await target._journal_dispatcher.drain_once() == 0
@@ -1447,7 +1546,7 @@ async def test_compaction_requires_current_hydrated_membership(
 
     target.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins([_plugin("check-no-fold", [before])])
     build = MagicMock(return_value=summary_model("should not fold"))
-    monkeypatch.setattr(runner_module.provider_registry, "build_model_provider", build)
+    monkeypatch.setattr(registry, "build_model_provider", build)
     await asyncio.wait_for(await _start_fold(target), 30)
     assert build.call_count == 0
     compaction_hook.assert_not_awaited()
@@ -1479,7 +1578,7 @@ async def test_compaction_defers_when_target_history_is_not_ready(  # noqa: C901
     if boundary != "origin_timeout":
         await admit_dispatch_event(target._journal_dispatcher, room, origin, EventKind.MESSAGE, EventClass.CONTEXT_ONLY)
     await _dispatch_message(owner, room, origin)
-    scrub = session_context_module.remove_history_of_redacted_events
+    scrub = remove_history_of_redacted_events
     if boundary == "first_recovery_check":
         assert await record_room_history_recovery(store, ROOM) is not None
         load = MagicMock(side_effect=AssertionError("open recovery should not load history"))
@@ -1494,8 +1593,7 @@ async def test_compaction_defers_when_target_history_is_not_ready(  # noqa: C901
         monkeypatch.setattr(session_context_module, "remove_history_of_redacted_events", record_gap)
     elif boundary in {"degraded", "read_failed", "rejoin_during_read"}:
 
-        async def fail_read(_room: str, _thread: str, *, requester_id: str | None = None) -> None:
-            del requester_id
+        async def fail_read(*_args: object, **_kwargs: object) -> None:
             if boundary == "rejoin_during_read":
                 await admit_room_membership(store, ROOM, "leave")
                 await admit_room_membership(store, ROOM, "join")
@@ -1508,11 +1606,11 @@ async def test_compaction_defers_when_target_history_is_not_ready(  # noqa: C901
         )
         monkeypatch.setattr(target._response_runner.deps.resolver, "fetch_thread_history", thread_read)
     build = MagicMock(return_value=summary_model("should not fold"))
-    monkeypatch.setattr(runner_module.provider_registry, "build_model_provider", build)
+    monkeypatch.setattr(registry, "build_model_provider", build)
     await asyncio.wait_for(await _start_fold(target), 30)
     assert not build.call_count
     if boundary in {"degraded", "read_failed", "rejoin_during_read"}:
-        thread_read.assert_awaited_once_with(ROOM, THREAD, requester_id=ALICE)
+        thread_read.assert_awaited_once_with(ROOM, THREAD, requester_id=ALICE, include_cross_room_forks=True)
     if boundary == "first_recovery_check":
         load.assert_not_called()
     if boundary == "after_scrub":
@@ -1540,7 +1638,7 @@ async def test_empty_manual_fold_reports_nothing_to_compact(tmp_path: Path, monk
     await _hydrate(target)
     _seed(config, paths, "code")
     build = MagicMock(side_effect=AssertionError("empty history does not need a model"))
-    monkeypatch.setattr(runner_module.provider_registry, "build_model_provider", build)
+    monkeypatch.setattr(registry, "build_model_provider", build)
     await _dispatch_message(target, room, _addressed(target, "/compact code", "$command"))
     await asyncio.wait_for(await _start_fold(target), 30)
     build.assert_not_called()
@@ -1606,7 +1704,7 @@ async def test_departed_target_with_stale_client_room_does_not_fold(
         assert await store.admitted_membership_owner(source) == (ROOM, epoch)
     await _dispatch_message(owner, room, command)
     build, called = MagicMock(), AsyncMock()
-    monkeypatch.setattr(runner_module.provider_registry, "build_model_provider", build)
+    monkeypatch.setattr(registry, "build_model_provider", build)
 
     @hook(EVENT_COMPACTION_BEFORE, scope="agent", agents=["lobby"])
     async def before(ctx: CompactionHookContext) -> None:

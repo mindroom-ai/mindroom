@@ -17,6 +17,7 @@ import httpx
 from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers, get_runtime_credentials_manager
 from mindroom.logging_config import get_logger
 from mindroom.oauth import credential_lifecycle as oauth_lc
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.github import github_oauth_provider
 from mindroom.oauth.providers import OAuthRefreshRejectedError
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
@@ -27,6 +28,29 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialLayers, CredentialsManager
+
+__all__ = [
+    "GITHUB_API_BASE",
+    "GITHUB_API_VERSION",
+    "GITHUB_DEFAULT_ACCEPT",
+    "GITHUB_LOGIN_SHAPE",
+    "GITHUB_TOKEN_SHAPE",
+    "GITHUB_USER_TOKEN_SERVICE",
+    "GitHubAuthMode",
+    "GitHubClientError",
+    "GitHubGetResult",
+    "build_user_github_oauth_context",
+    "github_get_json",
+    "github_redirect_next",
+    "github_user_token_store",
+    "is_github_rate_limited",
+    "load_usable_github_oauth_credentials",
+    "matches_github_shape",
+    "read_bounded_body",
+    "read_saved_github_token",
+    "refresh_github_oauth_access_token",
+    "resolve_owner_github_token",
+]
 
 logger = get_logger(__name__)
 GITHUB_API_BASE: Final = "https://api.github.com"
@@ -135,7 +159,7 @@ async def refresh_github_oauth_access_token(
     assert context is not None
     try:
         creds = await oauth_lc.refresh_oauth_credentials(context)
-    except oauth_lc.OAuthCredentialUnreadableError as exc:
+    except OAuthCredentialUnreadableError as exc:
         if fail_on_unreadable:
             msg = "Stored GitHub OAuth credentials could not be read"
             raise CredentialsUnreadableError(msg) from exc
@@ -223,6 +247,9 @@ def _parse_link_pages(link_header: str | None) -> tuple[int | None, int | None]:
 async def _build_get_result(response: httpx.Response, request_etag: str | None, max_bytes: int) -> GitHubGetResult:
     headers = {name.lower(): value for name, value in response.headers.items()}
     if response.status_code == 304:
+        # Let HTTPX finish the empty stream and release the socket, without decoding or buffering a body.
+        if not response.is_stream_consumed:
+            await anext(response.aiter_raw(), None)
         return GitHubGetResult(304, headers.get("etag") or request_etag, None, headers, False, None)
     if (body := await read_bounded_body(response, max_bytes)) is None:
         msg = f"GitHub API response exceeded {max_bytes} bytes"

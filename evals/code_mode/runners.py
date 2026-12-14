@@ -26,19 +26,18 @@ from .ops_mcp_server import DECOMMISSIONED, DECOMMISSIONED_ERROR, RATE_LIMITED_E
 from .tasks import TASKS_BY_ID
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator
 
     from nio import AsyncClient
 
     from mindroom.agent_cli.session import TurnToolRegistry
-    from mindroom.agent_loop.model_loop import LoopEvent, LoopHooks
-    from mindroom.agent_loop.spec import RunContext
-    from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
+    from mindroom.agent_loop.model_loop import LoopEvent
+    from mindroom.agent_loop.tools import PreparedTools
     from mindroom.ai import TurnResult
     from mindroom.constants import RuntimePaths
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelProvider, ModelRequest
-    from mindroom.llm.runs import AnyRunRecord, RunRequirement, ToolExecution
+    from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.relation_lookup import RelationLookup
     from mindroom.runtime_protocols import OrchestratorRuntime
@@ -353,10 +352,10 @@ def _record_cli_shell_calls(cli_log: Path | None) -> Iterator[dict[str, str]]:
     from mindroom.agent_cli.lifetime import current_cli_lifetime
     from mindroom.agent_cli.shell_contract import AGENT_CLI_WINDOW_ENV
     from mindroom.tool_system.context_scope import current_call
-    from mindroom.tool_system.tool_environment import ToolEnvironment
+    from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
     from mindroom.tools import shell
 
-    original = shell.current_tool_environment
+    original = current_tool_environment
 
     def recorded_environment() -> ToolEnvironment:
         call = current_call()
@@ -497,9 +496,10 @@ def _mindroom_tool_metrics(result: RunResult, tools: list[ToolExecution], cli_sc
 def _measure_mindroom_loop(result: RunResult, cli_log: Path | None) -> Iterator[None]:
     """Worker-local patch at the native loop boundary, after toolkits and nested binders are set up."""
     from mindroom.agent_loop import run as loop_driver
+    from mindroom.agent_loop.model_loop import run_model_loop
     from mindroom.tool_system.context_bound_streams import closing_async_stream
 
-    original = loop_driver.run_model_loop
+    original = run_model_loop
 
     async def measured(
         model: ModelProvider,
@@ -507,30 +507,14 @@ def _measure_mindroom_loop(result: RunResult, cli_log: Path | None) -> Iterator[
         tools: PreparedTools,
         *,
         record: AnyRunRecord,
-        run: RunContext,
-        hooks: LoopHooks,
-        max_tool_calls_per_turn: int | None,
-        request_template: ModelRequest,
-        resumed: Sequence[RunRequirement] | None = None,
-        nested_host: NestedToolHost | None = None,
+        **kwargs: Any,  # noqa: ANN401
     ) -> AsyncIterator[LoopEvent]:
         if result.arm in ("mindroom_monty", "mindroom_monty_only") and "code_mode" not in tools.functions:
             msg = "Code Mode tool was not built; install mindroom[code_mode]"
             raise RuntimeError(msg)
         started = time.monotonic()
         try:
-            stream = original(
-                model,
-                messages,
-                tools,
-                record=record,
-                run=run,
-                hooks=hooks,
-                max_tool_calls_per_turn=max_tool_calls_per_turn,
-                request_template=request_template,
-                resumed=resumed,
-                nested_host=nested_host,
-            )
+            stream = original(model, messages, tools, record=record, **kwargs)
             async with closing_async_stream(stream):
                 async for event in stream:
                     yield event
@@ -573,13 +557,13 @@ async def _mindroom_turn(spec: RunSpec, state_file: Path, result: RunResult) -> 
     from mindroom import ai
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.runtime import validate_config_with_runtime
-    from mindroom.constants import AI_RUN_METADATA_KEY
     from mindroom.entity_resolution import persist_offline_entity_accounts
     from mindroom.logging_config import use_library_logging
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.mcp.toolkit import mcp_server_manager_scope
     from mindroom.message_target import MessageTarget
     from mindroom.response_turn import ResponseTurnContext
+    from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
     from mindroom.session_storage.agent_storage import create_session_storage
     from mindroom.tool_system.plugins import config_plugins
     from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context

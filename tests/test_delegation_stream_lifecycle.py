@@ -19,8 +19,9 @@ from mindroom.delegation import execution
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
-from mindroom.llm.events import RunFinished, TextDelta
+from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage

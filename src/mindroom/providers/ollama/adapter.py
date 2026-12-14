@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
@@ -91,6 +92,7 @@ class OllamaProvider:
     capabilities: Capabilities
     settings: OllamaSettings
     _client: AsyncClient | None = field(default=None, init=False, repr=False)
+    _client_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     # Ollama keeps no history of its own.
     native_history_route: ClassVar[None] = None
 
@@ -164,11 +166,13 @@ class OllamaProvider:
         reply = _OllamaReply()
         timer = TurnTimer()
         try:
-            client = self._sdk_client()
+            client = self._client if self._client is not None else await asyncio.to_thread(self._sdk_client)
             await request.on_send(call)
             chunks = await client.chat(**call)
             async with aclosing(cast("AsyncGenerator[ChatResponse]", chunks)) as responses:
                 async for chunk in responses:
+                    if chunk.done and isinstance(duration := chunk.eval_duration, int | float) and duration > 0:
+                        timer.native_decode_duration = duration / 1e9
                     for event in timer.chunk(_read_chunk(reply, chunk)):
                         yield event
         except Exception as error:
@@ -226,13 +230,17 @@ class OllamaProvider:
         if disables_tools(request.tool_choice):
             # Ollama has no tool_choice, so a request that allows no tool use carries no tools at all.
             kwargs.pop("tools", None)
-        if request.output_schema is not None and "format" not in kwargs:
+        if request.overrides.plain_text:
+            kwargs.pop("format", None)
+        elif request.output_schema is not None and "format" not in kwargs:
             kwargs["format"] = request.output_schema.model_json_schema()
         return kwargs
 
     def _sdk_client(self) -> AsyncClient:
         if self._client is None:
-            self._client = AsyncClient(**self.client_options())
+            with self._client_lock:
+                if self._client is None:
+                    self._client = AsyncClient(**self.client_options())
         return self._client
 
     def client_options(self) -> dict[str, Any]:
@@ -348,7 +356,7 @@ def _read_chunk(reply: _OllamaReply, chunk: ChatResponse) -> list[StreamEvent]:
         reply.done = True
         reply.done_reason = chunk.done_reason
         reply.usage = _usage(chunk)
-        events.append(UsageReported(reply.usage, final=False))
+        events.append(UsageReported(replace(reply.usage), final=False))
     message = chunk.message
     if message.thinking:
         events.extend(reply.add_text([ReasoningDelta(message.thinking)]))
@@ -400,4 +408,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Ol
     )
 
 
-__all__ = ["OllamaProvider", "build_provider"]
+__all__ = [
+    "OllamaProvider",
+    "build_provider",
+]

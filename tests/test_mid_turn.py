@@ -14,6 +14,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import resume_agent, run_agent
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_runtime import (
     queued_message_signal_context,
     queued_notice_after_tool_batch,
@@ -26,10 +27,10 @@ from mindroom.config.judgment_resolution import mid_turn, mid_turn_judgment
 from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import BackgroundToolJobsConfig
-from mindroom.constants import ATTACHMENT_IDS_KEY, ORIGINAL_SENDER_KEY
+from mindroom.constants import ATTACHMENT_IDS_KEY, MID_TURN_MODE_KEY, ORIGINAL_SENDER_KEY
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.custom_tools.job import JobTools
-from mindroom.event_journal import ApprovalCall, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
 from mindroom.judgment.conversation import conversation_context_before_sources
 from mindroom.judgment.state import MAX_REQUEST_BYTES, JudgmentMessage
@@ -39,7 +40,6 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import (
-    MID_TURN_MODE_KEY,
     MidTurnGate,
     MidTurnMode,
     MidTurnOutcome,
@@ -49,6 +49,7 @@ from mindroom.mid_turn import (
 )
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
+from mindroom.providers import registry as provider_registry
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, ResponseLifecycleCoordinator, _Conversation
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -63,11 +64,13 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.turn_origin import SenderKind, TurnIntent
 from tests.agent_loop.helpers import collect, context, external, gated, spec, toolkit
-from tests.conftest import install_model_providers, make_visible_message, request_envelope, test_runtime_paths
 from tests.cpu_budget_helpers import cpu_budget
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.judgment_helpers import install_judgment_post
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.turn_inputs import request_envelope
+from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
     always_owned,
@@ -87,12 +90,15 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
     from pathlib import Path
 
+    from mindroom.config.models import ModelConfig
+    from mindroom.constants import RuntimePaths
     from mindroom.judgment.client import JudgmentClient
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.tool_function import AdaptedToolkit
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 _NOTICE = "WRAP UP NOW"
 _NOTICE_HOOKS = LoopHooks(
@@ -271,6 +277,67 @@ def test_mid_turn_follows_only_the_configured_agent(tmp_path: Path, room: str, a
         has_media=False,
     )
     assert (gate is not None) is (agent == "helper")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause", ["disabled", "denied"])
+async def test_mid_turn_gate_judges_new_queues_with_reloaded_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pause: str,
+) -> None:
+    """An already-bound gate uses a new model ID, then abstains when disabled or forbidden."""
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "synthetic", "id": "old-judge", "tags": ["cloud"]}},
+            "judgments": {"default": {"provider": "llm", "model": "default"}},
+            "defaults": {"mid_turn": {}},
+            "agents": {"test_agent": {"display_name": "Test"}},
+        },
+    )
+    current = config
+    old = ScriptedModel([answer('{"decision": false}')])
+    new = ScriptedModel([answer('{"decision": true}'), answer('{"decision": true}')])
+    providers = {"old-judge": old, "new-judge": new}
+
+    def build_adapter(
+        model_config: ModelConfig,
+        _config: Config,
+        _paths: RuntimePaths,
+        *,
+        execution_identity: ToolExecutionIdentity | None,
+    ) -> ScriptedModel:
+        assert execution_identity is None
+        return providers[model_config.id]
+
+    monkeypatch.setattr(provider_registry, "_build_adapter", build_adapter)
+    with agent_ai_policy_scope(config, "test_agent"):
+        gate = create_mid_turn_gate(
+            config,
+            test_runtime_paths(tmp_path),
+            request_envelope(),
+            prompt="Do the task",
+            has_media=False,
+            config_provider=lambda: current,
+        )
+    assert gate is not None
+    assert await gate.decide((QueuedMessage("$first", "Thanks"),), current=lambda: True) is MidTurnOutcome.WAIT
+    # Let the completed provider build's capacity-release callback run before the next decision.
+    await asyncio.sleep(0)
+    current = config.model_copy(
+        update={"models": {"default": config.models["default"].model_copy(update={"id": "new-judge"})}},
+    )
+    assert await gate.decide((QueuedMessage("$second", "Stop"),), current=lambda: True) is MidTurnOutcome.CANNOT_WAIT
+    await asyncio.sleep(0)
+    current = current.model_copy(deep=True)
+    if pause == "denied":
+        current.agents["test_agent"].allow_ai_tags = ["local"]
+    else:
+        current.defaults.mid_turn = None
+    assert (
+        await gate.decide((QueuedMessage("$third", "Use another file"),), current=lambda: True) is MidTurnOutcome.PAUSE
+    )
+    assert len(old.requests) == len(new.requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -2545,16 +2612,15 @@ async def test_queue_is_absent_from_judgment_notice_pause_and_wait_release() -> 
 
     attempted, acknowledge = _acknowledgements("$queued", "$later", "$last")
     gate = MidTurnGate(active_text="Do the task", evaluate=evaluate, requester_id=_REQUESTER, on_defer=acknowledge)
-    answered = Message(role="assistant", content="Working on it")
     # An earlier message's notice is still in the request, so only the queue decides whether it tells the reply to pause.
     queue.add_waiting_human_message("$earlier", text="Stop", requester_id=_REQUESTER)
     messages = _resumed_messages()
     with queued_message_signal_context(queue):
         await queued_notice_after_tool_batch(_NOTICE)(messages, ())
-        assert told_to_pause([*messages, answered])
+        assert told_to_pause(messages)
         queue.consume_waiting_human_message("$earlier")
         queue.add_waiting_human_message("$queued", text="Also do X", requester_id=_REQUESTER, mode=MidTurnMode.QUEUE)
-        assert not told_to_pause([*messages, answered])
+        assert not told_to_pause(messages)
         await queued_notice_after_tool_batch(_NOTICE)(messages, ())
         assert not _has_notice(messages)
 

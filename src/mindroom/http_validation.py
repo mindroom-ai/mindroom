@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from fastapi import Request
     from fastapi.exceptions import RequestValidationError
 
+__all__ = ["validation_error_response"]
+
 
 async def validation_error_response(_request: Request, exc: RequestValidationError) -> JSONResponse:
     """Return FastAPI's 422 body with each error's ``input`` left out."""

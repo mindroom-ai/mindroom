@@ -8,12 +8,16 @@ from typing import TYPE_CHECKING
 
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect, status
 
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.plugin_http import stream_room_reader
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Coroutine
 
-    from mindroom.plugin_http import AgentWorkspace, ClientUser
+    from mindroom.plugin_http import ClientUser
+    from mindroom.room_agent_access import AgentWorkspace
+
+__all__ = ["RECHECK_SECONDS", "close", "close_answering", "rechecked", "until_first"]
 
 # As often as the Computer's stream rechecks its viewer, and each check as long.
 RECHECK_SECONDS = 15.0
@@ -44,9 +48,13 @@ async def until_first(*parts: Coroutine[object, object, None]) -> None:
         for task in done:
             task.result()
     finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+
+        async def cleanup() -> None:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        await run_coroutine_until_complete(cleanup())
 
 
 async def close(websocket: WebSocket, code: int, reason: str) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from mindroom.desktop import DESKTOP_REQUESTER_PAIRING_GUIDANCE
 from mindroom.shell.policy import shell_args_to_command
 from mindroom.tool_system.declarations import (
     ApprovalAlias,
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.custom_tools.desktop import DesktopTools
+
+__all__ = ["desktop_tools"]
 
 
 # LEGACY_COMPAT: Tool approval rules and scripts matching desktop(action="run_shell").
@@ -39,6 +42,11 @@ def _judge_desktop_shell_approval(arguments: Mapping[str, object]) -> list[dict[
     judged: dict[str, object] = {"action": "run_shell", "command": command}
     if isinstance(cwd, str):
         judged["cwd"] = cwd
+    computer = arguments.get("computer")
+    if computer is not None:
+        if not isinstance(computer, str) or not computer.strip():
+            return None
+        judged["computer"] = computer.strip()
     if "mindroom_output_path" in arguments:
         output_path = arguments["mindroom_output_path"]
         if output_path is not None and not isinstance(output_path, str):
@@ -74,12 +82,8 @@ def _judge_desktop_shell_approval(arguments: Mapping[str, object]) -> list[dict[
         ),
     ],
     docs_url="https://docs.mindroom.chat/tools/desktop/",
-    helper_text=(
-        "Ask the requester to send `/desktop setup` in a private Matrix room containing only them and one "
-        "Desktop-enabled agent."
-    ),
+    helper_text=DESKTOP_REQUESTER_PAIRING_GUIDANCE,
     function_names=("desktop_read", "desktop_control", "run_desktop_shell"),
-    action_scoped_grants=("desktop_read", "desktop_control"),
     approval_aliases={"run_desktop_shell": ApprovalAlias(judged_as="desktop", judge=_judge_desktop_shell_approval)},
     managed_init_args=(ToolManagedInitArg.CREDENTIALS_MANAGER, ToolManagedInitArg.WORKER_TARGET),
 )

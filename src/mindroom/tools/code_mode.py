@@ -10,6 +10,8 @@ from mindroom.tool_system.registration import register_builtin_tool_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.code_mode import CodeModeTools
 
+__all__ = []
+
 
 def _code_mode_tools() -> type[CodeModeTools]:
     """Return the native Code Mode toolkit."""

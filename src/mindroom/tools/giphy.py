@@ -17,6 +17,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.giphy import GiphyTools
 
+__all__ = ["giphy_tools"]
+
 
 @register_tool_with_metadata(
     name="giphy",

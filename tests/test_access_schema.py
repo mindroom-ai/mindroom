@@ -13,7 +13,7 @@ from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.matrix.invited_rooms_store import is_inviter_allowed, should_accept_invites
 from mindroom.orchestration.config_warnings import warn_about_config_risks
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

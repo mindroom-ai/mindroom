@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from contextlib import closing
-from functools import partial
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -19,7 +19,7 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.api import sandbox_forkserver, sandbox_runner
 from mindroom.error_handling import log_reply_error
 from mindroom.event_loop_stall import EventLoopStallDetector
-from mindroom.hooks import HookRegistry
+from mindroom.hooks.registry import HookRegistry
 from mindroom.llm.errors import QUOTA_EXHAUSTED, RateLimited
 from mindroom.llm.provider import ModelRequest
 from mindroom.matrix.decrypt_failure import handle_decrypt_failure
@@ -28,13 +28,13 @@ from mindroom.oauth.credential_lifecycle import refresh_oauth_credentials_with_r
 from mindroom.oauth.providers import OAuthRefreshRejectedError
 from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.pipeline import retry
-from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.session_storage.agent_storage import prepare_conversation_database
 from mindroom.session_storage.schema import TableNames
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.agent_tool_helpers import tool_policy
 from tests.fakes.scripted_model import ScriptedModel, calls, tool_call
 from tests.providers.bare_adapter import drain
+from tests.providers.golden_support import pipeline_provider
 from tests.providers.test_provider_pipeline import _ScriptedProvider, _transient, _turn
 from tests.session_storage.agno_layout import recorded_owner
 from tests.test_decrypt_failure import _megolm_event, _mock_client, _mock_room
@@ -64,6 +64,7 @@ _STABLE_EVENTS = {
     },
     "matrix_sync_stall_diagnostics": {"agent", "no_progress_seconds", "sync_age", "generation", "snapshots"},
     "tool_call_limit_reached": {"entity", "budget", "model_requests"},
+    "model_call_limit_reached": {"entity", "budget", "calls"},
     "failing_tool_call_refused": {"entity", "tool_name"},
     "failing_tool_ended_run": {"entity", "tool_name"},
     "tool_call_failed": {
@@ -134,6 +135,7 @@ _STABLE_EVENT_LEVELS = {
     "event_loop_scheduler_lag_summary": "info",
     "matrix_sync_stall_diagnostics": "warning",
     "tool_call_limit_reached": "warning",
+    "model_call_limit_reached": "warning",
     "failing_tool_call_refused": "warning",
     "failing_tool_ended_run": "warning",
     "tool_call_failed": "warning",
@@ -234,6 +236,31 @@ async def test_tool_call_limit_reached_keeps_its_name_and_fields() -> None:
 
 
 @pytest.mark.asyncio
+async def test_model_call_limit_reached_keeps_its_name_and_fields() -> None:
+    """The model request refused after one request logs its limit and count once."""
+
+    def probe() -> str:
+        """Record one call."""
+        return "probed"
+
+    model = ScriptedModel([calls(tool_call("probe", "probe_1"))])
+    with capture_logs() as logs:
+        await collect(
+            run_agent(
+                replace(spec(model, toolkit(probe)), max_model_calls_per_turn=1),
+                [],
+                ctx=context(),
+                persist=None,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+
+    assert len(model.requests) == 1
+    warning = _assert_logged(logs, "model_call_limit_reached")
+    assert (warning["entity"], warning["budget"], warning["calls"]) == ("code", 1, 1)
+
+
+@pytest.mark.asyncio
 async def test_tool_call_failed_keeps_its_name_and_fields() -> None:
     """A tool that raises logs the pinned warning."""
 
@@ -262,7 +289,7 @@ async def test_provider_request_retried_keeps_its_name_and_fields_for_either_rea
     """A transient failure and a stream silent past its idle limit log the same pinned warning, told apart by reason."""
     monkeypatch.setattr(retry, "_retry_delay_seconds", lambda _attempt: 0.0)
     inner = _ScriptedProvider([[failure, _turn()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retry.retrying_stream, idle_timeout_seconds=0.05))
+    provider = pipeline_provider(inner, idle_timeout_seconds=0.05)
 
     with capture_logs() as logs:
         await drain(provider, ModelRequest(messages=[]))

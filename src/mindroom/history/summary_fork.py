@@ -19,6 +19,7 @@ from mindroom.llm.prompt_cache import effective_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
 from mindroom.llm.request_identity import is_v2_stamp, message_digest
 from mindroom.native_compaction import checkpoint_items
+from mindroom.providers.names import is_unpinned_openrouter_route
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelIdentity, ModelProvider
     from mindroom.llm.runs import AnyRunRecord
 
-type WarmFrameKey = tuple[Path, str, str]
+type WarmFrameKey = tuple[Path | str, str, str]
 
 _MAX_WARM_FRAMES = 256
 _DEFAULT_ON_SEND = ModelRequest(messages=()).on_send
@@ -57,9 +58,9 @@ class SummaryFork:
         return fork_input_limit_tokens(self.context_window, self.reserve_tokens)
 
 
-def warm_frame_key(storage_path: Path, scope: HistoryScope, session_id: str) -> WarmFrameKey:
+def warm_frame_key(storage_identity: Path | str, scope: HistoryScope, session_id: str) -> WarmFrameKey:
     """Return the warm-frame lookup key for one scope session."""
-    return (storage_path, scope.key, session_id)
+    return (storage_identity, scope.key, session_id)
 
 
 def remember_fork_frame(
@@ -71,6 +72,8 @@ def remember_fork_frame(
 
     When ``system_messages`` is omitted, extracts leading ``role == "system"`` messages from ``request.messages``.
     """
+    if request.tool_choice is not None:
+        return  # A tool-disabled frame cannot be forked and must not replace an eligible frame.
     if system_messages is None:
         leading = next((i for i, msg in enumerate(request.messages) if msg.role != "system"), len(request.messages))
         system = tuple(request.messages[:leading])
@@ -83,9 +86,10 @@ def remember_fork_frame(
         on_send=_DEFAULT_ON_SEND,
         prompt_hold_pin=None,
         provider_call_sink=None,
+        refused_routes=None,
     )
     with _WARM_FRAMES_LOCK:
-        _WARM_FRAMES[key] = (clean, system)
+        _WARM_FRAMES[key] = (clean, tuple(message for message in system if not message.ephemeral))
         _WARM_FRAMES.move_to_end(key)
         while len(_WARM_FRAMES) > _MAX_WARM_FRAMES:
             _WARM_FRAMES.popitem(last=False)
@@ -107,7 +111,7 @@ def lookup_fork_frame(key: WarmFrameKey) -> tuple[ModelRequest, tuple[Message, .
         return entry
 
 
-def clear_fork_frames() -> None:
+def _clear_fork_frames() -> None:
     """Drop all remembered fork frames."""
     with _WARM_FRAMES_LOCK:
         _WARM_FRAMES.clear()
@@ -124,6 +128,7 @@ def build_scope_fork(
     summary: ScopeSummary | None,
     runs: Sequence[AnyRunRecord],
     pruned_tool_outputs: Mapping[str, int] | None = None,
+    native_basis: str | None = None,
 ) -> SummaryFork:
     """Build a turn-less whole-history fork candidate covering ``summary`` and ``runs``."""
     return SummaryFork(
@@ -132,6 +137,7 @@ def build_scope_fork(
         context_window=context_window,
         reserve_tokens=reserve_tokens,
         mid_turn=False,
+        native_basis=native_basis,
     )
 
 
@@ -191,7 +197,7 @@ def holds_fold_basis(
     )
 
 
-def build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool, prompt_kept: bool = True) -> str:
+def _build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool, prompt_kept: bool = True) -> str:
     """Wrap ``summary_prompt`` verbatim with no-tool-call, no-reply fork compaction framing."""
     if mid_turn and not prompt_kept:
         scope_note = (
@@ -267,7 +273,7 @@ def prepare_fork_request(
     prompt_message = Message(
         role="user",
         content=render_transient_context(
-            [build_fork_compaction_prompt(summary_prompt, mid_turn=fork.mid_turn, prompt_kept=fork.prompt_kept)],
+            [_build_fork_compaction_prompt(summary_prompt, mid_turn=fork.mid_turn, prompt_kept=fork.prompt_kept)],
         ),
     )
     fork_request = compaction_fork_request(
@@ -291,10 +297,7 @@ def prepare_fork_request(
         assert native.threshold is not None
         if size.tokens + 4_096 >= native.threshold:
             return None, "near_native_trigger"
-    if not fork_only:
-        return fork_request, None
-    answer = next(message for message in reversed(base.messages) if message.role == "assistant")
-    return pin_warm_dispatch(fork.sizer.model, answer, fork_request, clock)
+    return pin_warm_dispatch(fork, fork_request, clock) if fork_only else (fork_request, None)
 
 
 def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequest:
@@ -302,17 +305,30 @@ def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequ
     hold_pin = list(base.prompt_hold_pin or ()) if base.prompt_hold is not None else None
     return replace(
         base,
+        messages=tuple(message for message in base.messages if not message.ephemeral),
         overrides=replace(
             base.overrides,
             transient_retries="caller",
+            allow_fallbacks=False,
             warm_cache_only=base.overrides.warm_cache_only or warm_only,
         ),
         prompt_hold_pin=hold_pin,
+        refused_routes=None,
         retry_budget=None,
     )
 
 
 def pin_warm_dispatch(
+    fork: SummaryFork,
+    request: ModelRequest,
+    clock: Callable[[], float],
+) -> tuple[ModelRequest | None, str | None]:
+    """Pin a compaction fork to its assistant anchor's cache route and lifetime."""
+    answer = next(message for message in reversed(fork.request.messages) if message.role == "assistant")
+    return pin_warm_answer_dispatch(fork.sizer.model, answer, request, clock)
+
+
+def pin_warm_answer_dispatch(
     model: ModelProvider,
     answer: Message,
     request: ModelRequest,
@@ -346,12 +362,7 @@ def pin_warm_dispatch(
             raise WarmCacheUnavailableError(reason)
         # OpenRouter can select a different model independently of MindRoom's fallback chain.
         model_id = model.identity.id
-        if (
-            body.get("model", model_id) != model_id
-            or model_id.startswith("openrouter/")
-            or "@preset/" in model_id
-            or any(key in body for key in ("models", "fallbacks", "route", "preset"))
-        ):
+        if body.get("model", model_id) != model_id or is_unpinned_openrouter_route(model_id, body):
             reason = "model_not_pinned"
             raise WarmCacheUnavailableError(reason)
         await request.on_send(body)
@@ -380,14 +391,13 @@ def _cache_skip_reason(fork: SummaryFork, reason: PromptCacheReason) -> str:
 __all__ = [
     "SummaryFork",
     "WarmFrameKey",
-    "build_fork_compaction_prompt",
     "build_scope_fork",
     "build_scope_replay_request",
-    "clear_fork_frames",
     "compaction_fork_request",
     "has_fork_frame",
     "holds_fold_basis",
     "lookup_fork_frame",
+    "pin_warm_answer_dispatch",
     "pin_warm_dispatch",
     "prepare_fork_request",
     "remember_fork_frame",

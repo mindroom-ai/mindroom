@@ -28,7 +28,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import tracking_dir
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

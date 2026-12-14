@@ -10,7 +10,7 @@ import nio
 import pytest
 
 from mindroom.config.access import ResponderAccessConfig
-from mindroom.constants import ORIGINAL_SENDER_KEY, THREAD_SUMMARY_CONTENT_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY
 from mindroom.contacts.parties import remote_party
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, _contacts_path, update_contacts
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
@@ -19,26 +19,30 @@ from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.matrix_message_idempotency import claim_matrix_message_send
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
 from mindroom.entity_resolution import current_entity_id
-from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, HookBindings, HookRegistry, hook
+from mindroom.hooks.context import ContactBeforeSendContext, HookBindings
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_CONTACT_BEFORE_SEND
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.guarded_rooms import guarded_room
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import UNRESTRICTED
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    make_conversation_reader_mock,
-    make_latest_thread_event_id_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
-    make_visible_message,
-    serve_conversation_reader,
-    test_runtime_paths,
-)
 from tests.contacts.test_admission import _contact as _contact_to_bob
 from tests.contacts.test_admission import _event, _validator
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import (
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
+from tests.support.delivery import make_latest_thread_event_id_mock, serve_conversation_reader
+from tests.support.turn_mocks import make_visible_message
 from tests.test_generated_agents import BASE, CO_OWNER, OWNER, _load, _personal
 from tests.test_tool_hooks import _plugin
 
@@ -283,7 +287,12 @@ async def test_send_is_denied_once_the_thread_ends_with_too_many_agent_messages(
         "Not sent: The conversation already has 3 agent messages in a row; wait for a person to write."
     )
     assert _sent(context) == []
-    context.conversation_reader.read.assert_awaited_once_with(room_id=CONTACT_ROOM, thread_id=THREAD_ID, limit=3)
+    context.conversation_reader.read.assert_awaited_once_with(
+        room_id=CONTACT_ROOM,
+        thread_id=THREAD_ID,
+        limit=3,
+        exclude_event_types=POLL_START_EVENT_TYPES,
+    )
 
     serve_conversation_reader(context.conversation_reader, trail[:-1], room_id=CONTACT_ROOM, thread_id=THREAD_ID)
     assert (await _call(context, action="send", message="And one more thing."))["status"] == "ok"
@@ -306,7 +315,12 @@ async def test_new_thread_send_counts_the_room_conversation_its_root_joins(tmp_p
         "Not sent: The conversation already has 3 agent messages in a row; wait for a person to write."
     )
     assert _sent(context) == []
-    context.conversation_reader.read.assert_awaited_once_with(room_id=CONTACT_ROOM, thread_id=None, limit=3)
+    context.conversation_reader.read.assert_awaited_once_with(
+        room_id=CONTACT_ROOM,
+        thread_id=None,
+        limit=3,
+        exclude_event_types=POLL_START_EVENT_TYPES,
+    )
 
 
 @pytest.mark.asyncio
@@ -573,6 +587,41 @@ async def test_normal_turn_sends_into_its_contact_room_for_an_owner_who_only_was
     assert payload["room_id"] == CONTACT_ROOM
     assert seen == ["Alice is free on Friday."]
     assert [content["body"] for content in _sent(context)] == ["Alice is free on Friday."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_invited_owner_reads_shared_contact_history_from_their_personal_room(tmp_path: Path) -> None:
+    """The owner can read their contact room without joining it or walking membership history."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    context = _context(config, paths, room_id=PERSONAL_ROOM)
+    history = [
+        {
+            "type": "m.room.history_visibility",
+            "state_key": "",
+            "origin_server_ts": 1,
+            "content": {"history_visibility": "shared"},
+        },
+        {"type": "m.room.member", "state_key": OWNER, "origin_server_ts": 3, "content": {"membership": "invite"}},
+    ]
+    context.client.room_get_state.return_value = nio.RoomGetStateResponse(history, CONTACT_ROOM)
+    message = nio.Event.parse_event(
+        {
+            "event_id": "$contact-message",
+            "type": "m.room.message",
+            "sender": CO_OWNER,
+            "origin_server_ts": 2,
+            "content": {"body": "A message before the owner was invited", "msgtype": "m.text"},
+        },
+    )
+    context.client.room_messages.return_value = nio.RoomMessagesResponse(CONTACT_ROOM, [message], "", None)
+
+    payload = await _call(context, action="read", room_id=CONTACT_ROOM, thread_id="room")
+
+    assert payload["status"] == "ok"
+    assert [item["event_id"] for item in payload["messages"]] == ["$contact-message"]
+    context.client.room_get_event.assert_not_awaited()
 
 
 @pytest.mark.asyncio

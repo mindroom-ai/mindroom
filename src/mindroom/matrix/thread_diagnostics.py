@@ -16,6 +16,14 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = [
+    "THREAD_HISTORY_DEGRADED_DIAGNOSTIC",
+    "THREAD_HISTORY_SOURCE_DEGRADED",
+    "THREAD_HISTORY_SOURCE_DIAGNOSTIC",
+    "is_thread_history_degraded",
+    "is_thread_history_source_degraded",
+]
+
 THREAD_HISTORY_SOURCE_DIAGNOSTIC = "thread_read_source"
 THREAD_HISTORY_SOURCE_DEGRADED = "degraded"
 THREAD_HISTORY_DEGRADED_DIAGNOSTIC = "thread_read_degraded"

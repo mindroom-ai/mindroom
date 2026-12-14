@@ -13,6 +13,14 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
+    SOURCE_KIND_KEY,
+    TURN_RESTRICTIONS_KEY,
+    VOICE_RAW_AUDIO_FALLBACK_KEY,
+    VOICE_TRANSCRIPT_KEY,
+)
+from mindroom.matrix.identity import try_parse_historical_matrix_user_id
+from mindroom.matrix.provenance import stamped
+from mindroom.matrix_content_keys import (
     ROUTE_DISPOSITION_KEY,
     ROUTE_EVENT_TYPE,
     ROUTE_HAS_MEDIA_KEY,
@@ -25,13 +33,10 @@ from mindroom.constants import (
     ROUTE_VOICE_TRANSCRIPTS_LIMIT,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
-    SOURCE_KIND_KEY,
-    TURN_RESTRICTIONS_KEY,
-    VOICE_RAW_AUDIO_FALLBACK_KEY,
-    VOICE_TRANSCRIPT_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SUPPRESS_PUSH_KEY,
 )
-from mindroom.matrix.identity import try_parse_historical_matrix_user_id
-from mindroom.matrix.provenance import stamped
 from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import turn_restrictions_from_trusted_content
 
@@ -39,6 +44,15 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.matrix.provenance import OutboundProvenance
+
+__all__ = [
+    "ROUTE_CONTENT_FORBIDDEN_KEYS",
+    "ROUTE_SOURCE_MARKS",
+    "ParsedRoute",
+    "build_route_content",
+    "parse_route_payload",
+    "route_context_extra_content",
+]
 
 # Relay context fields that survive normalization without additional validation.
 _ROUTE_CONTEXT_KEYS = (
@@ -50,6 +64,9 @@ _ROUTE_CONTEXT_KEYS = (
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SUPPRESS_PUSH_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
     ROUTE_VOICE_TRANSCRIPTS_KEY,

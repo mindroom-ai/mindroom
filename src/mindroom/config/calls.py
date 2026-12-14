@@ -12,6 +12,17 @@ from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import CredentialServiceName, validate_assigned_call_profiles
 from mindroom.config.voice import SpeechServiceConfig  # noqa: TC001 - Pydantic needs the runtime model
 
+__all__ = [
+    "REALTIME_SPEAKING_RATE_BOUNDS",
+    "CallProfile",
+    "CallTranscriptsConfig",
+    "CallsConfig",
+    "CascadedCallProfile",
+    "LiveCallProfile",
+    "LiveCustomVoice",
+    "RealtimeCallProfile",
+]
+
 REALTIME_SPEAKING_RATE_BOUNDS: tuple[float, float] = (0.25, 1.5)
 _CASCADED_SPEAKING_RATE_BOUNDS: tuple[float, float] = (0.25, 4.0)
 _NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]

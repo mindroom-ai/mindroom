@@ -8,17 +8,24 @@ visible -- so no crash can leave one without the other.
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom import reply_lifecycle as rl
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 from . import journal, outbox, replies, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
-from .membership_state import claim_active_membership_epoch, claim_membership_epoch
+from .membership_state import (
+    claim_active_membership_epoch,
+    claim_membership_epoch,
+    current_active_membership_epoch,
+    current_membership_epoch,
+)
 from .models import (
     DeliveryAcknowledgement,
-    DeliveryStage,
     FinalAnswerEnqueue,
     PermanentDeliveryFailure,
     ReplyRowFacts,
@@ -31,7 +38,20 @@ if TYPE_CHECKING:
 
     from .backend import Transaction
     from .projection import ProjectedEvent
-    from .replies import PostCommitEffect, PreparedReplyRow, ReplyRowRequest
+    from .replies import Decide, PostCommitEffect, PreparedReplyRow, ReplyRowRequest
+
+__all__ = [
+    "ReplyRowRefusedError",
+    "acknowledge_delivery",
+    "acknowledged_response_outcomes",
+    "enqueue_delivery",
+    "enqueue_final_answer",
+    "enqueue_reply_row",
+    "record_permanent_failure",
+    "retire_delivery",
+    "settle_silent_run",
+    "turn_membership_is_current",
+]
 
 
 class ReplyRowRefusedError(Exception):
@@ -190,6 +210,62 @@ def enqueue_final_answer(
     return FinalAnswerEnqueue(transaction_id=transaction_id, settled_event_ids=settled)
 
 
+def settle_silent_run(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    reply_id: str,
+    span_id: str,
+    author_generation: str,
+    decide: Decide,
+    delivery_id: str,
+    payload: Mapping[str, object],
+) -> tuple[AppliedTransition, bool]:
+    """Give the outbox a frozen audit in the same commit that settles the trigger."""
+    enqueued = False
+
+    def decide_and_enqueue(reply: rl.Reply, span: rl.Span) -> rl.Transition:
+        nonlocal enqueued
+        transition = decide(reply, span)
+        if (
+            transition.applied
+            and any(ended.outcome is rl.SpanOutcome.SUPPRESSED for ended in transition.spans)
+            and any(isinstance(effect, rl.SettleSources) for effect in transition.effects)
+            and reply.event_id is None
+            and transition.reply is not None
+            and transition.reply.event_id is None
+            and not replies.has_unresolved_rows(transaction, principal_id, reply_id)
+        ):
+            # The trigger authorizes the send. The audit is not a reply row and never binds a visible event.
+            enqueued = (
+                enqueue_delivery(
+                    transaction,
+                    principal_id,
+                    delivery_id=delivery_id,
+                    admitted_event_id=span.sources.pending_event_ids[0],
+                    stage=DeliveryStage.FINAL,
+                    event_type=SILENT_SCHEDULE_RUN_EVENT_TYPE,
+                    room_id=reply.room_id,
+                    thread_id=reply.thread_id,
+                    payload=payload,
+                    result=None,
+                    edits_event_id=None,
+                )
+                is not None
+            )
+        return transition
+
+    applied = replies.decide_on_span(
+        transaction,
+        principal_id,
+        reply_id=reply_id,
+        span_id=span_id,
+        decide=decide_and_enqueue,
+        author_generation=author_generation,
+    )
+    return applied, enqueued
+
+
 def turn_membership_is_current(
     transaction: Transaction,
     principal_id: str,
@@ -205,7 +281,7 @@ def turn_membership_is_current(
         # Nothing admitted or enqueued this turn, so no membership owns it yet.
         return True
     owner_room_id, owner_epoch = owner
-    return owner_room_id == room_id and owner_epoch == journal.current_membership_epoch(
+    return owner_room_id == room_id and owner_epoch == current_membership_epoch(
         transaction,
         principal_id,
         room_id,
@@ -276,6 +352,46 @@ def retire_delivery(
             event_id=delivery.edits_event_id,
         )
     return delivery.acknowledged_event_id
+
+
+def acknowledged_response_outcomes(
+    transaction: Transaction,
+    principal_id: str,
+    source_event_ids: tuple[str, ...],
+) -> dict[str, bool]:
+    """Read final run outcomes for the logical sources they actually answer.
+
+    The stored flag only describes generation. The ACK and completed span prove that
+    the answer reached delivery, as the live response path also requires.
+    """
+    outcomes: dict[str, bool] = {}
+    for event_id in source_event_ids:
+        for row in transaction.fetchall(
+            """
+            SELECT delivery.result_json, delivery.room_id, delivery.membership_epoch
+            FROM reply_span_sources AS source
+            JOIN reply_spans AS span
+              ON span.principal_id = source.principal_id AND span.span_id = source.span_id
+            JOIN matrix_delivery_outbox AS delivery
+              ON delivery.principal_id = span.principal_id AND delivery.delivery_id = span.delivery_id
+              AND delivery.span_id = span.span_id AND delivery.stage = 'final'
+            WHERE source.principal_id = ? AND source.event_id = ? AND source.role = 'logical'
+              AND span.outcome = 'completed' AND delivery.retired = 0
+              AND delivery.acknowledged_event_id IS NOT NULL AND delivery.result_json IS NOT NULL
+            ORDER BY delivery.created_at_ns, span.span_id
+            """,
+            (principal_id, event_id),
+        ):
+            succeeded = json.loads(row["result_json"]).get(outbox.RUN_SUCCEEDED_RESULT_KEY)
+            # Reconciliation can ACK a stale membership's send only to discard it, not to answer the prompt.
+            if type(succeeded) is bool and row["membership_epoch"] == current_active_membership_epoch(
+                transaction,
+                principal_id,
+                row["room_id"],
+            ):
+                outcomes[event_id] = succeeded
+                break
+    return outcomes
 
 
 def acknowledge_delivery(

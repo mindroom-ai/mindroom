@@ -28,7 +28,7 @@ from mindroom.orchestration.plugin_http_runtime import bind_room_members, unbind
 from mindroom.orchestrator import _MultiAgentOrchestrator, _run_api_server
 from mindroom.plugin_http import ClientUser, require_room_member
 from tests.access_schema_support import joined_members_response
-from tests.conftest import install_bots
+from tests.support.config_reload import install_bots
 
 ROOM = "!room:example.org"
 OTHER_ROOM = "!other:example.org"
@@ -39,9 +39,9 @@ BOT = "@mindroom_bot:example.org"
 def main_app() -> Iterator[FastAPI]:
     """The global API app, with whatever room readers it had put back afterwards, even after a failure."""
     state = ensure_app_state(main.app)
-    previous = state.room_members, state.room_state, state.room_direct, state.room_history
+    previous = state.room_members, state.room_state, state.room_power_state, state.room_direct, state.room_history
     yield main.app
-    state.room_members, state.room_state, state.room_direct, state.room_history = previous
+    state.room_members, state.room_state, state.room_power_state, state.room_direct, state.room_history = previous
 
 
 def _request(app: FastAPI, user_id: str = "@alice:example.org") -> Request:
@@ -133,12 +133,14 @@ async def test_joined_members_raising_503(error: Exception) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("refusals", "status"), [(1, 200), (2, 200), (3, 503)])
+@pytest.mark.parametrize(("refusals", "status"), [(1, 200), (3, 200), (4, 503)])
 async def test_a_member_list_the_client_refuses_for_a_membership_change_is_read_again(
+    monkeypatch: pytest.MonkeyPatch,
     refusals: int,
     status: int,
 ) -> None:
-    """A join applied while the member list is read makes the client refuse it; the lookup reads it again, 3 times at most."""
+    """A join applied while the member list is read makes the client refuse it; the lookup reads it again, 4 times at most."""
+    monkeypatch.setattr("mindroom.matrix.joined_members._RETRY_DELAYS_SECONDS", (0.0, 0.0, 0.0))
     client = _client("@alice:example.org")
     answer = client.joined_members.return_value
     client.joined_members.side_effect = [
@@ -146,7 +148,7 @@ async def test_a_member_list_the_client_refuses_for_a_membership_change_is_read_
         answer,
     ]
     assert await _membership_status(_bound(client)) == status
-    assert client.joined_members.await_count == min(refusals + 1, 3)
+    assert client.joined_members.await_count == min(refusals + 1, 4)
 
 
 @pytest.mark.asyncio
@@ -403,9 +405,21 @@ def test_bind_then_unbind_clears() -> None:
     """Unbinding removes every room reader."""
     app = _bound(_client())
     state = ensure_app_state(app)
-    assert None not in (state.room_members, state.room_state, state.room_direct, state.room_history)
+    assert None not in (
+        state.room_members,
+        state.room_state,
+        state.room_power_state,
+        state.room_direct,
+        state.room_history,
+    )
     unbind_room_members(app)
-    assert (state.room_members, state.room_state, state.room_direct, state.room_history) == (None, None, None, None)
+    assert (state.room_members, state.room_state, state.room_power_state, state.room_direct, state.room_history) == (
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
 
 
 def _orchestrator_config(tmp_path: Path, *, role: str = "Write code") -> Config:

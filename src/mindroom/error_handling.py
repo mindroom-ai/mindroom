@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
@@ -11,12 +12,15 @@ from mindroom.failure_text import failure_text
 from mindroom.llm.errors import (
     CONNECTION_ERROR,
     MISSING_API_KEY,
+    PROVIDER_LOGIN_REQUIRED,
     QUOTA_EXHAUSTED,
+    STREAM_DEGENERATE,
     STREAM_STALLED,
     TOKENS_PER_MINUTE,
     TRANSPORT_TIMEOUT,
     AuthenticationFailed,
     ContextWindowExceeded,
+    ModelOutputLimitError,
     ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
@@ -24,7 +28,8 @@ from mindroom.llm.errors import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.origins import configured_public_url
-from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
+from mindroom.providers.login_notices import connections_model_accounts_url
+from mindroom.providers.names import display_provider_name
 from mindroom.redaction import REDACTED, redact_sensitive_text
 from mindroom.tool_system.runtime_context import current_execution_identity
 
@@ -33,15 +38,34 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "AvatarGenerationError",
+    "AvatarSyncError",
+    "MinimalModeUnavailableError",
+    "StructuredReplyError",
+    "describe_reply_error",
+    "empty_response_error_info",
+    "log_reply_error",
+    "minimal_mode_failure_message",
+    "model_error_labels",
+    "needs_provider_key",
+    "with_error_fallback",
+]
+
 logger = get_logger(__name__)
 
+_USER_REDACTED = "[redacted]"
 _STALL_DURATION_RE = re.compile(r"\bfor\s+(\d+(?:\.\d+)?)s\b")
+# Credential redaction can mask the scheme while leaving the destination after ://.
+_QUOTA_URL_SCHEME = rf"(?:https?|{re.escape(_USER_REDACTED)})://"
+_QUOTA_MARKDOWN_LINK_RE = re.compile(rf"""\[([^\]\r\n]+)\]\(\s*{_QUOTA_URL_SCHEME}[^\s<>"'`)]*\s*\)""", re.IGNORECASE)
+_QUOTA_URL_RE = re.compile(rf"""{_QUOTA_URL_SCHEME}[^\s<>"'`]*""", re.IGNORECASE)
+_SYMBOLIC_PROVIDER_CODE_RE = re.compile(r"[A-Za-z0-9._:/-]+")
 # Bound exception-derived fields in ``io.mindroom.ai_run.error`` so oversized provider errors
 # cannot push Matrix edit payloads (duplicated into top-level and ``m.new_content``) over the 64 KiB limit.
 _MAX_ERROR_SUMMARY_CHARS = 1_000
 _MAX_ERROR_DETAIL_CHARS = 2_000
 _MAX_ERROR_CODE_CHARS = 200
-_USER_REDACTED = "[redacted]"
 
 type _ReplyErrorKind = Literal[
     "safeguard_refusal",
@@ -148,13 +172,6 @@ def model_error_labels(model: Mapping[str, str] | None) -> tuple[str | None, str
     return model.get("display_name") or model.get("id") or None, model.get("provider") or None
 
 
-def _display_provider_name(provider: str | None) -> str | None:
-    if not provider or not provider.strip():
-        return None
-    stripped = provider.strip()
-    return ROUTE_PROVIDERS.get(provider_route(stripped), stripped)
-
-
 def _stall_duration_label(safe_error: str) -> str | None:
     match = _STALL_DURATION_RE.search(safe_error)
     if match is None:
@@ -178,6 +195,55 @@ def _truncate_error_text(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
     return f"{text[: max_chars - 1].rstrip()}…"
+
+
+def _parse_json_envelope(text: str) -> dict[str, Any] | list[Any] | None:
+    """Distinguish JSON objects and arrays from prose, including envelopes too large or deep to decode."""
+    stripped = text.strip()
+    if (stripped[:1], stripped[-1:]) not in {("{", "}"), ("[", "]")}:
+        return None
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    except (ValueError, RecursionError):
+        # Keep potential envelopes private even when the decoder hits a size or depth limit.
+        return []
+
+
+def _quota_error_detail(error: ProviderError) -> str:
+    """Keep the redacted quota reason and symbolic provider code without billing links or raw JSON."""
+    raw_error = str(error)
+    parsed = _parse_json_envelope(raw_error.removeprefix("Provider returned error: "))
+    extracted_code = None
+    text = raw_error if parsed is None else ""
+    if isinstance(parsed, dict):
+        detail = parsed.get("detail")
+        if detail is None or isinstance(detail, dict):
+            fields = parsed if detail is None else detail
+            code, detail = fields.get("code"), fields.get("message")
+            extracted_code = str(code) if isinstance(code, str | int) and not isinstance(code, bool) else None
+        if isinstance(detail, str) and detail.strip() and _parse_json_envelope(detail) is None:
+            text = detail
+    detail = _redact_user_error_text(text, max_length=_MAX_ERROR_DETAIL_CHARS).strip() if text else ""
+    detail = _QUOTA_MARKDOWN_LINK_RE.sub(r"\1", detail)
+    if _QUOTA_URL_RE.search(detail):
+        detail = " ".join(_QUOTA_URL_RE.sub("", detail).split())
+
+    if not (raw_code := error.provider_code) or raw_code.strip().isdecimal():
+        # An outer HTTP code does not displace a symbolic code from the quota envelope.
+        raw_code = extracted_code
+    if raw_code:
+        code = _redact_user_error_text(raw_code, max_length=_MAX_ERROR_CODE_CHARS).strip()
+        if (
+            code
+            and not code.isdecimal()
+            and not _QUOTA_URL_RE.search(code)
+            and _SYMBOLIC_PROVIDER_CODE_RE.fullmatch(code)
+            and code.casefold() not in detail.casefold()
+        ):
+            detail = f"{code}: {detail}" if detail else code
+    return _truncate_error_text(detail, _MAX_ERROR_DETAIL_CHARS)
 
 
 def with_error_fallback(
@@ -204,7 +270,7 @@ def empty_response_error_info(
 ) -> dict[str, Any]:
     """Return structured ``io.mindroom.ai_run["error"]`` metadata for an exhausted empty model response."""
     resolved_model = model_label.strip() if model_label and model_label.strip() else None
-    resolved_provider = _display_provider_name(provider)
+    resolved_provider = display_provider_name(provider)
     return _ReplyErrorInfo(
         kind="provider_unavailable",
         title=f"{resolved_model} returned an empty response" if resolved_model else "Empty response",
@@ -231,7 +297,7 @@ def _missing_provider_key_message(runtime_paths: RuntimePaths | None, safe_error
     )
 
 
-def _classify_provider_error(  # noqa: PLR0911 - one return per provider error kind
+def _classify_provider_error(  # noqa: C901, PLR0911 - one return per provider error kind
     error: ProviderError,
     *,
     raw_error: str,
@@ -245,16 +311,13 @@ def _classify_provider_error(  # noqa: PLR0911 - one return per provider error k
     provider_inline = resolved_provider or "the model provider"
 
     if error.code == QUOTA_EXHAUSTED:
-        return (
-            "quota_exhausted",
-            "Account quota reached",
-            (
-                f"{provider_text} rejected this request because the account's quota or credits are exhausted. "
-                "Add credit, renew the plan, or raise the spending limit, then try again."
-            ),
-            False,
-            None,
+        summary = (
+            f"{provider_text} rejected this request because the account's quota or credits are exhausted. "
+            "Add credit, renew the plan, or raise the spending limit, then try again."
         )
+        if safe_summary:
+            summary = _truncate_error_text(f"{summary} Details: {safe_summary}", _MAX_ERROR_SUMMARY_CHARS)
+        return ("quota_exhausted", "Account quota reached", summary, False, None)
     if isinstance(error, AuthenticationFailed):
         title = f"Authentication failed ({resolved_provider})" if resolved_provider else "Authentication failed"
         return ("authentication_failed", title, safe_summary, False, None)
@@ -283,6 +346,14 @@ def _classify_provider_error(  # noqa: PLR0911 - one return per provider error k
             "retry",
         )
     if isinstance(error, ProviderUnavailable):
+        if error.code == STREAM_DEGENERATE:
+            return (
+                "provider_unavailable",
+                f"{model_text} got stuck repeating itself",
+                "MindRoom stopped the reply because the model kept repeating the same output.",
+                True,
+                "continue",
+            )
         if error.code == STREAM_STALLED:
             duration = _stall_duration_label(raw_error)
             summary = (
@@ -327,21 +398,25 @@ def describe_reply_error(
     An error's type alone decides its classification: a provider error was classified from the provider's status and
     wording where its adapter raised it, and any other error shows its own text, except that a timeout says so.
     """
-    raw_error = failure_text(error)
-    safe_error = _redact_user_error_text(raw_error, max_length=_MAX_ERROR_DETAIL_CHARS)
-    safe_summary = _truncate_error_text(safe_error, _MAX_ERROR_SUMMARY_CHARS)
-    if isinstance(error, AIPolicyError):
-        return _ReplyErrorInfo(
-            kind="runtime_error",
-            title="Blocked by AI policy",
-            summary=safe_summary,
-            code="ai_policy_blocked",
-        )
     provider_error = error if isinstance(error, ProviderError) else None
+    if provider_error is not None and provider_error.code == QUOTA_EXHAUSTED:
+        raw_error, safe_error = str(error), _quota_error_detail(provider_error)
+        # Truncate quota guidance and detail together: trimming detail first can move the ellipsis.
+        safe_summary = safe_error
+    else:
+        safe_error = _redact_user_error_text(raw_error := failure_text(error), max_length=_MAX_ERROR_DETAIL_CHARS)
+        safe_summary = _truncate_error_text(safe_error, _MAX_ERROR_SUMMARY_CHARS)
+    if isinstance(error, AIPolicyError | ModelOutputLimitError):
+        title, code = (
+            ("Blocked by AI policy", "ai_policy_blocked")
+            if isinstance(error, AIPolicyError)
+            else ("Output token limit reached", "output_limit")
+        )
+        return _ReplyErrorInfo(kind="runtime_error", title=title, summary=safe_summary, code=code)
     resolved_model = model_label.strip() if model_label and model_label.strip() else None
     model_text = resolved_model or "The model"
     raw_provider = (provider_error.provider or provider) if provider_error is not None else None
-    resolved_provider = _display_provider_name(raw_provider)
+    resolved_provider = display_provider_name(raw_provider)
     status_code = provider_error.status_code if provider_error is not None else None
     code = (
         _redact_user_error_text(provider_error.code, max_length=_MAX_ERROR_CODE_CHARS)
@@ -365,6 +440,14 @@ def describe_reply_error(
             "Choose another model (/model list) or revise the prompt."
         )
         code = safe_provider_code
+    elif isinstance(error, AuthenticationFailed) and error.code == PROVIDER_LOGIN_REQUIRED:
+        kind = "authentication_failed"
+        provider_name = "Codex"
+        title = f"{provider_name} sign-in required"
+        url = connections_model_accounts_url(runtime_paths)
+        location = f"MindRoom Connections ({url})" if url else "MindRoom Connections"
+        summary = f"Connect your {provider_name} account in {location}, then retry."
+        safe_error = ""
     elif needs_provider_key(error):
         kind = "missing_api_key"
         title = "No AI provider key configured"
@@ -393,7 +476,7 @@ def describe_reply_error(
         kind=kind,
         title=title,
         summary=summary,
-        detail=None if kind == "quota_exhausted" or not safe_error or safe_error == summary else safe_error,
+        detail=None if not safe_error or safe_error == summary else safe_error,
         code=code,
         status_code=status_code,
         provider=resolved_provider,

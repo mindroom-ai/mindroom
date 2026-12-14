@@ -25,6 +25,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import RunMetrics, TokenCounts
@@ -32,22 +33,25 @@ from mindroom.providers.claude_code.bridge import ToolBridge
 from mindroom.providers.claude_code.session import LiveSession
 from mindroom.providers.claude_code.turn import _Step
 from mindroom.providers.openai.adapter_common import SDKClients
-from mindroom.providers.openai.codex_auth import CodexAuthError
-from mindroom.providers.openai.responses import ResponsesAdapter
+from mindroom.providers.openai.codex_auth import CodexAuthError, delete_codex_auth, shared_codex_home, write_codex_auth
+from mindroom.providers.openai.responses import CodexClientAuth, ResponsesAdapter
 from mindroom.providers.openai.responses_wire import ResponsesWire
 from mindroom.providers.openai.settings import ResponsesSettings
-from mindroom.session_storage.agent_storage import create_agent_state_storage
+from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage import limit_store, provider_limits, provider_probes
 from mindroom.usage.limit_store import PassiveWindow, build_window, normalize_codex_scope_key
 from mindroom.usage.provider_accounts import discover_accounts
-from mindroom.usage.provider_limits import (
+from mindroom.usage.provider_analytics import (
     AgentUsage7d,
     DailyAccountUsage,
     ModelUsage7d,
+    TokenMix,
+    attribute_7d_usage,
+)
+from mindroom.usage.provider_limits import (
     ProviderLimitAccount,
     ProviderUsageSnapshot,
-    TokenMix,
     fit_to_device_budget,
     get_provider_usage_snapshot,
 )
@@ -55,7 +59,9 @@ from mindroom.usage.stats import (
     UsageDailyBreakdownRow,
     UsageModelBreakdownRow,
 )
-from tests.conftest import persist_runs, test_runtime_paths
+from tests.providers.openai_family_support import unsigned_jwt
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.sessions import persist_runs
 
 CONTRACT_FIXTURE = Path(__file__).parent / "fixtures" / "provider_usage_contract.json"
 FIXED_NOW = datetime(2026, 11, 23, 20, 0, 0, tzinfo=UTC)
@@ -63,8 +69,8 @@ FIXED_NOW = datetime(2026, 11, 23, 20, 0, 0, tzinfo=UTC)
 
 @pytest.fixture(autouse=True)
 def _clean_stores() -> None:
-    limit_store.clear()
-    provider_limits.clear_cache()
+    limit_store._clear()
+    provider_limits._clear_cache()
 
 
 type _DailyScan = tuple[tuple[UsageDailyBreakdownRow, ...], dict[str, tuple[UsageDailyBreakdownRow, ...]]]
@@ -85,7 +91,7 @@ def _mock_httpx(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:  # noqa:
         kwargs["transport"] = transport
         return real_client(*args, **kwargs)
 
-    monkeypatch.setattr(provider_probes.httpx, "AsyncClient", _patched)
+    monkeypatch.setattr(httpx, "AsyncClient", _patched)
 
 
 def _record_openrouter_requests(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:
@@ -400,7 +406,7 @@ def test_limit_store_codex_and_claude_parsing(monkeypatch: pytest.MonkeyPatch) -
     ]
 
     # Bounded LRU promotes accessed entries and evicts the least recently used scope.
-    limit_store.clear()
+    limit_store._clear()
     monkeypatch.setattr(limit_store, "_MAX_SCOPES", 2)
     for scope in ("scope-1", "scope-2"):
         limit_store.record_codex_headers(scope, {"x-codex-primary-used-percent": "10"}, now=FIXED_NOW)
@@ -438,12 +444,15 @@ async def test_passive_hooks_codex_stream_and_claude_active_and_parked(tmp_path:
         default_headers={},
         responses=SimpleNamespace(create=AsyncMock(return_value=_FakeStream())),
     )
+    auth = CodexClientAuth(codex_home)
     adapter = ResponsesAdapter(
         identity=ModelIdentity(id="gpt-5.4", provider="OpenAI Codex", endpoint="https://chatgpt.com/backend-api/codex"),
         capabilities=Capabilities(structured_output="native"),
         wire=ResponsesWire(route="codex", store=False, explicit_breakpoint=False, default_instructions=""),
-        settings=ResponsesSettings(codex_home=codex_home),
+        settings=ResponsesSettings(),
         clients=SDKClients(lambda: fake_client, per_request=True),
+        codex_auth=lambda: auth,
+        client_auth=lambda _: auth,
     )
     events = [event async for event in adapter.stream(ModelRequest(messages=[]))]
     assert events == []
@@ -488,7 +497,7 @@ async def test_codex_openrouter_and_payg_probes_and_gateway_guard(
 
     def _handler(request: httpx.Request) -> httpx.Response:
         seen_urls.append((str(request.url), dict(request.headers)))
-        if str(request.url) == provider_probes.CODEX_USAGE_URL:
+        if str(request.url) == provider_probes._CODEX_USAGE_URL:
             assert request.headers["authorization"] == "Bearer codex-tok"
             assert request.headers["chatgpt-account-id"] == "acct-42"
             return httpx.Response(
@@ -505,7 +514,7 @@ async def test_codex_openrouter_and_payg_probes_and_gateway_guard(
                     },
                 },
             )
-        if str(request.url) == provider_probes.OPENROUTER_KEY_URL:
+        if str(request.url) == provider_probes._OPENROUTER_KEY_URL:
             if request.headers["authorization"] == "Bearer sk-or-capped":
                 return httpx.Response(
                     200,
@@ -606,7 +615,7 @@ async def test_openrouter_limits_only_probe_the_default_authority(
         now=FIXED_NOW,
     )
 
-    assert [str(request.url) for request in requests] == ([provider_probes.OPENROUTER_KEY_URL] if should_probe else [])
+    assert [str(request.url) for request in requests] == ([provider_probes._OPENROUTER_KEY_URL] if should_probe else [])
 
 
 @pytest.mark.parametrize(
@@ -649,7 +658,7 @@ async def test_openai_on_openrouter_probes_with_effective_header_auth(
     )
     await get_provider_usage_snapshot(config=Config(models={"default": model}), runtime_paths=paths, now=FIXED_NOW)
     assert [(str(request.url), request.headers["Authorization"]) for request in sent] == (
-        [(provider_probes.OPENROUTER_KEY_URL, expected)] if expected else []
+        [(provider_probes._OPENROUTER_KEY_URL, expected)] if expected else []
     )
 
 
@@ -732,12 +741,12 @@ async def test_ai_policy_reload_blocks_provider_limit_probes_but_keeps_attribute
     _mock_httpx(monkeypatch, handle)
     before = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
     assert before.accounts[0].windows
-    assert calls == [provider_probes.OPENROUTER_KEY_URL]
+    assert calls == [provider_probes._OPENROUTER_KEY_URL]
 
     blocked = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
     after = await get_provider_usage_snapshot(config=blocked, runtime_paths=paths, now=FIXED_NOW)
 
-    assert calls == [provider_probes.OPENROUTER_KEY_URL]
+    assert calls == [provider_probes._OPENROUTER_KEY_URL]
     [account] = after.accounts
     assert account.windows == ()
     assert account.unavailable_reason == "unsupported"
@@ -890,7 +899,7 @@ Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
 time.sleep(60)
 """,
     )
-    monkeypatch.setattr(provider_probes, "CLAUDE_PROBE_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr(provider_probes, "_CLAUDE_PROBE_TIMEOUT_SECONDS", 0.25)
     limit_store.record_claude_rate_limit(
         str(hung_cli.resolve()),
         rate_limit_type="five_hour",
@@ -914,6 +923,37 @@ time.sleep(60)
         hung_pid = int(pid_file.read_text(encoding="utf-8"))
         with pytest.raises(ProcessLookupError):
             os.kill(hung_pid, 0)
+
+
+def test_codex_usage_shared_with_personal_models_stays_unattributed(tmp_path: Path) -> None:
+    """Mixed-scope model rows cannot be charged to the shared account that admin discovery probes."""
+    config = Config(
+        models={
+            "default": ModelConfig(provider="codex", id="gpt-5.4"),
+            "personal": ModelConfig(provider="codex", id="openai-codex/gpt-5.4", extra_kwargs={"auth_scope": "user"}),
+            "shared_only": ModelConfig(provider="codex", id="gpt-5.3-codex"),
+        },
+    )
+    accounts = discover_accounts(config, test_runtime_paths(tmp_path))
+    [account] = accounts
+    assert (account.id, account.model_keys) == ("codex:default", ("default", "shared_only"))
+    row = UsageDailyBreakdownRow(
+        date=FIXED_NOW.date().isoformat(),
+        totals=TokenCounts(input_tokens=120, total_tokens=120),
+        run_count=2,
+        model_breakdown=tuple(
+            UsageModelBreakdownRow(
+                model_provider="OpenAI Codex",
+                model=model,
+                totals=TokenCounts(input_tokens=tokens, total_tokens=tokens),
+                run_count=1,
+            )
+            for model, tokens in (("gpt-5.4", 100), ("gpt-5.3-codex", 20))
+        ),
+    )
+    usage = attribute_7d_usage(accounts, _empty_daily_usage((row,)), config, FIXED_NOW)
+    assert usage.tokens_by_account == {"codex:default": 20}
+    assert usage.unattributed_tokens_7d == 100
 
 
 @pytest.mark.asyncio
@@ -947,6 +987,7 @@ async def test_7d_filtering_ambiguity_caching_stale_retention_and_budget_cap(
                     model="claude-haiku-4-5",
                     totals=TokenCounts(input_tokens=1000, output_tokens=500, total_tokens=1500),
                     run_count=1,
+                    cost_usd=0.0035,
                 ),
                 # Shared across two codex accounts -> unattributed, never double-counted.
                 UsageModelBreakdownRow(
@@ -1035,7 +1076,7 @@ async def test_7d_filtering_ambiguity_caching_stale_retention_and_budget_cap(
     assert stale_codex.windows[0].used_percent == 20.0
 
     # Codex falls back to passive limit_store windows on probe failure when no prior probe succeeded.
-    provider_limits.clear_cache()
+    provider_limits._clear_cache()
     passive_home = str(tmp_path / "passive-codex")
     limit_store.record_codex_headers(
         normalize_codex_scope_key(passive_home),
@@ -1316,6 +1357,7 @@ async def test_payg_models_group_by_provider_route_without_leaking_secrets(
                     model="claude-haiku-4-5",
                     totals=TokenCounts(input_tokens=2000, output_tokens=500, total_tokens=2500),
                     run_count=1,
+                    cost_usd=0.0045,
                 ),
             ),
         ),
@@ -1695,7 +1737,7 @@ async def test_codex_transient_refresh_error_preserves_last_good_reading_while_a
         raise CodexAuthError(msg, status_code=401)
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        assert request.url == httpx.URL(provider_probes.CODEX_USAGE_URL)
+        assert request.url == httpx.URL(provider_probes._CODEX_USAGE_URL)
         return httpx.Response(
             200,
             json={
@@ -1742,13 +1784,79 @@ async def test_codex_transient_refresh_error_preserves_last_good_reading_while_a
     assert snap_revoked.accounts[0].windows == ()
 
 
+@pytest.mark.asyncio
+async def test_dashboard_codex_changes_invalidate_usage_without_reusing_other_login_readings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both active and passive quota readings belong to a login generation, not just the dashboard slot."""
+    host = tmp_path / "host-codex"
+    paths = resolve_primary_runtime_paths(storage_path=tmp_path, process_env={"CODEX_HOME": str(host)})
+    home = shared_codex_home(paths.storage_root)
+    manager = get_runtime_credentials_manager(paths)
+    config = Config(models={"default": ModelConfig(provider="openai_codex", id="gpt-6.2-sol")})
+    calls = []
+
+    def payload(account: str) -> dict[str, object]:
+        return {
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": unsigned_jwt({"exp": 4102444800}), "account_id": account},
+        }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        account = request.headers["ChatGPT-Account-Id"]
+        calls.append(account)
+        if account == "next":
+            return httpx.Response(503)
+        used = 20 if account == "host" else 40
+        return httpx.Response(
+            200,
+            json={
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": used,
+                        "limit_window_seconds": 18000,
+                        "reset_at": 1795475160,
+                    },
+                },
+            },
+        )
+
+    _mock_httpx(monkeypatch, handler)
+    monkeypatch.setattr(provider_limits, "_monotonic", lambda: 100.0)
+    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_: _empty_daily_usage())
+
+    async def snapshot() -> ProviderLimitAccount:
+        result = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
+        [account] = result.accounts
+        return account
+
+    write_codex_auth(host, payload("host"))
+    assert (await snapshot()).windows[0].used_percent == 20
+    write_codex_auth(home, payload("first"), credentials_manager=manager)
+    assert (await snapshot()).windows[0].used_percent == 40
+    [first] = discover_accounts(config, paths)
+    limit_store.record_codex_headers(first.scope_key, {"x-codex-primary-used-percent": "60"}, now=FIXED_NOW)
+    write_codex_auth(home, payload("next"), credentials_manager=manager)
+    [next_login] = discover_accounts(config, paths)
+    assert first.scope_key != next_login.scope_key
+    failed = await snapshot()
+    assert failed.windows == ()
+    assert failed.unavailable_reason == "probe_failed"
+    assert delete_codex_auth(home)
+    assert (await snapshot()).windows[0].used_percent == 20
+    assert calls == ["host", "first", "next", "host"]
+
+
 def _haiku_day_report(tokens: int) -> _DailyScan:
     totals = TokenCounts(input_tokens=tokens, output_tokens=0, total_tokens=tokens)
     row = UsageDailyBreakdownRow(
         date="2026-11-23",
         totals=totals,
         run_count=1,
-        model_breakdown=(UsageModelBreakdownRow("Anthropic", "claude-haiku-4-5", totals, 1),),
+        model_breakdown=(
+            UsageModelBreakdownRow("Anthropic", "claude-haiku-4-5", totals, 1, cost_usd=tokens * 2 / 1e6),
+        ),
     )
     return _empty_daily_usage((row,))
 
@@ -1806,7 +1914,7 @@ async def test_cold_slow_usage_scan_returns_partial_then_evicts_on_completion(
         return _haiku_day_report(1500)
 
     config, paths, _clock, probe_calls = _setup_async_usage_env(monkeypatch, tmp_path, _slow_collect)
-    monkeypatch.setattr(provider_limits, "USAGE_REPORT_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(provider_limits, "_USAGE_REPORT_WAIT_SECONDS", 0.05)
     try:
         s1, s2 = await asyncio.gather(
             get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW),
@@ -1857,13 +1965,13 @@ async def test_stale_while_revalidate_returns_cached_7d_and_refreshes_in_backgro
         return _haiku_day_report(4200)
 
     config, paths, clock, _probe_calls = _setup_async_usage_env(monkeypatch, tmp_path, _collect)
-    monkeypatch.setattr(provider_limits, "USAGE_REPORT_WAIT_SECONDS", 5.0)
+    monkeypatch.setattr(provider_limits, "_USAGE_REPORT_WAIT_SECONDS", 5.0)
     loop = asyncio.get_running_loop()
     try:
         s1 = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
         assert (s1.partial, _acct(s1, "anthropic:default").tokens_7d, scan_calls[0]) == (False, 1500, 1)
 
-        clock[0] += provider_limits.USAGE_REPORT_TTL_SECONDS
+        clock[0] += provider_limits._USAGE_REPORT_TTL_SECONDS
         s2 = await asyncio.wait_for(
             get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW),
             timeout=1.0,
@@ -1873,7 +1981,7 @@ async def test_stale_while_revalidate_returns_cached_7d_and_refreshes_in_backgro
         assert len(inflight) == 1
 
         # force_refresh during the scan reuses the same single-flight refresh; fresh report suppresses cooldown re-scans.
-        clock[0] += provider_limits.REFRESH_COOLDOWN_SECONDS
+        clock[0] += provider_limits._REFRESH_COOLDOWN_SECONDS
         s2_force = await asyncio.wait_for(
             get_provider_usage_snapshot(config=config, runtime_paths=paths, force_refresh=True, now=FIXED_NOW),
             timeout=1.0,
@@ -1885,8 +1993,8 @@ async def test_stale_while_revalidate_returns_cached_7d_and_refreshes_in_backgro
         await inflight[0]
         assert scan_calls[0] == 2
 
-        alt_config = Config(models={"haiku": ModelConfig(provider="anthropic", id="claude-haiku-4-5")})
-        clock[0] += provider_limits.REFRESH_COOLDOWN_SECONDS / 2
+        alt_config = Config(models={"haiku": config.models["haiku"]})
+        clock[0] += provider_limits._REFRESH_COOLDOWN_SECONDS / 2
         s_fresh = await get_provider_usage_snapshot(
             config=alt_config,
             runtime_paths=paths,
@@ -1896,7 +2004,7 @@ async def test_stale_while_revalidate_returns_cached_7d_and_refreshes_in_backgro
         assert (s_fresh.accounts[0].tokens_7d, scan_calls[0]) == (4200, 2)
 
         # Once the snapshot cache TTL elapses (even across UTC midnight), cached daily_breakdown serves refreshed totals.
-        clock[0] += provider_limits.CACHE_TTL_SECONDS
+        clock[0] += provider_limits._CACHE_TTL_SECONDS
         next_utc_day = datetime(2026, 11, 24, 0, 5, 0, tzinfo=UTC)
         s3 = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=next_utc_day)
         assert (s3.partial, _acct(s3, "anthropic:default").tokens_7d, scan_calls[0]) == (False, 4200, 2)
@@ -1943,13 +2051,13 @@ async def test_failed_usage_scan_logs_warning_and_degrades_gracefully(
         assert "secret-token-value" not in json.dumps(cold_logs)
 
         # Warm the 7d cache, then let a stale-while-revalidate background refresh fail without failing the snapshot.
-        provider_limits.clear_cache()
+        provider_limits._clear_cache()
         mode[0] = "ok"
         warm_snap = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
         assert _acct(warm_snap, "anthropic:default").tokens_7d == 1500
 
         mode[0] = "stale_fail"
-        clock[0] += provider_limits.USAGE_REPORT_TTL_SECONDS
+        clock[0] += provider_limits._USAGE_REPORT_TTL_SECONDS
         with capture_logs() as stale_logs:
             stale_snap = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
             assert (
@@ -2057,7 +2165,7 @@ async def test_rich_7d_analytics_token_mix_normalization_cache_savings_and_recon
 
     # Long-lived "code" session updated today mixes an out-of-window Nov 10 run with in-window Anthropic & OpenAI runs.
     persist_runs(
-        create_agent_state_storage("code", paths.storage_root / "agents" / "code"),
+        create_session_storage("code", config, paths, None),
         ConversationSession(kind="agent", session_id="long-lived", owner_id="code"),
         # Anthropic parser records total_tokens = input + output (cache read/write sit outside input/total).
         _usage_run(
@@ -2096,7 +2204,7 @@ async def test_rich_7d_analytics_token_mix_normalization_cache_savings_and_recon
     )
     # "research" mixes ambiguous priced Codex, priced Anthropic, and unpriced Google (cache inside input, no savings).
     persist_runs(
-        create_agent_state_storage("research", paths.storage_root / "agents" / "research"),
+        create_session_storage("research", config, paths, None),
         ConversationSession(kind="agent", session_id="res-1", owner_id="research"),
         _usage_run(
             "run-cdx-1",
@@ -2228,6 +2336,7 @@ async def test_net_cache_savings_subtracts_cache_write_premium_and_omits_non_pos
                         total_tokens=150_000,
                     ),
                     1,
+                    cache_savings_usd=0.62,
                 ),
             ),
         ),
@@ -2241,7 +2350,7 @@ async def test_net_cache_savings_subtracts_cache_write_premium_and_omits_non_pos
     assert pos_snap.cache_savings_usd_7d == pytest.approx(0.62)
 
     # Write-heavy workload: read discount 50k*1.8=$0.09 < write premium 400k*0.5=$0.20 -> net -$0.11 -> omitted.
-    provider_limits.clear_cache()
+    provider_limits._clear_cache()
     net_negative = (
         UsageDailyBreakdownRow(
             "2026-11-23",
@@ -2265,6 +2374,7 @@ async def test_net_cache_savings_subtracts_cache_write_premium_and_omits_non_pos
                         total_tokens=120_000,
                     ),
                     1,
+                    cache_savings_usd=-0.11,
                 ),
             ),
         ),
@@ -2280,11 +2390,11 @@ async def test_net_cache_savings_subtracts_cache_write_premium_and_omits_non_pos
 
 
 @pytest.mark.asyncio
-async def test_rich_analytics_omission_rules_vertexai_legacy_provider_and_top_12_cap(
+async def test_rich_analytics_omission_rules_vertexai_and_top_12_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Zero mixes/savings omit cleanly, vertexai_claude keeps input uncached, legacy names merge, and lists cap at 12."""
+    """Zero mixes/savings omit cleanly, vertexai_claude keeps input uncached, models roll up, and lists cap at 12."""
     model_rows = [
         UsageModelBreakdownRow(
             "VertexAI",
@@ -2293,16 +2403,11 @@ async def test_rich_analytics_omission_rules_vertexai_legacy_provider_and_top_12
             1,
         ),
         UsageModelBreakdownRow(
-            "OpenAI Chat",
-            "gpt-5.4",
-            TokenCounts(input_tokens=300, output_tokens=100, cache_read_tokens=200, total_tokens=400),
-            2,
-        ),
-        UsageModelBreakdownRow(
             "OpenAI",
             "gpt-5.4",
-            TokenCounts(input_tokens=500, output_tokens=100, cache_read_tokens=200, total_tokens=600),
-            3,
+            TokenCounts(input_tokens=800, output_tokens=200, cache_read_tokens=400, total_tokens=1000),
+            5,
+            cost_usd=0.0024,
         ),
         *[
             UsageModelBreakdownRow(
@@ -2326,9 +2431,9 @@ async def test_rich_analytics_omission_rules_vertexai_legacy_provider_and_top_12
         "agent-infra": (
             UsageDailyBreakdownRow(
                 "2026-11-23",
-                TokenCounts(total_tokens=sum(r.totals.total_tokens for r in model_rows[:3])),
-                sum(r.run_count for r in model_rows[:3]),
-                tuple(model_rows[:3]),
+                TokenCounts(total_tokens=sum(r.totals.total_tokens for r in model_rows[:2])),
+                sum(r.run_count for r in model_rows[:2]),
+                tuple(model_rows[:2]),
             ),
         ),
         **{
@@ -2337,7 +2442,7 @@ async def test_rich_analytics_omission_rules_vertexai_legacy_provider_and_top_12
                     "2026-11-23",
                     TokenCounts(input_tokens=100 + i, output_tokens=50, total_tokens=150 + i),
                     1,
-                    (model_rows[3 + i],),
+                    (model_rows[2 + i],),
                 ),
             )
             for i in range(15)
@@ -2515,7 +2620,7 @@ async def test_single_pass_clamped_cache_read_reconciles_accounts_models_and_age
 
     # agent_a reports cache_read > input_tokens (clamped uncached=0; cost = 0*5 + 150k*1 + 10k*15 = $0.30).
     persist_runs(
-        create_agent_state_storage("agent_a", paths.storage_root / "agents" / "agent_a"),
+        create_session_storage("agent_a", config, paths, None),
         ConversationSession(kind="agent", session_id="s-a", owner_id="agent_a"),
         _usage_run(
             "run-a",
@@ -2530,7 +2635,7 @@ async def test_single_pass_clamped_cache_read_reconciles_accounts_models_and_age
     )
     # agent_b reports cache_read=0 (uncached=100k; cost = 100k*5 + 0 + 10k*15 = $0.65).
     persist_runs(
-        create_agent_state_storage("agent_b", paths.storage_root / "agents" / "agent_b"),
+        create_session_storage("agent_b", config, paths, None),
         ConversationSession(kind="agent", session_id="s-b", owner_id="agent_b"),
         _usage_run(
             "run-b",
@@ -2563,55 +2668,30 @@ async def test_single_pass_clamped_cache_read_reconciles_accounts_models_and_age
 
 
 @pytest.mark.asyncio
-async def test_vertexai_claude_hyphenated_provider_matches_priced_and_unpriced_token_mix(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_vertexai_claude_hyphenated_provider_matches_priced_and_unpriced_token_mix(tmp_path: Path) -> None:
     """Hyphenated vertexai-claude produces identical uncached input counts with and without pricing configured."""
-    row = UsageDailyBreakdownRow(
-        "2026-11-23",
-        TokenCounts(input_tokens=400_000, output_tokens=100_000, cache_read_tokens=900_000, total_tokens=500_000),
-        1,
-        (
-            UsageModelBreakdownRow(
-                "VertexAI",
-                "custom-endpoint",
-                TokenCounts(
-                    input_tokens=400_000,
-                    output_tokens=100_000,
-                    cache_read_tokens=900_000,
-                    total_tokens=500_000,
-                ),
-                1,
-            ),
-        ),
-    )
-    monkeypatch.setattr(
-        provider_limits,
-        "collect_admin_daily_usage_with_entities",
-        lambda **_kw: _empty_daily_usage((row,), {"code": (row,)}),
-    )
     paths = test_runtime_paths(tmp_path)
     expected_mix = TokenMix(400_000, 100_000, 900_000, 0)
-
-    unpriced_cfg = Config(models={"vc": ModelConfig(provider="vertexai-claude", id="custom-endpoint")})
-    priced_cfg = Config(
-        models={
-            "vc": ModelConfig(
-                provider="vertexai-claude",
-                id="custom-endpoint",
-                pricing=ModelPricing(input=3.0, output=15.0, cache_read=0.3),
-            ),
-        },
+    model = ModelConfig(provider="vertexai-claude", id="custom-endpoint")
+    unpriced_cfg = Config(agents={"code": AgentConfig(display_name="Code")}, models={"vc": model})
+    pricing = ModelPricing(input=3.0, output=15.0, cache_read=0.3)
+    priced_cfg = unpriced_cfg.model_copy(update={"models": {"vc": model.model_copy(update={"pricing": pricing})}})
+    underscored_cfg = priced_cfg.model_copy(
+        update={"models": {"vc": model.model_copy(update={"provider": "vertexai_claude", "pricing": pricing})}},
     )
-    underscored_cfg = Config(
-        models={
-            "vc": ModelConfig(
-                provider="vertexai_claude",
-                id="custom-endpoint",
-                pricing=ModelPricing(input=3.0, output=15.0, cache_read=0.3),
-            ),
-        },
+    persist_runs(
+        create_session_storage("code", unpriced_cfg, paths, None),
+        ConversationSession(kind="agent", session_id="vs", owner_id="code"),
+        _usage_run(
+            "run-vc",
+            "VertexAI",
+            "custom-endpoint",
+            FIXED_NOW.timestamp(),
+            input_tokens=400_000,
+            output_tokens=100_000,
+            cache_read=900_000,
+            total_tokens=500_000,
+        ),
     )
 
     unpriced_snap = await get_provider_usage_snapshot(config=unpriced_cfg, runtime_paths=paths, now=FIXED_NOW)
@@ -2626,3 +2706,24 @@ async def test_vertexai_claude_hyphenated_provider_matches_priced_and_unpriced_t
     # Priced cost uses full 400k uncached input (400k*3 + 900k*0.3 + 100k*15 = 1.2 + 0.27 + 1.5 = $2.97).
     assert _acct(priced_snap, "vertexai_claude:default").cost_usd_7d == pytest.approx(2.97)
     assert _acct(underscored_snap, "vertexai_claude:default").cost_usd_7d == pytest.approx(2.97)
+
+
+@pytest.mark.asyncio
+async def test_unavailable_shared_codex_credentials_manager_does_not_fall_back_to_host(tmp_path: Path) -> None:
+    """Discovery and quota probing keep an unreadable dashboard login separate from host credentials."""
+    host = tmp_path / "host-codex"
+    paths = resolve_primary_runtime_paths(
+        storage_path=tmp_path,
+        process_env={"CODEX_HOME": str(host), "MINDROOM_CREDENTIALS_ENCRYPTION_KEY": "invalid"},
+    )
+    home = shared_codex_home(paths.storage_root)
+    token = {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}}
+    write_codex_auth(host, token)
+    write_codex_auth(home, token)
+    config = Config(models={"default": ModelConfig(provider="codex", id="gpt-6.2-sol")})
+    [spec] = discover_accounts(config, paths)
+    assert spec.managed_credentials
+    assert spec.target == str(home)
+    snapshot = await get_provider_usage_snapshot(config=config, runtime_paths=paths)
+    [account] = snapshot.accounts
+    assert account.unavailable_reason == "not_signed_in"

@@ -20,13 +20,8 @@ from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
-from mindroom.event_journal import (
-    RUNTIME_SOURCE_KINDS,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-)
+from mindroom.event_journal.models import RUNTIME_SOURCE_KINDS, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.history import session_context as session_context_module
 from mindroom.history.session_context import (
     ScopeSessionContext,
@@ -52,9 +47,9 @@ from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import refresh_memberships
-from tests.conftest import unwrap_extracted_collaborator
 from tests.matrix_state_helpers import save_matrix_state
 from tests.response_runner_helpers import _bot, _plain_request, _target
+from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.test_turn_store import _redact_through, _store_with_storage
 
 if TYPE_CHECKING:
@@ -466,7 +461,12 @@ async def test_read_fresh_thread_history_handles_room_mode_normal_and_strict_deg
 
     resolver.fetch_thread_history = AsyncMock(return_value=healthy)
     assert await read_fresh_thread_history(resolver, thread_target, strict=True) is healthy
-    resolver.fetch_thread_history.assert_awaited_once_with("!room:localhost", "$thread")
+    resolver.fetch_thread_history.assert_awaited_once_with(
+        "!room:localhost",
+        "$thread",
+        requester_id=None,
+        include_cross_room_forks=True,
+    )
 
     resolver.fetch_thread_history = AsyncMock(return_value=degraded)
     assert await read_fresh_thread_history(resolver, thread_target) is degraded
@@ -477,7 +477,12 @@ async def test_read_fresh_thread_history_handles_room_mode_normal_and_strict_deg
     refreshed = await runner.locked.refresh_model_history(_plain_request(thread_target))
     assert refreshed.thread_history is degraded
     assert refreshed.requires_model_history_refresh is False
-    resolver.fetch_thread_history.assert_awaited_with("!room:localhost", "$thread", requester_id="@user:localhost")
+    resolver.fetch_thread_history.assert_awaited_with(
+        "!room:localhost",
+        "$thread",
+        requester_id="@user:localhost",
+        include_cross_room_forks=True,
+    )
 
     resolver.fetch_thread_history = AsyncMock(side_effect=RuntimeError("boom"))
     fallback = await runner.locked.refresh_model_history(_plain_request(thread_target))

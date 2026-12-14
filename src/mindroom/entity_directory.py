@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["ManagedEntity", "entity_directory"]
+
 
 @dataclass(frozen=True)
 class ManagedEntity:

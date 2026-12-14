@@ -44,13 +44,14 @@ from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.delegation.state import SubagentPersona
 from mindroom.entity_resolution import current_entity_id, managed_entity_power_user_ids_for_room
 from mindroom.entity_rooms import get_rooms_for_entity
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, ToolBeforeCallContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
-from mindroom.knowledge.utils import resolve_agent_knowledge_access
+from mindroom.knowledge.utils import _resolve_agent_knowledge_access
 from mindroom.llm.messages import system_text
 from mindroom.matrix.state import MatrixState
-from mindroom.memory import build_memory_prompt_parts
-from mindroom.private_storage.private_instance_identity import (
+from mindroom.memory.functions import build_memory_prompt_parts
+from mindroom.private_storage.private_instance_identity_store import (
     PrivateInstanceIdentity,
     load_private_instance_identity,
     private_instances_for_agent,
@@ -64,9 +65,6 @@ from mindroom.prompts import (
 from mindroom.runtime_resolution import (
     resolve_agent_execution,
     resolve_agent_runtime,
-)
-from mindroom.runtime_resolution import (
-    resolve_agent_workspace_from_state_path as resolve_workspace,
 )
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.shared_directories.store import (
@@ -82,21 +80,21 @@ from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolMetadata
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, tool_workdir
+from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import detached_tool_scope
-from mindroom.tool_system.tool_function import ToolGate
+from mindroom.tool_system.tool_environment import shell_scratch_scope
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolGate
 from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
-    agent_state_root_path,
+    agent_scope_root_path,
     agent_workspace_root_path,
     private_instance_scope_root_path,
     requires_explicit_private_agent_visibility,
     resolve_agent_owned_path,
-    resolve_agent_state_storage_path,
     resolve_unscoped_worker_key,
     resolve_worker_key,
     shared_storage_root,
@@ -104,17 +102,20 @@ from mindroom.tool_system.worker_routing import (
     worker_root_path,
 )
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, _copy_workspace_template, validate_workspace_template_dir
+from mindroom.workspaces import resolve_agent_workspace_from_scope as resolve_workspace
 from tests.agent_tool_helpers import toolkit_offers
-from tests.conftest import publish_hook_plugin, register_test_tool, runtime_paths_for
 from tests.fakes.knowledge import published_index_lookup
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.support.plugins import publish_hook_plugin, register_test_tool
 from tests.tool_approval_helpers import gated_functions
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from mindroom.hooks.context import ToolBeforeCallContext
     from mindroom.knowledge.registry import PublishedIndexResolution
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import WorkerScope
@@ -175,7 +176,7 @@ def _test_config() -> Config:
 
 def _bind_runtime_paths(config: Config, runtime_paths: RuntimePaths) -> Config:
     """Bind explicit RuntimePaths to a test config."""
-    from tests.conftest import bind_runtime_paths  # noqa: PLC0415
+    from tests.runtime_fixture_helpers import bind_runtime_paths  # noqa: PLC0415
 
     bound_config = bind_runtime_paths(config, runtime_paths)
     persist_entity_accounts(
@@ -306,7 +307,7 @@ def test_agent_identity_prompt_can_be_overridden_from_config() -> None:
     openai_compat_agent = _create_agent_for_test(
         "general",
         config,
-        outside_matrix=True,
+        execution_identity=ToolExecutionIdentity("openai_compat", "general", None, None, None, None, None),
     )
 
     assert "## Custom Identity" in _role(agent)
@@ -371,15 +372,15 @@ def test_agent_identity_prompt_uses_persisted_current_matrix_id(tmp_path: Path) 
     assert "@mindroom_general:localhost" not in _role(agent)
 
 
-def test_create_agent_includes_openai_compat_guidance_only_when_requested() -> None:
-    """OpenAI-compatible prompt guidance should be opt-in at agent construction time."""
+def test_create_agent_includes_openai_compat_guidance_only_in_that_channel() -> None:
+    """Only the OpenAI-compatible channel adds its fallback-history prompt guidance."""
     config = _test_config()
 
     matrix_agent = _create_agent_for_test("general", config)
     openai_compat_agent = _create_agent_for_test(
         "general",
         config,
-        outside_matrix=True,
+        execution_identity=ToolExecutionIdentity("openai_compat", "general", None, None, None, None, None),
     )
 
     assert OPENAI_COMPAT_HISTORY_GUIDANCE not in _role(matrix_agent)
@@ -904,15 +905,6 @@ def test_unreadable_oauth_credentials_leave_agent_reset_tool_available(
     assert "reset_oauth_connection" in {function.name for function in toolkits["oauth_connections"].functions}
 
 
-def test_restricted_agent_omits_tool_execution_environment() -> None:
-    """Restricted in-process agents should not advertise unavailable capabilities."""
-    config = _test_config()
-
-    agent = _create_agent_for_test("general", config=config, disable_runtime_capabilities=True)
-
-    assert "## Tool Execution Environment" not in _role(agent)
-
-
 def test_hidden_tool_calls_prompt_is_injected() -> None:
     """Agents with hidden tool calls get a prompt hint to avoid narrating tool usage."""
     config = _test_config()
@@ -1066,6 +1058,34 @@ def test_create_agent_uses_native_tool_lookups_for_openclaw_compat(
 
     looked_up_tools = [call.args[0] for call in mock_get_tool_by_name.call_args_list]
     assert looked_up_tools == list(config.resolve_agent("summary").tools.tool_names)
+
+
+@pytest.mark.parametrize(
+    ("mode", "defer"),
+    [("standard", False), ("minimal", False), ("minimal", True)],
+    ids=["standard", "minimal", "minimal-deferred"],
+)
+@pytest.mark.parametrize("local_sandbox", [None, "off", "read_only", "workspace_write"])
+def test_child_prompt_advertises_private_scratch_only_for_unsandboxed_shell(
+    tmp_path: Path,
+    mode: str,
+    defer: bool,
+    local_sandbox: str | None,
+) -> None:
+    """Sandboxed shell commands use their own temporary directory, not the child's scratch."""
+    config = _test_config()
+    config.defaults.allow_shell_without_worker = True
+    settings: dict[str, object] = {"defer": defer}
+    if local_sandbox is not None:
+        settings["local_sandbox"] = local_sandbox
+    config.agents["general"].tools = [{"shell": settings}]
+    with shell_scratch_scope(tmp_path / "scratch"):
+        build = _create_agent_for_test("general", config, delegation_depth=1, agent_mode=mode)
+    text = "\n".join(message.authored_text() for message in prompt_for_turn(build))
+    if mode == "minimal":
+        text = build.surface.subagent_context
+    assert any(entry.name == "shell" for entry in build.surface.deferred) is defer
+    assert ("private scratch `TMPDIR`" in text) is (local_sandbox in (None, "off"))
 
 
 @patch("mindroom.tool_system.toolkit_builder.get_tool_by_name")
@@ -1571,7 +1591,7 @@ def test_resolve_agent_runtime_persists_private_instance_identity_before_workspa
         return resolve_workspace(*args, **kwargs)
 
     with patch(
-        "mindroom.runtime_resolution.resolve_agent_workspace_from_state_path",
+        "mindroom.runtime_resolution.resolve_agent_workspace_from_scope",
         side_effect=verify_identity_before_workspace,
     ):
         resolve_agent_runtime(
@@ -1671,43 +1691,9 @@ def test_resolve_agent_runtime_shared_create_does_not_create_private_instance_id
     assert not (runtime_paths.storage_root / "private_instances").exists()
 
 
-def test_resolve_agent_workspace_rejects_private_root_symlink_escape(tmp_path: Path) -> None:
-    """Private roots must not resolve outside the canonical private-instance state root."""
-    config = _test_config()
-    config.agents["general"].private = AgentPrivateConfig(per="user", root="mind_data")
-    runtime_paths = _runtime_paths(tmp_path, config_path=tmp_path / "cfg" / "config.yaml")
-    bound_config = _bind_runtime_paths(config, runtime_paths)
-    identity = ToolExecutionIdentity(
-        channel="matrix",
-        agent_name="general",
-        requester_id="@alice:example.org",
-        room_id="!room:example.org",
-        thread_id="$thread",
-        resolved_thread_id="$thread",
-        session_id="$thread",
-    )
-    state_root = resolve_agent_runtime(
-        "general",
-        bound_config,
-        runtime_paths,
-        execution_identity=identity,
-    ).state_root
-    state_root.mkdir(parents=True, exist_ok=True)
-    outside_root = tmp_path / "outside"
-    outside_root.mkdir(parents=True, exist_ok=True)
-    (state_root / "mind_data").symlink_to(outside_root, target_is_directory=True)
-
-    with pytest.raises(ValueError, match=re.escape("private.root must stay within the workspace root")):
-        resolve_agent_runtime(
-            "general",
-            bound_config,
-            runtime_paths,
-            execution_identity=identity,
-        )
-
-
-def test_resolve_agent_workspace_rejects_private_state_root_symlink_escape(tmp_path: Path) -> None:
-    """Private state roots must not be symlinked outside their canonical scope root."""
+@pytest.mark.parametrize("relative", [".", "general", "general/mind_data"])
+def test_resolve_agent_workspace_rejects_private_symlink_escape(tmp_path: Path, relative: str) -> None:
+    """No component of a private workspace path may redirect it outside the storage root."""
     config = _test_config()
     config.agents["general"].private = AgentPrivateConfig(per="user", root="mind_data")
     runtime_paths = _runtime_paths(tmp_path, config_path=tmp_path / "cfg" / "config.yaml")
@@ -1723,51 +1709,14 @@ def test_resolve_agent_workspace_rejects_private_state_root_symlink_escape(tmp_p
     )
     worker_key = resolve_worker_key("user", identity, agent_name="general")
     assert worker_key is not None
-    canonical_state_root = private_instance_scope_root_path(runtime_paths.storage_root, worker_key) / "general"
-    canonical_state_root.parent.mkdir(parents=True, exist_ok=True)
-    outside_root = tmp_path / "outside"
-    outside_root.mkdir(parents=True, exist_ok=True)
-    canonical_state_root.symlink_to(outside_root, target_is_directory=True)
+    link = private_instance_scope_root_path(runtime_paths.storage_root, worker_key) / relative
+    link.parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link.symlink_to(outside, target_is_directory=True)
 
-    with pytest.raises(ValueError, match="Private state root must stay within the private scope root"):
-        resolve_agent_runtime(
-            "general",
-            bound_config,
-            runtime_paths,
-            execution_identity=identity,
-        )
-
-
-def test_resolve_agent_runtime_rejects_private_scope_root_symlink_escape(tmp_path: Path) -> None:
-    """Private state roots must stay under the resolved storage root even if the scope root is symlinked."""
-    config = _test_config()
-    config.agents["general"].private = AgentPrivateConfig(per="user", root="mind_data")
-    runtime_paths = _runtime_paths(tmp_path, config_path=tmp_path / "cfg" / "config.yaml")
-    bound_config = _bind_runtime_paths(config, runtime_paths)
-    identity = ToolExecutionIdentity(
-        channel="matrix",
-        agent_name="general",
-        requester_id="@alice:example.org",
-        room_id="!room:example.org",
-        thread_id="$thread",
-        resolved_thread_id="$thread",
-        session_id="$thread",
-    )
-    worker_key = resolve_worker_key("user", identity, agent_name="general")
-    assert worker_key is not None
-    scope_root = private_instance_scope_root_path(runtime_paths.storage_root, worker_key)
-    scope_root.parent.mkdir(parents=True, exist_ok=True)
-    outside_root = tmp_path / "outside"
-    outside_root.mkdir(parents=True, exist_ok=True)
-    scope_root.symlink_to(outside_root, target_is_directory=True)
-
-    with pytest.raises(ValueError, match="Private scope root must stay within the canonical root"):
-        resolve_agent_runtime(
-            "general",
-            bound_config,
-            runtime_paths,
-            execution_identity=identity,
-        )
+    with pytest.raises(ValueError, match=r"private\.root.*without symlinks"):
+        resolve_agent_runtime("general", bound_config, runtime_paths, execution_identity=identity)
 
 
 def test_resolve_agent_workspace_rejects_private_context_symlink_escape(tmp_path: Path) -> None:
@@ -1823,7 +1772,7 @@ def test_resolve_agent_runtime_uses_shared_agent_roots_for_shared_agents(tmp_pat
 
     assert runtime.execution.is_private is False
     assert runtime.execution.worker_key is None
-    assert runtime.state_root == agent_state_root_path(tmp_path, "general")
+    assert runtime.state_root == agent_scope_root_path(tmp_path / "agent_state", "general")
     assert runtime.workspace.root == agent_workspace_root_path(tmp_path, "general")
     assert runtime.workspace.file_memory_path is None
 
@@ -1840,7 +1789,7 @@ def test_resolve_agent_runtime_routes_shared_sessions_to_explicit_session_storag
 
     runtime = resolve_agent_runtime("general", config, runtime_paths, execution_identity=None)
 
-    assert runtime.state_root == agent_state_root_path(runtime_paths.storage_root, "general")
+    assert runtime.state_root == agent_scope_root_path(runtime_paths.storage_root / "agent_state", "general")
     assert runtime.session_state_root == session_storage / "agents" / "general"
 
 
@@ -1867,8 +1816,7 @@ def test_resolve_agent_runtime_routes_private_sessions_to_explicit_session_stora
 
     runtime = resolve_agent_runtime("general", config, runtime_paths, execution_identity=identity)
 
-    relative_state_root = runtime.state_root.relative_to(runtime_paths.storage_root)
-    assert runtime.session_state_root == session_storage / relative_state_root
+    assert runtime.session_state_root == session_storage / runtime.scope_path
 
 
 def test_runtime_resolution_exports_public_resolved_agent_execution_contract(tmp_path: Path) -> None:
@@ -1918,7 +1866,7 @@ def test_resolve_agent_runtime_keeps_user_scope_worker_key_for_shared_agents(tmp
     assert runtime.execution.is_private is False
     assert runtime.execution.execution_scope == "user"
     assert runtime.execution.worker_key == resolve_worker_key("user", identity, agent_name="general")
-    assert runtime.state_root == agent_state_root_path(tmp_path, "general")
+    assert runtime.state_root == agent_scope_root_path(tmp_path / "agent_state", "general")
     assert runtime.workspace.root == agent_workspace_root_path(tmp_path, "general")
     assert runtime.workspace.file_memory_path is None
 
@@ -1938,7 +1886,7 @@ def test_resolve_agent_runtime_without_identity_keeps_shared_roots_under_the_ten
     assert runtime.execution.is_private is False
     assert runtime.execution.execution_scope == "shared"
     assert runtime.execution.worker_key == "v1:tenant-123:shared:general"
-    assert runtime.state_root == agent_state_root_path(tmp_path, "general")
+    assert runtime.state_root == agent_scope_root_path(tmp_path / "agent_state", "general")
     assert runtime.workspace.root == agent_workspace_root_path(tmp_path, "general")
 
 
@@ -1979,8 +1927,11 @@ def test_resolve_agent_runtime_uses_private_instance_roots_for_private_agents(
     assert expected_worker_key is not None
     assert runtime.execution.is_private is True
     assert runtime.execution.worker_key == expected_worker_key
-    assert runtime.state_root == (private_instance_scope_root_path(tmp_path, expected_worker_key) / "general")
-    assert runtime.workspace.root == runtime.state_root / "mind_data"
+    assert (
+        runtime.state_root
+        == private_instance_scope_root_path(tmp_path / "agent_state", expected_worker_key) / "general"
+    )
+    assert runtime.workspace.root == tmp_path / runtime.scope_path / "mind_data"
     assert runtime.workspace.file_memory_path == runtime.workspace.root
 
 
@@ -2674,7 +2625,7 @@ def test_agent_session_storage_uses_the_agent_state_root(tmp_path: Path) -> None
 
     store = create_session_storage("general", config, runtime_paths, execution_identity=None)
 
-    assert store.path == agent_state_root_path(tmp_path, "general") / "sessions" / "general.db"
+    assert store.path == agent_scope_root_path(tmp_path / "agent_state", "general") / "sessions" / "general.db"
 
 
 def test_agent_session_storage_routes_only_sessions_to_explicit_session_storage(
@@ -2719,7 +2670,7 @@ def test_agent_session_storage_ignores_a_user_worker_scope(tmp_path: Path) -> No
         execution_identity=execution_identity,
     )
 
-    assert store.path == agent_state_root_path(tmp_path, "general") / "sessions" / "general.db"
+    assert store.path == agent_scope_root_path(tmp_path / "agent_state", "general") / "sessions" / "general.db"
 
 
 def test_agent_session_storage_ignores_a_shared_worker_scope_without_execution_identity(
@@ -2753,7 +2704,7 @@ def test_agent_session_storage_ignores_a_shared_worker_scope_without_execution_i
     worker_key = resolve_worker_key("shared", shared_identity, agent_name="general")
     assert worker_key is not None
 
-    assert store.path == agent_state_root_path(tmp_path, "general") / "sessions" / "general.db"
+    assert store.path == agent_scope_root_path(tmp_path / "agent_state", "general") / "sessions" / "general.db"
 
 
 def test_create_agent_loads_shared_worker_scoped_tool_credentials_with_explicit_shared_identity(
@@ -2969,7 +2920,7 @@ def test_resolve_agent_owned_path_resolves_workspace_relative_path(tmp_path: Pat
         base_storage_path=tmp_path,
     )
 
-    assert resolved.is_relative_to(agent_state_root_path(tmp_path, "general"))
+    assert resolved.is_relative_to(agent_scope_root_path(tmp_path, "general"))
     assert resolved == agent_workspace_root_path(tmp_path, "general") / "SOUL.md"
 
 
@@ -3028,11 +2979,11 @@ def test_shared_storage_root_does_not_peel_false_positive_agents_parent(tmp_path
     assert shared_storage_root(storage_root) == storage_root.resolve()
 
 
-def test_resolve_agent_state_storage_path_accepts_pre_resolved_agent_root(tmp_path: Path) -> None:
+def test_agent_scope_root_path_accepts_pre_resolved_agent_root(tmp_path: Path) -> None:
     """Already-resolved canonical agent roots should not gain an extra `agents/<name>` layer."""
-    agent_root = agent_state_root_path(tmp_path, "general")
+    agent_root = agent_scope_root_path(tmp_path, "general")
 
-    assert resolve_agent_state_storage_path(agent_name="general", base_storage_path=agent_root) == agent_root
+    assert agent_scope_root_path(agent_root, "general") == agent_root
 
 
 def test_resolve_agent_owned_path_rejects_absolute_paths(tmp_path: Path) -> None:
@@ -3347,10 +3298,9 @@ def test_create_agent_uses_unscoped_kubernetes_worker_workspace_for_dedicated_to
 
     _create_agent_for_test("general", config=config)
 
-    agent_root = agent_state_root_path(tmp_path, "general")
     canonical_workspace = agent_workspace_root_path(tmp_path, "general")
     store = create_session_storage("general", config, runtime_paths, execution_identity=None)
-    assert store.path == agent_root / "sessions" / "general.db"
+    assert store.path == runtime_paths.storage_root / "agent_state/agents/general/sessions/general.db"
     assert mock_get_tool_by_name.call_args is not None
     assert mock_get_tool_by_name.call_args.kwargs["tool_init_overrides"] == {"base_dir": str(canonical_workspace)}
 
@@ -3382,10 +3332,9 @@ def test_create_agent_uses_mounted_dedicated_worker_root_for_unscoped_agent_stat
 
     _create_agent_for_test("general", config=config)
 
-    agent_root = agent_state_root_path(shared_root, "general")
     canonical_workspace = agent_workspace_root_path(shared_root, "general")
     store = create_session_storage("general", config, runtime_paths, execution_identity=None)
-    assert store.path == agent_root / "sessions" / "general.db"
+    assert store.path == runtime_paths.storage_root / "agent_state/agents/general/sessions/general.db"
     assert mock_get_tool_by_name.call_args is not None
     assert mock_get_tool_by_name.call_args.kwargs["tool_init_overrides"] == {"base_dir": str(canonical_workspace)}
 
@@ -4327,7 +4276,7 @@ def test_create_agent_prompts_omit_skill_and_knowledge_functions_approval_hides(
 
     prompt = system_text(prompt_for_turn(agent))
 
-    for advertised in ("<skills_system>", "skill(action=", "search_knowledge_base"):
+    for advertised in ("<skills_system>", "skill(name=", "search_knowledge_base"):
         assert advertised not in prompt
 
 
@@ -4362,7 +4311,7 @@ def test_create_agent_scopes_generated_function_hiding_to_matching_agents(tmp_pa
 
     assert "skill" not in _offered(guarded)
     assert "search_knowledge_base" not in _offered(guarded)
-    for advertised in ("<skills_system>", "skill(action=", "search_knowledge_base"):
+    for advertised in ("<skills_system>", "skill(name=", "search_knowledge_base"):
         assert advertised not in guarded_prompt
 
     assert "skill" in _offered(free)
@@ -4385,103 +4334,13 @@ async def test_create_agent_runs_plugin_tool_hooks_for_generated_functions(tmp_p
 
     skill_result = await execute_tool_call(
         _offered(agent)["skill"],
-        {"action": "instructions", "name": "scripted"},
+        {"name": "scripted"},
         ToolCallContext(run_id="run", session_id="session", user_id="@alice:localhost", call_id="call-1"),
         middleware=agent_tool_middleware(agent),
     )
 
     assert "[TOOL CALL DECLINED]" in str(skill_result.content)
     assert "SKILL BODY" not in str(skill_result.content)
-
-
-def test_create_agent_disable_runtime_capabilities_omits_all_tools_and_skills(
-    tmp_path: Path,
-) -> None:
-    """Restricted in-process agent construction should reuse persona/model without capabilities."""
-    config = _test_config()
-    config.agents["general"].tools = ["memory", "calculator"]
-    workspace = agent_workspace_root_path(tmp_path, "general")
-    workspace.mkdir(parents=True, exist_ok=True)
-    (workspace / "SOUL.md").write_text("Private workspace directive.", encoding="utf-8")
-    config.agents["general"].context_files = ["SOUL.md"]
-    runtime_paths = _runtime_paths(tmp_path)
-    config = _bind_runtime_paths(config, runtime_paths)
-    built_tools: list[str] = []
-
-    def fake_build_agent_toolkit(tool_name: str, **_kwargs: object) -> None:
-        built_tools.append(tool_name)
-
-    with (
-        patch("mindroom.tool_system.toolkit_builder.build_agent_toolkit", side_effect=fake_build_agent_toolkit),
-        patch("mindroom.agents._load_agent_skills") as load_agent_skills,
-    ):
-        agent = create_agent(
-            "general",
-            config=config,
-            runtime_paths=runtime_paths,
-            execution_identity=None,
-            disable_runtime_capabilities=True,
-            knowledge=None,
-            model=turn_model(config, runtime_paths, "general"),
-            plugins=config_plugins(config, runtime_paths),
-        )
-
-    assert built_tools == []
-    load_agent_skills.assert_not_called()
-    assert agent.spec.toolkits == ()
-    assert agent.prompt.skills_block is None
-    assert "Private workspace directive." not in _role(agent)
-    assert "## Personality Context" not in _role(agent)
-
-
-def test_create_agent_disable_runtime_capabilities_does_not_materialize_private_workspace(
-    tmp_path: Path,
-) -> None:
-    """Restricted in-process agent construction should resolve private paths without creating state."""
-    template_dir = tmp_path / "template"
-    template_dir.mkdir(parents=True, exist_ok=True)
-    (template_dir / "PRIVATE.md").write_text("Private template file.", encoding="utf-8")
-
-    config = _test_config()
-    config.agents["general"].private = AgentPrivateConfig(
-        per="user",
-        root="mind_data",
-        template_dir=str(template_dir),
-    )
-    runtime_paths = _runtime_paths(tmp_path / "storage", config_path=tmp_path / "cfg" / "config.yaml")
-    config = _bind_runtime_paths(config, runtime_paths)
-    identity = ToolExecutionIdentity(
-        channel="matrix",
-        agent_name="general",
-        requester_id="@alice:example.org",
-        room_id="!room:example.org",
-        thread_id="$thread",
-        resolved_thread_id="$thread",
-        session_id="session-1",
-    )
-    runtime = resolve_agent_runtime(
-        "general",
-        config,
-        runtime_paths,
-        execution_identity=identity,
-        create=False,
-    )
-    assert runtime.workspace is not None
-    assert not runtime.workspace.root.exists()
-
-    agent = create_agent(
-        "general",
-        config=config,
-        runtime_paths=runtime_paths,
-        execution_identity=identity,
-        disable_runtime_capabilities=True,
-        knowledge=None,
-        model=turn_model(config, runtime_paths, "general"),
-        plugins=config_plugins(config, runtime_paths),
-    )
-
-    assert agent.spec.toolkits == ()
-    assert not runtime.workspace.root.exists()
 
 
 def test_config_rejects_unknown_agent_knowledge_base_assignment() -> None:
@@ -4965,7 +4824,7 @@ def test_agent_knowledge_search_tool_description_lists_configured_sources_by_cap
         },
     )
 
-    knowledge = resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
     assert knowledge is not None
     agent = _create_agent_for_test("general", config, knowledge=knowledge)
 
@@ -5007,7 +4866,7 @@ def test_memory_only_agent_gets_semantic_knowledge_search_description(
 
     monkeypatch.setattr("mindroom.knowledge.utils.get_published_index", _get_published_index)
 
-    knowledge = resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
     assert knowledge is not None
     agent = _create_agent_for_test("general", config, knowledge=knowledge)
     assert "search_knowledge_base" in _offered(agent)
@@ -5083,7 +4942,7 @@ def test_agent_knowledge_search_tool_description_preserves_colon_space_source_id
         },
     )
 
-    knowledge = resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
+    knowledge = _resolve_agent_knowledge_access("general", config, runtime_paths).knowledge
     assert knowledge is not None
     agent = _create_agent_for_test("general", config, knowledge=knowledge)
     assert "search_knowledge_base" in _offered(agent)
@@ -5615,7 +5474,7 @@ def test_config_rejects_git_backed_private_knowledge_at_private_root() -> None:
 
 def test_config_rejects_git_backed_private_knowledge_overlapping_template_content(tmp_path: Path) -> None:
     """Git-backed private knowledge must not overlap any template-seeded subtree."""
-    from tests.conftest import bind_runtime_paths  # noqa: PLC0415
+    from tests.runtime_fixture_helpers import bind_runtime_paths  # noqa: PLC0415
 
     template_dir = tmp_path / "mind_template"
     (template_dir / "docs").mkdir(parents=True)
@@ -5648,11 +5507,12 @@ def test_config_rejects_git_backed_private_knowledge_overlapping_template_conten
         )
 
 
-def test_a_team_member_build_opens_no_conversation_database(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_a_team_member_build_opens_no_conversation_database(tmp_path: Path) -> None:
     """A member saves through its team's store, so building it leaves its own sessions directory untouched."""
     runtime_paths = _runtime_paths(tmp_path)
     config = _bind_runtime_paths(_test_config(), runtime_paths)
-    members = resolve_exact_team_members(
+    members = await resolve_exact_team_members(
         ["calculator"],
         config=config,
         runtime_paths=runtime_paths,
@@ -5663,10 +5523,11 @@ def test_a_team_member_build_opens_no_conversation_database(tmp_path: Path) -> N
 
     members.build("calculator", members.model_names["calculator"])
 
-    assert not (agent_state_root_path(tmp_path, "calculator") / "sessions").exists()
+    assert not (agent_scope_root_path(tmp_path / "agent_state", "calculator") / "sessions").exists()
 
 
-def test_team_member_matches_solo_agent_construction() -> None:
+@pytest.mark.asyncio
+async def test_team_member_matches_solo_agent_construction() -> None:
     """A team-materialized member must equal the same agent built solo, modulo explicit deltas."""
     config = _test_config()
     runtime_paths = runtime_paths_for(config)
@@ -5680,7 +5541,7 @@ def test_team_member_matches_solo_agent_construction() -> None:
         model=turn_model(config, runtime_paths, "calculator"),
         plugins=config_plugins(config, runtime_paths),
     )
-    members = resolve_exact_team_members(
+    members = await resolve_exact_team_members(
         ["calculator"],
         config=config,
         runtime_paths=runtime_paths,

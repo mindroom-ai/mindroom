@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import threading
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
@@ -38,21 +38,20 @@ from mindroom.delegation import workers as delegation_workers
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.continuation import continued_subagent_job
 from mindroom.delegation.lifecycle import (
-    child_execution_identity,
     child_run_context,
     finish_child_turn,
     prepare_child_turn,
     reserve_child_turn,
     start_child_turn,
 )
-from mindroom.delegation.state import DelegationChild, SubagentPersona
+from mindroom.delegation.state import DelegationChild, SubagentPersona, child_execution_identity
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target, resolve_fresh_target
 from mindroom.delegation.workers import (
-    SandboxedSubagentUnavailableError,
+    _SandboxedSubagentUnavailableError,
+    _validate_sandbox_execution,
     child_placement,
     parse_delegation_sandbox,
     subagent_sandbox_worker_key,
-    validate_sandbox_execution,
 )
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import system_text
@@ -65,17 +64,13 @@ from mindroom.tool_jobs.execution import agent_tool_middleware, offered_definiti
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import (
-    DetachedRequesterContext,
-    detached_requester_context,
-    detached_tool_scope,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope, tool_runtime_context
 from mindroom.tool_system.sandbox_proxy import (
     _build_execute_request,
     _ensure_route_worker,
@@ -99,7 +94,7 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.turn_model import TurnModel
 from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backends.docker import DockerWorkerBackend
+from mindroom.workers.backends.docker import _DockerWorkerBackend
 from mindroom.workers.backends.local import _LocalWorkerBackend
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import WorkerSandboxConfig, WorkerSpec
@@ -114,7 +109,6 @@ from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.peers import NodeRef, PeerUnreachableError, send
 from mindroom.workflow_runs.store import SupersededAttemptError
 from tests.access_schema_support import with_responder_access
-from tests.conftest import bind_runtime_paths
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
@@ -122,6 +116,7 @@ from tests.delegation_helpers import (
     direct_failure_text,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.test_kubernetes_worker_backend import _backend, _named_backend, _named_spec
 from tests.test_kubernetes_worker_backend import _spec as _k8s_spec
 from tests.tool_job_helpers import tool_job_journal
@@ -131,6 +126,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
     from pathlib import Path
 
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.workers.protocol import ExecuteRequest
     from tests.workflow_helpers import WorkflowStack
 
@@ -297,7 +293,7 @@ def test_non_kubernetes_backends_fail_closed_for_sandboxed_specs(tmp_path: Path)
             auth_token="tok",  # noqa: S106
         ).ensure_worker(sandbox_spec)
     with pytest.raises(WorkerBackendError, match="kubernetes"):
-        object.__new__(DockerWorkerBackend).ensure_worker(sandbox_spec)
+        object.__new__(_DockerWorkerBackend).ensure_worker(sandbox_spec)
 
     for env, needle in (
         (_DOCKER_ENV, "kubernetes"),
@@ -438,7 +434,7 @@ def test_sandbox_persona_and_profile_tool_skill_knowledge_enforcement(tmp_path: 
     assert "skills are not available" in str(resolve({"profile": "with_skill"}))
     assert "not allowed in sandbox mode" in str(resolve({"profile": "min_fs"}))
 
-    no_tools_err = validate_sandbox_execution(
+    no_tools_err = _validate_sandbox_execution(
         caller_name="leader",
         child_name="no_tools",
         config=cfg,
@@ -468,7 +464,7 @@ def test_sandbox_preflight_requires_a_visible_persona_tool(tmp_path: Path, *, hi
     cfg = _config(paths)
     cfg.agents["leader"].tools = ["shell", ToolConfigEntry(name="filesystem", defer="code_mode" if hidden else False)]
 
-    refusal = validate_sandbox_execution(
+    refusal = _validate_sandbox_execution(
         caller_name="leader",
         child_name="leader",
         config=cfg,
@@ -702,7 +698,7 @@ async def test_child_placement_reserve_scope_and_continuation_fail_closed_on_san
     assert child_placement(child, cfg, paths) == DedicatedWorkerPlacement(child.subagent_id, "small", ro_sandbox)
 
     disabled_paths = _paths(tmp_path, {**_K8S_ENV, "MINDROOM_KUBERNETES_NAMED_WORKERS_MAX": "0"})
-    with pytest.raises(SandboxedSubagentUnavailableError, match="named_workers_max is 0"):
+    with pytest.raises(_SandboxedSubagentUnavailableError, match="named_workers_max is 0"):
         child_placement(child, cfg, disabled_paths)
 
     await reserve_child_turn(child, owner=owner, runtime_paths=paths)
@@ -766,7 +762,7 @@ async def test_child_placement_reserve_scope_and_continuation_fail_closed_on_san
     await finish_child_turn(done_child, config=cfg, runtime_paths=paths, status="completed", reason="done")
     tools = DelegateTools("leader", paths, cfg, ws, ctx_owner, delegation_depth=0)
     # Revoking the self-copy grant refuses the follow-up without checking the retained mount.
-    mount_resolver = MagicMock(wraps=delegation_workers.resolve_worker_sandbox_mount)
+    mount_resolver = MagicMock(wraps=resolve_worker_sandbox_mount)
     with monkeypatch.context() as patch, tool_runtime_context(ctx):
         patch.setattr(cfg.agents["leader"], "delegate_to", ["helper"])
         patch.setattr(delegation_workers, "resolve_worker_sandbox_mount", mount_resolver)
@@ -848,6 +844,7 @@ async def test_execute_child_approval_resume_verifies_sandbox_placement_and_excl
                 approval_calls=(),
                 fresh=False,
                 prompt=None,
+                carried_cost=None,
             )
         assert called_toolkits == []
 
@@ -872,6 +869,7 @@ async def test_execute_child_approval_resume_verifies_sandbox_placement_and_excl
                 approval_calls=(),
                 fresh=False,
                 prompt=None,
+                carried_cost=None,
             )
         assert called_toolkits == []
 
@@ -892,6 +890,7 @@ async def test_execute_child_approval_resume_verifies_sandbox_placement_and_excl
                 approval_calls=(),
                 fresh=False,
                 prompt=None,
+                carried_cost=None,
             )
         assert called_toolkits == [()]
 
@@ -995,7 +994,7 @@ def test_sandbox_create_agent_uses_allowlist_prompt_and_strips_ambient_context(
     assert build.surface.cli_shell is False
     assert build.surface.named_workers is False
     assert build.surface.deferred == ()
-    assert build.surface.skills == ()
+    assert build.surface.skill_toolkit is None
     assert build.surface.knowledge_sources == ()
     assert build.surface.context_documents == ()
     assert build.surface.memory_root is None
@@ -1334,13 +1333,13 @@ def test_kubernetes_combined_ephemeral_sandbox_pod_cap_and_shorter_idle_expiry(t
 def test_workflow_sdk_agent_options_preserve_digests_and_forward_contradictions() -> None:
     """Default options stay omitted (preserving replay digests), while invalid combinations travel to the engine."""
     blank = dict.fromkeys(workflow_sdk._SHARED_OPTIONS) | {"minimal": False}
-    assert workflow_sdk._agent_options("agent", {**blank, "name": None}, {}, extra=frozenset({"name"})) == {}
-    assert workflow_sdk._agent_options("spawn", {**blank, "dedicated_worker": False}, {}) == {}
-    assert workflow_sdk._agent_options("agent", {**blank, "dedicated_worker": False, "sandbox": True}, {}) == {
+    assert workflow_sdk._agent_options({**blank, "name": None}, named=True) == {}
+    assert workflow_sdk._agent_options({**blank, "dedicated_worker": False}) == {}
+    assert workflow_sdk._agent_options({**blank, "dedicated_worker": False, "sandbox": True}) == {
         "dedicated_worker": False,
         "sandbox": True,
     }
-    assert workflow_sdk._agent_options("agent", {**blank, "sandbox": False, "mount_dir": "repo"}, {}) == {
+    assert workflow_sdk._agent_options({**blank, "sandbox": False, "mount_dir": "repo"}) == {
         "sandbox": False,
         "mount_dir": "repo",
     }
@@ -1415,8 +1414,11 @@ async def test_user_scoped_sandbox_mounts_only_the_self_copy_workspace(
     monkeypatch.setitem(_K8S_ENV, "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_PRESERVES_INODES", str(preserves_inodes))
     monkeypatch.setattr(agent_nodes, "RECHECK_SECONDS", 0.05)
     monkeypatch.setattr(agent_nodes, "schedule_subagent_worker_retirement", lambda *_args: None)
-    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+    async with AsyncExitStack() as cleanup:
+        stack = cleanup.enter_context(workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()))
         _enable_sandbox_on_stack(stack, user_scope=True)
+        await stack.open_jobs()  # All sandbox entry points need the stack's execution authorizer.
+        cleanup.push_async_callback(stack.close)
         cfg, paths = stack.context.config, stack.context.runtime_paths
         backend, apps, _ = _backend(
             runtime_paths=paths,
@@ -1450,12 +1452,10 @@ async def test_user_scoped_sandbox_mounts_only_the_self_copy_workspace(
             if not preserves_inodes:
                 assert "runtimeClassPreservesInodes=true" in direct_failure_text(result)
                 assert seen == apps.created_bodies == []
-                await stack.engine.close()
                 return
             assert isinstance(result, str)
             assert "child-ok" in result
         else:
-            await stack.open_jobs()
             await stack.start()
             if entry == "agent":
                 assert await stack.result("@0", "agent", {"prompt": "Run checks", "mount_dir": "repo"}) == "child-ok"
@@ -1470,10 +1470,6 @@ async def test_user_scoped_sandbox_mounts_only_the_self_copy_workspace(
         (body,) = apps.created_bodies
         mounts = body["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
         assert [m["subPath"] for m in mounts if m.get("subPath", "").startswith("agents/")] == seen
-        if entry == "delegate":
-            await stack.engine.close()
-        else:
-            await stack.close()
 
 
 @pytest.mark.asyncio
@@ -1728,14 +1724,15 @@ async def test_non_matrix_and_detached_delegate_hides_and_refuses_minimal_while_
         "---\ndescription: minimal sandbox profile\nmode: minimal\ntools: [shell]\n---\nRun bash.\n",
     )
 
-    def offered_fn(identity: ToolExecutionIdentity | None) -> object:
+    def offered_fn(identity: ToolExecutionIdentity | None) -> ToolFunction:
         toolkit = DelegateTools("leader", paths, cfg, ws, identity, delegation_depth=0)
         return next(fn for fn in adapt_toolkit(toolkit, key="delegate").functions if fn.name == "run_subagent")
 
-    # Matrix caller with K8s sandbox workers still sees minimal + sandbox options.
+    # Sandbox minimal mode is available to Matrix callers even without regular minimal targets.
     matrix_fn = offered_fn(_identity("leader"))
-    assert {"minimal", "sandbox", "mount_dir", "mount_read_only"} <= set(matrix_fn.parameters["properties"])  # type: ignore[attr-defined]
-    assert "minimal=true" in (matrix_fn.description or "")  # type: ignore[attr-defined]
+    matrix_properties = matrix_fn.parameters["properties"]
+    assert {"minimal", "sandbox", "mount_dir", "mount_read_only"} <= matrix_properties.keys()
+    assert "sandbox=true: Bash-only sandbox" in matrix_properties["minimal"]["description"]
 
     # Non-Matrix (OpenAI-compat) and identity-less DelegateTools hide minimal, while still advertising sandbox.
     openai_identity = replace(
@@ -1747,9 +1744,9 @@ async def test_non_matrix_and_detached_delegate_hides_and_refuses_minimal_while_
     )
     for caller_identity in (openai_identity, None):
         fn = offered_fn(caller_identity)
-        assert "minimal" not in fn.parameters["properties"]  # type: ignore[attr-defined]
-        assert "minimal=true" not in (fn.description or "")  # type: ignore[attr-defined]
-        assert {"sandbox", "mount_dir", "mount_read_only"} <= set(fn.parameters["properties"])  # type: ignore[attr-defined]
+        assert "minimal" not in fn.parameters["properties"]
+        assert "minimal=true" not in (fn.description or "")
+        assert {"sandbox", "mount_dir", "mount_read_only"} <= fn.parameters["properties"].keys()
 
     # Detached / OpenAI-compat execution refuses minimal=True and mode:minimal profiles BEFORE creating any child.
     helper_model = ScriptedModel([answer("standard sandbox ok")])
@@ -2012,7 +2009,7 @@ async def _start_sandbox_child_job_coordinator(
 
 
 @pytest.mark.asyncio
-async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(
+async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(  # noqa: PLR0915 - reuse the same live sandbox across revocations
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2111,7 +2108,21 @@ async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(
                 )
                 assert still_ok.succeeded, still_ok.error
                 assert still_ok.value == "ran:read_file"
-                assert len(worker_requests) == 3
+                request_count = len(worker_requests)
+                assert request_count == 3
+
+                # Revoke only the caller's grant to run this dedicated worker.
+                without_dedicated_worker = revoked_cfg.model_copy(deep=True)
+                without_dedicated_worker.agents[caller_identity.agent_name].dedicated_subagent_workers = False
+                config_box[0] = without_dedicated_worker
+                refused_read = await run_tool_call(
+                    child_build.spec.functions["read_file"],
+                    {"path": "notes.txt"},
+                    replace(call_ctx, call_id="call-4"),
+                    middleware=agent_tool_middleware(child_build),
+                )
+                assert isinstance(refused_read.error, JobAccessError)
+                assert len(worker_requests) == request_count
     finally:
         await coordinator.stop()
 

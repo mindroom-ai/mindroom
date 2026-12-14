@@ -18,8 +18,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from googleapiclient.errors import HttpError
 
-from mindroom.config.legacy_fields import RETIRED_CONSOLIDATED_FUNCTIONS
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
+from mindroom.config.retired_tool_renames import RETIRED_CONSOLIDATED_FUNCTIONS
 from mindroom.credentials.manager import CredentialsManager  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.custom_tools.google_service import (
     GoogleApiToolkit,
@@ -32,7 +32,7 @@ from mindroom.file_access import resolve_agent_file
 from mindroom.logging_config import get_logger
 from mindroom.oauth.google import GOOGLE_GMAIL_SETTINGS_SCOPE, google_oauth_provider
 from mindroom.tool_system.tool_function import ToolGate
-from mindroom.tools.native_helpers import restrict_actions
+from mindroom.tools.native_helpers import require_non_empty, restrict_actions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
@@ -41,6 +41,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+__all__ = ["GmailTools"]
 
 logger = get_logger(__name__)
 
@@ -1387,6 +1389,11 @@ class GmailTools(GoogleApiToolkit):
                 error_verb="sending email",
             )
         if action == "reply":
+            try:
+                thread_id = require_non_empty(thread_id, "thread_id")
+                message_id = require_non_empty(message_id, "message_id")
+            except ValueError as exc:
+                return json.dumps({"error": str(exc)})
             if bcc and bcc.strip():
                 return json.dumps(
                     {
@@ -1402,8 +1409,8 @@ class GmailTools(GoogleApiToolkit):
                 body=body,
                 cc=cc,
                 attachments=attachments,
-                thread_id=thread_id or "",
-                message_id=message_id or "",
+                thread_id=thread_id,
+                message_id=message_id,
                 is_reply=True,
                 error_verb="sending reply",
             )

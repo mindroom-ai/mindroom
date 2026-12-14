@@ -18,6 +18,7 @@ from structlog.testing import capture_logs
 
 from mindroom import ai as ai_module
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.agents import create_agent as agents_create_agent
 from mindroom.ai import TurnResult
 from mindroom.background_tasks import create_background_task, wait_for_background_tasks
 from mindroom.config.main import Config
@@ -27,15 +28,14 @@ from mindroom.constants import (
     AGENT_AUTHORED_KEY,
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
     tracking_dir,
 )
 from mindroom.custom_tools import scheduler as scheduler_module
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND
-from mindroom.event_journal import ConversationCursor, EventKind, RefreshRequest
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, ToolBeforeCallContext, hook
+from mindroom.event_journal.models import ConversationCursor, EventClass, EventKind, RefreshRequest
+from mindroom.hooks.context import HookBindings, ToolBeforeCallContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.listening import service as service_module
 from mindroom.listening import turn as turn_module
@@ -48,6 +48,12 @@ from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix.source_provenance import TurnSource
+from mindroom.matrix_content_keys import (
+    MEMBER_NOTIFICATION_CONTENT_KEY,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+)
 from mindroom.memory.functions import add_agent_memory, list_all_agent_memories
 from mindroom.response_admission import ResponseAdmissionGate, ResponseAdmissionRefusedError, admitted_response_decision
 from mindroom.response_turn import HandledAttempt
@@ -55,10 +61,11 @@ from mindroom.script_runs.models import ScriptToolGrant
 from mindroom.script_runs.policy import resolve_script_launch_grants
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import FailedReply
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import ToolRuntimeSupport, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeSupport
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.turn_restrictions import (
@@ -77,18 +84,18 @@ from tests.access_schema_support import (
 )
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import isolated_membership_index, make_test_tool_runtime_context
-from tests.conftest import (
-    bind_runtime_paths,
-    install_model_providers,
-    make_matrix_client_mock,
-    make_relation_lookup,
-    publish_hook_plugin,
-    test_runtime_paths,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.identity_helpers import entity_ids
 from tests.journal_helpers import record_room_history_recovery
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
+from tests.support.plugins import publish_hook_plugin
+from tests.support.turn_mocks import install_model_providers
 from tests.test_event_journal_store import admit, edit, text
 
 if TYPE_CHECKING:
@@ -97,7 +104,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget
     from mindroom.response_turn import ResponseTurnContext, TurnResume, TurnSinks
@@ -605,6 +612,32 @@ async def test_a_marked_message_from_a_managed_sender_is_still_heard(listening: 
     await listening.service._poll_once(T0 + 100)
 
     assert listening.turns.heard() == ["$marked"]
+
+
+async def test_a_member_notification_is_skipped_without_stalling_listening(listening: _Listening) -> None:
+    """An otherwise audible managed sender's notification starts no turn and is passed by the cursor."""
+    helper = entity_ids(listening.config, listening.runtime_paths)["helper"].full_id
+    with_responder_access(listening.config, "scribe", users=[ALICE, helper])
+    await listening.service._poll_once(T0)
+    await admit(
+        listening.journal,
+        "$notification",
+        room_id=ROOM,
+        sender=helper,
+        ts=_ms(10),
+        content={**text("Build finished"), MEMBER_NOTIFICATION_CONTENT_KEY: True},
+        event_class=EventClass.CONTEXT_ONLY,
+    )
+    await listening.service._poll_once(T0 + 100)
+
+    assert listening.turns.contexts == []
+    assert listening.marker_event() == "$notification"
+
+    await listening.say("$later", 110)
+    await listening.service._poll_once(T0 + 200)
+
+    assert listening.turns.heard_in(ROOM) == [["$later"]]
+    assert listening.marker_event() == "$later"
 
 
 @pytest.mark.parametrize("source_kind", [TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND])
@@ -2009,7 +2042,7 @@ async def test_a_silent_turns_shell_offers_no_agent_cli(
     bot = _bot(config, runtime_paths, journal_store.principal("agent@scribe"))
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("")])})
     builds: list[object] = []
-    create_agent = ai_module.create_agent
+    create_agent = agents_create_agent
 
     def recording_create_agent(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 - create_agent's own signature
         builds.append(kwargs["agent_cli_in_shell"])

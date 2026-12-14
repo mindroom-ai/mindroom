@@ -8,11 +8,11 @@ from dataclasses import dataclass, field
 from itertools import groupby
 from typing import TYPE_CHECKING
 
-from mindroom.delegation.parent_updates import render_parent_handoff, undelivered_updates
+from mindroom.delegation.parent_updates import append_result_note, render_parent_handoff, undelivered_updates
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs
 from mindroom.tool_jobs.runtime import describe_job, job_visible_to_current_follow_up, parent_channel
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -20,6 +20,14 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import AfterToolBatchHook
     from mindroom.llm.messages import Message
     from mindroom.tool_jobs.runtime import BackgroundJob
+
+__all__ = [
+    "JobNotices",
+    "clear_turn_start_job_notes",
+    "job_notice_context",
+    "job_notice_hook",
+    "turn_start_job_context_messages",
+]
 
 
 @dataclass
@@ -145,6 +153,17 @@ def job_notice_hook(entity_name: str) -> AfterToolBatchHook:
         if result is None or not isinstance(result.content, str | None):
             return
         if text := "\n\n".join(await _unnoticed_notice(notices)):
-            result.content = f"{result.content}\n\n{text}" if result.content else text
+            appended = (
+                append_result_note(
+                    result.content,
+                    text,
+                    field="notices",
+                    tool_name=result.tool_name,
+                    saved_output=result.saved_tool_output,
+                )
+                if result.content
+                else None
+            )
+            result.content = appended or "\n\n".join(filter(None, (result.content, text)))
 
     return after_tool_batch

@@ -15,6 +15,8 @@ from mindroom.tool_system.tool_function import ToolValue
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = ["GiphyTools"]
+
 logger = get_logger(__name__)
 
 _GIPHY_SEARCH_URL = "https://api.giphy.com/v1/gifs/search"

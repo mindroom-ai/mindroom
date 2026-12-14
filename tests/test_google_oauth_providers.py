@@ -16,6 +16,7 @@ from authlib.integrations.httpx_client import AsyncOAuth2Client
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials import manager as credentials_module
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials.policy import RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY
 from mindroom.oauth.credential_lifecycle import oauth_credentials_have_required_scopes
 from mindroom.oauth.google import (
     _GOOGLE_IDENTITY_SCOPES,
@@ -27,16 +28,16 @@ from mindroom.oauth.google import (
     google_oauth_providers,
 )
 from mindroom.oauth.providers import (
-    RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY,
     OAuthClientConfig,
     OAuthConnectionRequired,
     OAuthConsentGroup,
     OAuthProviderError,
+    OAuthRuntimeBootstrapper,
     is_terminal_oauth_refresh_error_code,
     oauth_connection_required_payload,
     oauth_consent_group_provider,
 )
-from mindroom.oauth.service import build_oauth_connect_instruction, build_oauth_reconnect_instruction
+from mindroom.oauth.service import _build_oauth_reconnect_instruction, build_oauth_connect_instruction
 from tests.oauth_test_utils import oauth_authorization_url
 
 if TYPE_CHECKING:
@@ -186,7 +187,8 @@ def test_each_google_provider_declares_its_service_on_the_shared_google_contract
         GOOGLE_EXTRA_AUTH_PARAMS if include_granted_scopes else GOOGLE_NARROW_EXTRA_AUTH_PARAMS
     )
     assert provider.pkce_code_challenge_method == "S256"
-    assert provider.runtime_bootstrapper is _google_runtime_bootstrapper
+    assert isinstance(provider.runtime_bootstrapper, OAuthRuntimeBootstrapper)
+    assert provider.runtime_bootstrapper.resolve is _google_runtime_bootstrapper
     assert provider.token_parser is _google_token_parser
 
 
@@ -949,7 +951,7 @@ def test_build_oauth_reconnect_instruction_explains_loopback_device_handoff() ->
     """Expired loopback sessions retain the same device-handoff guidance."""
     connect_url = "http://127.0.0.1:8765/api/oauth/google_drive/authorize?connect_token=opaque"
 
-    assert build_oauth_reconnect_instruction(google_oauth_provider("google_drive"), connect_url) == (
+    assert _build_oauth_reconnect_instruction(google_oauth_provider("google_drive"), connect_url) == (
         "Google Drive session for this agent expired or is no longer valid. "
         "Open this MindRoom link in a browser on the computer where the MindRoom process is running, "
         "not on a phone or another computer. If needed, open this conversation there or copy the complete "
@@ -963,7 +965,7 @@ def test_build_oauth_reconnect_instruction_omits_expiry_for_dashboard_link() -> 
     """Requester-less dashboard fallback links must not claim a capability TTL."""
     connect_url = "https://mindroom.example/api/oauth/google_drive/authorize?agent_name=general&execution_scope=shared"
 
-    assert build_oauth_reconnect_instruction(google_oauth_provider("google_drive"), connect_url) == (
+    assert _build_oauth_reconnect_instruction(google_oauth_provider("google_drive"), connect_url) == (
         "Google Drive session for this agent expired or is no longer valid. "
         "Reconnect it with this MindRoom link. After reconnecting, retry the request. "
         f"Reconnect here: {connect_url}"

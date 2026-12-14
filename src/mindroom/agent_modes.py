@@ -15,6 +15,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["AgentMode", "clear_agent_mode", "resolve_agent_mode", "resolve_agent_mode_override", "set_agent_mode"]
+
 AgentMode = Literal["standard", "minimal"]
 _MAX_TRACKED_CHOICES = 1000
 

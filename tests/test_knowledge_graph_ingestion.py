@@ -13,31 +13,36 @@ from unittest.mock import patch
 
 import pytest
 
+from mindroom import requester_identity
 from mindroom.ai_policy import current_ai_policy_scope, require_embedder_allowed
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.contacts.store import update_contacts
 from mindroom.history import session_runs
-from mindroom.knowledge_graph import ingestion
-from mindroom.knowledge_graph.episodes import RUN_DONE
+from mindroom.knowledge_graph import ingestion, legacy_ingestion
+from mindroom.knowledge_graph.async_support import UnusableExtractionError
+from mindroom.knowledge_graph.episodes import RUN_DONE, render_episodes
 from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker, wake_knowledge_graph_ingestion
-from mindroom.knowledge_graph.scope import graph_scope
+from mindroom.knowledge_graph.scope import graph_scope, graph_scopes
 from mindroom.knowledge_graph.store import (
-    UnusableExtractionError,
+    StaleGraphScopeError,
     knowledge_graph_failure,
     record_knowledge_graph_failure,
 )
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import delete_runs, seed_session, test_runtime_paths
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.contacts.test_store import _record as _contact_record
 from tests.history_helpers import unreadable_conversations
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.sessions import delete_runs, seed_session
 from tests.test_generated_agents import CO_OWNER, _load, _personal, _with_template
 
 if TYPE_CHECKING:
@@ -435,8 +440,8 @@ async def test_a_turn_approved_after_the_turns_after_it_were_ingested_is_ingeste
     assert _answers(store) == ["Mind: answer r2", "Mind: answer r1"]
 
 
-def _state_path(config: Config, paths: RuntimePaths) -> Path:
-    graph_name = graph_scope("mind", config, paths, None).graph_name
+def _state_path(config: Config, paths: RuntimePaths, *, agent: str = "mind") -> Path:
+    graph_name = graph_scope(agent, config, paths, None).graph_name
     return paths.storage_root / "knowledge_graph" / "ingestion" / f"{graph_name}.json"
 
 
@@ -449,9 +454,11 @@ def _save_released_state(
     paths: RuntimePaths,
     session_id: str,
     markers: dict[str, list[object]],
+    *,
+    agent: str = "mind",
 ) -> None:
     """Save the graph's progress as the released ingestion wrote it, with a conversation it already read."""
-    path = _state_path(config, paths)
+    path = _state_path(config, paths, agent=agent)
     released = {
         "updated_at": 0,
         "markers": markers,
@@ -467,6 +474,47 @@ def _save_released_state(
 
 
 @pytest.mark.asyncio
+async def test_ambiguous_shared_workspace_ingests_only_the_fresh_session(tmp_path: Path) -> None:
+    """A legacy cursor and stale null entry do not stop ingestion for a fresh session in the same graph."""
+    config, paths, store = _config(backfill_days=30), _paths(tmp_path), _FakeStore()
+    config.agents = {
+        "agent_a": AgentConfig(display_name="Agent A", knowledge_graph=False),
+        "agent_a_": AgentConfig(display_name="Agent B", knowledge_graph=True),
+    }
+    root = paths.storage_root / "agents" / "agent_a"
+    root.mkdir(parents=True)
+    session = "!room:x:$shared"
+    owner = graph_scope("agent_a", config, paths, None)
+    assert owner.graph_name == graph_scope("agent_a_", config, paths, None).graph_name
+    worker = _worker(config, paths, store)
+    _seed(config, paths, session, [f"old-{i}" for i in range(12)], agent="agent_a")
+    _save_released_state(config, paths, session, {"conversation": [T0 + 11, "old-11", RUN_DONE]}, agent="agent_a")
+    progress = _state_path(config, paths, agent="agent_a")
+    state = json.loads(progress.read_bytes())
+    state["sessions"][session]["failures"] = 3  # Frozen legacy failures are not current retries.
+    del state["sessions"][session]["retry_at"]  # Skip it before even reading cursor fields.
+    original = {"stale": None, **state["sessions"]}
+    state["sessions"] = original
+    progress.write_text(json.dumps(state), encoding="utf-8")
+    before = progress.read_bytes()
+    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 0
+    assert progress.read_bytes() == before
+
+    _seed(config, paths, session, ["new_b"], at=T0 + 50, agent="agent_a_")
+    fresh = "!room:x:$fresh"
+    _seed(config, paths, fresh, ["fresh_b"], at=T0 + 51, agent="agent_a_")
+    record_knowledge_graph_failure("prior extraction failure")
+    assert await _pass(worker, config, now=T0 + 100)
+
+    assert store.sessions() == [fresh]
+    actual = json.loads(progress.read_bytes())["sessions"]
+    assert actual[session] == original[session]
+    assert actual["stale"] is None
+    assert len(actual[fresh]["markers"]["conversation"]) == 2
+    assert knowledge_graph_failure() is None
+
+
+@pytest.mark.asyncio
 async def test_released_progress_ingests_only_the_turns_after_its_markers(tmp_path: Path) -> None:
     """A marker past ``R`` converts to its place, so ``P``, approved after ``R``, and ``R`` stay done and ``N`` is added."""
     config, paths, store = _config(backfill_days=30), _paths(tmp_path), _FakeStore()
@@ -475,6 +523,7 @@ async def test_released_progress_ingests_only_the_turns_after_its_markers(tmp_pa
     _seed(config, paths, session, ["P", "R", "N"])
     marker: list[object] = [T0 + 1, "R", RUN_DONE]
     _save_released_state(config, paths, session, {"conversation": marker, "tool_results": marker})
+    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
 
     await _pass(_worker(config, paths, store), config, now=T0 + 10)
 
@@ -500,6 +549,7 @@ async def test_released_progress_part_way_through_a_run_renders_it_again(tmp_pat
     session = "!room:x:$t1"
     _seed(config, paths, session, ["r1", "split"], edit=_eight_results)
     _save_released_state(config, paths, session, {"tool_results": [T0 + 1, "split", 2]})
+    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
 
     await _pass(_worker(config, paths, store), config, now=T0 + 10)
 
@@ -517,7 +567,7 @@ async def test_one_failing_agent_does_not_stop_the_others(tmp_path: Path) -> Non
     config.agents["pal"] = AgentConfig(display_name="Pal", knowledge_graph=True)
     paths, store = _paths(tmp_path), _FakeStore()
     _seed(config, paths, "!room:x:$t1", ["r1"])
-    real = ingestion.create_session_storage
+    real = create_session_storage
 
     def storage(agent_name: str, *args: object, **kwargs: object) -> object:
         if agent_name == "pal":
@@ -1095,7 +1145,7 @@ async def test_a_look_lists_the_maintained_graphs_once_however_many_passes_follo
         _seed(config, paths, f"!room:x:${agent}", [f"r-{agent}"], at=int(time.time()) - 10, agent=agent)
     worker = _worker(config, paths, store)
     listings = 0
-    real_scopes = ingestion.graph_scopes
+    real_scopes = graph_scopes
 
     def counted_scopes(config: Config, runtime_paths: RuntimePaths) -> list[GraphScope]:
         nonlocal listings
@@ -1166,6 +1216,34 @@ async def test_a_pass_that_waited_for_a_place_runs_on_the_settings_after_the_wai
 
     # Only the pass already running when the generation changed added to an old graph.
     assert len({graph for graph, _, _ in store.episodes if graph in old}) == 1
+
+
+@pytest.mark.asyncio
+async def test_unreadable_requester_routing_counts_as_a_graph_listing_failure(tmp_path: Path) -> None:
+    """An unreadable private owner route must not look like a successful list with no graphs."""
+    config, paths = _config(), _paths(tmp_path)
+    config.agents["mind"].private = AgentPrivateConfig(per="user")
+    identity = build_requester_execution_identity(
+        agent_name="mind",
+        runtime_paths=paths,
+        requester_id="@alice:example.org",
+    )
+    create_session_storage("mind", config, paths, identity)
+    worker = _worker(config, paths, _FakeStore())
+    scopes = await worker._maintained_graphs(config)
+    assert len(scopes) == 1
+    with (
+        patch.object(
+            requester_identity,
+            "is_private_instance_requester_id",
+            side_effect=PermissionError("cannot read Matrix state"),
+        ),
+        pytest.raises(PermissionError, match="cannot read Matrix state"),
+    ):
+        await worker._maintained_graphs(config)
+    assert worker._clean[ingestion._LISTING] is False
+    assert await worker._maintained_graphs(config) == scopes
+    assert ingestion._LISTING not in worker._clean
 
 
 @pytest.mark.asyncio
@@ -1327,7 +1405,7 @@ async def test_a_graph_that_recovers_with_nothing_to_add_stops_keeping_health_fa
     config.agents["pal"] = AgentConfig(display_name="Pal", knowledge_graph=True)
     paths, store = _paths(tmp_path), _FakeStore()
     _seed(config, paths, "!room:x:$t1", ["r1"])
-    real = ingestion.create_session_storage
+    real = create_session_storage
 
     def storage(agent_name: str, *args: object, **kwargs: object) -> object:
         if agent_name == "pal":
@@ -1515,6 +1593,28 @@ async def test_a_graph_no_longer_maintained_stops_keeping_health_failing(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_a_stale_scope_abandons_ingestion_without_advancing_or_backing_off(tmp_path: Path) -> None:
+    """A reload during the graph borrow leaves the episode pending and health unchanged."""
+    config, paths, store = _config(), _paths(tmp_path), _FakeStore()
+    session = "!room:x:$t1"
+    _seed(config, paths, session, ["r1"])
+    worker = _worker(config, paths, store)
+    assert await _pass(worker, config, now=T0 + 10) is True
+    before = _state(config, paths)
+    _seed(config, paths, session, ["r1", "r2"])
+
+    with patch.object(store, "add_episode", side_effect=StaleGraphScopeError("Superseded scope")) as add:
+        assert await _pass(worker, config, now=T0 + 20) is False
+
+    add.assert_awaited_once()
+    assert _state(config, paths) == before
+    assert knowledge_graph_failure() is None
+    # If the old config returns, the episode is still due without a cooldown.
+    assert await _pass(worker, config, now=T0 + 21) is True
+    assert _answers(store) == ["Mind: answer r1", "Mind: answer r2"]
+
+
+@pytest.mark.asyncio
 async def test_a_conversation_whose_agent_is_not_running_counts_for_nothing(tmp_path: Path) -> None:
     """It does not clear an earlier failure, while an agent that is running is still ingested."""
     config = _config(max_sessions_per_cycle=1)
@@ -1556,7 +1656,7 @@ async def test_episodes_are_rendered_off_the_event_loop(tmp_path: Path) -> None:
     config, paths, store = _config(), _paths(tmp_path), _FakeStore()
     _seed(config, paths, "!room:x:$t1", ["r1"])
     rendered_on: list[threading.Thread] = []
-    real = ingestion.render_episodes
+    real = render_episodes
 
     def render(*args: object, **kwargs: object) -> list[RenderedEpisode]:
         rendered_on.append(threading.current_thread())
@@ -1634,3 +1734,67 @@ async def test_tightening_allow_ai_tags_between_episodes_aborts_superseded_pass(
     assert len(conversation_bodies) == 2
     assert "answer r1" in conversation_bodies[0]
     assert "answer r2" in conversation_bodies[1]
+
+
+@pytest.mark.asyncio
+async def test_startup_converges_disabled_graph_progress_but_leaves_unresolvable_files(tmp_path: Path) -> None:
+    """Translate current scopes' cursors and leave the previous backend's progress untouched."""
+    config, paths = _config(), _paths(tmp_path / "data")
+    config.agents["mind"].knowledge_graph = False
+    config.agents["unrelated"] = AgentConfig(display_name="Unrelated", knowledge_graph=False)
+    session = "!room:x:$startup"
+    _seed(config, paths, session, ["A", "B"])
+    planted = paths.storage_root / "agent_state" / "agents" / "unrelated"
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    planted.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError, match=r"Agent state root.*without symlinks"):
+        graph_scope("unrelated", config, paths, None)
+    _save_released_state(config, paths, session, {"conversation": [T0, "A", RUN_DONE]})
+    path = _state_path(config, paths)
+    state = _state(config, paths)
+    state["sessions"].update(
+        {
+            "only-recheck": {"markers": {"conversation": [15, RUN_DONE]}, "recheck_at": 1, "bad_outputs": 2},
+            "already-current": {"markers": {}, "updated_at": 4},
+            "malformed": {"markers": {"conversation": [None, "B", RUN_DONE]}},
+        },
+    )
+    path.write_text(json.dumps(state), encoding="utf-8")
+    legacy = path.with_name("kg_73840b33d9c5004c75e430fc.json")
+    before_cutover = path.read_bytes()
+    legacy.write_bytes(before_cutover)
+    broken = path.with_name(f"{path.stem}-broken.json")
+    broken.write_bytes(b"[]")
+    outside = tmp_path / "outside.json"
+    outside.write_bytes(path.read_bytes())
+    path.with_name(f"{path.stem}-linked.json").symlink_to(outside)
+
+    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 2
+    migrated = _state(config, paths)["sessions"]
+    assert migrated[session]["markers"] == {"conversation": [1, RUN_DONE], "tool_results": [0, RUN_DONE]}
+    assert "recheck_at" not in migrated[session]
+    assert migrated["only-recheck"] == {
+        "markers": {"conversation": [15, RUN_DONE]},
+        "updated_at": 0,
+        "bad_outputs": 2,
+        "failures": 0,
+        "failing_since": 0,
+        "failing_piece": [],
+        "retry_at": 0,
+    }
+    assert migrated["already-current"] == state["sessions"]["already-current"]
+    assert migrated["malformed"] == state["sessions"]["malformed"]
+    assert json.loads(outside.read_bytes()) == state
+    assert legacy.read_bytes() == before_cutover
+    assert broken.read_bytes() == b"[]"
+    del migrated["malformed"]
+    path.write_text(json.dumps({"sessions": migrated}), encoding="utf-8")
+    broken.unlink()
+    before = path.stat().st_mtime_ns
+    with patch.object(
+        legacy_ingestion,
+        "configured_progress_databases",
+        side_effect=AssertionError("resolved scopes for clean files"),
+    ):
+        assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 0
+    assert path.stat().st_mtime_ns == before

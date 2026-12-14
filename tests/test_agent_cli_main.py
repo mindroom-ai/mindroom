@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 import pytest
 
 from mindroom.agent_cli.client import AgentCliClient, AgentCliUnavailableError
-from mindroom.agent_cli.main import main, parse_arguments, read_call_arguments
+from mindroom.agent_cli.main import _parse_arguments, _read_call_arguments, main
 from mindroom.script_runs.launch_contract import RUN_ID_ENV, digest_arguments
 from mindroom.script_runs.transport import ScriptGatewayTransport
 from mindroom.shell.output import format_shell_completion
@@ -24,15 +24,45 @@ from tests.workers_run_frames import FakeHTTPResponse, command_frames
 
 def test_call_accepts_json_object() -> None:
 
-    args = parse_arguments(["tools", "call", "calculator", "add", "--json", '{"a":1,"b":2}'])
-    assert read_call_arguments(args) == {"a": 1, "b": 2}
+    args = _parse_arguments(["tools", "call", "calculator", "add", "--json", '{"a":1,"b":2}'])
+    assert _read_call_arguments(args) == {"a": 1, "b": 2}
+
+
+@pytest.mark.parametrize("selector", [[], ["serper"], ["--toolkit", "serper"], ["serper", "--toolkit", "serper"]])
+def test_list_omits_toolkit_unless_requested(selector, capsys, monkeypatch) -> None:
+    class Client:
+        def operation(self, payload: dict[str, object]) -> dict[str, object]:
+            expected = {"operation": "tools.list", "cursor": "1", "limit": 2}
+            if selector:
+                expected["toolkit"] = "serper"
+            assert payload == expected
+            return {"items": [], "next_cursor": None}
+
+    monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", Client)
+    assert main(["tools", "list", *selector, "--limit", "2", "--cursor", "1"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"items": [], "next_cursor": None}
+
+
+def test_list_refuses_conflicting_toolkit_filters(capsys) -> None:
+    assert main(["tools", "list", "desktop", "--toolkit", "serper"]) == 2
+    assert "positional TOOLKIT and --toolkit must match" in capsys.readouterr().err
+
+
+def test_describe_sends_no_singleton_requirement(monkeypatch) -> None:
+    class Client:
+        def operation(self, payload: dict[str, object]) -> dict[str, object]:
+            assert payload == {"operation": "tools.describe", "toolkit": "serper"}
+            return {"toolkit": "serper", "functions": []}
+
+    monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", Client)
+    assert main(["tools", "describe", "serper"]) == 0
 
 
 def test_dotted_name_selects_toolkit_and_function() -> None:
 
-    describe = parse_arguments(["tools", "describe", "matrix_message.matrix_message"])
+    describe = _parse_arguments(["tools", "describe", "matrix_message.matrix_message"])
     assert (describe.toolkit, describe.function) == ("matrix_message", "matrix_message")
-    call = parse_arguments(["tools", "call", "todo.todo", "--json", "{}"])
+    call = _parse_arguments(["tools", "call", "todo.todo", "--json", "{}"])
     assert (call.toolkit, call.function, call.timeout) == ("todo", "todo", None)
 
 
@@ -49,20 +79,20 @@ def test_dotted_name_selects_toolkit_and_function() -> None:
 )
 def test_trailing_json_object_supplies_call_arguments(argv: list[str]) -> None:
 
-    args = parse_arguments(argv)
+    args = _parse_arguments(argv)
     assert (args.toolkit, args.function) == ("matrix_room", "matrix_room")
-    assert read_call_arguments(args) == {"action": "threads"}
+    assert _read_call_arguments(args) == {"action": "threads"}
 
 
 def test_call_arguments_are_given_once(capsys: pytest.CaptureFixture[str]) -> None:
 
     with pytest.raises(SystemExit):
-        parse_arguments(["tools", "call", "a.b", '{"x":1}', "--json", '{"x":2}'])
+        _parse_arguments(["tools", "call", "a.b", '{"x":1}', "--json", '{"x":2}'])
     assert "give tool arguments once" in capsys.readouterr().err
 
 
 def test_omitted_function_and_malformed_selectors(capsys: pytest.CaptureFixture[str]) -> None:
-    described = parse_arguments(["tools", "describe", "pull_requests"])
+    described = _parse_arguments(["tools", "describe", "pull_requests"])
     assert (described.toolkit, described.function) == ("pull_requests", None)
 
     for argv, expected_fn, expected_args in [
@@ -71,14 +101,14 @@ def test_omitted_function_and_malformed_selectors(capsys: pytest.CaptureFixture[
         (["tools", "call", "pull_requests"], None, {}),
         (["tools", "call", "pull_requests", "fn", '{"a":1}'], "fn", {"a": 1}),
     ]:
-        parsed = parse_arguments(argv)
+        parsed = _parse_arguments(argv)
         assert (parsed.toolkit, parsed.function) == ("pull_requests", expected_fn)
-        assert read_call_arguments(parsed) == expected_args
+        assert _read_call_arguments(parsed) == expected_args
 
     for action in ("describe", "call"):
         for bad in ("", ".", "a.", ".b"):
             with pytest.raises(SystemExit):
-                parse_arguments(["tools", action, bad])
+                _parse_arguments(["tools", action, bad])
             assert "needs TOOLKIT, TOOLKIT FUNCTION, or TOOLKIT.FUNCTION" in capsys.readouterr().err
 
     for argv in (
@@ -86,7 +116,7 @@ def test_omitted_function_and_malformed_selectors(capsys: pytest.CaptureFixture[
         ["tools", "call", "pull_requests", '{"a":1}', "--json", '{"b":2}'],
     ):
         with pytest.raises(SystemExit):
-            parse_arguments(argv)
+            _parse_arguments(argv)
         assert "give tool arguments once" in capsys.readouterr().err
 
 
@@ -145,7 +175,7 @@ def test_shorthand_call_resolves_via_describe_and_matches_explicit(
     )
     capsys.readouterr()
 
-    assert seen[0] == {"operation": "tools.describe", "toolkit": selector}
+    assert seen[0] == {"operation": "tools.describe", "toolkit": selector, "require_single": True}
     assert (
         seen[1]
         == seen[2]
@@ -200,7 +230,7 @@ def test_shorthand_call_describe_failure_submits_nothing_and_omits_call_id(
     monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", Client)
     assert main(["tools", "call", "pull_requests", '{"action":"list"}', "--call-id", call_id]) == expected_code
     envelope = json.loads(capsys.readouterr().out)
-    assert seen == [{"operation": "tools.describe", "toolkit": "pull_requests"}]
+    assert seen == [{"operation": "tools.describe", "toolkit": "pull_requests", "require_single": True}]
     assert "call_id" not in envelope
 
 
@@ -210,9 +240,9 @@ def test_shorthand_call_describe_failure_submits_nothing_and_omits_call_id(
 )
 def test_call_rejects_non_strict_or_oversized_input(payload: str) -> None:
 
-    args = parse_arguments(["tools", "call", "calculator", "add", "--json", payload])
+    args = _parse_arguments(["tools", "call", "calculator", "add", "--json", payload])
     with pytest.raises(ValueError, match="JSON"):
-        read_call_arguments(args)
+        _read_call_arguments(args)
 
 
 def test_help_and_imports_need_no_runtime() -> None:
@@ -236,7 +266,7 @@ def test_help_and_imports_need_no_runtime() -> None:
 def test_help_says_what_workers_run_needs(capsys: pytest.CaptureFixture[str]) -> None:
     """The CLI knows no config, so its help says the command works only for an agent that may name workers."""
     with pytest.raises(SystemExit):
-        parse_arguments(["--help"])
+        _parse_arguments(["--help"])
     assert "needs the agent's named_workers setting" in " ".join(capsys.readouterr().out.split())
 
 
@@ -252,13 +282,13 @@ def test_file_stdin_and_exclusive_inputs(tmp_path, monkeypatch) -> None:
 
     path = tmp_path / "arguments.json"
     path.write_text('{"value":3}')
-    assert read_call_arguments(parse_arguments(["tools", "call", "a", "b", "--json-file", str(path)])) == {"value": 3}
+    assert _read_call_arguments(_parse_arguments(["tools", "call", "a", "b", "--json-file", str(path)])) == {"value": 3}
     monkeypatch.setattr(sys, "stdin", TextIOWrapper(BytesIO(b'{"value":4}')))
-    assert read_call_arguments(parse_arguments(["tools", "call", "a", "b", "--json-stdin"])) == {"value": 4}
+    assert _read_call_arguments(_parse_arguments(["tools", "call", "a", "b", "--json-stdin"])) == {"value": 4}
     with pytest.raises(SystemExit):
-        parse_arguments(["tools", "call", "a", "b", "--json", "{}", "--json-stdin"])
+        _parse_arguments(["tools", "call", "a", "b", "--json", "{}", "--json-stdin"])
     with pytest.raises(SystemExit):
-        parse_arguments(["tools", "unknown"])
+        _parse_arguments(["tools", "unknown"])
 
 
 def test_failed_poll_keeps_the_admitted_receipt(capsys, monkeypatch) -> None:
@@ -444,7 +474,7 @@ def _script_gateway(
     """Answer every submission with one receipt in *state*, and return the submissions."""
     submitted: list[dict[str, object]] = []
 
-    def open_request(_self, request) -> BytesIO:
+    def open_request(_self, request, **_options: float) -> BytesIO:
         assert request.headers["Authorization"] == "Bearer script-token"
         if request.method != "POST" and on_poll is not None:
             return on_poll(request)
@@ -585,7 +615,7 @@ def test_a_background_script_call_the_gateway_refused_failed(capsys, monkeypatch
 
     _in_background_script(monkeypatch, tmp_path)
 
-    def open_request(_self, request) -> BytesIO:
+    def open_request(_self, request, **_options: float) -> BytesIO:
         # A tool outside the run's grants is refused before the gateway records the call.
         raise HTTPError(request.full_url, 404, "Not Found", Message(), BytesIO(b'{"detail":"unavailable"}'))
 
@@ -914,7 +944,7 @@ def test_workers_run_exits_125_when_mindroom_cannot_be_reached(capsys, monkeypat
 )
 def test_workers_run_needs_a_name_a_command_and_usable_limits(argv) -> None:
     with pytest.raises(SystemExit):
-        parse_arguments(argv)
+        _parse_arguments(argv)
 
 
 @pytest.mark.parametrize("tail", [0, -1])
@@ -1394,6 +1424,9 @@ def test_python_help_is_available_inside_a_background_script(flag, capsys, monke
     assert "default 0, unlimited" in output.out
     assert "saves at most 8 MiB" in output.out
     assert "Pre-imported helpers:" in output.out
+    assert "foreach(items, fn, *, max_concurrent=None)" in output.out
+    assert "parallel([fn1, fn2], *, max_concurrent=None)" in output.out
+    assert "zero-arg callables" in output.out
     assert "shape(value, max_depth=3)" in output.out
     assert 'tool("kit", "fn", {"cached": False})' in output.out
     assert output.err == ""

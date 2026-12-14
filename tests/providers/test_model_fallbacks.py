@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, Never, cast
 
 import httpx2
 import openai
@@ -15,19 +16,26 @@ import pytest
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
+from mindroom.agent_loop.helper import complete_prompt_with_failed_usage
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
+from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
-from mindroom.budgets.pricing import model_prices, run_cost_usd
+from mindroom.budgets.pricing import model_prices
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
-from mindroom.history.summarizer import SummaryModel, summarize_chunk
-from mindroom.history.summary_call import SummaryRetryPolicy, generate_compaction_summary
+from mindroom.constants import resolve_runtime_paths
+from mindroom.error_handling import describe_reply_error
+from mindroom.history.request_size import RequestSizer
+from mindroom.history.summary_call import generate_compaction_summary
+from mindroom.llm import errors
 from mindroom.llm.errors import (
+    DLP_BLOCKED,
     QUOTA_EXHAUSTED,
+    SAFEGUARD_REFUSAL,
     TOKENS_PER_MINUTE,
     AuthenticationFailed,
     ContextWindowExceeded,
@@ -36,9 +44,12 @@ from mindroom.llm.errors import (
     ProviderError,
     ProviderUnavailable,
     RateLimited,
+    ToolFreeRequestUnsupported,
     fails_over,
 )
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.media import File, Image
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
     DeferredTools,
@@ -46,6 +57,10 @@ from mindroom.llm.provider import (
     ModelRequest,
     ModelSelected,
     NativeCompactionReplay,
+    ReasoningDelta,
+    ReasoningReset,
+    RequestOverrides,
+    StreamProgress,
     TextDelta,
     ToolCallReady,
     ToolSpec,
@@ -54,8 +69,11 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
+from mindroom.providers import registry
 from mindroom.providers.anthropic.prompt_cache import prepare_request_body
+from mindroom.providers.credentials import model_with_dashboard_key
 from mindroom.providers.errors import classify_provider_error
+from mindroom.providers.gemini import wire as gemini_wire
 from mindroom.providers.openai.chat_wire import ChatWire, chat_request_kwargs
 from mindroom.providers.openai.errors import provider_error
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
@@ -70,18 +88,25 @@ from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
-from mindroom.providers.registry import build_model_provider, fallback_chain
+from mindroom.providers.registry import _fallback_chain, build_model_provider, build_single_model_provider
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.tool_system.runtime_context import live_config_context
+from mindroom.usage.settlement import price_run_usage
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.token_counter import fake_token_counter
 from tests.providers.bare_adapter import drain, drain_into
+from tests.providers.gemini_ollama_support import build_adapter as build_gemini_adapter
 from tests.providers.golden_support import pipeline_provider
+from tests.providers.openai_family_support import openai_family_adapter
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelProvider, StreamEvent, TokenCounter
+    from mindroom.llm.usage import HelperUsage
 
 type _Step = StreamEvent | BaseException | Callable[[], None]
 
@@ -153,6 +178,15 @@ def _with_fallbacks(primary: _Model, *fallbacks: _Model) -> WrappedProvider:
     )
 
 
+def _find_fallback_stage(provider: ModelProvider) -> partial[AsyncIterator[StreamEvent]] | None:
+    """Find the chain's stage without depending on unrelated wrappers."""
+    while isinstance(provider, WrappedProvider):
+        if isinstance(provider.stage, partial) and provider.stage.func is fallback_stream:
+            return provider.stage
+        provider = provider.inner
+    return None
+
+
 def _request(**fields: object) -> ModelRequest:
     return ModelRequest(messages=(Message(role="user", content="hello"),), **fields)
 
@@ -167,6 +201,7 @@ async def _persisted_run(
     run_id: str = "run",
     session_id: str = "session",
     raises: type[BaseException] | None = None,
+    events: list[RunEvent] | None = None,
 ) -> RunRecord:
     saved: list[RunRecord] = []
 
@@ -181,13 +216,10 @@ async def _persisted_run(
         persist=persist,
         request_template=EMPTY_REQUEST,
     )
-    if raises is not None:
-        with pytest.raises(raises):
-            async for _ in stream:
-                pass
-    else:
-        async for _ in stream:
-            pass
+    with pytest.raises(raises) if raises is not None else nullcontext():
+        async for event in stream:
+            if events is not None:
+                events.append(event)
     [record] = saved
     return record
 
@@ -210,15 +242,143 @@ async def test_a_quota_failure_fails_over_to_the_chain_in_order_and_logs_it() ->
     assert all(log["log_level"] == "warning" for log in logs if log["event"] == "model_fallback_used")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "logged_code"),
+    [("content_filter", "content_filter"), ("https://tester:fake-password@example.test", "https://***@example.test")],
+    ids=["safeguard-code", "redacted-diagnostic"],
+)
+async def test_fallback_logs_only_the_redacted_provider_code(code: str, logged_code: str) -> None:
+    primary = _Model("primary", [[ModelSafeguardRefusal(provider="Anthropic", provider_code=code)]])
+    backup = _Model("backup", [_answer("backup")])
+
+    with capture_logs() as logs:
+        await drain(_with_fallbacks(primary, backup), _request())
+
+    [fallback_log] = [log for log in logs if log["event"] == "model_fallback_used"]
+    assert fallback_log["provider_code"] == logged_code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", ["model-loop", "helper"])
+async def test_pre_output_policy_denial_does_not_take_over_from_a_billed_refusal(
+    caller: str,
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    billed = MessageMetrics(tokens=TokenCounts(input_tokens=12, output_tokens=3).with_totals())
+    refusal = ModelSafeguardRefusal(provider="Anthropic", usage=billed)
+    alpha = _Model("alpha", [[ReasoningDelta("Abandoned thought."), refusal]])
+    alpha.identity = ModelIdentity(id="alpha-id", provider=refusal.provider)
+    beta = _Model("beta", [_answer("beta")])
+    config = Config(
+        models={
+            "alpha": ModelConfig(provider="anthropic", id=alpha.identity.id, tags=["local"], fallbacks=["beta"]),
+            "beta": ModelConfig(provider="openai", id=beta.identity.id, tags=["cloud"]),
+        },
+    )
+    restricted = config.model_copy(update={"ai_policy": AIPolicyConfig(default=["local"])})
+    live = config
+
+    def build_adapter(model: ModelConfig, *_args: object, **_kwargs: object) -> ModelProvider:
+        nonlocal live
+        if model.id == beta.identity.id:
+            # Reload after beta passed the chain's eligibility check, but before its stream guard checks again.
+            live = restricted
+            return beta
+        assert model.id == alpha.identity.id
+        return alpha
+
+    monkeypatch.setattr(registry, "_build_adapter", build_adapter)
+    provider = build_model_provider(config, runtime_paths, "alpha")
+
+    with live_config_context(lambda: live):
+        if caller == "model-loop":
+            events: list[RunEvent] = []
+            record = await _persisted_run(provider, raises=ModelSafeguardRefusal, events=events)
+            assert not any(isinstance(event, ReasoningReset) for event in events)
+            metadata = build_ai_run_metadata_content(
+                config,
+                record,
+                model_name="alpha",
+                session_id="session",
+                status=RunStatus.error,
+            )[AI_RUN_METADATA_KEY]
+            model = metadata["model"]
+            assert (model["config"], model["provider"], model["id"]) == ("alpha", "Anthropic", "alpha-id")
+            assert metadata["usage"]["total_tokens"] == billed.tokens.total_tokens
+            metrics = record.metrics
+            assert metrics is not None
+        else:
+            failed: list[HelperUsage] = []
+            with pytest.raises(ModelSafeguardRefusal) as raised:
+                await complete_prompt_with_failed_usage(provider, "Draft", on_failed_usage=failed.append)
+            assert raised.value is refusal
+            [reported] = failed
+            assert (reported.provider, reported.model) == ("Anthropic", "alpha-id")
+            metrics = reported.metrics
+
+    assert live is restricted
+    assert not beta.requests
+    assert metrics.tokens == billed.tokens
+    [detail] = (metrics.details or {})["model"]
+    assert (detail.provider, detail.id, detail.tokens) == ("Anthropic", "alpha-id", billed.tokens)
+
+
+@pytest.mark.parametrize(
+    ("failure", "requests", "summary"),
+    [
+        pytest.param(
+            RateLimited("still limited", provider="OpenAI", status_code=429),
+            5,
+            "backup-id hit OpenAI's rate limit. Try again shortly.",
+            id="rate-limit",
+        ),
+        pytest.param(
+            ContextWindowExceeded("too big", provider="OpenAI", status_code=400),
+            1,
+            "This conversation exceeded backup-id's context window. Compact the thread or start a new one.",
+            id="context-window",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_terminal_fallback_error_names_the_fallback_and_keeps_primary_refusal_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: ProviderError,
+    requests: int,
+    summary: str,
+) -> None:
+    monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
+    billed = MessageMetrics(tokens=TokenCounts(input_tokens=12, output_tokens=3).with_totals())
+    primary = _Model("primary", [[ModelSafeguardRefusal(provider="Anthropic", usage=billed)]])
+    primary.identity = ModelIdentity(id="primary-id", provider="Anthropic")
+    backup = _Model("backup", [[failure]])
+    backup.identity = ModelIdentity(id="backup-id", provider="OpenAI")
+    chain = (ChainModel("backup", None, lambda: pipeline_provider(backup), "backup"),)
+    provider = WrappedProvider(primary, partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="p"))
+
+    record = await _persisted_run(provider, raises=type(failure))
+
+    assert (len(primary.requests), len(backup.requests)) == (1, requests)
+    assert (record.model, record.model_provider, record.model_name) == ("backup-id", "OpenAI", "backup")
+    info = describe_reply_error(failure, model_label=record.model, provider=record.model_provider)
+    assert info.summary == summary
+    assert record.metrics is not None
+    assert record.metrics.tokens == billed.tokens
+    [detail] = (record.metrics.details or {})["model"]
+    assert (detail.provider, detail.id, detail.tokens) == ("Anthropic", "primary-id", billed.tokens)
+
+
 @pytest.mark.parametrize(
     "error",
     [
         InvalidRequest("bad body", provider="P", status_code=400),
-        ModelSafeguardRefusal(provider="P", usage=MessageMetrics()),
+        ProviderError("enterprise block", provider="P", status_code=403, code=DLP_BLOCKED),
         ContextWindowExceeded("too long", provider="P", status_code=400),
         ProviderError("forbidden", provider="P", status_code=403),
     ],
-    ids=["invalid-request", "refusal", "context-window", "unknown"],
+    ids=["invalid-request", "dlp", "context-window", "unknown"],
 )
 @pytest.mark.asyncio
 async def test_a_failure_any_model_would_repeat_never_fails_over(error: ProviderError) -> None:
@@ -228,6 +388,163 @@ async def test_a_failure_any_model_would_repeat_never_fails_over(error: Provider
         await drain(_with_fallbacks(_Model("primary", [[error]]), fallback), _request())
 
     assert fallback.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [TextDelta("visible"), StreamProgress(commits=True)])
+async def test_refusal_never_switches_after_committed_output(committed: StreamEvent) -> None:
+    primary = _Model("primary", [[committed, ModelSafeguardRefusal(provider="P")]])
+    fallback = _Model("fallback", [_answer("fallback")])
+    refused: set[str] = set()
+    with pytest.raises(ModelSafeguardRefusal):
+        await drain(_with_fallbacks(primary, fallback), _request(refused_routes=refused))
+    assert not fallback.requests
+    assert not refused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "marker"])
+async def test_refusal_never_sets_cooldown_or_invokes_sticky_recovery(*, typed: bool) -> None:
+    error = (
+        ModelSafeguardRefusal(provider="P") if typed else ProviderError("refused", provider="P", code=SAFEGUARD_REFUSAL)
+    )
+    error.retry_after_seconds = 3_600
+
+    def recovery(*_args: object) -> Never:
+        pytest.fail("A safeguard refusal is not a sticky replay rejection")
+
+    primary = _Model(
+        "primary",
+        [[error], _answer("primary", "Primary recovered")],
+        capabilities=Capabilities(sticky_replay_recovery=recovery),
+    )
+    fallback = _Model("fallback", [_answer("fallback")])
+    chain = partial(fallback_stream, model_name=primary.name, chain=_chain(fallback), cooldown_key=primary.name)
+    provider = WrappedProvider(pipeline_provider(primary), chain)
+    assert _text(await drain(provider, _request())) == "answer"
+    assert not fallback_stage._COOLDOWN_UNTIL
+    assert _text(await drain(provider, _request())) == "Primary recovered"
+    assert (len(primary.requests), len(fallback.requests)) == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_refused_routes_go_last_in_configured_order_until_they_recover() -> None:
+    refusal = ModelSafeguardRefusal(provider="P")
+    refusal.retry_after_seconds = 3_600
+    primary = _Model("primary", [[refusal], [refusal], _answer("primary", "independent")])
+    first = _Model("fb1", [[ModelSafeguardRefusal(provider="F1")], _answer("fb1", "recovered")])
+    second = _Model("fb2", [_answer("fb2", "initial answer"), [_quota()]])
+    provider = _with_fallbacks(primary, first, second)
+    refused: set[str] = set()
+
+    assert _text(await drain(provider, _request(refused_routes=refused))) == "initial answer"
+    assert refused == {"primary", "fb1"}
+    assert not fallback_stage._COOLDOWN_UNTIL
+
+    events = await drain(provider, _request(refused_routes=refused))
+    assert [event.model_name for event in events if isinstance(event, ModelSelected)] == ["fb2", "primary", "fb1"]
+    assert refused == {"primary"}
+    assert _text(await drain(provider, _request(refused_routes=refused))) == "recovered"
+    assert _text(await drain(provider, _request())) == "independent"
+    assert refused == {"primary"}
+    assert not fallback_stage._COOLDOWN_UNTIL
+    assert all(req.refused_routes is None for model in (primary, first, second) for req in model.requests)
+
+
+@pytest.mark.asyncio
+async def test_sticky_refusal_order_respects_global_cooldowns() -> None:
+    models = [_Model(name, [[_quota()]]) for name in ("primary", "fb1", "fb2", "fb3")]
+    until = time.monotonic() + 3_600
+    cooldowns = {"primary": until, "fb1": until}
+    fallback_stage._COOLDOWN_UNTIL.update(cooldowns)
+    request = _request(refused_routes={"primary", "fb2"})
+    events: list[StreamEvent] = []
+
+    with pytest.raises(ProviderError, match="usage limit"):
+        await drain_into(events, _with_fallbacks(models[0], *models[1:]), request)
+
+    assert [event.model_name for event in events if isinstance(event, ModelSelected)] == [
+        "fb3",
+        "fb2",
+        "fb1",
+        "primary",
+    ]
+    assert cooldowns == fallback_stage._COOLDOWN_UNTIL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skip", ["context_window", "ineligible", "pre_output_policy"])
+async def test_a_demoted_primary_still_answers_if_the_fallback_is_skipped(skip: str) -> None:
+    primary = _Model("primary", [_answer("primary", "last resort")])
+    denial = AIPolicyError("chat", "backup", ("cloud",), frozenset({"local"}), None)
+    backup = _Model("backup", [[denial]] if skip == "pre_output_policy" else [_answer("backup")])
+    chain = _chain(backup, context_window=1 if skip == "context_window" else None)
+    provider = WrappedProvider(
+        primary,
+        partial(
+            fallback_stream,
+            model_name="primary",
+            chain=chain,
+            cooldown_key="primary",
+            allow_fallback=lambda _: skip != "ineligible",
+        ),
+    )
+    refused = {"primary"}
+    request = ModelRequest(messages=(Message(role="user", content="long " * 100),), refused_routes=refused)
+    events = await drain(provider, request)
+
+    assert [event.model_name for event in events if isinstance(event, ModelSelected)] == ["primary"]
+    assert _text(events) == "last resort"
+    assert len(backup.requests) == int(skip == "pre_output_policy")
+    assert not refused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pin", ["warm_cache_only", "compact_on_demand"])
+async def test_pinned_requests_do_not_use_or_clear_sticky_refusal(pin: str) -> None:
+    primary = _Model("primary", [_answer("primary", "pinned")])
+    backup = _Model("backup", [_answer("backup")])
+    refused = {"primary"}
+    request = _request(
+        refused_routes=refused,
+        overrides=RequestOverrides(warm_cache_only=pin == "warm_cache_only"),
+        compact_on_demand=pin == "compact_on_demand",
+    )
+    assert _text(await drain(_with_fallbacks(primary, backup), request)) == "pinned"
+    assert not backup.requests
+    assert refused == {"primary"}
+    assert primary.requests[0].refused_routes is None
+
+
+@pytest.mark.asyncio
+async def test_allow_fallbacks_false_bypasses_cooldown_and_selection() -> None:
+    fallback_stage._COOLDOWN_UNTIL["primary"] = time.monotonic() + 3_600
+    primary = _Model("primary", [_answer("primary", "Pinned route")])
+    fallback = _Model("fallback", [_answer("fallback")])
+    refused = {"primary"}
+    request = _request(overrides=RequestOverrides(allow_fallbacks=False), refused_routes=refused)
+    assert await drain(_with_fallbacks(primary, fallback), request) == primary.attempts[0]
+    assert primary.requests == [request]
+    assert primary.requests[0].refused_routes is None
+    assert refused == {"primary"}
+    assert not fallback.requests
+
+
+@pytest.mark.asyncio
+async def test_allow_fallbacks_false_keeps_replay_portable_after_a_fallback_answer() -> None:
+    primary = _Model("primary", [_answer("primary")])
+    fallback = _Model("fallback", [_answer("fallback")])
+    request = ModelRequest(
+        messages=(
+            Message(role="assistant", content="Earlier answer", meta=MessageMeta(fallback_model="fallback")),
+            Message(role="user", content="Follow-up"),
+        ),
+        overrides=RequestOverrides(allow_fallbacks=False),
+    )
+
+    await drain(_with_fallbacks(primary, fallback), request)
+
+    assert primary.requests == [replace(request, portable_replay=True)]
 
 
 @pytest.mark.parametrize(
@@ -294,16 +611,26 @@ def _transient() -> ProviderUnavailable:
 
 
 @pytest.mark.asyncio
-async def test_an_exhausted_chain_surfaces_the_last_failure() -> None:
-    last = RateLimited("still limited", provider="Bedrock", status_code=429)
+@pytest.mark.parametrize("required_input", [False, True])
+async def test_an_exhausted_chain_surfaces_the_last_failure(*, required_input: bool) -> None:
+    last = _transient() if required_input else RateLimited("still limited", provider="Bedrock", status_code=429)
     provider = _with_fallbacks(
         _Model("primary", [[_quota()]]),
         _Model("codex", [[_transient()]]),
         _Model("b", [[last]]),
     )
 
-    with pytest.raises(RateLimited) as raised:
-        await drain(provider, _request())
+    request = _request()
+    if required_input:
+        mail = Message(role="user", content="Another detail")
+        request = replace(
+            request,
+            messages=(*request.messages, mail),
+            optional_tail_id=mail.id,
+            requires_optional_tail=True,
+        )
+    with pytest.raises(type(last)) as raised:
+        await drain(provider, request)
 
     assert raised.value is last
 
@@ -342,7 +669,16 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
     )
     primary_usage = MessageMetrics(tokens=TokenCounts(input_tokens=1_000_000, total_tokens=1_000_000))
     fallback_usage = MessageMetrics(tokens=TokenCounts(input_tokens=500_000, total_tokens=500_000))
-    primary = _Model("paid", [[UsageReported(primary_usage, final=False), _quota()]])
+    primary = _Model(
+        "paid",
+        [
+            [
+                ReasoningDelta("Discard this thought"),
+                UsageReported(primary_usage, final=False),
+                ModelSafeguardRefusal(provider="Anthropic"),
+            ],
+        ],
+    )
     primary.identity = ModelIdentity(id="claude-opus-5-5", provider="Anthropic")
     answer = Message(
         role="assistant",
@@ -362,7 +698,13 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
     )
     fallback.identity = ModelIdentity(id="gpt-6-mini", provider="OpenAI")
 
-    record = await _persisted_run(_with_fallbacks(primary, fallback))
+    events: list[RunEvent] = []
+    record = await _persisted_run(_with_fallbacks(primary, fallback), events=events)
+    assert [event for event in events if isinstance(event, ReasoningDelta | ReasoningReset | TextDelta)] == [
+        ReasoningDelta("Discard this thought"),
+        ReasoningReset(),
+        TextDelta("hi"),
+    ]
     assert (record.model_provider, record.model, record.model_name) == ("OpenAI", "gpt-6-mini", "cheap")
     assert record.metrics is not None
     assert record.metrics.tokens.input_tokens == 1_500_000
@@ -373,12 +715,14 @@ async def test_failed_primary_and_answering_fallback_keep_separate_usage_and_cos
         ("OpenAI", "gpt-6-mini", 500_000),
     ]
     # Primary billed $5 (1M * $5/M) + fallback billed $0.50 (500k * $1/M) = $5.50.
-    assert run_cost_usd(
+    cost, _, _ = price_run_usage(
         record.metrics,
+        record.provider_calls,
         model_provider=record.model_provider,
         model_id=record.model,
         prices=model_prices(config),
-    ) == pytest.approx(5.5)
+    )
+    assert cost == pytest.approx(5.5)
 
 
 @pytest.mark.asyncio
@@ -418,7 +762,7 @@ async def test_a_failure_without_a_reset_is_probed_again_on_the_next_request() -
     "error",
     [
         ProviderUnavailable("upstream 500", provider="P", status_code=500),
-        ProviderUnavailable("stream stalled", provider="P", status_code=504, code=retry_stage.STREAM_STALLED),
+        ProviderUnavailable("stream stalled", provider="P", status_code=504, code=errors.STREAM_STALLED),
     ],
     ids=["http-500", "stream-stalled"],
 )
@@ -427,7 +771,7 @@ async def test_uncommitted_unavailable_cools_down_primary_and_recovers_after_exp
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = [1000.0]
-    monkeypatch.setattr(fallback_stage.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     primary = _Model("primary", [[error], _answer("primary")])
     fallback = _Model("fallback", [_answer("fallback")])
     provider = _with_fallbacks(primary, fallback)
@@ -475,7 +819,7 @@ async def test_unavailable_explicit_reset_hint_wins_and_default_never_shortens_c
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = [500.0]
-    monkeypatch.setattr(fallback_stage.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     primary = _Model(
         "primary",
         [[ProviderUnavailable("overloaded", provider="P", status_code=503, retry_after_seconds=600)]],
@@ -542,44 +886,100 @@ async def test_a_fallback_whose_context_window_the_request_exceeds_is_skipped() 
 
 
 @pytest.mark.asyncio
-async def test_compaction_summary_fails_over_on_quota_but_defers_transient_retries() -> None:
-    billed = MessageMetrics(tokens=TokenCounts(input_tokens=40, output_tokens=10, total_tokens=50))
-    answer = Message(
-        role="assistant",
-        content="Compact summary.",
-        meta=MessageMeta(model=ModelProvenance("fallback-id", "fallback-provider")),
-        metrics=billed,
+@pytest.mark.parametrize("route", ["chat-search", "gemini-cache"])
+async def test_tool_free_reply_fails_over_without_sending_the_incompatible_request(
+    tmp_path: Path,
+    route: Literal["chat-search", "gemini-cache"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = _request().without_tools()
+
+    def unexpected_send(_request: object) -> Never:
+        pytest.fail("The incompatible route must not send a request")
+
+    if route == "chat-search":
+        primary = openai_family_adapter(
+            {
+                "provider": "openai",
+                "api": "chat_completions",
+                "id": "gpt-6-astra",
+                "api_key": "test-key",
+                "extra_kwargs": {"request_params": {"web_search_options": {}}},
+            },
+            tmp_path,
+            unexpected_send,
+        )
+    else:
+        monkeypatch.setattr(gemini_wire, "_INLINE_MEDIA_LIMIT_BYTES", 4)
+        path = tmp_path / "large.pdf"
+        path.write_bytes(b"%PDF-1.7")
+        attachment = File(filepath=str(path), mime_type="application/pdf")
+        request = replace(request, messages=[replace(request.messages[0], files=[attachment])])
+        primary = build_gemini_adapter(
+            {
+                "provider": "google",
+                "id": "gemini-3.1-pro-preview",
+                "api_key": "test-key",
+                "extra_kwargs": {"cached_content": "cachedContents/example"},
+            },
+            tmp_path,
+            unexpected_send,
+        )
+
+    provider = pipeline_provider(primary)
+    assert RequestSizer(provider, configured_provider=None).size(request).tokens > 0
+    with pytest.raises(ToolFreeRequestUnsupported) as exc:
+        await drain(provider, request)
+    assert "Configure a tool-free model or fallback" in describe_reply_error(exc.value).summary
+
+    fallback = _Model("fallback", [_answer("fallback", "Draft reply")])
+    chained = WrappedProvider(
+        provider,
+        partial(fallback_stream, model_name=route, chain=_chain(fallback), cooldown_key=route),
     )
-    fallback = _Model("fallback", [[TextDelta("Compact summary."), TurnCompleted(message=answer, stop_reason="end")]])
-    recorded: list[tuple[ModelIdentity, MessageMetrics]] = []
+    assert _text(await drain(chained, request)) == "Draft reply"
+    [sent] = fallback.requests
+    assert sent.tool_choice == "none"
+    assert sent.tool_free_text
+    assert sent.tools == ()
+    assert sent.deferred_tools == DeferredTools()
+    assert sent.prompt_hold is None
+    assert sent.messages[0].files == request.messages[0].files
+    assert route not in fallback_stage._COOLDOWN_UNTIL
 
-    async def on_usage(identity: ModelIdentity, usage: MessageMetrics) -> None:
-        recorded.append((identity, usage))
 
-    summary = await generate_compaction_summary(
-        model=_with_fallbacks(_Model("primary", [[_quota()]]), fallback),
-        summary_input="Conversation.",
-        summary_prompt="Summarize.",
-        timeout_seconds=10,
-        on_usage=on_usage,
+@pytest.mark.asyncio
+async def test_media_fallback_does_not_retry_a_tool_free_refusal() -> None:
+    rejection = ToolFreeRequestUnsupported("Native search cannot be disabled", provider="primary")
+    primary = _Model("primary", [[rejection], _answer("primary", "Unexpected media retry")])
+    fallback = _Model("fallback", [_answer("fallback", "Draft reply")])
+    provider = WrappedProvider(
+        pipeline_provider(primary),
+        partial(fallback_stream, model_name="primary", chain=_chain(fallback), cooldown_key="primary"),
     )
+    image = Image(content=b"image data", format="png")
+    message = Message(role="user", content="Describe the image", images=[image])
+    request = ModelRequest(messages=[message]).without_tools()
 
-    assert summary == "Compact summary."
-    assert [(identity.id, identity.provider, usage.tokens.total_tokens) for identity, usage in recorded] == [
-        ("fallback-id", "fallback-provider", 50),
-    ]
+    assert _text(await drain(provider, request)) == "Draft reply"
+    [attempt], [sent] = primary.requests, fallback.requests
+    assert attempt.messages[0].images == sent.messages[0].images == [image]
+    assert sent.tool_choice == "none"
 
-    # Retryable transient errors stay with compaction's own retry policy instead of failing over immediately.
-    transient_fallback = _Model("fallback", [_answer("fallback")])
-    with pytest.raises(ProviderUnavailable):
+
+@pytest.mark.asyncio
+async def test_compaction_summary_stream_is_pinned_even_on_quota() -> None:
+    primary = _Model("primary", [[_quota()]])
+    fallback = _Model("fallback", [_answer("fallback")])
+    with pytest.raises(ProviderError, match="usage limit"):
         await generate_compaction_summary(
-            model=_with_fallbacks(_Model("primary", [[_transient()]]), transient_fallback),
+            model=_with_fallbacks(primary, fallback),
             summary_input="Conversation.",
             summary_prompt="Summarize.",
             timeout_seconds=10,
             on_usage=None,
         )
-    assert transient_fallback.requests == []
+    assert not fallback.requests
 
 
 @pytest.mark.asyncio
@@ -600,16 +1000,16 @@ async def test_the_run_records_and_publishes_the_model_that_answered() -> None:
         ("bedrock-id", "Anthropic"),
     ]
     metadata = build_ai_run_metadata_content(
+        record=RunRecord(
+            run_id="run",
+            model=record.model,
+            model_provider=record.model_provider,
+            model_name=record.model_name,
+        ),
         config=config,
         model_name="merlin",
-        run_id="run",
         session_id="session",
         status=RunStatus.completed,
-        model=record.model,
-        model_provider=record.model_provider,
-        answering_model_name=record.model_name,
-        prices={},
-        tool_count=0,
     )[AI_RUN_METADATA_KEY]
     assert metadata["model"] == {
         "config": "bedrock",
@@ -680,7 +1080,7 @@ async def test_a_fallback_that_cannot_be_built_is_skipped_and_the_real_failure_s
 
 
 @pytest.mark.asyncio
-async def test_a_cooling_primary_does_not_override_a_fallbacks_refusal() -> None:
+async def test_refusal_advances_to_next_authored_route_before_a_cooling_primary() -> None:
     primary = _Model("primary", [[_quota(reset_in=3600)], _answer("primary", "must not run")])
     first_fallback = _Model(
         "fb1",
@@ -690,10 +1090,9 @@ async def test_a_cooling_primary_does_not_override_a_fallbacks_refusal() -> None
     provider = _with_fallbacks(primary, first_fallback, second_fallback)
 
     await drain(provider, _request())
-    with pytest.raises(ModelSafeguardRefusal):
-        await drain(provider, _request())
-
-    assert (len(primary.requests), len(first_fallback.requests), len(second_fallback.requests)) == (1, 2, 0)
+    events = await drain(provider, _request())
+    assert _text(events) == "must not run"
+    assert (len(primary.requests), len(first_fallback.requests), len(second_fallback.requests)) == (1, 2, 1)
 
 
 @pytest.mark.asyncio
@@ -749,8 +1148,8 @@ def test_a_fallback_brings_its_own_chain_right_after_it(runtime_paths: RuntimePa
         },
     )
 
-    assert [model.name for model in fallback_chain(config, runtime_paths, "merlin")] == ["codex", "kimi", "bedrock"]
-    assert fallback_chain(config, runtime_paths, "kimi") == ()
+    assert [model.name for model in _fallback_chain(config, runtime_paths, "merlin")] == ["codex", "kimi", "bedrock"]
+    assert _fallback_chain(config, runtime_paths, "kimi") == ()
 
 
 def test_only_a_model_with_fallbacks_gets_the_fallback_stage(runtime_paths: RuntimePaths) -> None:
@@ -758,17 +1157,18 @@ def test_only_a_model_with_fallbacks_gets_the_fallback_stage(runtime_paths: Runt
 
     chained = build_model_provider(config, runtime_paths, "merlin")
     plain = build_model_provider(config, runtime_paths, "codex")
+    pinned = build_single_model_provider(config, runtime_paths, "merlin")
 
     assert isinstance(chained, WrappedProvider)
     assert cast("partial[object]", chained.stage).func is connectivity_retry_stream
-    assert isinstance(chained.inner, WrappedProvider)
-    assert cast("partial[object]", chained.inner.stage).func is fallback_stream
+    assert _find_fallback_stage(chained) is not None
     assert isinstance(plain, WrappedProvider)
     assert cast("partial[object]", plain.stage).func is connectivity_retry_stream
-    assert not (
-        isinstance(plain.inner, WrappedProvider) and getattr(plain.inner.stage, "func", None) is fallback_stream
-    )
-    [codex] = fallback_chain(config, runtime_paths, "merlin")
+    assert _find_fallback_stage(plain) is None
+    assert isinstance(pinned, WrappedProvider)
+    assert cast("partial[object]", pinned.stage).func is connectivity_retry_stream
+    assert _find_fallback_stage(pinned) is None
+    [codex] = _fallback_chain(config, runtime_paths, "merlin")
     assert codex.build() is codex.build()
 
 
@@ -789,7 +1189,7 @@ def test_a_fallback_keeps_the_reasoning_level_only_when_it_offers_it(
         },
     )
 
-    for model in fallback_chain(config, runtime_paths, "merlin@high"):
+    for model in _fallback_chain(config, runtime_paths, "merlin@high"):
         model.build()
 
     assert built == ["codex@high", "bedrock"]
@@ -1116,16 +1516,16 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
     record = await _persisted_run(_with_fallbacks(primary, backup), run_id="r1", session_id="s1")
     assert record.model_name == "gpt-backup"
     metadata = build_ai_run_metadata_content(
+        record=RunRecord(
+            run_id="r1",
+            model=record.model,
+            model_provider=record.model_provider,
+            model_name=record.model_name,
+        ),
         config=config,
         model_name="gpt",
-        run_id="r1",
         session_id="s1",
         status=RunStatus.completed,
-        model=record.model,
-        model_provider=record.model_provider,
-        answering_model_name=record.model_name,
-        prices={},
-        tool_count=0,
     )[AI_RUN_METADATA_KEY]
     assert metadata["model"] == {
         "config": "gpt-backup",
@@ -1137,16 +1537,11 @@ async def test_same_id_backup_account_and_level_metadata() -> None:
 
     # 2. @level preserved on fallback metadata.
     level_meta = build_ai_run_metadata_content(
+        record=RunRecord(run_id="r2", model="claude-opus-5-5", model_provider="Anthropic", model_name="backup@xhigh"),
         config=config,
         model_name="opus@xhigh",
-        run_id="r2",
         session_id="s1",
         status=RunStatus.completed,
-        model="claude-opus-5-5",
-        model_provider="Anthropic",
-        answering_model_name="backup@xhigh",
-        prices={},
-        tool_count=0,
     )[AI_RUN_METADATA_KEY]
     assert level_meta["model"] == {
         "config": "backup@xhigh",
@@ -1190,23 +1585,18 @@ async def test_cooldown_ownership_committed_reset_and_max_deadline(
         _cooldown_config(provider="openrouter"),
     )
     store_reads: list[str] = []
-    real_dashboard_key = provider_registry.model_with_dashboard_key
+    real_dashboard_key = model_with_dashboard_key
 
     def _track_dashboard_key(name: str, cfg: ModelConfig, paths: RuntimePaths) -> ModelConfig:
         store_reads.append(name)
         return real_dashboard_key(name, cfg, paths)
 
     monkeypatch.setattr(provider_registry, "model_with_dashboard_key", _track_dashboard_key)
-    keys = [
-        cast(
-            "partial[object]",
-            cast(
-                "WrappedProvider",
-                cast("WrappedProvider", build_model_provider(cfg, runtime_paths, "default")).inner,
-            ).stage,
-        ).keywords["cooldown_key"]
-        for cfg in configs
-    ]
+    keys = []
+    for cfg in configs:
+        stage = _find_fallback_stage(build_model_provider(cfg, runtime_paths, "default"))
+        assert stage is not None
+        keys.append(stage.keywords["cooldown_key"])
     assert len(set(keys)) == 4
     assert "bad-cred" not in store_reads
 
@@ -1279,50 +1669,3 @@ async def test_build_model_provider_enforces_exact_level_on_budget_fallback(
     events = await drain(low_provider, _request())
     assert _text(events) == "answered:paid@low"
     assert calls == ["paid@low"]
-
-
-@pytest.mark.asyncio
-async def test_compaction_chunk_final_transient_failover_and_distinct_refuser_check(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Compaction retries transient primary once then fails over on final retry, and never retries the same refuser."""
-    from mindroom.history import summarizer as compaction_module  # noqa: PLC0415
-    from tests.history_helpers import _summarizer  # noqa: PLC0415
-
-    monkeypatch.setattr(
-        compaction_module,
-        "DEFAULT_SUMMARY_RETRY_POLICY",
-        SummaryRetryPolicy(max_attempts=2, same_input_retry_delay_seconds=0.0),
-    )
-    runs = [
-        RunRecord(
-            run_id="r1",
-            status=RunStatus.completed,
-            messages=[Message(role="user", content="hello"), Message(role="assistant", content="world")],
-        ),
-    ]
-
-    # 1. Sustained 503 on primary: attempt 1 retries primary, final attempt fails over to healthy backup.
-    primary = _Model("primary", [[_transient()], [_transient()]])
-    backup = _Model("backup", [_answer("backup", "Compact summary.")])
-    chunk = await summarize_chunk(_summarizer(_with_fallbacks(primary, backup), 16_000, name="primary"), None, runs)
-    assert chunk is not None
-    assert chunk.summary == "Compact summary."
-    assert (len(primary.requests), len(backup.requests)) == (2, 1)
-
-    # 2. Primary fails over to B on quota and B refuses: refusal fallback ALSO configured as B is NOT invoked again.
-    fallback_stage._COOLDOWN_UNTIL.clear()
-    quota_primary = _Model("primary", [[_quota()]])
-    refusal = ModelSafeguardRefusal(provider="backup-provider", model_id="backup-id", usage=MessageMetrics())
-    avail_b = _Model("backup", [[refusal]])
-    refusal_b = _Model("backup", [_answer("backup", "must not run")])
-    summarizer_same_b = _summarizer(
-        _with_fallbacks(quota_primary, avail_b),
-        16_000,
-        name="primary",
-        fallback=SummaryModel(refusal_b, "backup", 16_000),
-    )
-    with pytest.raises(ModelSafeguardRefusal):
-        await summarize_chunk(summarizer_same_b, None, runs)
-    assert len(avail_b.requests) == 1
-    assert refusal_b.requests == []

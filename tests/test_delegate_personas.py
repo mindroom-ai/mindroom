@@ -13,13 +13,15 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.models import ModelConfig
+from mindroom.constants import MAX_DELEGATION_DEPTH
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import execution as delegation_execution
-from mindroom.delegation.lifecycle import MAX_DELEGATION_DEPTH, prepare_child_turn
+from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.delegation.personas import _inline_persona, follow_up_refusal
 from mindroom.delegation.sessions import reserve_subagent_turn, update_subagent_turn
 from mindroom.delegation.state import DelegationState, SubagentPersona
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target
+from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.runs import RunStatus, ToolExecution
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -241,26 +243,30 @@ def test_persona_parameters_hidden_without_self_delegation(tmp_path: Path, monke
     other_only = harness.tools(["child"])
     self_allowed = harness.tools(["leader", "child"])
 
-    def properties(toolkit: DelegateTools) -> set[str]:
-        return set(toolkit_offers(toolkit, "run_subagent").parameters["properties"])
+    hidden = toolkit_offers(other_only, "run_subagent")
+    offered = toolkit_offers(self_allowed, "run_subagent")
+    authoring = {"system_prompt", "tools", "skills", "knowledge", "profile"}
+    assert authoring.isdisjoint(hidden.parameters["properties"])
+    assert authoring <= offered.parameters["properties"].keys()
+    assert "system_prompt" not in (hidden.description or "")
+    assert "system_prompt" not in (offered.description or "")
+    assert offered.parameters["properties"]["system_prompt"]["description"] == (
+        "On a self-copy, replace your role/instructions."
+    )
 
-    assert {"system_prompt", "tools", "skills", "knowledge", "profile"}.isdisjoint(properties(other_only))
-    assert {"system_prompt", "tools", "skills", "knowledge", "profile"} <= properties(self_allowed)
-    assert "system_prompt" not in toolkit_offers(other_only, "run_subagent").description
-    assert "system_prompt" in toolkit_offers(self_allowed, "run_subagent").description
 
-
-def test_run_subagent_description_lists_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The caller's run_subagent tool, which every model request carries, lists each saved profile and each one to fix."""
+def test_run_subagent_profile_parameter_lists_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The profile parameter lists each saved profile and each one to fix."""
     _write_profile(tmp_path, "critic", _CRITIC)
     _write_profile(tmp_path, "broken", "---\ndescription: D\n---\n\n")
     harness = _Harness(tmp_path, monkeypatch, _config())
 
-    description = toolkit_offers(harness.tools(["leader"]), "run_subagent").description or ""
+    function = toolkit_offers(harness.tools(["leader"]), "run_subagent")
+    description = function.parameters["properties"]["profile"]["description"]
 
     assert "critic: Finds the biggest risk." in description
     assert "broken (invalid: " in description
-    assert "critic" not in (toolkit_offers(harness.tools(["child"]), "run_subagent").description or "")
+    assert "critic" not in (function.description or "")
 
 
 @pytest.mark.asyncio
@@ -444,7 +450,7 @@ async def test_native_resume_uses_frozen_persona_after_profile_delete(
     ScriptedAgents({"leader": model}, by_session={identity.session_id: parent}).install(monkeypatch)
     resumed_knowledge: list[object] = []
     # The child's resume resolves its knowledge through the delegation driver's import.
-    resolve = delegation_execution.resolve_agent_knowledge_access_async
+    resolve = resolve_agent_knowledge_access_async
 
     async def recording_resolve(*args: object, **kwargs: object) -> object:
         # The resumed parent resolves its own knowledge too; only the child's resolution is the persona's.
@@ -913,7 +919,7 @@ async def test_authored_knowledge_narrows_the_childs_knowledge_bases(
     """A named knowledge base must be one of the caller's, and the child resolves only the bases it keeps."""
     harness = _Harness(tmp_path, monkeypatch, _knowledge_config())
     requested: list[tuple[str, ...] | None] = []
-    resolve = ai_module.resolve_agent_knowledge_access_async
+    resolve = resolve_agent_knowledge_access_async
 
     async def recording_resolve(*args: object, **kwargs: object) -> object:
         requested.append(cast("tuple[str, ...] | None", kwargs.get("only")))

@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
+from threading import Event
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from evals.tool_calling import run
 from evals.tool_calling.cases import CASES, CASES_BY_ID, CallTrace, EvalCase, _v_calc
 from evals.tool_calling.harness import CaseResult, _collect_traces, evaluate_case, has_shell_argv_syntax
 from evals.tool_calling.run import resolve_provider, run_cli
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
     DeferredTools,
@@ -119,8 +123,12 @@ def _unwrap(provider: object) -> tuple[object, list[object]]:
     return provider, stages
 
 
+def _send_image(**target: object) -> dict[str, Any]:
+    return _call("matrix_message", action="send", message="Inspected.", attachments=["assets/sample.png"], **target)
+
+
 _VIEW = _call("view_file", path="assets/sample.png")
-_SEND = _call("matrix_message", action="send", message="Inspected.")
+_SEND = _send_image()
 _SCRIPTS: dict[str, list[_Step]] = {
     "canvas_dashboard": [
         [_call("tool_search", query="show_canvas")],
@@ -150,7 +158,11 @@ _SCRIPTS: dict[str, list[_Step]] = {
         [_call("grep", pattern="LEGACY_PORT")],
         [_call("edit_file", path="src/config.py", edits=[{"old_text": "8080", "new_text": "9090"}])],
     ],
-    "skill_load_deploy": [[_call("skill", action="instructions", name="deploy-check")]],
+    "skill_load_deploy": [[_call("skill", name="deploy-check")]],
+    "skill_support_root": [[_call("skill", name="deploy-check", path="checklist.md")]],
+    "skill_support_reference": [[_call("skill", name="deploy-check", path="references/cloud/rollback.md")]],
+    "skill_support_script": [[_call("skill", name="deploy-check", path="scripts/ci/check.sh")]],
+    "skill_support_asset": [[_call("skill", name="deploy-check", path="assets/templates/report.json")]],
     "attachment_list_and_register": [
         [_call("attachment", action="list"), _call("attachment", action="register", path="reports/summary.txt")],
     ],
@@ -219,9 +231,8 @@ async def test_portable_surface_and_provider_resolution(tmp_path: Path, monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", CASES, ids=[case.case_id for case in CASES])
-async def test_all_12_cases_pass_first_try(case: EvalCase) -> None:
-    """Every one of the 12 eval cases passes on first try through the real MindRoom loop."""
-    assert len(CASES) == 12
+async def test_all_cases_pass_first_try(case: EvalCase) -> None:
+    """Every eval case passes on first try through the real MindRoom loop."""
     res = await _run(case.case_id, *_SCRIPTS[case.case_id])
     assert res.passed, f"{case.case_id} failed: {res.calls}"
     assert (res.error, res.first_try_passed, res.mis_calls, res.failure_counts) == (None, True, 0, {})
@@ -375,7 +386,7 @@ _FAILURE_SCENARIOS: dict[str, tuple[str, list[_Step], bool, dict[str, int]]] = {
     ),
     "silent_skill_error_fails_case": (
         "skill_load_deploy",
-        [[_call("skill", action="instructions", name="deploy-check", path="SKILL.md")]],
+        [[_call("skill", name="deploy-check", path="missing.md")]],
         False,
         {"tool_error": 1},
     ),
@@ -389,19 +400,31 @@ _FAILURE_SCENARIOS: dict[str, tuple[str, list[_Step], bool, dict[str, int]]] = {
     "scheduler_rejects_short_delay": ("scheduler_reminder", [[_sched(new_thread=False, delay_seconds=1)]], False, {}),
     "view_rejects_new_thread_true": (
         "view_image_and_notify",
-        [[_VIEW, _call("matrix_message", action="send", message="Done.", new_thread=True)]],
+        [[_VIEW, _send_image(new_thread=True)]],
         False,
         {},
     ),
     "view_rejects_room_thread_id": (
         "view_image_and_notify",
-        [[_VIEW, _call("matrix_message", action="send", message="Done.", thread_id="room")]],
+        [[_VIEW, _send_image(thread_id="room")]],
+        False,
+        {},
+    ),
+    "view_rejects_text_only_send": (
+        "view_image_and_notify",
+        [[_VIEW, _call("matrix_message", action="send", message="Inspected.")]],
+        False,
+        {},
+    ),
+    "view_rejects_the_wrong_attachment": (
+        "view_image_and_notify",
+        [[_VIEW, _call("matrix_message", action="send", message="Inspected.", attachments=["assets/other.png"])]],
         False,
         {},
     ),
     "view_rejects_missing_action": (
         "view_image_and_notify",
-        [[_VIEW, _call("matrix_message", message="Done.")]],
+        [[_VIEW, _call("matrix_message", message="Inspected.", attachments=["assets/sample.png"])]],
         False,
         {"missing_required_param": 1},
     ),
@@ -464,6 +487,82 @@ async def test_shell_syntax_plural_validation_raw_preview_trace_matching_and_ver
 
 
 @pytest.mark.asyncio
+async def test_eval_recovers_from_reasoning_only_output_limit() -> None:
+    """Send the correction notice through the eval harness and finish the case."""
+    provider = _ScriptedProvider(
+        [
+            TurnCompleted(
+                message=Message(role="assistant", reasoning_content="Thinking..."),
+                stop_reason="output_limit",
+            ),
+            *_SCRIPTS["workflow_runs_check"],
+            "Done.",
+        ],
+    )
+
+    result = await evaluate_case(CASES_BY_ID["workflow_runs_check"], provider)
+
+    assert result.first_try_passed
+    assert len(provider.requests) == result.turns == 4
+    assert provider.requests[1].messages[-1].meta.runtime_event == "notice"
+
+
+@pytest.mark.asyncio
+async def test_eval_fails_when_the_last_request_hits_the_output_limit() -> None:
+    """Successful tool steps do not make a cutoff on the last allowed request a pass."""
+    provider = _ScriptedProvider(
+        [
+            *_SCRIPTS["workflow_runs_check"],
+            TurnCompleted(
+                message=Message(role="assistant", reasoning_content="Thinking..."),
+                stop_reason="output_limit",
+            ),
+        ],
+    )
+
+    result = await evaluate_case(CASES_BY_ID["workflow_runs_check"], provider, max_turns=3)
+
+    assert result.passed is False
+    assert result.first_try_passed is False
+    assert result.error is not None
+    assert "output token limit while reasoning" in result.error
+    assert len(provider.requests) == result.turns == 3
+
+
+@pytest.mark.asyncio
+async def test_run_cli_keeps_provider_temp_root_alive_until_cancelled_build_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Construction runs off-loop, and cancellation waits for it before cleaning up its directory."""
+    loop = asyncio.get_running_loop()
+    entered: asyncio.Future[Path] = loop.create_future()
+    release, finished = Event(), Event()
+
+    def resolve(*_args: object, tmp_dir: Path, **_kwargs: object) -> _ScriptedProvider:
+        loop.call_soon_threadsafe(entered.set_result, tmp_dir.parent)
+        assert release.wait(timeout=5), "the event loop did not release the provider build"
+        assert tmp_dir.parent.is_dir()
+        finished.set()
+        return _ScriptedProvider([])
+
+    monkeypatch.setattr(run, "resolve_provider", resolve)
+    task = asyncio.create_task(run_cli(["--model", "local:test"]))
+    try:
+        root = await asyncio.wait_for(asyncio.shield(entered), timeout=5)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert root.is_dir()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert task.cancelled()
+    assert finished.is_set()
+    assert not root.exists()
+
+
+@pytest.mark.asyncio
 async def test_run_cli_end_to_end_and_output_limit_resilience(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -477,8 +576,13 @@ async def test_run_cli_end_to_end_and_output_limit_resilience(
         elif model == "oom":
             tok = MessageMetrics(tokens=TokenCounts(input_tokens=100, output_tokens=200, total_tokens=300))
             meta = MessageMeta(model=ModelProvenance("oom", "openai"))
-            msg = Message(role="assistant", content="", reasoning_content="x", metrics=tok, meta=meta)
-            turns = [TurnCompleted(message=msg, stop_reason="output_limit")]
+            turns = [
+                TurnCompleted(
+                    message=Message(role="assistant", reasoning_content="x", metrics=tok, meta=meta),
+                    stop_reason="output_limit",
+                )
+                for _ in range(3)
+            ]
         else:
             turns = [
                 [_tc("call_tool", {"arguments": {"name": "show_canvas", "title": "Deploy", "html": "<div>ok</div>"}})],

@@ -25,8 +25,9 @@ from mindroom.steward_duties import (
     put_room_state_as_steward,
     steward_may_write_state,
 )
-from tests.conftest import install_bots, test_runtime_paths
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.config_reload import install_bots
 
 if TYPE_CHECKING:
     from pathlib import Path

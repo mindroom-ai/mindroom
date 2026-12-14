@@ -10,7 +10,7 @@ prove only that the fixture took turns. They take the PostgreSQL-only
 ``rival_stores`` fixture, which is where that is spelled out.
 
 SQLite contention across processes needs a separate interpreter, which
-``TestCrossProcessWriters`` spawns to verify the database-level busy timeout.
+``test_event_journal_store_subprocess.py`` uses to verify the database-level busy timeout.
 CLI exports use the running API and create no second writer.
 """
 
@@ -20,14 +20,13 @@ import asyncio
 import json
 import re
 import sqlite3
-import sys
 import threading
 import time
 import tracemalloc
 import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing, contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -43,22 +42,33 @@ from mindroom.dispatch_source import (
     ScheduledHistoryBudget,
 )
 from mindroom.event_journal import (
+    journal,
+    outbox,
+    reads,
+    reply_messages,
+    reply_spans,
+    room_claims,
+    sqlite_backend,
+    turn_rows,
+)
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
+from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalDecisionMetadata
+from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
+from mindroom.event_journal.approval_signals import ApprovalSignals, EndedApproval, PausedReply
+from mindroom.event_journal.history_recovery import HistoryRecoveryOutcome
+from mindroom.event_journal.identity import (
+    agent_of_principal,
+    delivery_transaction_id,
+    encode_thread_id,
+    journal_principal_id,
+)
+from mindroom.event_journal.models import (
     AdmissionResult,
-    ApprovalCall,
-    ApprovalCardReservation,
-    ApprovalContinuation,
-    ApprovalDecision,
-    ApprovalDecisionMetadata,
-    ApprovalFailure,
-    CallKey,
     ConversationCursor,
     DeliveryAcknowledgement,
-    DeliveryStage,
     DepartureSource,
     EventClass,
-    EventJournalStore,
     EventKind,
-    HistoryRecoveryOutcome,
     InboundEvent,
     IngestionBatchAdmission,
     IngestionBatchValidationError,
@@ -66,24 +76,10 @@ from mindroom.event_journal import (
     IngestionConsumerBindingError,
     IngestionRecordAdmission,
     IngestionRecordDisposition,
-    InteractiveSelection,
-    ProjectedEvent,
     SemanticConsumer,
-    approval_arguments_digest,
-    delivery_transaction_id,
-    journal,
-    outbox,
-    reads,
-    replacement_target,
-    reply_messages,
-    reply_spans,
-    room_claims,
-    sqlite_backend,
-    turn_rows,
 )
-from mindroom.event_journal.approval_signals import ApprovalSignals, EndedApproval, PausedReply
-from mindroom.event_journal.identity import agent_of_principal, encode_thread_id, journal_principal_id
 from mindroom.event_journal.offloading import ThreadOffload, settled
+from mindroom.event_journal.projection import ProjectedEvent, replacement_target
 from mindroom.event_journal.reads import _CONVERSATION_CURSOR_CLAUSE, _ROOM_CURSOR_CLAUSE, _ROOM_UNTIL_CLAUSE
 from mindroom.event_journal.replies import ApprovalEnded
 from mindroom.event_journal.schema import (
@@ -93,14 +89,18 @@ from mindroom.event_journal.schema import (
     schema_statements,
 )
 from mindroom.event_journal.sqlite_backend import SqliteBackend
-from mindroom.interactive_models import InteractivePrompt
+from mindroom.event_journal.store import EventJournalStore
+from mindroom.interactive_models import InteractivePrompt, InteractiveSelection
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
+from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
-    MALFORMED_TURN_RESTRICTIONS,
     SCRIPT_CHECK_WRITE_CAPABILITY,
     UNRESTRICTED,
     GitHubPRScope,
@@ -108,7 +108,6 @@ from mindroom.turn_restrictions import (
 )
 from tests.approval_card_helpers import card_is_terminal, pending_card, resolve_card_event, terminal_edit
 from tests.approval_continuation_helpers import advance_continuation, approval_continuation, claim_continuation
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, postgres_journal_schema_url
 from tests.journal_helpers import PlanRecorder, membership_position, record_room_history_recovery, sqlite_plan_database
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import (
@@ -118,11 +117,12 @@ from tests.reply_span_helpers import (
     reply_span,
     seed_finished_reply,
 )
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.postgres import postgres_journal_schema_url, trace_protocol
 
 if TYPE_CHECKING:
     from collections.abc import (
         AsyncGenerator,
-        AsyncIterator,
         Awaitable,
         Callable,
         Iterable,
@@ -132,15 +132,11 @@ if TYPE_CHECKING:
     )
     from pathlib import Path
 
-    from mindroom.event_journal import (
-        ConversationPage,
-        MatrixDelivery,
-        PrincipalStore,
-        RefreshRequest,
-    )
     from mindroom.event_journal.backend import Backend, Operation, Transaction
     from mindroom.event_journal.history_recovery import RoomHistoryRecovery
+    from mindroom.event_journal.models import ConversationPage, MatrixDelivery, RefreshRequest
     from mindroom.event_journal.postgres_backend import PostgresBackend
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.event_journal.write_queue import WriteOutcome
 
 pytestmark = pytest.mark.asyncio
@@ -1184,6 +1180,18 @@ class TestEditReduction:
 
 class TestRedaction:
     """Deleted content stops being readable in the transaction that admits it."""
+
+    async def test_batch_redaction_lookup_matches_room_and_event_across_principals(
+        self,
+        journal_store: EventJournalStore,
+        alice: PrincipalStore,
+    ) -> None:
+        """The SQLite and PostgreSQL readers both return only matching room/event pairs."""
+        await admit(alice, "$redaction", redacts="$original", kind=EventKind.REDACTION)
+        other = journal_store.principal("other")
+        await admit(other, "$other-redaction", room_id=OTHER_ROOM, redacts="$second", kind=EventKind.REDACTION)
+        refs = [(ROOM, "$original"), (OTHER_ROOM, "$second"), (ROOM, "$second"), (OTHER_ROOM, "$original")]
+        assert await journal_store.redacted_event_ids(refs) == set(refs[:2])
 
     @pytest.mark.parametrize("source_first", [True, False], ids=["source-first", "redaction-first"])
     async def test_tombstoned_pending_turn_source_is_terminal(
@@ -2674,6 +2682,36 @@ class TestLaterMessage:
         await admit(alice, "$room-message", ts=5_000)
 
         assert not await self._later(alice, "$asked")
+
+    @pytest.mark.parametrize("event_type", POLL_START_EVENT_TYPES)
+    @pytest.mark.parametrize("whole_room", [False, True])
+    async def test_passive_polls_do_not_make_a_turn_stale(
+        self,
+        alice: PrincipalStore,
+        event_type: str,
+        whole_room: bool,
+    ) -> None:
+        """The latest-turn guard for edit regeneration and reruns ignores visible poll starts."""
+        thread_id = None if whole_room else "$root"
+        await admit(alice, "$root", ts=1_000)
+        await admit(alice, "$asked", ts=2_000, thread_id=thread_id)
+        await admit(alice, "$answer", ts=3_000, thread_id=thread_id, sender=BOB)
+        poll = PollStart("Lunch?", (PollAnswer("a", "Pizza"), PollAnswer("b", "Soup")), event_type=event_type)
+        inbound, projected = message(
+            "$poll",
+            ts=4_000,
+            thread_id="$root",
+            event_class=EventClass.CONTEXT_ONLY,
+            content=build_poll_start_content(poll),
+        )
+        await alice.admit(inbound, replace(projected, event_type=event_type))
+        history = await alice.read_conversation(room_id=ROOM, thread_id="$root", limit=1)
+        assert history.messages[-1].logical_event_id == "$poll"
+
+        assert not await self._later(alice, "$asked", thread_id=thread_id, whole_room=whole_room)
+
+        await admit(alice, "$next", ts=5_000, thread_id="$root")
+        assert await self._later(alice, "$asked", thread_id=thread_id, whole_room=whole_room)
 
     async def test_a_thread_root_counts_the_replies_in_its_thread(self, alice: PrincipalStore) -> None:
         """A root is stored in the room conversation, but its turn continues in its thread."""
@@ -5639,7 +5677,7 @@ async def rival_stores(postgres_journal_url: str) -> AsyncGenerator[RivalStores]
     write, so racing them here would only prove something about the fixture.
 
     SQLite contention between independent processes needs a second interpreter,
-    which is what ``TestCrossProcessWriters`` spawns.
+    which the sibling subprocess tests spawn.
 
     Only the stores carry the application name. The connection that holds the
     row and the one that watches for waiters use the bare DSN, so neither can
@@ -6598,6 +6636,95 @@ class TestApprovalContinuations:
         assert saved is not None
         assert saved.continuation_count == advanced.continuation_count
 
+    async def test_memory_exposures_survive_reopen_and_chained_pause(
+        self,
+        journal_database: Callable[[], EventJournalStore],
+    ) -> None:
+        """Each pause replaces the complete prefix; an earlier span can never rewrite the next pause."""
+        alice = journal_database().principal("agent@alice")
+        await self.admit_sources(alice)
+        recall = ("plugin:notes", "recall")
+        read = ("plugin:notes", "read")
+        await paused_for_approval(alice, replace(self.continuation(), memory_exposures=(recall,)))
+        assert (await self.stored_context(alice))["memory_exposures"] == [["plugin:notes", "recall"]]
+        reopened = journal_database().principal("agent@alice")
+        claimed = await claim_continuation(reopened, "approval-1", runtime_generation="runtime-a")
+        assert claimed is not None
+        assert claimed.memory_exposures == (recall,)
+        checkpoint = reopened.approvals.checkpoint_memory_exposures
+        assert not await checkpoint(replace(claimed, claim_span_id="other"), (read,), "plugin:notes")
+        assert not await checkpoint(replace(claimed, generation=claimed.generation + 1), (read,), "plugin:notes")
+        bob = journal_database().principal("agent@bob")
+        assert not await bob.approvals.checkpoint_memory_exposures(claimed, (read,), "plugin:notes")
+        advanced = await advance_continuation(
+            reopened,
+            "approval-1",
+            claimant_generation=claimed.generation,
+            run_id="run-next",
+            session_id=claimed.session_id,
+            calls=claimed.calls,
+            memory_exposures=(recall, read, read),
+        )
+        assert advanced is not None
+        assert not await checkpoint(claimed, (read,), "plugin:notes")
+        saved = await journal_database().principal("agent@alice").approvals.approval_continuation("approval-1")
+        assert saved is not None
+        assert saved.memory_exposures == (recall, read, read)
+
+    async def test_legacy_continuation_has_no_memory_exposures(self, alice: PrincipalStore) -> None:
+        """No references are inferred from a legacy row's prompt or tool calls."""
+        await self.admit_sources(alice)
+        await paused_for_approval(alice, self.continuation())
+        assert "memory_exposures" not in await self.stored_context(alice)
+        loaded = await alice.approvals.approval_continuation("approval-1")
+        assert loaded is not None
+        assert loaded.memory_exposures == ()
+        assert loaded.memory_destination is None
+
+    async def test_runtime_attachment_ids_survive_reopen_and_chained_pause(
+        self,
+        journal_database: Callable[[], EventJournalStore],
+    ) -> None:
+        """The journal restores turn-scoped IDs separately and retains them in order on the next pause."""
+        alice = journal_database().principal("agent@alice")
+        await self.admit_sources(alice)
+        initial = replace(
+            self.continuation(),
+            attachment_ids=("att_input",),
+            runtime_attachment_ids=("att_first", "att_second"),
+        )
+        await paused_for_approval(alice, initial)
+        reopened = journal_database().principal("agent@alice")
+        claimed = await claim_continuation(reopened, "approval-1", runtime_generation="runtime-a")
+        assert claimed is not None
+        assert claimed.attachment_ids == initial.attachment_ids
+        assert claimed.runtime_attachment_ids == initial.runtime_attachment_ids
+        await advance_continuation(
+            reopened,
+            "approval-1",
+            claimant_generation=claimed.generation,
+            run_id="run-next",
+            session_id=claimed.session_id,
+            calls=claimed.calls,
+            runtime_attachment_ids=("att_second", "att_third", "att_first"),
+        )
+        saved = await journal_database().principal("agent@alice").approvals.approval_continuation("approval-1")
+        assert saved is not None
+        assert saved.attachment_ids == ("att_input",)
+        assert saved.runtime_attachment_ids == ("att_first", "att_second", "att_third")
+
+    async def test_legacy_continuation_has_no_runtime_attachments(self, alice: PrincipalStore) -> None:
+        """An older paused row still loads with its incoming attachments and no runtime grants."""
+        await self.admit_sources(alice)
+        await paused_for_approval(alice, replace(self.continuation(), attachment_ids=("att_input",)))
+        context = await self.stored_context(alice)
+        del context["runtime_attachment_ids"]
+        await self.store_context(alice, context)
+        loaded = await alice.approvals.approval_continuation("approval-1")
+        assert loaded is not None
+        assert loaded.attachment_ids == ("att_input",)
+        assert loaded.runtime_attachment_ids == ()
+
     @staticmethod
     async def stored_context(store: PrincipalStore) -> dict[str, Any]:
         """Return the context continuation ``approval-1`` stores beside its routing facts."""
@@ -7055,7 +7182,7 @@ class TestApprovalContinuations:
             await self.store_context(principal, stored)
         elif codec == "malformed":
             stored["origin"]["restrictions"] = []
-            expected = MALFORMED_TURN_RESTRICTIONS
+            expected = _MALFORMED_TURN_RESTRICTIONS
             await self.store_context(principal, stored)
         restored = await journal_database().principal("agent@alice").approvals.approval_continuation(pause.approval_id)
         assert restored is not None
@@ -9344,6 +9471,64 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
     faked worker has no connection to take away.
     """
 
+    async def test_default_pool_bounds_worker_threads_under_backlog(self) -> None:
+        """Blocked journal statements cannot make the pool grow with the backlog."""
+        offload = ThreadOffload()
+        release = threading.Event()
+        work = [offload.submit(release.wait) for _ in range(16)]
+        try:
+            assert len(offload._executor._threads) <= 8
+        finally:
+            release.set()
+            await offload.drain()
+            offload.shutdown()
+        assert all(future.result() for future in work)
+
+    async def test_sqlite_connections_use_role_specific_page_caches(self, tmp_path: Path) -> None:
+        """Writers keep full durability and readers keep a smaller page cache per worker."""
+        backend = SqliteBackend.open(tmp_path / "page-caches.db", publish=ApprovalSignals().publish)
+
+        def settings(transaction: Transaction) -> tuple[str | int, ...]:
+            return tuple(
+                transaction.fetchall(f"PRAGMA {pragma}")[0][0]
+                for pragma in ("cache_size", "synchronous", "journal_mode", "foreign_keys", "busy_timeout")
+            )
+
+        try:
+            assert await backend.write(settings) == (-65536, 2, "wal", 1, 10_000)
+            assert await backend.read(settings) == (-16384, 1, "wal", 1, 10_000)
+            assert await backend.recovery_read(settings) == (-16384, 1, "wal", 1, 10_000)
+        finally:
+            await backend.close()
+
+    async def test_sqlite_write_commits_while_all_reader_workers_are_busy(self, tmp_path: Path) -> None:
+        """A read burst cannot make a journal batch wait for a free worker."""
+        backend = SqliteBackend.open(tmp_path / "busy-readers.db", publish=ApprovalSignals().publish)
+        reader_workers = 8
+        all_reading = threading.Barrier(reader_workers + 1)
+        release = threading.Event()
+
+        def read(transaction: Transaction) -> None:
+            transaction.fetchall("SELECT 1 FROM room_membership LIMIT 1")
+            all_reading.wait(SETTLE_TIMEOUT_SECONDS)
+            release.wait()
+
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                for _ in range(reader_workers):
+                    tasks.create_task(backend.read(read))
+                try:
+                    await asyncio.to_thread(all_reading.wait, SETTLE_TIMEOUT_SECONDS)
+                    writing = tasks.create_task(
+                        backend.write(lambda tx: tx.execute(_INSERT_MEMBERSHIP, ("agent@alice", ROOM, 1))),
+                    )
+                    finished, _ = await asyncio.wait({writing}, timeout=SETTLE_TIMEOUT_SECONDS)
+                finally:
+                    release.set()
+            assert writing in finished, "the write waited for a reader worker to become free"
+        finally:
+            await backend.close()
+
     async def test_finished_statement_is_released_before_its_completion_is_reported(self) -> None:
         """A worker thread that has not yet dropped its work item keeps nothing the statement used.
 
@@ -9471,9 +9656,11 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
         assert not closed_early, "close() returned while a recovery read still owned a connection"
         assert await reading == "recovery read"
 
-    async def test_recovery_read_keeps_one_snapshot_across_a_concurrent_commit(
+    @pytest.mark.parametrize("method", ["read", "recovery_read"])
+    async def test_reads_keep_one_snapshot_across_a_concurrent_commit(
         self,
         journal_store: EventJournalStore,
+        method: str,
     ) -> None:
         """One handoff proof cannot combine source and outbox facts from different commits."""
         await journal_store.backend.write(
@@ -9499,9 +9686,11 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
             assert writer_committed.wait(SETTLE_TIMEOUT_SECONDS), "concurrent journal write did not commit"
             return before, read_epoch(transaction)
 
-        recovery = asyncio.create_task(journal_store.backend.recovery_read(interleaved_snapshot))
+        backend = journal_store.backend
+        read = backend.read if method == "read" else backend.recovery_read
+        reading = asyncio.create_task(read(interleaved_snapshot))
         try:
-            assert await asyncio.to_thread(first_read.wait, SETTLE_TIMEOUT_SECONDS), "recovery read did not start"
+            assert await asyncio.to_thread(first_read.wait, SETTLE_TIMEOUT_SECONDS), f"{method} did not start"
             await journal_store.backend.write(
                 lambda transaction: transaction.execute(
                     "UPDATE room_membership SET membership_epoch = ? WHERE principal_id = ? AND room_id = ?",
@@ -9511,7 +9700,7 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
         finally:
             writer_committed.set()
 
-        assert await recovery == (1, 1)
+        assert await reading == (1, 1)
 
     async def test_sqlite_close_does_not_borrow_the_saturated_default_executor(
         self,
@@ -9834,21 +10023,26 @@ class TestQueuedWritesCommitTogether:
     async def test_a_failing_write_rolls_back_alone_in_a_shared_commit(
         self,
         journal_database: Callable[[], EventJournalStore],
+        tmp_path: Path,
     ) -> None:
         """One commit covers the writes queued behind another; one that fails leaves the rest committed."""
         backend = cast("SqliteBackend | PostgresBackend", journal_database().backend)
-        await backend.write(lambda transaction: transaction.execute("CREATE TABLE probe (n INTEGER)"))
+        # The PostgreSQL backend imports an optional dependency; the cast has just these two variants.
+        postgres = not isinstance(backend, SqliteBackend)
+        await backend.write(lambda transaction: transaction.execute("CREATE TABLE probe (n INTEGER PRIMARY KEY)"))
         writes = backend._writes
-        apply = writes.apply
+        apply, path = writes.apply, tmp_path / "batch-wire"
         batches: list[int] = []
 
         def counted(operations: list[Operation[Any]]) -> list[WriteOutcome]:
             batches.append(len(operations))
+            if len(operations) > 1 and postgres:
+                with trace_protocol(backend._writer, path):
+                    return apply(operations)
             return apply(operations)
 
         writes.apply = counted
-        started = threading.Event()
-        release = threading.Event()
+        started, release = threading.Event(), threading.Event()
 
         def hold(_transaction: Transaction) -> None:
             started.set()
@@ -9857,7 +10051,12 @@ class TestQueuedWritesCommitTogether:
         def insert(n: int) -> Operation[int]:
             def operation(transaction: Transaction) -> int:
                 transaction.execute("INSERT INTO probe (n) VALUES (?)", (n,))
-                if n == 2:
+                if n == 2 and postgres:
+                    from psycopg.errors import UniqueViolation  # noqa: PLC0415 - optional postgres extra
+
+                    with suppress(UniqueViolation):
+                        transaction.execute("INSERT INTO probe (n) VALUES (?)", (n,))
+                elif n == 2:
                     message = "abandon this write"
                     raise RuntimeError(message)
                 return n
@@ -9877,10 +10076,125 @@ class TestQueuedWritesCommitTogether:
         rows = await backend.read(lambda transaction: transaction.fetchall("SELECT n FROM probe ORDER BY n"))
 
         assert outcomes[0] == 1
-        assert isinstance(outcomes[1], RuntimeError)
         assert outcomes[2] == 3
         assert [row["n"] for row in rows] == [1, 3]
         assert batches == [1, 3], "the writes queued behind the held one did not share one commit"
+        if postgres:
+            from psycopg.errors import InFailedSqlTransaction  # noqa: PLC0415 - optional postgres extra
+
+            assert isinstance(outcomes[1], InFailedSqlTransaction)
+            wire = path.read_bytes()
+            assert wire.count(b'"SAVEPOINT journal_write"') == 3
+            assert wire.count(b'"ROLLBACK TO SAVEPOINT journal_write"') == 1
+            assert wire.count(b'"RELEASE SAVEPOINT journal_write"') == 4  # Includes the release that failed.
+        else:
+            assert isinstance(outcomes[1], RuntimeError)
+
+
+async def test_postgres_single_write_uses_no_savepoint(tmp_path: Path, postgres_journal_url: str) -> None:
+    """An SQL error rolls back the whole single-operation transaction and leaves the writer reusable."""
+    from psycopg.errors import UniqueViolation  # noqa: PLC0415 - optional postgres extra
+
+    from mindroom.event_journal.postgres_backend import PostgresBackend  # noqa: PLC0415
+
+    store = EventJournalStore.open_postgres(postgres_journal_schema_url(postgres_journal_url))
+    try:
+        backend = store.backend
+        assert isinstance(backend, PostgresBackend)
+        await backend.write(lambda tx: tx.execute("CREATE TABLE probe (n INTEGER PRIMARY KEY)"))
+
+        def insert(tx: Transaction) -> None:
+            tx.execute("INSERT INTO probe VALUES (1)")
+
+        def failing(tx: Transaction) -> None:
+            insert(tx)
+            insert(tx)
+
+        failure = tmp_path / "failure-wire"
+        with trace_protocol(backend._writer, failure), pytest.raises(UniqueViolation):
+            await backend.write(failing)
+        wire = failure.read_bytes()
+        assert b'"ROLLBACK"' in wire
+        assert b'"COMMIT"' not in wire
+        assert b"SAVEPOINT" not in wire
+
+        success = tmp_path / "success-wire"
+        with trace_protocol(backend._writer, success):
+            await backend.write(insert)
+        wire = success.read_bytes()
+        assert wire.count(b"ReadyForQuery") == 3  # BEGIN, INSERT, COMMIT.
+        assert b"SAVEPOINT" not in wire
+    finally:
+        await store.close()
+
+
+async def test_postgres_single_write_fails_if_callback_swallows_sql_error(postgres_journal_url: str) -> None:
+    """An aborted transaction cannot return success or publish its signals, even if its callback returns normally."""
+    from psycopg.errors import InFailedSqlTransaction, UniqueViolation  # noqa: PLC0415 - optional postgres extra
+
+    from mindroom.event_journal.postgres_backend import PostgresBackend  # noqa: PLC0415
+
+    published: list[object] = []
+    backend = PostgresBackend.open(postgres_journal_schema_url(postgres_journal_url), publish=published.extend)
+    try:
+        await backend.write(lambda tx: tx.execute("CREATE TABLE probe (n INTEGER PRIMARY KEY)"))
+
+        def insert(tx: Transaction) -> None:
+            tx.execute("INSERT INTO probe VALUES (1)")
+            tx.signal("inserted")
+
+        def swallow_error(tx: Transaction) -> None:
+            insert(tx)
+            with suppress(UniqueViolation):
+                tx.execute("INSERT INTO probe VALUES (1)")
+
+        with pytest.raises(InFailedSqlTransaction, match="current transaction is aborted"):
+            await backend.write(swallow_error)
+        assert published == []
+        assert await backend.read(lambda tx: tx.fetchall("SELECT n FROM probe")) == ()
+
+        await backend.write(insert)
+        assert published == ["inserted"]
+    finally:
+        await backend.close()
+
+
+@pytest.mark.parametrize("recovery", [False, True], ids=["pooled", "recovery"])
+async def test_postgres_read_modes_are_in_every_begin(
+    tmp_path: Path,
+    postgres_journal_url: str,
+    recovery: bool,
+) -> None:
+    """Both readers send the isolation and access modes in each BEGIN, not in a separate statement."""
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo  # noqa: PLC0415 - optional postgres extra
+    from psycopg.errors import ReadOnlySqlTransaction  # noqa: PLC0415
+
+    from mindroom.event_journal.postgres_backend import PostgresBackend  # noqa: PLC0415
+
+    scoped = postgres_journal_schema_url(postgres_journal_url)
+    options = conninfo_to_dict(scoped)["options"]
+    dsn = make_conninfo(
+        scoped,
+        options=options + r" -c default_transaction_isolation=read\ committed -c default_transaction_read_only=off",
+    )
+    store = EventJournalStore.open_postgres(dsn)
+    try:
+        backend = store.backend
+        assert isinstance(backend, PostgresBackend)
+        read = backend.recovery_read if recovery else backend.read
+        raw = backend._recovery_reader if recovery else backend._pool[0]
+        path = tmp_path / "reader-wire"
+        with trace_protocol(raw, path):
+            # The pooled reader rotates; trace two transactions on the same connection.
+            for _ in range(2 if recovery else len(backend._pool) + 1):
+                with pytest.raises(ReadOnlySqlTransaction):
+                    await read(lambda tx: tx.execute("CREATE TABLE forbidden (n INTEGER)"))
+        wire = path.read_bytes()
+        assert wire.count(b'"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"') == 2
+        assert b"SET TRANSACTION" not in wire
+        assert wire.count(b"ReadyForQuery") == 6  # Two times (BEGIN, failed statement, ROLLBACK).
+    finally:
+        await store.close()
 
 
 class TestTheJournalIsAtLeastAsDurableAsWhatCertifiesIt:
@@ -10331,162 +10645,6 @@ class TestHotQueriesAreIndexCovered:
         assert 'COLLATE "C"' not in card_events, card_events
 
 
-# Takes the journal's write lock on a database that is not yet in WAL, which is
-# the shape of a bot creating the file, and holds it until told to let go.
-# Raw ``sqlite3`` rather than a store, because a store enters WAL as it opens
-# and so cannot hold a lock in the state this is here to hold one in.
-_HOLD_FRESH_DATABASE_SOURCE = """
-import sqlite3
-import sys
-import time
-from pathlib import Path
-
-database, held, release = (Path(argument) for argument in sys.argv[1:4])
-database.parent.mkdir(parents=True, exist_ok=True)
-connection = sqlite3.connect(database, isolation_level=None)
-connection.execute("PRAGMA busy_timeout = 10000")
-connection.execute("BEGIN IMMEDIATE")
-connection.execute("CREATE TABLE IF NOT EXISTS seed (id INTEGER PRIMARY KEY)")
-held.write_text("held")
-while not release.exists():
-    time.sleep(0.01)
-connection.execute("COMMIT")
-connection.close()
-"""
-
-# Holds a real store's real write transaction open, the way an export installing
-# one large hydrated conversation holds it. Only the body of the transaction is
-# stand-in: the connection, the queue, the ``BEGIN IMMEDIATE`` and the lock it
-# takes are the production ones, and the lock is the whole subject.
-_HOLD_STORE_WRITE_SOURCE = """
-import asyncio
-import sys
-import time
-from pathlib import Path
-
-from mindroom.event_journal import EventJournalStore
-
-database, held, release = (Path(argument) for argument in sys.argv[1:4])
-
-
-def hold(transaction):
-    transaction.execute("PRAGMA user_version = 7")
-    held.write_text("held")
-    while not release.exists():
-        time.sleep(0.01)
-
-
-async def main():
-    store = EventJournalStore.open_sqlite(database)
-    await store.backend.write(hold)
-    await store.close()
-
-
-asyncio.run(main())
-"""
-
-
-class TestCrossProcessWriters:
-    """What a second OS process writing this journal does to the one beside it.
-
-    A process-local writer queue cannot serialize independent interpreters.
-    These tests exercise SQLite's busy timeout with a real second writer;
-    administrative exports themselves now run within the bot process.
-    """
-
-    @staticmethod
-    @asynccontextmanager
-    async def _holding_the_write_lock(source: str, tmp_path: Path) -> AsyncIterator[Path]:
-        """Run a real second process holding this journal's write lock.
-
-        Entered once that process has the lock and not before, so a body that
-        contends is contending with something. Released on the way out however
-        the body ended: a test that fails while another process is sitting on
-        the lock should report why it failed, not time out waiting for a
-        process only it can free.
-        """
-        script = tmp_path / "hold.py"
-        script.write_text(source)
-        database = tmp_path / "tracking" / "event_journal.db"
-        held = tmp_path / "held"
-        release = tmp_path / "release"
-        holder = await asyncio.create_subprocess_exec(
-            sys.executable,
-            str(script),
-            str(database),
-            str(held),
-            str(release),
-        )
-        try:
-            while not held.exists():
-                assert holder.returncode is None, "the second process exited before it took the write lock"
-                await asyncio.sleep(0.01)
-            yield release
-        finally:
-            release.write_text("release")
-            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-                await holder.wait()
-
-    async def test_opening_waits_out_a_write_lock_another_process_holds(self, tmp_path: Path) -> None:
-        """A journal being written by another process is opened, not refused.
-
-        Entering WAL is the one statement SQLite will not run the busy handler
-        for, so before this the ten-second timeout the rest of the backend
-        relies on was zero here: another process that started while the bot was
-        still creating the database died on the spot, in single-digit
-        milliseconds, having waited for nothing.
-
-        The wait is proven rather than timed. An open that refuses instead of
-        waiting is finished long before the grace window, so the assertion that
-        it is still running is what separates the two -- and the lock is only
-        released afterwards, which means the open can only have succeeded by
-        having waited for it.
-        """
-        database = tmp_path / "tracking" / "event_journal.db"
-        async with self._holding_the_write_lock(_HOLD_FRESH_DATABASE_SOURCE, tmp_path) as release:
-            opening = asyncio.create_task(asyncio.to_thread(EventJournalStore.open_sqlite, database))
-            if await _finished_within_grace(opening):
-                # Awaiting it is how the refusal itself gets reported, rather
-                # than a bare "this finished too early".
-                await opening
-                pytest.fail("opening the journal returned at once instead of waiting for the lock")
-            release.write_text("release")
-            store = await opening
-        try:
-            assert await admit(store.principal(ALICE), "$after") is AdmissionResult.ADMITTED
-        finally:
-            await store.close()
-
-    async def test_admission_survives_a_write_lock_another_process_holds(self, tmp_path: Path) -> None:
-        """Admission waits through another process's write lock.
-
-        The guarantee the backend actually offers two processes, stated where
-        it can be checked: contention delays an admission for as long as the
-        other process's transaction runs, and the busy timeout is what turns
-        that into a delay instead of a refusal. Past ten seconds it is a
-        refusal, which ``journal_ingress`` turns into a declined event rather
-        than an accepted one -- so what this pins is the bound, not an absence
-        of one.
-        """
-        database = tmp_path / "tracking" / "event_journal.db"
-        store = EventJournalStore.open_sqlite(database)
-        try:
-            principal = store.principal(ALICE)
-            assert await admit(principal, "$before") is AdmissionResult.ADMITTED
-
-            async with self._holding_the_write_lock(_HOLD_STORE_WRITE_SOURCE, tmp_path) as release:
-                admitting = asyncio.create_task(admit(principal, "$during"))
-                if await _finished_within_grace(admitting):
-                    await admitting
-                    pytest.fail("admission returned at once instead of waiting for the other writer")
-                release.write_text("release")
-                assert await admitting is AdmissionResult.ADMITTED
-
-            assert await bodies(principal) == ["$before", "$during"]
-        finally:
-            await store.close()
-
-
 async def test_one_runtime_holds_a_journal_at_a_time(journal_database: Callable[[], EventJournalStore]) -> None:
     """A second runtime on the same database is refused until the first one's store closes."""
     first = journal_database()
@@ -10616,23 +10774,31 @@ async def test_claim_room_event_same_owner_retry(journal_store: EventJournalStor
 
 
 @pytest.mark.asyncio
-async def test_claim_rows_pruned_after_seven_days(journal_store: EventJournalStore) -> None:
-    """A claim write removes the claims saved more than seven days before it."""
+async def test_transient_claims_expire_but_commands_are_kept(journal_store: EventJournalStore) -> None:
+    """Housekeeping removes seven-day-old transient claims but does not change historical routing."""
     week_ns = 7 * 24 * 60 * 60 * 10**9
     now_ns = time.time_ns()
-    for event_id, age_ns in (("$old", week_ns + 10**9), ("$recent", week_ns - 60 * 10**9)):
+    claims = (
+        ("$old", "member_joined", week_ns + 10**9),
+        ("$recent", "member_joined", week_ns - 60 * 10**9),
+        ("$command", room_claims.COMMAND_CLAIM_PURPOSE, week_ns + 10**9),
+    )
+    for event_id, purpose, age_ns in claims:
         await journal_store.backend.write(
-            lambda transaction, event_id=event_id, age_ns=age_ns: room_claims.claim(
+            lambda transaction, event_id=event_id, purpose=purpose, age_ns=age_ns: room_claims.claim(
                 transaction,
                 _CLAIM_ROOM,
                 event_id,
-                "member_joined",
+                purpose,
                 "alpha",
                 now_ns=now_ns - age_ns,
             ),
         )
     assert await journal_store.claim_room_event(_CLAIM_ROOM, "$old", "member_joined", "beta") == "beta"
     assert await journal_store.claim_room_event(_CLAIM_ROOM, "$recent", "member_joined", "beta") == "alpha"
+    event_ids = ("$old", "$recent", "$command")
+    assert await journal_store.command_events_among(_CLAIM_ROOM, event_ids) == {"$command"}
+    assert not await journal_store.command_events_among("!other:localhost", event_ids)
 
 
 @pytest.mark.parametrize("stale_write", ["install", "drop"])

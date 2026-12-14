@@ -31,7 +31,7 @@ class DesktopTransport:
     reject_commands: bool = False
     on_batch_acknowledged: Callable[[], None] | None = None
 
-    async def consume_batch(self, batch: SyncBatch) -> None:
+    async def _consume_batch(self, batch: SyncBatch) -> None:
         """Acknowledge only after every relevant callback has persisted admission."""
         if self.reject_commands and any(
             record.kind is RecordKind.TO_DEVICE
@@ -64,7 +64,7 @@ class DesktopTransport:
             await self.source.wait_for_work()
             batch = await self.source.next_batch()
             if batch is not None:
-                await self.consume_batch(batch)
+                await self._consume_batch(batch)
 
     async def _run_source(self) -> None:
         failures = 0

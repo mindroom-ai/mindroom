@@ -13,13 +13,9 @@ from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, PRUNED_MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.providers.claude_code.bridge import tool_names
-from mindroom.providers.claude_code.prompt import (
-    Answer,
-    answer_of,
-    plan_continuation,
-    rebuild_input,
-)
+from mindroom.providers.claude_code.prompt import plan_continuation, rebuild_input
 from mindroom.providers.names import ROUTE_PROVIDERS
+from mindroom.providers.session_prompt import Answer, answer_of
 from tests.fakes.scripted_model import raw_tool_call, tool_call
 from tests.providers.claude_code.support import LOOKUP, PNG, tagged_json
 

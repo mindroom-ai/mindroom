@@ -96,7 +96,7 @@ def bind_llm_request_log_context(**context: object) -> Iterator[None]:
 
 @contextmanager
 def bind_request_headers(headers: Callable[[], Mapping[str, str]] | None) -> Iterator[None]:
-    """Bind the headers of the OpenAI-family and Claude model requests sent in this context, read as each is sent."""
+    """Bind the headers of OpenAI-family, Claude, and Gemini generation requests sent in this context, read as each is sent."""
     token = _REQUEST_HEADERS.set(headers)
     try:
         yield
@@ -112,8 +112,8 @@ def has_bound_request_headers() -> bool:
 def apply_request_headers(kwargs: dict[str, Any]) -> tuple[dict[str, Any], Mapping[str, str]]:
     """Return dispatch arguments with the bound headers applied, and the raw injected headers for route checks.
 
-    The SDKs send a request's ``extra_headers`` over the client's default headers, so the bound headers win over
-    every header the model's config authors. Read the callback once, only at dispatch.
+    OpenAI-family and Claude callers can use ``extra_headers``; Gemini merges the returned headers into its
+    generation options. Read the callback once, only at dispatch.
     """
     headers = _REQUEST_HEADERS.get()
     if headers is None:

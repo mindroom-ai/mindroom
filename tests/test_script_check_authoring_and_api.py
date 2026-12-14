@@ -1,4 +1,4 @@
-"""Tests for triggers(action="watch_script"): authoring guards, router relay, metadata-only update, and voice responder."""
+"""Tests for triggers(action="watch_script"): authoring guards, router relay, in-place updates, and voice responder."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from mindroom.agent_loop.tools import RefusedCall, plan_tool_batch
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.agents import apply_tool_approval_capability, create_agent
+from mindroom.agents import _apply_tool_approval_capability, create_agent
 from mindroom.api import room_triggers
 from mindroom.api.app_state import ExternalTriggerRuntime, ensure_app_state
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -23,7 +23,6 @@ from mindroom.config.main import Config
 from mindroom.constants import (
     AUTOMATION_ORIGIN_KEY,
     ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
     ROUTER_AGENT_NAME,
     SOURCE_KIND_KEY,
     resolve_primary_runtime_paths,
@@ -37,9 +36,12 @@ from mindroom.custom_tools.triggers import (
 from mindroom.delegation.state import SubagentPersona
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.hooks import HookBindings, HookRegistry, MessageEnvelope
+from mindroom.hooks.context import HookBindings, MessageEnvelope
+from mindroom.hooks.registry import HookRegistry
 from mindroom.ingress_validation import IngressValidator
 from mindroom.journal_dispatch import _route_as_message
+from mindroom.matrix.state import update_matrix_state
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.matrix_rtc.call_tools import _TEXT_CHAT_REQUIRED_MESSAGE, _refuse_text_chat_functions
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.models import (
@@ -51,7 +53,7 @@ from mindroom.reactive_triggers.models import (
     TriggerTargetSpec,
 )
 from mindroom.reactive_triggers.monty_check import MontyScriptCheckError, _probe_monty_script_check_source
-from mindroom.reactive_triggers.script_check import check_script_check_access
+from mindroom.reactive_triggers.script_check import check_script_check_access, validate_script_check_source
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.router.relay import _router_handoff_extra_content
 from mindroom.script_runs import manager as script_manager_module
@@ -72,8 +74,10 @@ from mindroom.tools.triggers import _NON_CODE_TRIGGER_ACTIONS
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
-    MALFORMED_TURN_RESTRICTIONS,
+    DENY_ALL,
+    NO_TOOLS_DENIAL_MESSAGE,
     SCRIPT_CHECK_WRITE_CAPABILITY,
     TurnRestrictions,
     default_capability_denial_message,
@@ -82,19 +86,20 @@ from tests.access_schema_support import joined_members_response
 from tests.agent_tool_helpers import toolkit_offers
 from tests.api.test_plugin_room_readers import _bound, _client
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
-    parsed_route,
     runtime_paths_for,
 )
+from tests.support.delivery import parsed_route
 from tests.test_plugin_routes import _api_state, _signed_in
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from fastapi import FastAPI
     from httpx import Response
 
     from mindroom.agent_loop.build import AgentBuild
@@ -260,15 +265,27 @@ async def _call(tool: TriggersTools, ctx: ToolRuntimeContext, **kwargs: object) 
             TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY})),
             id="both",
         ),
-        pytest.param(MALFORMED_TURN_RESTRICTIONS, id="wildcard"),
+        pytest.param(DENY_ALL, id="wildcard"),
+        pytest.param(_MALFORMED_TURN_RESTRICTIONS, id="malformed"),
     ],
 )
-def test_watch_script_is_refused_before_approval(tmp_path: Path, restrictions: TurnRestrictions) -> None:
+@pytest.mark.parametrize("action", ["watch_script", "update"])
+def test_script_check_code_write_is_refused_before_approval(
+    tmp_path: Path,
+    restrictions: TurnRestrictions,
+    action: str,
+) -> None:
     """An approval rule cannot turn a forbidden watch_script into a prompt for the user."""
     context, _ = _make_ctx(tmp_path, turn_restrictions=restrictions)
     function = replace(toolkit_offers(TriggersTools(), "triggers_write"), gate=ToolGate.POLICY)
-    arguments = {"action": "watch_script", "prompt": "Notify me", "source": _SRC}
-    message = default_capability_denial_message(SCRIPT_CHECK_WRITE_CAPABILITY)
+    arguments = {"action": action, "prompt": "Notify me", "source": _SRC}
+    if action == "update":
+        arguments["trigger_id"] = "check"
+    message = (
+        NO_TOOLS_DENIAL_MESSAGE
+        if restrictions.no_tools
+        else default_capability_denial_message(SCRIPT_CHECK_WRITE_CAPABILITY)
+    )
     assert (
         check_turn_restrictions(restrictions, function=function, arguments=arguments, runtime_context=context)
         == message
@@ -378,6 +395,19 @@ async def test_watch_script_create_source_path_team_target_and_authoring_guards(
     assert "Line 2:" in err_tool["message"]
     assert "tool('thread_tags', 'thread_tags', ...) or tool('thread_tags.thread_tags', ...)" in err_tool["message"]
     assert notify.call_count == 2
+
+
+def test_undefined_name_diagnostic_points_to_unbound_use() -> None:
+    """A bound name in a helper must not steal the line number from an undefined global."""
+    source = b"""\
+def helper(codec):
+    return codec.decode()
+
+def check():
+    return codec.decode()
+"""
+    with pytest.raises(ValueError, match=r"^Line 5: undefined name 'codec'\."):
+        validate_script_check_source(source)
 
 
 @pytest.mark.asyncio
@@ -492,8 +522,90 @@ async def test_automation_router_relay_and_event_source_watch_turn_guards(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_path", [False, True], ids=["inline", "workspace-path"])
+async def test_update_script_source_in_place(tmp_path: Path, use_path: bool) -> None:
+    """Validate replacements and change runtime atomically without losing identity, state, or wake budget."""
+    pytest.importorskip("pydantic_monty")
+    tool = TriggersTools()
+    ctx, _ = _make_ctx(tmp_path)
+    tid = "sc_replace"
+    assert (await _call(tool, ctx, action="watch_script", trigger_id=tid, prompt="Alert", source=_SRC))[
+        "status"
+    ] == "ok"
+    store = ReactiveTriggerStore(ctx.runtime_paths)
+    old = store.get_trigger(tid)
+    cp = store.get_script_check_checkpoint(tid)
+    assert old is not None
+    assert cp is not None
+    failed = cp.model_copy(
+        update={"state": {"cursor": 9}, "consecutive_errors": 2, "last_error_code": "invalid_result"},
+    )
+    assert store.record_script_check_error(
+        tid,
+        failed,
+        error_code="invalid_result",
+        error_message="Expected dict",
+        expected_rule_uid=old.rule_uid,
+        expected_revision=cp.revision,
+    )
+    (notice,) = store.list_due_health_notices()
+    assert notice.delivery_mode == "auto_wake"
+    wrong_agent, _ = _make_ctx(tmp_path, agent_name="planner")
+    for context, args, error in (
+        (ctx, {"source": _SRC, "path": "check.py"}, "exactly one"),
+        (ctx, {"source": "def check(): return unavailable()"}, "undefined name"),
+        (wrong_agent, {"source": _SRC}, "executing agent"),
+    ):
+        result = await _call(tool, context, action="update", trigger_id=tid, **args)
+        assert result["status"] == "error"
+        assert error in result["message"]
+    assert store.get_trigger(tid) == old
+    assert store.list_due_health_notices() == [notice]
+
+    replacement = 'parsed = json.loads("42")\ndef check(): return {"value": parsed}\n'
+    ctx, notify = _make_ctx(tmp_path, script_check_runtime="monty")
+    if use_path:
+        update_matrix_state(ctx.runtime_paths, lambda state: state.add_room("dev", _ROOM, "#dev:example.org", "Dev"))
+        ctx = replace(ctx, target=replace(ctx.target, room_id="dev"))
+    (ctx.agent_workspace_root(create=True) / "check.py").write_text(replacement, encoding="utf-8")
+    args = {"path": "check.py"} if use_path else {"source": replacement}
+    result = await _call(tool, ctx, action="update", trigger_id=tid, **args)
+    assert result["status"] == "ok", result
+    updated, after = store.get_trigger(tid), store.get_script_check_checkpoint(tid)
+    assert updated is not None
+    assert after is not None
+    assert updated.rule_uid == old.rule_uid
+    assert updated.target == old.target
+    assert updated.source == old.source.model_copy(
+        update={
+            "runtime": "monty",
+            "source_digest": hashlib.sha256(replacement.encode()).hexdigest(),
+        },
+    )
+    assert after == failed.model_copy(
+        update={
+            "revision": cp.revision + 1,
+            "source_utf8": replacement,
+            "next_poll_at": updated.updated_at,
+            "updated_at": updated.updated_at,
+            "consecutive_errors": 0,
+            "last_error_code": None,
+            "auto_wake_count": 1,
+        },
+    )
+    assert store.list_due_health_notices() == []
+    assert not store.upsert_script_check_checkpoint(
+        tid,
+        failed,
+        expected_rule_uid=old.rule_uid,
+        expected_revision=cp.revision,
+    )
+    notify.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_metadata_only_update_list_redaction_history_and_test(tmp_path: Path) -> None:
-    """Update is metadata-only (rejects source/path, bumps revision on interval edit); list/history redact cleanly."""
+    """An interval edit bumps the revision; list/history redact private state and health."""
     tool = TriggersTools()
     ctx, _ = _make_ctx(tmp_path)
     created = await _call(
@@ -541,11 +653,7 @@ async def test_metadata_only_update_list_redaction_history_and_test(tmp_path: Pa
         expected_revision=1,
     )  # type: ignore[arg-type]
 
-    bad_src = await _call(tool, ctx, action="update", trigger_id="sc_u", source=_SRC)
-    bad_path = await _call(tool, ctx, action="update", trigger_id="sc_u", path="a.py")
     ok_upd = await _call(tool, ctx, action="update", trigger_id="sc_u", prompt="Updated", poll_interval_seconds=90)
-    assert (bad_src["status"], "cannot be used with action='update'" in bad_src["message"]) == ("error", True)
-    assert (bad_path["status"], "cannot be used with action='update'" in bad_path["message"]) == ("error", True)
     assert (ok_upd["status"], ok_upd["trigger"]["source"]["poll_interval_seconds"]) == ("ok", 90)
     cp_after = store.get_script_check_checkpoint("sc_u")
     assert cp_after is not None
@@ -558,7 +666,7 @@ async def test_metadata_only_update_list_redaction_history_and_test(tmp_path: Pa
     assert "tok-1" not in json.dumps(owner_list)
     assert "def check" not in json.dumps(owner_list)
 
-    admin_ctx = replace(ctx, requester_id=_OTHER)
+    admin_ctx, _ = _make_ctx(tmp_path, requester_id=_OTHER, joined_users=(_OTHER,))
     admin_list = await _call(tool, admin_ctx, action="list")
     admin_hist = await _call(tool, admin_ctx, action="history", trigger_id="sc_u")
     assert "health" not in admin_list["reactive_triggers"][0]
@@ -603,7 +711,7 @@ async def test_metadata_only_update_list_redaction_history_and_test(tmp_path: Pa
 
 @pytest.mark.asyncio
 async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path: Path) -> None:
-    """ApprovalAlias, grants, non-resumable passthrough, and voice responder (Astra #4) gate only watch_script."""
+    """Script write policy covers creation and source replacement, but not metadata-only edits."""
     assert _NON_CODE_TRIGGER_ACTIONS | {"watch_script"} == set(_WRITE_ALLOWED_PARAMS)
     registry = builtin_tool_registry()
     triggers_alias = registry.entries["triggers"].approval_aliases["triggers_write"]
@@ -613,8 +721,20 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
         False,
     )
     assert triggers_alias.judged_as == "script_write"
-    judged = triggers_alias.judge({"action": "watch_script", "source": _SRC})
-    assert judged == [{"action": "start", "source": _SRC, "path": None, "name": None}]
+    script_calls = (
+        {"action": "watch_script", "prompt": "Alert", "source": _SRC},
+        {"action": "update", "trigger_id": "t1", "source": _SRC},
+        {"action": "update", "trigger_id": "t1", "path": "check.py"},
+    )
+    for arguments in script_calls:
+        assert triggers_alias.judge(arguments) == [
+            {
+                "action": "start",
+                "source": arguments.get("source"),
+                "path": arguments.get("path"),
+                "name": arguments.get("trigger_id"),
+            },
+        ]
     assert (
         triggers_alias.judge({"action": "update", "trigger_id": "t1"}),
         triggers_alias.judge({"action": "list"}),
@@ -634,16 +754,9 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
         rules=[ApprovalRuleConfig(match="script_write", action="require_approval")],
     )
     ctx, _ = _make_ctx(tmp_path, tool_approval=approval_cfg)
-    assert (
-        grant_operation(
-            ctx.config,
-            "triggers_write",
-            {"action": "watch_script", "source": _SRC},
-            tools=registry,
-            toolkit_name="triggers",
-        )
-        is None
-    )
+    for arguments in script_calls:
+        assert grant_operation(ctx.config, "triggers_write", arguments, tools=registry, toolkit_name="triggers") is None
+        assert grant_operation(ctx.config, "triggers_write", arguments) is None
     assert (
         grant_operation(ctx.config, "triggers_read", {"action": "list"}, tools=registry, toolkit_name="triggers")
         is not None
@@ -660,7 +773,7 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
     )
 
     toolkit = TriggersTools()
-    offered = apply_tool_approval_capability(
+    offered = _apply_tool_approval_capability(
         adapt_toolkit(toolkit, key="triggers", registered="triggers"),
         toolkit,
         ctx.config,
@@ -674,15 +787,11 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
     call_ctx = ToolCallContext(run_id="nonres-1", session_id="sess-1", user_id=_OWNER)
     with tool_runtime_context(ctx):
         ok_list = await run_tool_call(by_name["triggers_read"], {"action": "list"}, call_ctx, middleware=())
-        denied_ws = await run_tool_call(
-            by_name["triggers_write"],
-            {"action": "watch_script", "prompt": "p", "source": _SRC},
-            call_ctx,
-            middleware=(),
-        )
+        for arguments in script_calls:
+            denied = await run_tool_call(by_name["triggers_write"], arguments, call_ctx, middleware=())
+            assert isinstance(denied.value, ToolOutcome)
+            assert (denied.status, denied.value.refused_by) == ("denied", "approval")
     assert ok_list.status == "ok"
-    assert isinstance(denied_ws.value, ToolOutcome)
-    assert (denied_ws.status, denied_ws.value.refused_by) == ("denied", "approval")
 
     def _cfg_with(*rule_matches: str) -> Config:
         return bind_runtime_paths(
@@ -700,7 +809,7 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
             ctx.runtime_paths,
         )
 
-    desk_offered = apply_tool_approval_capability(
+    desk_offered = _apply_tool_approval_capability(
         adapt_toolkit(DesktopTools(), key="desktop", registered="desktop"),
         DesktopTools(),
         _cfg_with("desktop", "desktop_read", "desktop_control"),
@@ -711,7 +820,7 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
     )
     assert desk_offered.functions == ()
 
-    # Astra #4: Voice responder allows triggers_read(list) and triggers_write(update) while refusing watch_script when script_write requires approval
+    # The voice responder can still offer the tool, but must refuse code-bearing calls.
     def _voice_build(cfg: Config, *, read_gated: bool = False) -> AgentBuild:
         chat = create_agent(
             "coder",
@@ -739,15 +848,15 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
     assert vwrite.gate is None
     with tool_runtime_context(ctx):
         v_list = await run_tool_call(vread, {"action": "list"}, call_ctx, middleware=vmw)
-        v_ws = await run_tool_call(
-            vwrite,
-            {"action": "watch_script", "prompt": "Alert", "source": _SRC},
-            call_ctx,
-            middleware=vmw,
-        )
+        for arguments in script_calls:
+            v_denied = await run_tool_call(vwrite, arguments, call_ctx, middleware=vmw)
+            assert v_denied.status == "failed"
+            assert v_denied.value == ToolOutcome(
+                content=_TEXT_CHAT_REQUIRED_MESSAGE,
+                is_error=True,
+                counts_as_tool_failure=False,
+            )
     assert (v_list.status, json.loads(str(v_list.value))["status"]) == ("ok", "ok")
-    assert v_ws.status == "failed"
-    assert v_ws.value == ToolOutcome(content=_TEXT_CHAT_REQUIRED_MESSAGE, is_error=True, counts_as_tool_failure=False)
 
     # When triggers_read and triggers_write themselves require approval, voice responder refuses list too
     cfg_trig = _cfg_with("triggers_read", "triggers_write")
@@ -1037,10 +1146,12 @@ async def test_private_per_user_worker_scope_rejected_at_create_and_reenable(tmp
     assert ok_local["status"] == "ok"
 
 
-def _patch_room_trigger(ctx: ToolRuntimeContext, trigger_id: str, *, enabled: bool) -> Response:
+def _room_triggers_app(ctx: ToolRuntimeContext) -> FastAPI:
     client = _client(joined_rooms=(_ROOM,))
     client.joined_members.side_effect = lambda rid: (
-        joined_members_response(rid, client.user_id, _OWNER) if rid == _ROOM else nio.JoinedMembersError("not joined")
+        joined_members_response(rid, client.user_id, _OWNER, _OTHER)
+        if rid == _ROOM
+        else nio.JoinedMembersError("not joined")
     )
     app = _bound(client)
     app.include_router(room_triggers.router)
@@ -1051,12 +1162,38 @@ def _patch_room_trigger(ctx: ToolRuntimeContext, trigger_id: str, *, enabled: bo
         config_generation=1,
         on_reactive_event=MagicMock(),
     )
-    http = TestClient(app)
-    return http.patch(
+    return app
+
+
+def _patch_room_trigger(ctx: ToolRuntimeContext, trigger_id: str, *, enabled: bool) -> Response:
+    app = _room_triggers_app(ctx)
+    return TestClient(app).patch(
         f"/api/rooms/{_ROOM}/triggers/{trigger_id}",
         headers=_signed_in(app, _OWNER),
         json={"enabled": enabled},
     )
+
+
+@pytest.mark.asyncio
+async def test_room_trigger_health_shows_wake_budget_only_to_owner(tmp_path: Path) -> None:
+    """Room members, even trigger admins, do not see an owner's check health."""
+    ctx, _ = _make_ctx(tmp_path)
+    created = await _call(TriggersTools(), ctx, action="watch_script", prompt="Alert", source=_SRC)
+    assert created["status"] == "ok", created
+    tid = created["trigger"]["trigger_id"]
+    store = ReactiveTriggerStore(ctx.runtime_paths)
+    cp = store.get_script_check_checkpoint(tid)
+    assert cp is not None
+    assert store.upsert_script_check_checkpoint(tid, cp.model_copy(update={"auto_wake_count": 2}))
+
+    app = _room_triggers_app(ctx)
+    with TestClient(app) as client:
+        for user, count in ((_OWNER, 2), (_OTHER, None)):
+            response = client.get(f"/api/rooms/{_ROOM}/triggers", headers=_signed_in(app, user))
+            assert response.status_code == 200, response.text
+            (row,) = response.json()["triggers"]
+            assert row["trigger_id"] == tid
+            assert row["script_check"]["auto_wake_count"] == count
 
 
 @pytest.mark.asyncio
@@ -1185,12 +1322,22 @@ async def test_unsupported_worker_backend_rejected_at_create_and_reenable(tmp_pa
         ("auto", True, False, _SRC, "worker"),
         ("monty", True, False, _SRC, "monty"),
         ("worker", False, False, _SRC, "Route this agent to a worker"),
-        ("worker", True, False, _SRC, "worker"),
+        ("worker", True, False, "builtins_ref = __builtins__\n" + _SRC, "worker"),
+        ("monty", False, True, "builtins_ref = __builtins__\n" + _SRC, "__builtins__"),
         ("auto", False, True, "import socket\n" + _SRC, "worker"),
         ("auto", False, False, "import socket\n" + _SRC, "No module named 'socket'"),
         ("monty", False, True, "def check():\n    seen = {}\n    del seen['a']\n", "'del' statement"),
         ("monty", False, True, "tool('feed', 'read')\n" + _SRC, "tool() is not allowed during module load"),
         ("monty", False, True, "state.set('x', True)\n" + _SRC, "state mutations are not allowed during module load"),
+        ("monty", False, True, "state['x'] = 1\n" + _SRC, "state mutations are not allowed during module load"),
+        ("monty", False, True, "state.update({'x': 1})\n" + _SRC, "state mutations are not allowed during module load"),
+        (
+            "monty",
+            False,
+            True,
+            "state.setdefault('x', 1)\n" + _SRC,
+            "state mutations are not allowed during module load",
+        ),
     ],
 )
 async def test_watch_script_runtime_selection(
@@ -1251,3 +1398,14 @@ async def test_monty_authoring_probe_reports_module_load_timeout() -> None:
     pytest.importorskip("pydantic_monty")
     with pytest.raises(MontyScriptCheckError, match="exceeded its time limit during module load"):
         await _probe_monty_script_check_source("while True: pass\n" + _SRC, timeout_seconds=1)
+
+
+@pytest.mark.asyncio
+async def test_shared_room_can_author_a_local_script_check(tmp_path: Path) -> None:
+    """A shared multi-user room can watch a check written for its own agent and room."""
+    context, _ = _make_ctx(tmp_path, joined_users=(_OWNER, _OTHER))
+    created = await _call(TriggersTools(), context, action="watch_script", prompt="Watch", source=_SRC)
+    assert created["status"] == "ok", created
+    trigger = created["trigger"]
+    assert trigger["source"]["room_id"] == trigger["target"]["room_id"] == context.room_id
+    assert trigger["source"]["agent"] == trigger["target"]["agent"] == context.agent_name

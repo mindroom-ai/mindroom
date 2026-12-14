@@ -23,7 +23,6 @@ from mindroom.cli.doctor import (
     _check_providers,
     _classify_vertexai_claude_error,
     _endpoint_settings,
-    _endpoint_variables,
     _validate_provider_key,
     _validate_vertexai_claude_connection,
     doctor,
@@ -39,7 +38,9 @@ from mindroom.llm.errors import ProviderError, ProviderUnavailable
 from mindroom.providers import credentials as provider_credentials
 from mindroom.providers.anthropic import messages as claude_messages
 from mindroom.providers.key_checks import _RUNTIME_ENDPOINT_VARIABLES, PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
-from mindroom.providers.openai.build import ENDPOINT_VARIABLES
+from mindroom.providers.key_checks import provider_endpoint_variables as _endpoint_variables
+from mindroom.providers.names import ENDPOINT_VARIABLES
+from tests.memory_plugin_support import write_memory_plugin
 from tests.providers.anthropic_family_support import ROUTE_CONFIGS, provider_for
 from tests.providers.golden_support import Wire
 
@@ -1117,10 +1118,9 @@ def test_doctor_checks_a_shared_key_at_the_provider_s_own_api_beside_a_custom_en
 
 def test_probe_endpoint_variables_match_provider_builders() -> None:
     """The probe's runtime endpoint inputs track the builders that use those variables."""
-    assert _RUNTIME_ENDPOINT_VARIABLES == ENDPOINT_VARIABLES | {
-        "anthropic": "ANTHROPIC_BASE_URL",
-        "google": "GOOGLE_GEMINI_BASE_URL",
-    }
+    builder_vars = {route: var for route, var in ENDPOINT_VARIABLES.items() if route != "vertexai_claude"}
+    expected = builder_vars | {"google": "GOOGLE_GEMINI_BASE_URL"}
+    assert expected == _RUNTIME_ENDPOINT_VARIABLES
 
 
 _GEMINI_BASE = "https://generativelanguage.googleapis.com"
@@ -1925,6 +1925,13 @@ def test_memory_config_probes_embedder_for_knowledge_only_config(
     assert embedder_checks
 
 
+def test_doctor_shows_plugin_memory_without_builtin_probes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A sole plugin selector is visible and requires no built-in probe."""
+    config = Config(memory={"backend": "plugin:notes"})
+    assert _check_memory_config(config, _doctor_runtime_paths(tmp_path)) == (1, 0, 0)
+    assert "Memory backend: plugin:notes" in capsys.readouterr().out
+
+
 def test_memory_config_skips_embedder_without_semantic_consumers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2056,7 +2063,7 @@ def test_doctor_summary_keeps_an_unpaired_first_run_free_of_warnings(
 
     output = " ".join(capsys.readouterr().out.split())
     assert _NOT_PAIRED_LINE in output
-    assert output.endswith("4 passed, 1 failed, 0 warnings")
+    assert output.endswith("5 passed, 1 failed, 0 warnings")
 
 
 def _versions_response(payload: dict[str, object]) -> httpx.Response:
@@ -2094,3 +2101,20 @@ def test_homeserver_check_requires_advertised_sliding_support(
     )
     expected = (1, 0, 0) if advertised is True else (0, 1, 0)
     assert _check_matrix_homeserver(_doctor_runtime_paths(tmp_path), config=config) == expected
+
+
+def test_doctor_reports_invalid_memory_factory_and_keeps_loaded_config(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An invalid selected plugin fails validation without preventing other diagnostics."""
+    write_memory_plugin(tmp_path / "notes", "async def create_memory_backend(settings): pass\n")
+    paths = _doctor_runtime_paths(tmp_path)
+    paths.config_path.write_text("plugins: [./notes]\nmemory: {backend: 'plugin:notes'}\n")
+    config, passed, failed, warnings = _check_config_valid(paths)
+    assert config is not None
+    assert config.memory.backend == "plugin:notes"
+    assert (passed, failed, warnings) == (0, 1, 0)
+    output = capsys.readouterr().out
+    assert "Config invalid:" in output
+    assert "plugin:notes" in output

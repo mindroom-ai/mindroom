@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from itertools import pairwise
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from livekit import rtc
-from livekit.agents import room_io
 from livekit.agents.voice import io as agents_io
 from livekit.agents.voice.events import UserState, UserStateChangedEvent
 from livekit.rtc._utils import RingQueue
@@ -24,7 +22,7 @@ from mindroom.matrix_rtc.voice_agent import (
     _AuthorizedParticipantAudioInput,
     _drop_live_backlog_on_caller_speech,
 )
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -90,13 +88,17 @@ async def start_audio(
             TrackSource=rtc.TrackSource,
         ),
     )
-    await bridge._start_session(
-        session,
-        MagicMock(),
-        options,
-        rtc_module=rtc_module,
-        room_io_module=room_io,
-    )
+    with patch.object(
+        voice_agent_module,
+        "_AuthorizedParticipantAudioInput",
+        side_effect=lambda room, _rtc, participants, **kwargs: _AuthorizedParticipantAudioInput(
+            room,
+            rtc_module,
+            participants,
+            **kwargs,
+        ),
+    ):
+        await bridge._start_session(session, MagicMock(), options)
     return session.input.audio, room
 
 
@@ -117,7 +119,7 @@ def subscribe(room: MagicMock, identity: str, microphone: Microphone) -> None:
 
 def frame(value: int) -> rtc.AudioFrame:
     """Use distinct fixed PCM samples to detect duplicates and dropped frames."""
-    return rtc.AudioFrame(value.to_bytes(2, "little", signed=True) * 1200, 24000, 1, 1200)
+    return rtc.AudioFrame(value.to_bytes(2, "little", signed=True) * 480, 24000, 1, 480)
 
 
 @pytest.mark.asyncio
@@ -128,11 +130,11 @@ async def test_live_input_emits_paced_silence_before_any_participant_joins() -> 
         started = asyncio.get_running_loop().time()
         frames = [await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS) for _ in range(4)]
         elapsed = asyncio.get_running_loop().time() - started
-        assert elapsed >= 0.15
+        assert elapsed >= 0.06
         assert elapsed < 0.8
         for item in frames:
-            assert (item.sample_rate, item.num_channels, item.samples_per_channel) == (24000, 1, 1200)
-            assert item.data.tobytes() == bytes(2400)
+            assert (item.sample_rate, item.num_channels, item.samples_per_channel) == (24000, 1, 480)
+            assert item.data.tobytes() == bytes(960)
     finally:
         await audio.aclose()
 
@@ -143,10 +145,10 @@ async def test_live_input_resumes_real_frames_after_late_microphone_and_stream_g
     audio, room = await start_audio()
     microphone = Microphone()
     try:
-        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(2400)
+        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(960)
         subscribe(room, "alice", microphone)
         await asyncio.wait_for(microphone.reading.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(2400)
+        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(960)
         for value in (17, 29):
             microphone.frames.put_nowait(frame(value))
         received = []
@@ -157,13 +159,13 @@ async def test_live_input_resumes_real_frames_after_late_microphone_and_stream_g
                     received.append(item.data.tobytes())
         assert received == [frame(17).data.tobytes(), frame(29).data.tobytes()]
         for _ in range(3):
-            assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(2400)
+            assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(960)
         microphone.frames.put_nowait(frame(43))
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             while not any((resumed := await anext(audio)).data):
                 pass
         assert resumed.data.tobytes() == frame(43).data.tobytes()
-        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(2400)
+        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(960)
     finally:
         await audio.aclose()
     assert microphone.closed
@@ -179,7 +181,7 @@ async def test_live_silence_never_admits_an_unauthorized_microphone() -> None:
     subscribe(room, "outsider", microphone)
     try:
         for _ in range(3):
-            assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(2400)
+            assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(960)
         assert not microphone.reading.is_set()
         assert microphone.frames.qsize() == 1
     finally:
@@ -207,7 +209,7 @@ async def test_live_cancelled_consumer_keeps_real_frame_and_close_ends_pending_r
             while not any((item := await anext(audio)).data):
                 pass
         assert item.data.tobytes() == frame(89).data.tobytes()
-        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(2400)
+        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(960)
         pending = asyncio.create_task(anext(audio))
         await asyncio.sleep(0)
         await audio.aclose()
@@ -237,32 +239,109 @@ async def test_other_voice_models_keep_waiting_for_real_audio() -> None:
         await audio.aclose()
 
 
+type AudioWaitable = asyncio.Future[rtc.AudioFrame] | asyncio.Future[None]
+
+
+class InputClock:
+    """Drive the silence clock without changing the SDK mixer's event loop."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.now = 0.0
+        self.timeout_overshoot: float | None = None
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(
+            voice_agent_module,
+            "asyncio",
+            SimpleNamespace(
+                FIRST_COMPLETED=asyncio.FIRST_COMPLETED,
+                create_task=asyncio.create_task,
+                gather=asyncio.gather,
+                get_running_loop=lambda: SimpleNamespace(time=lambda: self.now, create_future=loop.create_future),
+                wait=self.wait,
+            ),
+        )
+
+    async def wait(
+        self,
+        futures: set[AudioWaitable],
+        *,
+        return_when: str,
+        timeout: float,  # noqa: ASYNC109 - Match asyncio.wait's signature.
+    ) -> tuple[set[AudioWaitable], set[AudioWaitable]]:
+        """Race real reads; expire only due deadlines or those the test asks to advance to."""
+        expire = timeout == 0 or self.timeout_overshoot is not None
+        done, pending = await asyncio.wait(futures, return_when=return_when, timeout=0 if expire else None)
+        if not done:
+            self.now += timeout + (self.timeout_overshoot or 0.0)
+        return done, pending
+
+
 @pytest.mark.asyncio
-async def test_live_input_paces_buffered_real_frames_without_duplicates() -> None:
-    """A ready microphone backlog cannot bypass the realtime output cadence."""
+async def test_live_input_prefers_a_buffered_frame_over_startup_silence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A mixer frame already buffered during startup wins even though silence is due immediately."""
+    monkeypatch.setattr(rtc.AudioMixer, "__anext__", AsyncMock(return_value=frame(11)))
+    audio, _room = await start_audio()
+    try:
+        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data[0] == 11
+    finally:
+        await audio.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_input_drains_buffered_frames_without_pacing_or_duplicates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A buffered backlog drains FIFO on a frozen clock, and a fresh frame wakes the reader."""
     audio, room = await start_audio()
+    clock = InputClock(monkeypatch)
     microphone = Microphone()
-    for value in (11, 22, 33, 44):
-        microphone.frames.put_nowait(frame(value))
-    subscribe(room, "alice", microphone)
-    loop = asyncio.get_running_loop()
-    received = []
-    slots = []
-    delivered_at = []
     try:
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-            while len(received) < 4:
-                slot = audio._next_frame_at
-                item = await anext(audio)
-                if any(item.data):
-                    received.append(item.data.tobytes())
-                    slots.append(slot)
-                    delivered_at.append(loop.time())
-        assert received == [frame(value).data.tobytes() for value in (11, 22, 33, 44)]
-        # A late wakeup only delays its frame, and the next slot stays on the cadence, so the gap between two
-        # deliveries can be shorter than a frame; what the backlog cannot do is leave before its slot.
-        assert all(delivered >= slot for slot, delivered in zip(slots, delivered_at, strict=True))
-        assert all(after >= before + 0.05 for before, after in pairwise(slots))
+            assert (await anext(audio)).data.tobytes() == bytes(960)
+            for value in (11, 22, 33, 44):
+                microphone.frames.put_nowait(frame(value))
+            subscribe(room, "alice", microphone)
+            assert [(await anext(audio)).data[0] for _ in range(4)] == [11, 22, 33, 44]
+
+            # Enqueue after the reader has entered the wait, not before it starts.
+            asyncio.get_running_loop().call_soon(microphone.frames.put_nowait, frame(55))
+            assert (await anext(audio)).data[0] == 55
+            assert clock.now == 0.0
+    finally:
+        await audio.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_input_tolerates_jitter_and_drains_a_backlog_after_silence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Late real frames win within the grace window, and a missed window does not leave residual lag."""
+    audio, room = await start_audio()
+    clock = InputClock(monkeypatch)
+    microphone = Microphone()
+    loop = asyncio.get_running_loop()
+    try:
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            assert (await anext(audio)).data.tobytes() == bytes(960)
+            microphone.frames.put_nowait(frame(11))
+            subscribe(room, "alice", microphone)
+            assert (await anext(audio)).data[0] == 11
+
+            for delay, value in [(0.025, 22), (0.035, 33), (0.03, 44)]:
+                clock.now += delay
+                arrived_at = clock.now
+                loop.call_soon(microphone.frames.put_nowait, frame(value))
+                assert (await anext(audio)).data[0] == value
+                assert clock.now == arrived_at
+
+            clock.now += 0.045
+            assert (await anext(audio)).data.tobytes() == bytes(960)
+            burst_at = clock.now
+            for value in (55, 66, 77):
+                microphone.frames.put_nowait(frame(value))
+            assert [(await anext(audio)).data[0] for _ in range(3)] == [55, 66, 77]
+            assert clock.now == burst_at
+
+            clock.now += 0.02
+            loop.call_soon(microphone.frames.put_nowait, frame(88))
+            assert (await anext(audio)).data[0] == 88
+            assert clock.now == burst_at + 0.02
     finally:
         await audio.aclose()
 
@@ -289,7 +368,7 @@ async def test_live_input_owns_one_stalled_mixer_read_until_close(monkeypatch: p
     audio, _room = await start_audio()
     try:
         for _ in range(3):
-            assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(2400)
+            assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(960)
         assert pending_reads == 1
         assert read_calls == 1
         assert not read_finished.is_set()
@@ -355,43 +434,31 @@ async def test_live_cancelled_close_drains_mixer_and_can_be_awaited_again(monkey
 @pytest.mark.asyncio
 async def test_live_audio_deadlines_absorb_jitter_and_rebase_after_long_pause(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ordinary late wakeups must not compound into latency, and a pause must not cause a burst."""
-    audio, _room = await start_audio()
-    clock = SimpleNamespace(now=0.0)
-
-    class LateDeadline:
-        def __init__(self, delay: float) -> None:
-            self.delay = delay
-
-        async def __aenter__(self) -> None:
-            """Wake five milliseconds late without waiting for wall clock time."""
-            clock.now += self.delay + 0.005
-            raise TimeoutError
-
-        async def __aexit__(self, *_args: object) -> None:
-            """Satisfy the timeout context interface."""
-
-    monkeypatch.setattr(
-        voice_agent_module,
-        "asyncio",
-        SimpleNamespace(
-            create_task=asyncio.create_task,
-            gather=asyncio.gather,
-            get_running_loop=lambda: SimpleNamespace(time=lambda: clock.now),
-            timeout=LateDeadline,
-        ),
-    )
+    audio, room = await start_audio()
+    clock = InputClock(monkeypatch)
+    clock.timeout_overshoot = 0.005
     try:
-        delivered_at = []
-        for _ in range(40):
-            assert (await anext(audio)).data.tobytes() == bytes(2400)
-            delivered_at.append(clock.now)
-        # 39 frame intervals, with at most one late wakeup rather than 39 of them.
-        assert delivered_at[-1] - delivered_at[0] <= 1.956
-        clock.now += 1.0
-        await anext(audio)
-        after_pause = clock.now
-        await anext(audio)
-        assert clock.now - after_pause >= 0.05
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            for due_at in (0.0, 0.02, 0.04):
+                assert (await anext(audio)).data.tobytes() == bytes(960)
+                assert clock.now == pytest.approx(due_at + 0.005)
+
+            clock.now = 1.0
+            assert (await anext(audio)).data.tobytes() == bytes(960)
+            assert clock.now == pytest.approx(1.005)
+            assert (await anext(audio)).data.tobytes() == bytes(960)
+            assert clock.now == pytest.approx(1.03)
+
+            clock.timeout_overshoot = None
+            microphone = Microphone()
+            microphone.frames.put_nowait(frame(11))
+            subscribe(room, "alice", microphone)
+            assert (await anext(audio)).data[0] == 11
+            real_at = clock.now
+            clock.timeout_overshoot = 0.0
+            for delay in (0.04, 0.06, 0.08):
+                assert (await anext(audio)).data.tobytes() == bytes(960)
+                assert clock.now == pytest.approx(real_at + delay)
     finally:
         await audio.aclose()
 
@@ -421,9 +488,9 @@ async def test_only_live_audio_bounds_upstream_backlog_to_recent_frames(live: bo
 
     audio, room = await start_audio(live=live, stream_factory=stream_factory)
     subscribe(room, "alice", Microphone())
-    for value in range(1, 21):
+    for value in range(1, 41):
         streams[0].frames.put(frame(value))
-    expected_values = list(range(11, 21)) if live else list(range(1, 21))
+    expected_values = list(range(16, 41)) if live else list(range(1, 41))
     received = []
     try:
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):

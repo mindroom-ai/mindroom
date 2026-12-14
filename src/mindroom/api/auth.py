@@ -23,6 +23,7 @@ from jwt import PyJWKClient, PyJWTError
 from pydantic import BaseModel
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state as get_app_state
 from mindroom.api.auth_user import (
     STANDALONE_USER_ID,
     AuthSource,
@@ -59,6 +60,38 @@ if TYPE_CHECKING:
 
     from mindroom.api.connections_session_cookie import ConnectionsSession
     from mindroom.constants import EnvValueSource, RuntimePaths
+
+__all__ = [
+    "CONNECTIONS_SIGN_IN_REQUIRED",
+    "ApiAuthState",
+    "allow_connections_session_for_oauth_flow",
+    "authenticate_user",
+    "browser_origin",
+    "clear_auth_session",
+    "complete_platform_sso",
+    "create_auth_session",
+    "dashboard_cors_origins",
+    "dashboard_host_public_origin",
+    "dashboard_link",
+    "dashboard_requires_credential",
+    "is_administrator",
+    "login_redirect_for_request",
+    "non_administrator_chat_redirect",
+    "oauth_callback_hostname",
+    "request_has_frontend_access",
+    "request_path_with_query",
+    "require_budget_service",
+    "require_connections_user",
+    "require_operator_key",
+    "require_personal_user",
+    "require_same_origin",
+    "require_usage_service",
+    "router",
+    "sanitize_next_path",
+    "standalone_login",
+    "trusted_upstream_email_to_matrix_user_id",
+    "verify_user",
+]
 
 logger = get_logger(__name__)
 router = APIRouter(tags=["auth"])
@@ -344,7 +377,7 @@ def _build_trusted_upstream_jwt_client(settings: _TrustedUpstreamAuthSettings) -
 
 def _app_auth_state(api_app: FastAPI, runtime_paths: RuntimePaths) -> ApiAuthState:
     """Return the app's auth state for `runtime_paths`, rebuilt when the app last built it for another runtime."""
-    app_state = config_lifecycle.app_state(api_app)
+    app_state = get_app_state(api_app)
     with _auth_state_build_lock:
         state = app_state.api_auth_state
         if state is None or state.runtime_paths != runtime_paths:

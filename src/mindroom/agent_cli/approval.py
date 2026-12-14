@@ -8,6 +8,8 @@ from typing import Any, cast
 
 from mindroom.llm.runs import RunRequirement, ToolExecution
 
+__all__ = ["CliApprovalCall"]
+
 
 @dataclass(frozen=True)
 class CliApprovalCall:

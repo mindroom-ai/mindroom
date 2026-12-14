@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from mindroom.background_tasks import run_blocking_until_complete
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
@@ -83,7 +85,7 @@ class TeamMember:
         """
         async with self._building:
             if self.built is None:
-                self.built = await asyncio.to_thread(self.build)
+                self.built = await run_blocking_until_complete(self.build)
         return self.built
 
 

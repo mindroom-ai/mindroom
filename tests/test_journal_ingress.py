@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import threading
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
@@ -19,21 +20,7 @@ from mindroom.constants import (
     AGENT_AUTHORED_KEY,
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
-    ROUTE_HAS_MEDIA_KEY,
-    ROUTE_PROMPT_FILE_KEY,
-    ROUTE_REVISION_KEY,
-    ROUTE_TEAM_OWNER_KEY,
-    ROUTE_VOICE_TRANSCRIPTS_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_INTERRUPTED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -43,14 +30,8 @@ from mindroom.dispatch_source import (
     SILENT_SCHEDULE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
 )
-from mindroom.event_journal import (
-    ApprovalDecisionMetadata,
-    EventClass,
-    EventKind,
-    PendingPage,
-    SemanticConsumer,
-    VisibleMessage,
-)
+from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
+from mindroom.event_journal.models import EventClass, EventKind, PendingPage, SemanticConsumer, VisibleMessage
 from mindroom.journal_dispatch import _BINDINGS, JournalCallbacks, JournalDispatcher
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_visible_messages import (
@@ -70,22 +51,46 @@ from mindroom.matrix.journal_ingress import (
     ingestion_timeline_views,
     parse_journal_event,
 )
+from mindroom.matrix.large_messages import prepare_large_message
+from mindroom.matrix.message_content import resolve_event_source_content
+from mindroom.matrix_content_keys import (
+    MEMBER_NOTIFICATION_CONTENT_KEY,
+    ROUTE_EVENT_TYPE,
+    ROUTE_HAS_MEDIA_KEY,
+    ROUTE_PROMPT_FILE_KEY,
+    ROUTE_REVISION_KEY,
+    ROUTE_TEAM_OWNER_KEY,
+    ROUTE_VOICE_TRANSCRIPTS_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_INTERRUPTED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+)
 from mindroom.pending_event_worker import _BATCH_SIZE, _MAX_RETRY_DELAY_SECONDS, PendingEventWorker
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator, response_lifecycle_reservation_context
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY
 from tests.approval_card_helpers import resolve_card_event
 from tests.approval_continuation_helpers import claim_continuation
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, make_matrix_client_mock, parsed_route, request_envelope
 from tests.journal_helpers import admit_dispatch_event
 from tests.journal_membership_helpers import admit_room_membership, room_membership_admission
 from tests.reply_span_helpers import paused_for_approval
+from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.delivery import parsed_route
+from tests.support.turn_inputs import request_envelope
 from tests.test_event_journal_store import CARD_SENDER, corrupt
 from tests.test_event_journal_store import TestApprovalContinuations as _ApprovalContinuations
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sized
 
-    from mindroom.event_journal import EventJournalStore, InboundEvent, JournalEvent, PrincipalStore, ProjectedEvent
+    from mindroom.event_journal.models import InboundEvent, JournalEvent
+    from mindroom.event_journal.projection import ProjectedEvent
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 
 pytestmark = pytest.mark.asyncio
 
@@ -975,6 +980,89 @@ def sidecar_event(event_id: str, preview: str, mxc: str, *, ts: int = 5_000) -> 
     )
     assert isinstance(event, nio.Event)
     return event
+
+
+@pytest.mark.parametrize("sender", [ALICE, MARKING_AGENT], ids=["human", "managed"])
+@pytest.mark.parametrize("shape", ["text", "file-preview", "edit"])
+async def test_member_notifications_are_admitted_as_context(sender: str, shape: str) -> None:
+    """Neither sender identity nor transport shape changes the notification's dispatch opt-out."""
+    mentions = {"user_ids": [ALICE]}
+    content: dict[str, Any] = {
+        "msgtype": "m.text",
+        "body": "Build finished",
+        "m.mentions": mentions,
+        MEMBER_NOTIFICATION_CONTENT_KEY: True,
+    }
+    if shape == "file-preview":
+        content["body"] += "x" * 70_000
+        client = AsyncMock(spec=nio.AsyncClient)
+        client.user_id = sender
+        client.device_id = "DEVICE"
+        client.olm = None
+        client.upload.return_value = (nio.UploadResponse("mxc://server/notification"), None)
+        content = await prepare_large_message(client, ROOM, content, room_encrypted=False)
+        assert content["msgtype"] == "m.file"
+        assert content["m.mentions"] == mentions
+        assert content[MEMBER_NOTIFICATION_CONTENT_KEY] is True
+    elif shape == "edit":
+        content = {
+            "msgtype": "m.text",
+            "body": "* Build finished",
+            "m.new_content": content,
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$original"},
+        }
+
+    views = ingestion_timeline_views(
+        room_id=ROOM,
+        source=timeline_source("m.room.message", content, sender=sender),
+        self_sender=BOT,
+        provenance=nio.TimelineEventProvenance.LIVE,
+        sender_is_managed=lambda user_id: user_id == MARKING_AGENT,
+    )
+    assert views is not None
+    inbound, projected = views
+    assert inbound.kind is (EventKind.MEDIA if shape == "file-preview" else EventKind.MESSAGE)
+    assert inbound.event_class is EventClass.CONTEXT_ONLY
+    assert projected is not None
+
+
+@pytest.mark.parametrize("placement", ["top", "replacement", "conflicting-edit", "absent", "absent-edit"])
+async def test_member_notification_marker_belongs_to_wire_preview(placement: str) -> None:
+    """A downloaded sidecar can neither strip nor forge the marker, including on edits."""
+    wire = sidecar_event("$long", "Preview", "mxc://server/notification").source
+    preview = wire["content"]
+    payload: dict[str, Any] = {"msgtype": "m.text", "body": "Full notification"}
+    is_edit = placement in {"replacement", "conflicting-edit", "absent-edit"}
+    if is_edit:
+        wire["content"] = {
+            "msgtype": "m.text",
+            "body": "* Preview",
+            "m.new_content": preview,
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$original"},
+        }
+        payload["m.new_content"] = dict(payload)
+    if placement == "replacement":
+        preview[MEMBER_NOTIFICATION_CONTENT_KEY] = True
+    elif placement in {"top", "conflicting-edit"}:
+        wire["content"][MEMBER_NOTIFICATION_CONTENT_KEY] = True
+        if placement == "conflicting-edit":
+            preview[MEMBER_NOTIFICATION_CONTENT_KEY] = False
+    else:
+        # The sidecar claims it's a notification, even though neither wire layer does.
+        payload[MEMBER_NOTIFICATION_CONTENT_KEY] = True
+        if placement == "absent-edit":
+            payload["m.new_content"][MEMBER_NOTIFICATION_CONTENT_KEY] = True
+
+    with patch("mindroom.matrix.message_content.download_mxc_bytes", return_value=json.dumps(payload).encode()):
+        resolved = await resolve_event_source_content(wire, AsyncMock(spec=nio.AsyncClient))
+
+    content = resolved["content"]
+    assert content["body"] == "Full notification"
+    for layer in (content, content["m.new_content"]) if is_edit else (content,):
+        if placement.startswith("absent"):
+            assert MEMBER_NOTIFICATION_CONTENT_KEY not in layer
+        else:
+            assert layer[MEMBER_NOTIFICATION_CONTENT_KEY] is True
 
 
 class TestSidecarContent:

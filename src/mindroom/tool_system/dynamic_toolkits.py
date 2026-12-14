@@ -13,6 +13,14 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ToolSpec
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
 
+__all__ = [
+    "DeferredToolkit",
+    "DefinitionProjector",
+    "ToolDeferral",
+    "defer_toolkit",
+    "search_definition_projection",
+    "search_definitions",
+]
 
 type DefinitionProjector = Callable[[Sequence[ToolSpec]], tuple[ToolSpec, ...]]
 _SEARCH_DEFINITIONS: ContextVar[DefinitionProjector] = ContextVar("tool_search_definitions", default=tuple)

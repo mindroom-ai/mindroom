@@ -24,6 +24,7 @@ from mindroom.matrix_rtc.voice_agent import (
     LiveVoiceUsage,
     RealtimeVoiceBridge,
 )
+from mindroom.matrix_rtc.ws_bridge import WebSocketVoiceBridge
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -956,3 +957,52 @@ async def test_live_sdk_speaking_rate_set_before_on_enter_applies_on_enter(
         assert "1.4x" in appended["content"]
     finally:
         await asyncio.wait_for(bridge.aclose(), 3)
+
+
+@pytest.mark.asyncio
+async def test_direct_live_bridge_serializes_usage_through_provider_close(provider: _ProviderHTTP) -> None:
+    """GPT-Live runs headless with socket media and the final duration cannot overtake a slow save."""
+    interim_started = asyncio.Event()
+    release_interim = asyncio.Event()
+    saved: list[tuple[float, bool]] = []
+    states: list[str] = []
+
+    async def record(usage: LiveVoiceUsage) -> None:
+        if not usage.finalized:
+            interim_started.set()
+            await release_interim.wait()
+        saved.append((usage.duration_seconds, usage.finalized))
+
+    bridge = WebSocketVoiceBridge(
+        on_control_event=lambda _: None,
+        on_audio_frame=lambda _: None,
+        on_state_changed=states.append,
+        on_transcript=lambda _role, _text: None,
+    )
+    await bridge.start_agent(
+        LiveVoiceAgentOptions(
+            get_instructions=AsyncMock(return_value="Delegate requests."),
+            model="gpt-live-1",
+            api_key="test",
+            voice="marin",
+            respond=AsyncMock(),
+            record_usage=record,
+        ),
+    )
+    async with asyncio.timeout(5):
+        await provider.socket.next_event("session.start")
+        bridge.set_speaking_rate(1.15)
+        await provider.socket.next_event("session.instructions.append")
+        provider.socket.feed({"type": "session.usage.updated", "usage": {"seconds": 12}})
+        await interim_started.wait()
+        provider.socket.final_usage_seconds = 23
+        closing = asyncio.create_task(bridge.aclose())
+        try:
+            await provider.socket.closed_event.wait()
+            assert not closing.done()
+            assert saved == []
+        finally:
+            release_interim.set()
+            await closing
+    assert saved == [(12, False), (23, True)]
+    assert {"connecting", "listening"}.issubset(states)

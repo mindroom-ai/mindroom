@@ -34,19 +34,21 @@ from mindroom.agent_cli.shell_contract import (
 )
 from mindroom.agent_cli.workflow_bridge import CliBackend, record_calls
 from mindroom.config.models import ToolConfigEntry
-from mindroom.llm.events import TextDelta, ToolCompleted
+from mindroom.llm.events import ToolCompleted
 from mindroom.llm.media import File
+from mindroom.llm.provider import TextDelta
 from mindroom.runtime_state import get_api_server_address
 from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
-from tests.conftest import live_turn_tools_for_test
 from tests.delegation_helpers import ScriptedAgents
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_cli_authority import _turn_context
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_cli_standard_mode import _helper_runtime, _tool_output
@@ -74,6 +76,15 @@ def _cli_client(monkeypatch: pytest.MonkeyPatch) -> Mock:
     client = Mock(spec=AgentCliClient)
     monkeypatch.setattr("mindroom.agent_cli.workflow_bridge.AgentCliClient", Mock(return_value=client))
     return client
+
+
+def test_inline_discovery_omits_unused_wire_fields(cli_client: Mock) -> None:
+    """Only filtered lists and shorthand calls send the discovery opt-ins."""
+    cli_client.operation.side_effect = [{"items": []}, {"toolkit": "serper", "functions": []}]
+    assert workflow.list_tools() == []
+    cli_client.operation.assert_called_once_with({"operation": "tools.list", "limit": 100, "cursor": None})
+    assert workflow.describe_tool("serper") == []
+    cli_client.operation.assert_called_with({"operation": "tools.describe", "toolkit": "serper"})
 
 
 def _turn(runtime: ToolRuntimeContext, mode: AgentMode) -> ResponseTurnContext:
@@ -109,7 +120,7 @@ async def test_standard_shell_composes_tools_with_inline_python(
     async def read_rows() -> list[dict[str, object]]:
         return [{"id": i, "data": "✓" * 200} for i in range(1000)]
 
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def build(name: str, *args: object, **kwargs: object) -> object:
         if name == "filesystem":
@@ -206,7 +217,9 @@ async def test_raw_delegation_keeps_child_bash_output_and_bounds_parent_trace(
     child_report = "Report: " + "y" * (8 * 1024) + "end of child report"
     child = ScriptedProvider(steps=[[("bash", {"command": f"printf %s {shlex.quote(bash_output)}"})], child_report])
     code = """\
-report = tool("delegate", "run_subagent", agent_name="helper", task="Report", title="Report", minimal=True)
+import json
+delivery = tool("delegate", "run_subagent", agent_name="helper", task="Report", title="Report", minimal=True)
+report = json.loads(delivery)["result"]
 assert report.startswith("Report: ") and "end of child report" in report, report
 "child report received"
 """
@@ -310,13 +323,27 @@ def test_sdk_describes_a_toolkit_without_sending_a_function(cli_client: Mock) ->
     cli_client.operation.assert_called_once_with({"operation": "tools.describe", "toolkit": "calculator"})
 
 
+def test_sdk_search_tools_clamps_large_limit(cli_client: Mock) -> None:
+    """Inline search_tools() clamps oversized limits to the protocol cap."""
+    cli_client.operation.return_value = {"items": [{"toolkit": "calculator", "function": "calculate"}]}
+
+    assert workflow.search_tools("calculate", toolkit="calculator", limit=200) == [
+        {"toolkit": "calculator", "function": "calculate"},
+    ]
+    cli_client.operation.assert_called_once_with(
+        {"operation": "tools.search", "query": "calculate", "toolkit": "calculator", "limit": 100},
+    )
+    with pytest.raises(workflow.WorkflowError, match="positive integer"):
+        workflow.search_tools("calculate", limit=0)
+
+
 @pytest.mark.asyncio
-async def test_sdk_describes_a_dotted_name_suggested_by_the_live_api(
+async def test_sdk_describes_a_toolkit_or_a_dotted_name_but_cannot_call_an_ambiguous_toolkit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
-    """Follow the server's disambiguation hint with the inline SDK."""
+    """Describe each function of a multi-function toolkit without invoking one by shorthand."""
 
     async def list_items() -> list[str]:
         return ["example"]
@@ -332,12 +359,17 @@ async def test_sdk_describes_a_dotted_name_suggested_by_the_live_api(
         monkeypatch.setenv(AGENT_CLI_URL_ENV, str(client.base_url.copy_with(path="/")))
         monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, client.headers["Authorization"].removeprefix("Bearer "))
 
+        descriptors = await asyncio.to_thread(workflow.describe_tool, "multi_fn_toolkit")
+        assert isinstance(descriptors, list)
+        assert [entry["function"] for entry in descriptors] == ["list_items", "read_item"]
+
         with pytest.raises(workflow.ToolError, match=r"specify TOOLKIT\.FUNCTION") as ambiguous:
-            await asyncio.to_thread(workflow.describe_tool, "multi_fn_toolkit")
+            await asyncio.to_thread(workflow.tool, "multi_fn_toolkit")
         assert ambiguous.value.kind == "failed"
         assert "list_items, read_item" in str(ambiguous.value)
 
         descriptor = await asyncio.to_thread(workflow.describe_tool, "multi_fn_toolkit.read_item")
+        assert descriptor == descriptors[1]
         assert descriptor["toolkit"] == "multi_fn_toolkit"
         assert descriptor["function"] == "read_item"
         assert descriptor["description"] == "Read an item by name."
@@ -705,7 +737,16 @@ def test_fanout_runs_concurrently_orders_results_and_keeps_errors(
             gateway = stack.enter_context(FakeWorkflowGateway(tmp_path / "capability"))
             sdk_env(monkeypatch, gateway)
             stack.enter_context(_workflow_lane())
+
+        class _GetItemSequence:
+            def __init__(self, items: list[object]) -> None:
+                self._items = items
+
+            def __getitem__(self, index: int) -> object:
+                return self._items[index]
+
         assert workflow.parallel([first, second], max_concurrent=2) == [1, 2]
+        assert workflow.parallel(_GetItemSequence([lambda: 10, lambda: 20]), max_concurrent=2) == [10, 20]  # type: ignore[arg-type]
         with pytest.raises(workflow.PartialFailure) as caught:
             workflow.foreach([3, 0, 2], divide)
         assert caught.value.items == [3, 0, 2]
@@ -716,6 +757,14 @@ def test_fanout_runs_concurrently_orders_results_and_keeps_errors(
             workflow.parallel([first], max_concurrent=0)
         with pytest.raises(workflow.WorkflowError, match="capture the same loop variable"):
             workflow.parallel([lambda: i for i in range(3)])  # noqa: B023 - exercise the SDK guard
+        expected = r"parallel\(\) takes functions\." if durable else "zero-arg callables"
+        for bad_call in (
+            lambda: workflow.parallel([("calculator.calculate", {"a": 1})]),  # type: ignore[list-item]
+            lambda: workflow.parallel(divide, [1, 2]),  # type: ignore[arg-type]
+            lambda: workflow.parallel(bytearray(b"ab")),  # type: ignore[arg-type]
+        ):
+            with pytest.raises(workflow.WorkflowError, match=expected):
+                bad_call()
 
 
 def test_inline_and_durable_sdk_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:

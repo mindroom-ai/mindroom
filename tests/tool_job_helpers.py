@@ -31,17 +31,17 @@ from mindroom.delegation.background import delegation_child, delegation_job, rec
 from mindroom.delegation.execution import _drive_delegations
 from mindroom.delegation.recovery import interrupt_stopped_child
 from mindroom.delegation.state import DelegationChild
-from mindroom.event_journal import (
+from mindroom.event_journal.approval_calls import (
     ApprovalCall,
-    ApprovalCardReservation,
     BackgroundApprovalDecision,
     CallKey,
-    EventJournalStore,
-    ToolJobStore,
     approval_arguments_digest,
 )
+from mindroom.event_journal.approval_cards import ApprovalCardReservation
 from mindroom.event_journal.offloading import ThreadOffload
-from mindroom.event_journal.opening import event_journal_sqlite_path
+from mindroom.event_journal.opening import _event_journal_sqlite_path
+from mindroom.event_journal.store import EventJournalStore, ToolJobStore
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.types import HistoryScope
 from mindroom.llm.events import RunFinished
@@ -60,7 +60,6 @@ from mindroom.tool_jobs.execution import JobActor, assembled_job_tools, job_defi
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.notices import job_notice_hook
 from mindroom.tool_jobs.runtime import (
-    TERMINAL_STATUSES,
     BackgroundJob,
     BackgroundOutcome,
     JobClaim,
@@ -76,10 +75,11 @@ from mindroom.tool_system.tool_function import AdaptedToolkit
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.access_schema_support import with_responder_access
-from tests.conftest import FakeApprovalTransport, bind_runtime_paths, test_runtime_paths
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, default_delegation_executor
 from tests.fakes.scripted_model import ScriptedModel
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.approvals import FakeApprovalTransport
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -94,7 +94,7 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import ChildResponseRunner
-    from mindroom.event_journal import ToolJobSnapshotUpdate
+    from mindroom.event_journal.tool_jobs import ToolJobSnapshotUpdate
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import RunRecord
     from mindroom.participation import ParticipationGate
@@ -153,10 +153,14 @@ class NewerMessageWaits:
         """Hold no Steer of the reply's requester."""
         return ()
 
+    async def wait_for_requester_steer(self) -> None:
+        """Never signal a requester Steer."""
+        await asyncio.Event().wait()
+
 
 def tool_job_journal(storage_root: Path) -> EventJournalStore:
     """Open the event journal of one storage root, as one process does; another open is another process."""
-    return EventJournalStore.open_sqlite(event_journal_sqlite_path(storage_root))
+    return EventJournalStore.open_sqlite(_event_journal_sqlite_path(storage_root))
 
 
 class ProcessRuntime(ToolJobRuntime):
@@ -252,6 +256,7 @@ async def tool_job_runtime(
     continues: Callable[[BackgroundJob], bool] = _never_continues,
     source_turn: Callable[[], dict[str, Any] | None] = lambda: None,
     reply_stopped: Callable[[BackgroundJob], Awaitable[bool]] | None = None,
+    workflow_cost: Callable[[BackgroundJob], Awaitable[tuple[float | None, bool] | None]] | None = None,
 ) -> ProcessRuntime:
     """Start one process's runtime whose grants allow every job and call and whose adapters need no extra cleanup.
 
@@ -267,6 +272,7 @@ async def tool_job_runtime(
         continues=continues,
         source_turn=source_turn,
         reply_stopped=reply_stopped,
+        workflow_cost=workflow_cost,
     )
     await runtime._store.take_ownership()
     return runtime
@@ -721,6 +727,7 @@ def settle_stopped_subagent(
     """Return the cancel cleanup that settles a stopped subagent job's child as the job coordinator does."""
     return partial(
         reconcile_delegation,
+        config=config,
         cleanup=partial(interrupt_stopped_child, config=config, runtime_paths=runtime_paths),
         runtime_paths=runtime_paths,
     )
@@ -973,7 +980,7 @@ class SpanRecorder:
 
 
 def job_coordinator(tmp_path: Path, runtime: ToolJobRuntime, bot: MagicMock) -> ToolJobRuntimeCoordinator:
-    """A coordinator around a test runtime whose grants allow every job, delivering through one bot."""
+    """A post-startup coordinator around a test runtime whose grants allow every job, delivering through one bot."""
     paths = test_runtime_paths(tmp_path)
     coordinator = ToolJobRuntimeCoordinator(
         runtime_paths=paths,
@@ -982,7 +989,7 @@ def job_coordinator(tmp_path: Path, runtime: ToolJobRuntime, bot: MagicMock) -> 
         agent_reply_memberships=MagicMock(),
         journal_provider=lambda: tool_job_journal(paths.storage_root),
     )
-    coordinator._runtime = runtime
+    coordinator._runtime, coordinator._recovered = runtime, True
     # The journal the runtime keeps its jobs in, which the replies share.
     coordinator._journal = tool_job_journal(tmp_path)
     return coordinator

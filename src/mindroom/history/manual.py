@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+from asyncio import to_thread
 from functools import partial
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from mindroom.history.policy import describe_compaction_unavailability, resolve_history_preparation_inputs
-from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
+from mindroom.history.session_context import (
+    create_scope_session_storage,
+    probe_scope_postgres_storage,
+    scope_session_database_path,
+)
 from mindroom.history.storage import new_scope_session, set_force_compaction
 from mindroom.history.summary_focus import focused_summary_budget, format_compaction_focus
 from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS
 from mindroom.logging_config import get_logger
+from mindroom.session_storage.agent_storage import session_database_settings
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
@@ -21,6 +28,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_model import TurnBudget
 
+__all__ = ["resolve_manual_compaction_plan", "schedule_compaction_before_next_reply", "scope_has_session"]
 
 logger = get_logger(__name__)
 
@@ -38,6 +46,18 @@ async def scope_has_session(
     A scope whose database file does not exist has none, and its store is never opened, which would create the file
     and, for a private agent, its owner record.
     """
+    if session_database_settings(runtime_paths, config).backend == "postgres":
+
+        def exists() -> bool:
+            storage = probe_scope_postgres_storage(
+                scope=scope,
+                config=config,
+                runtime_paths=runtime_paths,
+                execution_identity=execution_identity,
+            )
+            return storage is not None and storage.has_session(session_id)
+
+        return await to_thread(exists)
     database = scope_session_database_path(
         scope=scope,
         config=config,
@@ -55,6 +75,7 @@ async def scope_has_session(
             execution_identity=execution_identity,
         ),
         lambda storage: storage.has_session(session_id),
+        session_id=session_id,
     )
 
 
@@ -106,7 +127,9 @@ async def schedule_compaction_before_next_reply(
             session=new_scope_session(session_id=session_id, scope=scope),
             forced=True,
             focus=focus,
+            intent_id=uuid4().hex,
         ),
+        session_id=session_id,
     )
     logger.info(
         "Manual compaction scheduled",

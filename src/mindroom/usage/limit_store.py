@@ -20,7 +20,6 @@ __all__ = [
     "WindowKind",
     "build_window",
     "claude_window_metadata",
-    "clear",
     "codex_window_metadata",
     "finite_float",
     "format_utc_iso",
@@ -118,10 +117,11 @@ def build_window(
     return PassiveWindow(window_id, kind, label, used, round(100.0 - used, 1), window_duration_mins, resets_at, detail)
 
 
-def normalize_codex_scope_key(codex_home: str | Path | None) -> str:
-    """Return the canonical in-memory scope key for a Codex home directory (never exposed externally)."""
+def normalize_codex_scope_key(codex_home: str | Path | None, owner: str | None = None) -> str:
+    """Key private limit readings by Codex home and, for managed credentials, login generation."""
     raw = str(codex_home).strip() if codex_home is not None else ""
-    return str(Path(raw or "~/.codex").expanduser().resolve(strict=False))
+    path = Path(raw or "~/.codex").expanduser().resolve(strict=False)
+    return str(path) if owner is None else f"{path}\0{owner}"
 
 
 def codex_window_metadata(slot: str, duration_mins: int | None) -> tuple[str, WindowKind, str]:
@@ -229,7 +229,7 @@ def get_passive_windows(provider: str, scope_key: str) -> PassiveLimitReading | 
         return PassiveLimitReading(windows=sort_windows(list(state[0].values())), observed_at=state[1])
 
 
-def clear() -> None:
+def _clear() -> None:
     """Remove all passively observed rate-limit readings (intended for tests)."""
     with _LOCK:
         _STORE.clear()

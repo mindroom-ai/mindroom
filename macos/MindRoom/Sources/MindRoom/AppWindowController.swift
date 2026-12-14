@@ -21,8 +21,7 @@ final class AppWindowController: NSObject, NSWindowDelegate {
             window.delegate = self
             window.contentView = NSHostingView(rootView: MindRoomRootView(
                 navigation: navigation,
-                runner: MindRoomCommandRunner.shared,
-                desktop: DesktopControlStore.shared
+                runner: MindRoomCommandRunner.shared
             ))
             window.center()
             window.setFrameAutosaveName("MindRoomMainWindow")

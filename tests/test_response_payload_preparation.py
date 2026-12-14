@@ -15,17 +15,15 @@ import nio
 import pytest
 
 from mindroom.ai import _compose_current_turn_prompt
-from mindroom.constants import (
-    ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY,
-    UNREADABLE_EDIT_NOTICE,
-    UNREADABLE_SIDECAR_NOTICE,
-)
 from mindroom.conversation_resolver import MessageContext
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
-from mindroom.hooks import EVENT_MESSAGE_ENRICH, EnrichmentItem, HookRegistry, MessageEnrichContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_MESSAGE_ENRICH, EnrichmentItem
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
+from mindroom.matrix_content_keys import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
 from mindroom.reply_turn.enrichment import prepare_memory_and_model_context
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest
@@ -36,13 +34,12 @@ from mindroom.response_payload_preparation import (
     _steered_follow_up_prompt,
 )
 from mindroom.response_sources import Owned, ResponseSources
+from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY
 from mindroom.turn_policy import PreparedDispatch
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import (
-    unwrap_extracted_collaborator,
-)
 from tests.response_runner_helpers import _envelope, _target, attempt_in_place
+from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.test_queued_message_notify import _bot
 
 if TYPE_CHECKING:
@@ -50,6 +47,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.dispatch_handoff import MediaDispatchEvent
+    from mindroom.hooks.context import MessageEnrichContext
     from mindroom.message_target import MessageTarget
 
 

@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = ["ToolConstruction", "tool_config_signature"]
+
 
 def tool_config_signature(overrides: Mapping[str, object] | None) -> str:
     """Digest constructor options without retaining secrets; function filters use current grants."""

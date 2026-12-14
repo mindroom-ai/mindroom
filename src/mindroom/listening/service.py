@@ -28,7 +28,7 @@ from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowe
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.constants import tracking_dir
 from mindroom.contacts.turns import contact_room
-from mindroom.event_journal import ConversationCursor
+from mindroom.event_journal.models import ConversationCursor
 from mindroom.listening.markers import ListeningMarkers
 from mindroom.listening.turn import HeardMessage, heard_within_window, run_silent_turn
 from mindroom.llm.errors import ContextWindowExceeded, InvalidRequest, ModelSafeguardRefusal, ProviderError
@@ -38,6 +38,7 @@ from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.matrix.conversation_reads import projected_visible_messages
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.matrix.transport_progress import is_unfinished_reply
+from mindroom.matrix_content_keys import is_member_notification
 from mindroom.response_admission import ResponseAdmissionRefusedError
 
 if TYPE_CHECKING:
@@ -49,6 +50,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+
+__all__ = ["ListeningService"]
 
 logger = get_logger(__name__)
 
@@ -484,10 +487,10 @@ class ListeningService:
         """Return the messages the agent hears, each shown as the one who said it, and the page's messages they span.
 
         Like a reply, a message is judged by whom it speaks for, as ingress classifies it: the person a trusted relay
-        names rather than the relaying account. The agent's own messages and senders not allowed to reach it in the
-        room are left out, as is a message marked agent-authored that an unmanaged sender's account carries. As for a
-        reply, the agent's own view of the room lets a sender it has seen join wait for the room's observer to apply the
-        join.
+        names rather than the relaying account. The agent's own messages, member notifications, and messages from
+        senders not allowed to reach it are left out, as is a message marked agent-authored that an unmanaged sender's
+        account carries. As for a reply, the agent's own view of the room lets a sender it has seen join wait for the
+        room's observer to apply the join.
 
         A message whose sender's membership is still pending, or a heard reply still being written, ends both lists
         before it, as a refetch ends a page, so it is judged, or heard whole, later. One sent before ``waited_out_ms``
@@ -496,7 +499,7 @@ class ListeningService:
         observed_room = bot.client.rooms.get(room_id) if bot.client is not None else None
         heard: list[HeardMessage] = []
         for index, message in enumerate(messages):
-            if message.sender == bot.matrix_id.full_id:
+            if message.sender == bot.matrix_id.full_id or is_member_notification(message.content):
                 continue
             facts = bot.ingress_validator.classify_source(message.sender, {"content": message.content}, room_id=room_id)
             if facts.sender_entity_name is None and carries_agent_authored_marker(message.content):

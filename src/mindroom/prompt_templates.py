@@ -12,7 +12,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 __all__ = [
-    "PromptTemplateError",
     "openai_compat_identity",
     "render_prompt_template",
     "validate_prompt_template_fields",
@@ -22,7 +21,7 @@ _PROMPT_PLACEHOLDER_RE = re.compile(r"(?<!{){([A-Za-z_][A-Za-z0-9_]*)}(?!})")
 _PROMPT_PLACEHOLDER_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-class PromptTemplateError(ValueError):
+class _PromptTemplateError(ValueError):
     """Prompt placeholders are outside MindRoom's deliberately small syntax."""
 
 
@@ -34,26 +33,26 @@ def _validate_prompt_template_field(
 ) -> None:
     if not field_name:
         msg = "Empty prompt placeholders are not supported"
-        raise PromptTemplateError(msg)
+        raise _PromptTemplateError(msg)
     if format_spec:
         msg = f"Prompt placeholder format specs are not supported: {field_name}"
-        raise PromptTemplateError(msg)
+        raise _PromptTemplateError(msg)
     if conversion is not None:
         msg = f"Prompt placeholder conversions are not supported: {field_name}"
-        raise PromptTemplateError(msg)
+        raise _PromptTemplateError(msg)
     if "." in field_name or "[" in field_name or "]" in field_name:
         msg = f"Compound prompt placeholders are not supported: {field_name}"
-        raise PromptTemplateError(msg)
+        raise _PromptTemplateError(msg)
     if "{" in field_name or "}" in field_name or _PROMPT_PLACEHOLDER_FIELD_RE.fullmatch(field_name) is None:
         msg = f"Only bare prompt placeholder names are supported: {field_name}"
-        raise PromptTemplateError(msg)
+        raise _PromptTemplateError(msg)
 
 
 def _parse_prompt_template(template: str) -> tuple[tuple[str, str | None, str | None, str | None], ...]:
     try:
         parsed_parts = tuple(Formatter().parse(template))
     except ValueError as exc:
-        raise PromptTemplateError(str(exc)) from exc
+        raise _PromptTemplateError(str(exc)) from exc
 
     parsed_field_count = 0
     for _, field_name, format_spec, conversion in parsed_parts:
@@ -70,7 +69,7 @@ def _parse_prompt_template(template: str) -> tuple[tuple[str, str | None, str | 
     exact_placeholder_count = sum(1 for _ in _PROMPT_PLACEHOLDER_RE.finditer(template))
     if exact_placeholder_count != parsed_field_count:
         msg = "Only exact {field_name} prompt placeholders are supported"
-        raise PromptTemplateError(msg)
+        raise _PromptTemplateError(msg)
 
     return parsed_parts
 
@@ -89,7 +88,7 @@ def render_prompt_template(template: str, **kwargs: object) -> str:
             continue
         if field_name not in kwargs:
             msg = f"Missing prompt placeholder value: {field_name}"
-            raise PromptTemplateError(msg)
+            raise _PromptTemplateError(msg)
         rendered_parts.append(str(kwargs[field_name]))
     return "".join(rendered_parts)
 
@@ -121,7 +120,7 @@ def validate_prompt_template_fields(prompt_name: str, prompt_text: str) -> None:
 
     try:
         field_names = _prompt_template_field_names(prompt_text)
-    except PromptTemplateError as exc:
+    except _PromptTemplateError as exc:
         msg = f"Invalid prompt placeholder syntax for prompt override {prompt_name}: {exc}"
         raise ValueError(msg) from exc
 

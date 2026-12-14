@@ -28,6 +28,30 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.state import MatrixState
 
+__all__ = [
+    "DuplicateManagedEntityIdentityError",
+    "EntityIdentityRegistry",
+    "MissingManagedEntityAccountError",
+    "configured_bot_user_ids_for_room",
+    "configured_call_agent_name_for_room",
+    "configured_routable_entity_ids_for_room",
+    "configured_routable_entity_names_for_room",
+    "current_entity_id",
+    "current_internal_sender_ids",
+    "entity_identity_registry",
+    "is_configured_room",
+    "managed_entity_power_user_ids_for_room",
+    "names_room",
+    "owner_matrix_id",
+    "persist_offline_entity_accounts",
+    "persisted_bot_user_ids",
+    "persisted_owner_matrix_id",
+    "prepared_entity_names_by_user_id",
+    "resolve_agent_thread_mode",
+    "resolve_room_scoped_value",
+    "router_agents_for_room",
+]
+
 
 class MissingManagedEntityAccountError(RuntimeError):
     """Raised when runtime entity identity is requested before account preparation."""
@@ -45,13 +69,20 @@ def _canonical_room_reference(room_ref: str, runtime_paths: RuntimePaths) -> str
     return managed_room_key_for_alias(room_ref, runtime_matrix_domain(runtime_paths), runtime_paths) or room_ref
 
 
-def names_room(config: Config, room_ref: str, runtime_paths: RuntimePaths) -> bool:
+def names_room(
+    config: Config,
+    room_ref: str,
+    runtime_paths: RuntimePaths,
+    *,
+    extra_managed_rooms: AbstractSet[str] = frozenset(),
+) -> bool:
     """Return whether the runtime can map a configured room reference to a room ID, as it does through MindRoom's record.
 
     A configured room key and the alias MindRoom gives it name a room before the room is created and recorded.
+    Offline validation can supply room keys declared by templates that have not been expanded.
     """
     room = _canonical_room_reference(room_ref, runtime_paths)
-    return room.startswith("!") or room in config.managed_room_keys()
+    return room.startswith("!") or room in config.managed_room_keys() or room in extra_managed_rooms
 
 
 def configured_call_agent_name_for_room(
@@ -94,16 +125,9 @@ def configured_bot_user_ids_for_room(
     config: Config,
     room_id: str,
     runtime_paths: RuntimePaths,
-    *,
-    room_aliases: Iterable[str] = (),
 ) -> set[str]:
     """Return bot Matrix user IDs configured for one Matrix room."""
-    configured_names = configured_routable_entity_names_for_room(
-        config,
-        room_id,
-        runtime_paths,
-        room_aliases=room_aliases,
-    )
+    configured_names = configured_routable_entity_names_for_room(config, room_id, runtime_paths)
     if not configured_names:
         return set()
     config_ids = entity_identity_registry(config, runtime_paths).current_ids
@@ -114,11 +138,9 @@ def is_configured_room(
     config: Config,
     room_id: str,
     runtime_paths: RuntimePaths,
-    *,
-    room_aliases: Iterable[str] = (),
 ) -> bool:
     """Return whether one Matrix room is present in the configured room set."""
-    return bool(_configured_refs_naming_room(config, room_id, runtime_paths, room_aliases=room_aliases))
+    return bool(_configured_refs_naming_room(config, room_id, runtime_paths))
 
 
 def configured_routable_entity_names_for_room(

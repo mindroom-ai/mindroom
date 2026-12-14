@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Literal, get_args
 import nio
 from nio.api import RelationshipType
 
-from mindroom.constants import UI_ACTION_CONTENT_KEY
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.file_access import resolve_agent_file
@@ -29,9 +28,10 @@ from mindroom.matrix.large_messages import EDIT_MESSAGE_SIZE_LIMIT, calculate_ev
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.provenance import TurnOutput, stamped
+from mindroom.matrix_content_keys import UI_ACTION_CONTENT_KEY
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.turn_restrictions import turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
@@ -39,8 +39,11 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.models import FileAccess
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.turn_restrictions import TurnRestrictions
+
+__all__ = ["ChatUITools", "show_computer_once"]
 
 _SettingsSection = Literal[
     "general",

@@ -6,6 +6,8 @@ from collections.abc import Mapping
 
 from mindroom.constants import AGENT_AUTHORED_KEY
 
+__all__ = ["carries_agent_authored_marker"]
+
 
 def carries_agent_authored_marker(content: Mapping[str, object]) -> bool:
     """Return whether this content, or an edit's replacement content, carries the agent-authored marker.

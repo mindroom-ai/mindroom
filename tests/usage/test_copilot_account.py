@@ -9,7 +9,7 @@ import pytest
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.usage.provider_limits import get_provider_usage_snapshot
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

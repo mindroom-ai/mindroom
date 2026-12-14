@@ -15,15 +15,15 @@ MINDROOM_SOURCE = TACH_CONFIG.parent / "src" / "mindroom"
 
 PACKAGES_BY_LAYER = {
     "foundation": """
-        attachments budgets callbacks config contacts credentials embeddings event_journal llm matrix mcp
-        oauth previews private_storage providers session_storage shared_directories token_counting usage
-        workspace_files
+        agent_activity attachments budgets callbacks config contacts credentials embeddings event_journal llm matrix
+        mcp oauth previews private_storage providers session_storage shared_directories token_counting
+        usage workspace_files
     """,
     "execution_runtime": """
         agent_cli agent_loop approval automations browser delegation egress egress_broker history hooks
-        judgment knowledge knowledge_graph listening live_frames mcp_gateway memory room_activity room_tree
-        scheduling script_runs shell teams terminal thread_summary tool_jobs tool_system worker_computer
-        workers workflow_runs
+        judgment knowledge knowledge_graph listening live_frames mcp_gateway memory reminders room_activity
+        room_tree scheduling script_runs shell teams terminal thread_summary tool_jobs tool_system
+        worker_computer workers workflow_runs
     """,
     "integrations_and_tools": """
         call_transcripts custom_tools desktop email_invites external_triggers matrix_rtc reactive_triggers
@@ -51,7 +51,6 @@ ALLOWED_BIDIRECTIONAL_PACKAGE_PAIRS = frozenset(
         ("api", "orchestration"),
         ("api", "slack"),
         ("approval", "delegation"),
-        ("approval", "orchestration"),
         ("approval", "teams"),
         ("approval", "tool_jobs"),
         ("attachments", "matrix"),
@@ -113,10 +112,8 @@ ALLOWED_CYCLIC_PACKAGES = frozenset(CYCLIC_PACKAGE_NAMES.split())
 
 ALLOWED_UPWARD_LAYER_EDGES = frozenset(
     {
-        ("agent_cli", "orchestration"),
         ("agent_cli", "tools"),
         ("approval", "desktop"),
-        ("approval", "orchestration"),
         ("approval", "reply_turn"),
         ("call_transcripts", "api"),
         ("commands", "api"),

@@ -13,19 +13,33 @@ from pydantic import BaseModel, ConfigDict
 
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import ensure_app_state
-from mindroom.matrix_openid import (
-    MatrixOpenIDError,
-    MatrixOpenIDToken,
-    homeserver_openid_binding,
-    verify_matrix_openid,
-)
+from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY, AuthenticatedMatrixUser
+from mindroom.matrix_openid import MatrixOpenIDError, MatrixOpenIDToken, verify_bound_matrix_openid
 from mindroom.origins import allowed_client_origins
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from mindroom.constants import RuntimePaths
+__all__ = [
+    "AUTHENTICATED_USER_SCOPE_KEY",
+    "SESSION_PROTOCOL",
+    "AuthenticatedMatrixUser",
+    "ClientSession",
+    "ClientSessionStore",
+    "allowed_client_origin",
+    "authenticated_client_user_id",
+    "client_session_store",
+    "client_sessions_health",
+    "exchange_openid_token",
+    "has_any_session_subprotocol",
+    "offered_credential",
+    "offered_session",
+    "presented_session",
+    "presented_ws_session",
+    "revoke_client_session",
+    "router",
+]
 
 _CLIENT_SESSION_TTL_SECONDS = 3600
 # About 13 MB when full; high enough that sign-ins evict only their own user's sessions in practice.
@@ -119,21 +133,45 @@ def client_session_store(app: FastAPI) -> ClientSessionStore:
     return state.client_sessions
 
 
+def authenticated_client_user_id(request: Request) -> str:
+    """Resolve the internal Olm identity, or require a live direct HTTP session."""
+    internal = request.scope.get(AUTHENTICATED_USER_SCOPE_KEY)
+    return internal.user_id if isinstance(internal, AuthenticatedMatrixUser) else presented_session(request).user_id
+
+
 def presented_session(request: Request) -> ClientSession:
     """Return the live session ``Authorization: Bearer <session_token>`` presents, or answer 401."""
-    header = request.headers.get("Authorization", "")
+    return _bearer_session(request)
+
+
+def presented_ws_session(websocket: WebSocket) -> ClientSession:
+    """Return the native websocket's live bearer session after the route checks its transport policy."""
+    return _bearer_session(websocket)
+
+
+def _bearer_session(connection: Request | WebSocket) -> ClientSession:
+    header = connection.headers.get("Authorization", "")
     return _live_session(
-        request.app,
+        connection.app,
         header[len(_BEARER_PREFIX) :].strip() if header.lower().startswith(_BEARER_PREFIX) else "",
     )
 
 
 def offered_credential(websocket: WebSocket, protocol: str, prefix: str) -> str | None:
     """Return the one ``<prefix><credential>`` subprotocol a websocket offers beside ``protocol``, else None."""
-    # Uvicorn SansIO can expose comma-separated header values instead of tokens.
-    offered = [offer.strip() for value in websocket.scope.get("subprotocols", []) for offer in value.split(",")]
+    offered = _offered_protocols(websocket)
     credentials = [offer.removeprefix(prefix) for offer in offered if offer.startswith(prefix)]
     return credentials[0] if protocol in offered and len(credentials) == 1 else None
+
+
+def _offered_protocols(websocket: WebSocket) -> list[str]:
+    # Uvicorn SansIO can expose comma-separated header values instead of tokens.
+    return [offer.strip() for value in websocket.scope.get("subprotocols", []) for offer in value.split(",")]
+
+
+def has_any_session_subprotocol(websocket: WebSocket) -> bool:
+    """Detect even a partial browser credential offer on a native handshake."""
+    return any(offer.startswith(_SESSION_TOKEN_PREFIX) for offer in _offered_protocols(websocket))
 
 
 def offered_session(websocket: WebSocket) -> ClientSession:
@@ -161,30 +199,25 @@ def allowed_client_origin(websocket: WebSocket) -> bool:
     return websocket.headers.get("origin") in allowed_client_origins(paths, COMPUTER_ALLOWED_ORIGINS_ENV)
 
 
-async def _verified_user(token: MatrixOpenIDToken, paths: RuntimePaths, request: Request) -> str:
-    try:
-        return await verify_matrix_openid(token, paths, request_origin=str(request.base_url))
-    except MatrixOpenIDError as error:
-        raise HTTPException(error.status_code, error.detail) from None
+@router.get("/health")
+async def client_sessions_health() -> dict[str, str]:
+    """Report direct HTTP reachability without checking Matrix or other runtime services."""
+    return {"status": "ok", "service": "mindroom"}
 
 
 @router.post("")
 async def exchange_openid_token(payload: _ExchangeRequest, request: Request) -> dict[str, str | int]:
-    """Exchange a configured-homeserver OpenID token for a client session token.
-
-    Without binding, any backend a user opens from the client could replay their token here. `/versions` shows only
-    that binding was on after the first verification, so the token is verified again afterwards, as Connections'
-    dashboard sign-in does: a binding switch between the requests cannot then pass an unbound token in either direction.
-    """
+    """Exchange a deployment-bound Matrix OpenID token for a client session token."""
     paths = config_lifecycle.require_api_state(request.app).snapshot.runtime_paths
-    user_id = await _verified_user(payload.openid_token, paths, request)
-    binding = await homeserver_openid_binding(paths)
-    if binding is None:
-        raise HTTPException(503, "Could not check whether the homeserver binds OpenID tokens.")
-    if not binding:
-        raise HTTPException(403, "Client sessions need a homeserver that binds OpenID tokens to this deployment.")
-    if await _verified_user(payload.openid_token, paths, request) != user_id:
-        raise HTTPException(401, "Matrix OpenID verification failed.")
+    try:
+        user_id = await verify_bound_matrix_openid(
+            payload.openid_token,
+            paths,
+            binding_required_detail="Client sessions need a homeserver that binds OpenID tokens to this deployment.",
+            request_origin=str(request.base_url),
+        )
+    except MatrixOpenIDError as error:
+        raise HTTPException(error.status_code, error.detail) from None
     session = client_session_store(request.app).create(user_id)
     return {"session_token": session.token, "user_id": session.user_id, "expires_at": int(session.expires_at)}
 

@@ -27,6 +27,8 @@ from mindroom.tools.string_mapping import parse_string_mapping
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+__all__ = ["custom_api_tools"]
+
 _CREDENTIALS_NEED_BASE_URL = (
     "custom_api sends its configured api_key, username and password, and headers only to base_url; "
     "set base_url to call this API with them, or remove them to call arbitrary URLs"

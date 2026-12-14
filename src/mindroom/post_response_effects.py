@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from mindroom import interactive
 from mindroom.background_tasks import create_background_task
+from mindroom.final_delivery import FinalDeliveryOutcome, Owed
 from mindroom.interactive_models import InteractivePrompt
 from mindroom.matrix.conversation_reads import DeliveredResponse
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
@@ -25,9 +26,10 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import PrincipalStore
-    from mindroom.final_delivery import FinalDeliveryOutcome
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.message_target import MessageTarget
+
+__all__ = ["PostResponseEffectsDeps", "PostResponseEffectsSupport", "ResponseOutcome", "apply_post_response_effects"]
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,7 @@ class ResponseOutcome:
     response_target: MessageTarget | None = None
     thread_summary_message_count_hint: int | None = None
     thread_summary_entity_name: str | None = None
+    turn_disallows_tools: bool = False
 
     @property
     def session_id(self) -> str | None:
@@ -58,8 +61,8 @@ class PostResponseEffectsDeps:
     add_interactive_buttons: Callable[[str, interactive.InteractiveMetadata], Awaitable[None]] | None = None
     queue_memory_persistence: Callable[[], None] | None = None
     queue_skill_review: Callable[[str], Awaitable[None]] | None = None
-    # Receives the reply's cost: zero when it used no priced model, None when the cost is unknown.
-    notify_response_finished: Callable[[float | None], None] | None = None
+    # Receives the reply's cost (zero for no priced model, None if unknown) and whether it succeeded.
+    notify_response_finished: Callable[[float | None, bool], None] | None = None
     persist_response_event_id: Callable[[str, str], Awaitable[None]] | None = None
     should_queue_thread_summary: Callable[[str, str, int | None], bool] | None = None
     queue_thread_summary: Callable[[str, str, str | None, DeliveredResponse], None] | None = None
@@ -116,6 +119,7 @@ class PostResponseEffectsSupport:
         delivered_response: DeliveredResponse,
         *,
         retitle: bool = False,
+        use_global_ai_policy: bool | None = None,
     ) -> None:
         """Queue background thread summarization with timing instrumentation; ``retitle`` summarizes whatever the count."""
         summary_coro = maybe_generate_thread_summary(
@@ -129,6 +133,7 @@ class PostResponseEffectsSupport:
             entity_name=entity_name or self.agent_name,
             membership_index=self.runtime.agent_reply_memberships,
             retitle=retitle,
+            use_global_ai_policy=use_global_ai_policy,
         )
         create_background_task(
             self._timed_thread_summary(
@@ -136,11 +141,19 @@ class PostResponseEffectsSupport:
             ),
             name=f"thread_summary_{room_id}_{thread_id}",
             owner=self.runtime,
-            # Call-transcript notes are instance work, never a continuation of an agent turn.
+            # Call writebacks are never a continuation of the caller's ambient AI policy scope.
             context=Context() if retitle else None,
         )
 
-    def retitle_thread(self, room_id: str, thread_id: str, *, event_id: str, body: str) -> None:
+    def retitle_thread(
+        self,
+        room_id: str,
+        thread_id: str,
+        *,
+        event_id: str,
+        body: str,
+        use_global_ai_policy: bool = True,
+    ) -> None:
         """Queue a summary of the thread now, whatever its count, counting the message this bot just posted there."""
         self._queue_thread_summary(
             room_id,
@@ -148,6 +161,7 @@ class PostResponseEffectsSupport:
             None,
             DeliveredResponse(event_id=event_id, body=body),
             retitle=True,
+            use_global_ai_policy=use_global_ai_policy,
         )
 
     def build_deps(
@@ -157,7 +171,7 @@ class PostResponseEffectsSupport:
         membership_turn_id: str,
         queue_memory_persistence: Callable[[], None] | None = None,
         queue_skill_review: Callable[[str], Awaitable[None]] | None = None,
-        notify_response_finished: Callable[[float | None], None] | None = None,
+        notify_response_finished: Callable[[float | None, bool], None] | None = None,
         persist_response_event_id: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> PostResponseEffectsDeps:
         """Build the per-response post-effect dependency surface."""
@@ -210,7 +224,11 @@ def _notify_response_finished(
     if deps.notify_response_finished is None:
         return
     try:
-        deps.notify_response_finished(final_delivery_outcome.response_cost_usd)
+        # An owed answer is already committed to the outbox; only delivery is still pending.
+        succeeded = outcome.run_succeeded and (
+            final_delivery_outcome.completed or isinstance(final_delivery_outcome.ending, Owed)
+        )
+        deps.notify_response_finished(final_delivery_outcome.response_cost_usd, succeeded)
     except Exception:
         deps.logger.exception("Failed to notify automations of a finished response", session_id=outcome.session_id)
 
@@ -310,7 +328,8 @@ async def apply_post_response_effects(
             )
 
     if (
-        delivered_thread is not None
+        not outcome.turn_disallows_tools
+        and delivered_thread is not None
         and response_event_id is not None
         and (
             deps.should_queue_thread_summary is None

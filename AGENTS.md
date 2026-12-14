@@ -93,21 +93,15 @@ Design migrations around that assumption rather than adding machinery to coordin
 
 ### Legacy Compatibility Policy
 
-- Isolate substantive historical schemas and representations in `legacy_<subject>.py` beside their current owner.
-  This includes one-time migrations, recurring old-data readers, and diagnostics for retired fields.
-- Keep current-format processing, transactions, locking, validation, authorization, and retries with the current storage or lifecycle owner.
-  Small field defaults can stay with their model when extraction would only add indirection.
-- Each substantive legacy rule must have a nearby source comment whose first line is `# LEGACY_COMPAT: <short description of the legacy format>`.
-  Use one marker per documented rule, including small defaults and compatibility notes kept beside current owners, so `rg -n -F 'LEGACY_COMPAT:' --glob '*.{py,yaml}'` lists them across the repository.
-  Follow the marker with these fields:
-  - `Legacy format`: the old representation and the condition that selects this rule.
-  - `Last legacy release`: the last stable MindRoom release whose native writer or typed model emitted that representation, plus the replacement release and format.
-  - `Handling`: what the current reader, migration, or rejection does and which guarantees it preserves.
-  - `Coverage`: repository-relative regression test paths, preferably exact test node IDs.
-- Verify release provenance from history and tags.
-  The last release that accepted old data is not the last native writer release.
-  State unreleased, unversioned external input, no tagged native model, or schema-based recovery explicitly when no single release cutoff exists.
-- Source comments own each rule's provenance and test references; `docs/architecture/migrations.md` holds only cross-cutting migration decisions and dependency-owned migrations.
+- All storage migrations run eagerly at startup, not on first use; no manual CLI commands or clicks. Readers that fill defaults during regular use (such as `exploration`) are not separate storage migrations. Keep readers for immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs.
+- Ship a Convergence Bridge release that eagerly converts the target formats. Once active deployments have booted it, raise the declared upgrade floor to that tag, replace retired converters with compact, non-destructive `PermanentStartupError` refusals naming the bridge, and delete their `legacy_*.py` modules.
+- Isolate historical schemas (migrations, readers, and retired-field diagnostics) in `legacy_<subject>.py` beside their owner. Keep current-format validation, transactions, locking, authorization, and retries in the owner; small defaults can stay in their model.
+- Mark every substantive legacy rule, including small defaults and notes beside their owner, with one nearby comment starting `# LEGACY_COMPAT: <short description>`. Include:
+  - `Legacy format`: the old representation and when it applies.
+  - `Last legacy release`: the last stable native writer or typed model and its replacement release/format. Verify tags and history, not the last reader. Note unreleased, unversioned external input, no tagged model, or schema-based recovery explicitly.
+  - `Handling`: conversion, read, or refusal and its guarantees.
+  - `Coverage`: repo-relative regression tests, preferably node IDs.
+- Source comments own rule provenance; [migration architecture](docs/architecture/migrations.md) owns cross-cutting and dependency rules. Find rules with `rg -n -F 'LEGACY_COMPAT:' --glob '*.{py,yaml}'`.
 
 ### Security Trust Model
 
@@ -169,7 +163,7 @@ Update that page in the same PR when a change alters the trust model or anything
 ### Step 4: Testing & Quality
 
 - **Test at the Owning Seam**: New behavior tests target the collaborator seam that owns the behavior (`ResponseRunner`, `DeliveryGateway`, `TurnPolicy`, `TurnIngress`, `TurnDispatcher`, `CoalescingGate`, `IngressValidator`, `EditRegenerator`), not the `AgentBot` facade.
-  Fake collaborators through the conftest seam installers (`install_generate_response_mock`, `install_send_response_mock`, `replace_edit_regenerator_deps`, and `install_model_providers` for models) or the `*Deps` dataclasses, never by assigning mocks onto bot attributes.
+  Fake collaborators through the test support seam installers (`install_generate_response_mock`, `install_send_response_mock`, `replace_edit_regenerator_deps`, and `install_model_providers` for models) or the `*Deps` dataclasses, never by assigning mocks onto bot attributes.
   A test needing more than 3 patches likely tests through the wrong seam.
   Genuinely end-to-end tests belong in the slim integration files (`test_multi_agent_bot.py`, `test_threading_error.py`), which stay small by design.
 - **Grid and Flow Tests**: A feature that adds a new kind of actor or room adds an actor × ingress-path grid test and at least one multi-step flow test asserting the end state, as in `tests/contacts/test_actor_paths.py` and `tests/contacts/test_scenarios.py`.
@@ -208,16 +202,16 @@ Coding model training data often lags recent releases, so never trust memorized 
 | Anthropic | Max intelligence | Claude Fable 5.2 | `claude-fable-5-2` |
 | Anthropic | Flagship default | Claude Opus 5.5 | `claude-opus-5-5` |
 | Anthropic | Fast / cheap | Claude Haiku 5.5 | `claude-haiku-5-5` |
-| OpenAI | Frontier default | GPT-6.2 Astra | `gpt-6.2-astra` |
+| OpenAI | Frontier default | GPT-6.3 Astra | `gpt-6.3-astra` |
 | OpenAI | Balanced | GPT-6.2 Sol | `gpt-6.2-sol` |
 | OpenAI | Fast | GPT-6.1 Terra | `gpt-6.1-terra` |
 | OpenAI | Cheap / high-volume | GPT-6 Luna | `gpt-6-luna` |
 | OpenAI Codex ChatGPT login | Default via Codex CLI | GPT-6.2 Sol | `gpt-6.2-sol` |
-| OpenAI Codex ChatGPT login | Frontier via Codex CLI | GPT-6.2 Astra | `gpt-6.2-astra` |
+| OpenAI Codex ChatGPT login | Frontier via Codex CLI | GPT-6.3 Astra | `gpt-6.3-astra` |
 | OpenAI Codex ChatGPT login | Fast via Codex CLI | GPT-6.1 Terra | `gpt-6.1-terra` |
 | OpenAI Codex ChatGPT login | Cheap / high-volume via Codex CLI | GPT-6 Luna | `gpt-6-luna` |
 | DeepSeek (OpenRouter) | Fast / cheap | DeepSeek V4.1 Flash | `deepseek/deepseek-v4.1-flash-1017` |
-| Z.ai (GLM Coding Plan) | Flagship | GLM-5.4 | `glm-5.4` |
+| Z.ai (Model API / Coding Plan) | Flagship | GLM-5.4 | `glm-5.4` |
 | OpenAI | Image generation / editing | GPT Image 2.6 Sunburst | `gpt-image-2.6-sunburst` |
 | OpenAI | File transcription | GPT Transcribe | `gpt-transcribe` |
 | OpenAI | Full-duplex voice calls | GPT-Live-1.1 | `gpt-live-1.1` |
@@ -227,12 +221,12 @@ Coding model training data often lags recent releases, so never trust memorized 
 | Google (Gemini API) | Flagship / top intelligence | Gemini 4 Neon | `gemini-4-neon` |
 | Google (Gemini API) | Long-horizon deep verification | Gemini 4 Carbon | `gemini-4-carbon` |
 | Google (Gemini API) | Standard text / coding | Gemini 4 Hydrogen | `gemini-4-hydrogen` |
-| Google (Gemini API) | Image generation / editing | Nano Banana 2.1 | `gemini-nano-banana-2.1` |
+| Google (Gemini API) | Image generation / editing | Nano Banana 3 | `gemini-nano-banana-3` |
 | Google (Gemini API) | Embeddings for `google` | Gemini Embedding 2 | `gemini-embedding-2` |
 
-Model IDs were checked against the provider and Codex model catalogs on November 28, 2026.
-`glm-5.4` is available on the GLM Coding Plan endpoint (`https://api.z.ai/api/coding/paas/v4`), while OpenRouter (`z-ai/glm-5.3`) and the general Z.ai Model API (`glm-5.3`) do not serve GLM-5.4 yet.
-OpenAI has not released GPT-6.1 Luna or GPT-6.2 Luna, so `gpt-6-luna` remains its cheap / high-volume tier.
+Model IDs were checked against the provider and Codex model catalogs on December 11, 2026.
+Z.ai serves `glm-5.4` on its Model API (`https://api.z.ai/api/paas/v4`) and GLM Coding Plan (`https://api.z.ai/api/coding/paas/v4`); OpenRouter uses `z-ai/glm-5.4`.
+OpenAI has not released a newer Luna than `gpt-6-luna`.
 OpenRouter uses `anthropic/claude-fable-5.2`, and the direct Anthropic and Vertex APIs use `claude-fable-5-2`.
 `bedrock_claude` (bedrock-mantle) uses `anthropic.claude-fable-5-1`: Bedrock serves Fable 5.2 only on `bedrock-runtime`.
 Likewise, OpenRouter uses `anthropic/claude-opus-5.5` and `anthropic/claude-sonnet-5.5`, and Bedrock uses `anthropic.claude-opus-5-5` and `anthropic.claude-sonnet-5-5`.
@@ -246,9 +240,9 @@ Do not assume `@default` or dated `@...` suffixes are universally required for V
 For Gemini API work, prefer `gemini-4-neon` as the top frontier model (it beats `gemini-4-carbon` on intelligence and coding benchmarks at lower latency and cost), `gemini-4-hydrogen` for fast everyday text and coding, and `gemini-4-carbon` only for long-horizon deep verification.
 The Google rows above are for the Gemini API / AI Studio `google` provider, not for Vertex AI.
 For `vertexai`, verify the current Vertex AI docs instead of assuming Gemini API names or defaults carry over unchanged.
-Current [Vertex AI image docs](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/image-generation) document `gemini-nano-banana-2.1`, `gemini-3-pro-image`, `gemini-3.1-flash-image`, and `gemini-3.1-flash-lite-image`; `gemini-nano-banana-2.1` serves only the `global` location.
+Current [Vertex AI image docs](https://docs.cloud.google.com/gemini/platform/models/capabilities/image-generation) document `gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `gemini-3-pro-image`, `gemini-3.1-flash-image`, and `gemini-3.1-flash-lite-image`; `gemini-nano-banana-3` serves only the `global` location.
 For Google image work, use the official product name from the docs for the provider surface you are editing.
-Gemini API docs call `gemini-nano-banana-2.1` Nano Banana 2.1, while Vertex AI docs use their own product naming and model tables.
+Gemini API docs call `gemini-nano-banana-3` Nano Banana 3, while Vertex AI docs use their own product naming and model tables.
 
 ## 5. Architecture
 

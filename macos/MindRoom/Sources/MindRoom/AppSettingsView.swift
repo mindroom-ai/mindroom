@@ -3,7 +3,6 @@ import SwiftUI
 struct AppSettingsView: View {
     @ObservedObject var runner: MindRoomCommandRunner
     @ObservedObject var chatPreferences: ChatWebsitePreferences
-    @ObservedObject var desktop = DesktopControlStore.shared
     @State private var startAtLogin = LoginItemController.shared.isEnabled
     @State private var loginTitle = LoginItemController.shared.menuTitle
     @State private var errorMessage: String?
@@ -21,12 +20,10 @@ struct AppSettingsView: View {
             }
             AppSectionCard {
                 Toggle("Open menu bar app at login", isOn: Binding(
-                    get: { startAtLogin || desktop.willGrantFullControl },
+                    get: { startAtLogin },
                     set: { _ in toggleLogin() }
-                )).disabled(!LoginItemController.shared.canToggle || desktop.willGrantFullControl)
-                Text(desktop.willGrantFullControl
-                     ? "Full control of this Mac needs MindRoom to open at login. Turn full control off in Computer access to change this."
-                     : "Starts quietly in the menu bar. Local agents have their own background service; computer access starts only when you choose.")
+                )).disabled(!LoginItemController.shared.canToggle)
+                Text("Starts quietly in the menu bar. Local agents have their own background service.")
                     .font(.callout).foregroundStyle(.secondary)
                 if !LoginItemController.shared.canToggle {
                     Text(loginTitle).font(.callout)
@@ -50,7 +47,7 @@ struct AppSettingsView: View {
             }
             AppSectionCard {
                 Text("Updates").font(.headline)
-                Text("App updates include the computer-access helper. The local-agent runtime updates separately to the version that matches this app.").foregroundStyle(.secondary)
+                Text("The local-agent runtime updates separately to the version that matches this app.").foregroundStyle(.secondary)
                 if let reason = runner.localSetup.runtimeUpdateReason {
                     Text(reason).foregroundStyle(.orange)
                 }

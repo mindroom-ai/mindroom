@@ -17,6 +17,8 @@ from mindroom.judgment.state import MAX_REQUEST_BYTES, JudgmentRequest
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+__all__ = ["SHARED_CAPACITY", "JudgmentCapacity", "run_judgment", "run_judgment_thread"]
+
 
 @dataclass(slots=True)
 class _CapacityLease:

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG
 from mindroom.orchestration import entity_fleet
 from mindroom.orchestration.entity_fleet import EntityFleet, EntityFleetHooks, EntityStartResults
 from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN, SYNC_RESTART_SHUTDOWN, ResponseShutdownTimeoutError
@@ -271,7 +271,7 @@ async def test_only_a_restart_marks_its_sync_cancellation_and_other_entities_kee
     await harness.fleet.stop({"restarted"})
     await harness.fleet.remove({"removed"})
 
-    assert restarted.sync_cancel_args == (SYNC_RESTART_CANCEL_MSG,)
+    assert restarted.sync_cancel_args == (_SYNC_RESTART_CANCEL_MSG,)
     assert removed.sync_cancel_args == ()
     assert kept.sync_cancel_args is None
     assert kept.running

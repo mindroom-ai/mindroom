@@ -21,10 +21,12 @@ from mindroom.approval import manager as approval_manager
 from mindroom.approval import plugin_decisions
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
+from mindroom.approval.tool_approval import handle_matrix_approval_action
 from mindroom.config.main import Config
-from mindroom.event_journal import ApprovalDecision, approval_calls
+from mindroom.event_journal import approval_calls
+from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
-from mindroom.hooks import HookRegistry, HookRegistryState
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_api import (
     EVENT_APPROVAL_DECIDED,
@@ -48,13 +50,10 @@ from mindroom.tool_system.invocation import ToolCall
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.access_schema_support import joined_members_response
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    bind_runtime_paths,
-    handle_card_response_for_test,
-    install_bots,
-    test_runtime_paths,
-)
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.approvals import handle_card_response_for_test
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.config_reload import install_bots
 from tests.test_orchestrator_runtime import _matrix_free_startup, _startable_bot
 from tests.test_scheduled_tool_approval import _schedule
 from tests.test_tool_approval_grants import _JOB_DECISION_WAIT_SECONDS, _approve, _card, _job_call, _manager, _stop
@@ -66,7 +65,9 @@ if TYPE_CHECKING:
 
     from mindroom.approval.manager import ApprovalActionResult, ApprovalManager
     from mindroom.approval.tool_approval import MatrixApprovalAction
-    from mindroom.event_journal import ApprovalCardView, BackgroundApprovalDecision, CallKey, EventJournalStore
+    from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey
+    from mindroom.event_journal.approval_cards import ApprovalCardView
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.runtime_protocols import OrchestratorRuntime
 
 pytestmark = pytest.mark.asyncio
@@ -441,7 +442,7 @@ async def test_a_concurrent_decision_or_expiry_is_not_reported_as_decided_by_the
     journal, manager, heard = approvals
     operation = approval_binding(approval_runtime.config)
     card_id = await _card(journal, manager, "first", operation=operation, expires_at_ns=_CARD_DEADLINE_NS)
-    handle_action = approval_inbound.handle_matrix_approval_action
+    handle_action = handle_matrix_approval_action
 
     async def race_with_action(
         action: MatrixApprovalAction,
@@ -771,7 +772,7 @@ async def test_orchestrator_binds_approval_decisions_at_startup_publication(
         await _assert_approval_decisions_unbound()
         phases.append(phase)
 
-    async def initialize() -> None:
+    async def initialize(**_kwargs: object) -> None:
         orchestrator._configure_approval_store_transport()
         await check_starting("transport")
         bot = _startable_bot("code", start=AsyncMock(side_effect=partial(check_starting, "bot start")))

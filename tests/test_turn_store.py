@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -13,8 +15,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mindroom import constants
 from mindroom import reply_lifecycle as rl
+from mindroom import run_metadata_keys
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -68,26 +70,23 @@ from mindroom.turn_store import (
     _RecoveryGap,
 )
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    build_unseen_context_messages_for_test,
-    make_visible_message,
-    request_envelope,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.history_helpers import compact_runs, stored_run_ids, summary_rows_of
-from tests.journal_helpers import admit_room_event
+from tests.journal_helpers import PlanRecorder, admit_room_event, sqlite_plan_database
 from tests.redaction_helpers import remove_redacted_history_like_next_response
 from tests.reply_turn_helpers import runner_for
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.session_storage.agno_layout import write_agno_database
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_inputs import request_envelope
+from tests.support.turn_mocks import make_visible_message
+from tests.support.turn_preparation import build_unseen_context_messages_for_test
 from tests.test_edit_regenerator import _reply
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.session_storage.store import ConversationStore
 
@@ -254,8 +253,8 @@ def _with_legacy_seen_event_ids(session: ConversationSession, event_ids: Iterabl
 def _legacy_compacted_event_ids(run: RunRecord) -> list[str]:
     """Return the ids the destructive compactor preserved for one compacted run."""
     metadata = run.metadata or {}
-    event_ids = list(metadata.get(constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY, []))
-    revisions = metadata.get(constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY) or {}
+    event_ids = list(metadata.get(run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY, []))
+    revisions = metadata.get(run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY) or {}
     event_ids.extend(revision[1] for revision in revisions.values())
     return event_ids
 
@@ -627,7 +626,7 @@ async def test_edit_registration_after_retention_evicted_the_turn_finds_nothing(
 ) -> None:
     """An edit that loaded a turn retention has since evicted registers nothing and takes the missing-turn path."""
     store = await _store(journal_store)
-    with patch.object(turn_rows.time, "time", return_value=time.time() - 40 * 24 * 60 * 60):
+    with patch.object(time, "time", return_value=time.time() - 40 * 24 * 60 * 60):
         await store.record_turn(_in_room(TurnRecord.create(["$old"])))
     loaded = await store.get_turn_record_after_writes("$old")
     assert loaded is not None
@@ -979,9 +978,9 @@ async def test_editing_a_folded_turn_beside_a_redacted_one_leaves_no_runs_or_sum
             agent_id="agent",
             session_id=target.session_id,
             metadata={
-                constants.MATRIX_EVENT_ID_METADATA_KEY: event_id,
-                constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [event_id],
-                constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [event_id],
+                run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: event_id,
+                run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [event_id],
+                run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [event_id],
             },
         )
 
@@ -1032,9 +1031,9 @@ async def test_editing_a_team_turn_removes_the_team_history_of_an_earlier_redact
             team_id="team_general",
             session_id=target.session_id,
             metadata={
-                constants.MATRIX_EVENT_ID_METADATA_KEY: event_id,
-                constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [event_id],
-                constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [event_id],
+                run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: event_id,
+                run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [event_id],
+                run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: [event_id],
             },
         )
 
@@ -1083,8 +1082,8 @@ async def test_an_edit_keeps_the_runs_its_own_regeneration_stored(
         session_id=target.session_id,
         status=RunStatus.cancelled,
         metadata={
-            constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$a"],
-            constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$a": [10, answered_edit]},
+            run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$a"],
+            run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$a": [10, answered_edit]},
         },
     )
     storage = _seeded_storage_with_runs(
@@ -1128,9 +1127,9 @@ async def test_edit_then_redaction_never_replays_the_old_causal_suffix(
                 agent_id="agent",
                 session_id=target.session_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$source",
-                    constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$source"],
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$source"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$source",
+                    run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$source"],
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$source"],
                 },
             ),
             RunRecord(
@@ -1138,9 +1137,9 @@ async def test_edit_then_redaction_never_replays_the_old_causal_suffix(
                 agent_id="agent",
                 session_id=target.session_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$dependent",
-                    constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$dependent"],
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$dependent"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$dependent",
+                    run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$dependent"],
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$dependent"],
                 },
             ),
         ],
@@ -1170,9 +1169,9 @@ async def test_edit_then_redaction_never_replays_the_old_causal_suffix(
             agent_id="agent",
             session_id=target.session_id,
             metadata={
-                constants.MATRIX_EVENT_ID_METADATA_KEY: "$source",
-                constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$source"],
-                constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$source"],
+                run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$source",
+                run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$source"],
+                run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$source"],
             },
         ),
         record_usage=False,
@@ -1200,9 +1199,9 @@ async def test_prepare_redaction_removes_runs_that_consumed_the_source(
                 agent_id="agent",
                 session_id=target.session_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$later",
-                    constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$later"],
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$later",
+                    run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$later"],
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
                 },
             ),
         ],
@@ -1249,8 +1248,8 @@ async def test_each_history_scope_that_read_a_redacted_source_drops_it_when_open
                 session_id=target.session_id,
                 team_id=team_scope.scope_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$later",
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$later",
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
                 },
             ),
         ],
@@ -1315,8 +1314,8 @@ async def test_another_requesters_private_scope_drops_a_redacted_source_when_ope
                 session_id=target.session_id,
                 team_id=team_scope.scope_id,
                 metadata={
-                    constants.MATRIX_EVENT_ID_METADATA_KEY: "$later",
-                    constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
+                    run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$later",
+                    run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: ["$user_msg", "$later"],
                 },
             ),
         ],
@@ -1431,7 +1430,7 @@ async def test_prepare_redaction_invalidates_legacy_compacted_replay(
                 run_id="post-compaction",
                 agent_id="agent",
                 session_id=target.session_id,
-                metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: "$post-compaction"},
+                metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$post-compaction"},
             ),
         ],
         summary=ScopeSummary(text="The user disclosed REDACTED_SECRET.", updated_at=_EPOCH),
@@ -1590,7 +1589,7 @@ async def test_redaction_cleanup_keeps_context_after_colliding_alias_projection(
                 run_id="human-run",
                 agent_id="agent",
                 session_id=target.session_id,
-                metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: human_event_id},
+                metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: human_event_id},
             ),
         ],
         summary=ScopeSummary(text="contains REDACTED_SECRET", updated_at=_EPOCH),
@@ -1652,7 +1651,7 @@ async def test_active_ad_hoc_team_redaction_uses_pending_response_scope(
                 run_id="team-run",
                 session_id=target.session_id,
                 team_id=scope.scope_id,
-                metadata={constants.MATRIX_EVENT_ID_METADATA_KEY: "$user_msg"},
+                metadata={run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$user_msg"},
             ),
         ],
     )
@@ -1908,8 +1907,8 @@ async def test_build_run_metadata_normalizes_discovery_aliases(journal_store: Ev
     metadata = store.build_run_metadata(turn_record)
 
     assert metadata == {
-        constants.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$first", "$anchor"],
-        constants.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY: ["$selection"],
+        run_metadata_keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$first", "$anchor"],
+        run_metadata_keys.MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY: ["$selection"],
     }
 
 
@@ -2169,8 +2168,8 @@ async def test_deleted_edit_cannot_enter_reopened_model_history(  # noqa: PLR091
         session_id=target.session_id,
         messages=[Message(role="user", content="DELETED_EDIT_MARKER")],
         metadata={
-            constants.MATRIX_EVENT_ID_METADATA_KEY: "$user_msg",
-            constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [10, "$physical-edit"]},
+            run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$user_msg",
+            run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [10, "$physical-edit"]},
         },
     )
     visible = replace(
@@ -2242,7 +2241,7 @@ async def test_deleted_edit_cannot_enter_reopened_model_history(  # noqa: PLR091
             config=Config(),
         )
         edited.messages = list(turn.in_request_order())
-        edited.metadata = {constants.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: consumed}
+        edited.metadata = {run_metadata_keys.MATRIX_SEEN_EVENT_IDS_METADATA_KEY: consumed}
         await store.record_turn(original)
     session = ConversationSession(
         kind="agent",
@@ -2352,7 +2351,7 @@ async def test_deleted_noncurrent_edit_preserves_independent_surviving_run(
         agent_id="agent",
         session_id=target.session_id,
         metadata={
-            constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [20, "$surviving-edit"]},
+            run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [20, "$surviving-edit"]},
         },
     )
     session = ConversationSession(kind="agent", session_id=target.session_id, owner_id="agent", runs=[newest])
@@ -2596,8 +2595,8 @@ async def test_legacy_compacted_revision_uses_retained_owner_on_cold_reopen(
         agent_id="agent",
         session_id=target.session_id,
         metadata={
-            constants.MATRIX_EVENT_ID_METADATA_KEY: "$later",
-            constants.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [10, "$physical-edit"]},
+            run_metadata_keys.MATRIX_EVENT_ID_METADATA_KEY: "$later",
+            run_metadata_keys.MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$user_msg": [10, "$physical-edit"]},
         },
     )
     session = ConversationSession(
@@ -2772,6 +2771,180 @@ async def test_prepared_voice_checkpoint_retention_follows_unsettled_sources(
     restored = await _store(journal_store)
     assert (await restored.prepared_voice_for_source("$voice") is not None) == (state == "pending")
     assert (await restored.get_turn_record("$voice") is not None) == (state != "settled")
+
+
+def _reference_retention(
+    transaction: Transaction,
+    agent_name: str,
+    *,
+    now: float,
+    max_age_seconds: float,
+    max_turns: int,
+    unsettled: frozenset[str],
+) -> turn_rows._RetentionPlan:
+    """The original retention algorithm over all of the agent's rows."""
+    keys = [
+        str(row["turn_key"])
+        for row in transaction.fetchall("SELECT turn_key FROM turns WHERE agent_name = ?", (agent_name,))
+    ]
+    loaded = turn_rows._load_rows(transaction, agent_name, keys)
+    needed = turn_rows._required(transaction, agent_name, loaded.values(), unsettled)
+    ordered = sorted(loaded.values(), key=lambda rows: (rows.turn.updated_at, rows.turn.turn_key))
+    fresh = [rows for rows in ordered if rows.turn.turn_key in needed or now - rows.turn.updated_at < max_age_seconds]
+    if len(fresh) > max_turns:
+        ordinary = [rows for rows in fresh if rows.turn.turn_key not in needed]
+        kept_ordinary = ordinary[-max_turns:] if max_turns else []
+        fresh = [rows for rows in fresh if rows.turn.turn_key in needed] + kept_ordinary
+    kept = {rows.turn.turn_key for rows in fresh}
+    return turn_rows._RetentionPlan(
+        dropped={key: loaded[key].turn.updated_at for key in keys if key not in kept},
+        cleared={rows.turn.turn_key: rows.turn.updated_at for rows in fresh if turn_rows._clearable(rows, unsettled)},
+    )
+
+
+def _seed_retention_turns(tx: Transaction, agent_name: str) -> None:
+    voice_json = json.dumps(PreparedVoiceSource.from_content("prepared", {"body": "prepared"}).to_record())
+
+    def insert(
+        key: str,
+        updated_at: float,
+        *,
+        completed: bool = False,
+        voice: bool = False,
+        owner: bool = False,
+        target: bool = False,
+        alias: bool = False,
+        revision: bool = False,
+    ) -> None:
+        source = f"${key}"
+        turn = turn_rows._Turn(
+            key,
+            source,
+            ROOM,
+            completed,
+            updated_at,
+            response_owner=agent_name if owner else None,
+            conversation_target_json=json.dumps(MessageTarget.resolve(ROOM, None, source).to_metadata())
+            if target
+            else None,
+        )
+        sources = [turn_rows._Source(source, prepared_voice_json=voice_json if voice else None)]
+        aliases = ["$alias"] if alias else []
+        revisions = [turn_rows._Revision("$revision", source, 10)] if revision else []
+        turn_rows._insert_rows(tx, agent_name, turn_rows._Rows(turn, sources, aliases, revisions))
+
+    for completed, kind in product((False, True), ("source", "alias", "revision")):
+        key = f"{'done' if completed else 'pending'}-{kind}"
+        insert(key, 90, completed=completed, alias=kind == "alias", revision=kind == "revision")
+        if not completed:
+            tx.execute(
+                "INSERT INTO event_redactions (agent_name, room_id, event_id) VALUES (?, ?, ?)",
+                (agent_name, ROOM, f"${key}"),
+            )
+    insert("replayable", 50)
+    insert("tie-z", 90, completed=True)
+    insert("tie-é", 90, completed=True)
+    insert("voice", 95, voice=True)
+    insert("owner-only", 90, voice=True, owner=True, alias=True)
+    insert("target-only", 90, voice=True, target=True)
+    insert("response-intent", 60, voice=True, owner=True, target=True)
+
+
+@pytest.mark.asyncio
+async def test_candidate_retention_is_equivalent_to_planning_over_every_row(journal_store: EventJournalStore) -> None:
+    """Age boundaries, ties, and needed turns do not change the ordinary count allowance."""
+    records = journal_store.turn_records("agent")
+    await records.write(_seed_retention_turns)
+
+    def compare(tx: Transaction, agent_name: str) -> None:
+        pending = ("$pending-source", "$done-source", "$alias", "$revision", "$voice")
+        pending_sets = ((), *((event_id,) for event_id in pending), pending)
+        for age, cap, event_ids in product((0, 10, 11, 51), (0, 1, 4, 20), pending_sets):
+            unsettled = frozenset(event_ids)
+            planned = turn_rows._plan_retention(
+                tx,
+                agent_name,
+                now=100,
+                max_age_seconds=age,
+                max_turns=cap,
+                unsettled=unsettled,
+            )
+            expected = _reference_retention(
+                tx,
+                agent_name,
+                now=100,
+                max_age_seconds=age,
+                max_turns=cap,
+                unsettled=unsettled,
+            )
+            assert planned == expected, (age, cap, event_ids)
+
+    await records.read(compare)
+
+    with patch.object(turn_rows, "_load_rows", wraps=turn_rows._load_rows) as load:
+        plan = await records.read(
+            turn_rows._plan_retention,
+            now=100,
+            max_age_seconds=51,
+            max_turns=20,
+            unsettled=frozenset({"$voice"}),
+        )
+    assert {key for call in load.call_args_list for key in call.args[2]} == {"voice", "owner-only", "target-only"}
+    assert plan.dropped == {}
+    assert plan.cleared == {"owner-only": 90, "target-only": 90}
+
+
+@pytest.mark.asyncio
+async def test_retention_does_not_apply_a_stale_drop_or_clear(journal_store: EventJournalStore) -> None:
+    """The writer rejects a planned drop or clear if the turn has since changed."""
+    records = journal_store.turn_records("agent")
+    await records.write(_seed_retention_turns)
+    unsettled: frozenset[str] = frozenset()
+    plan = await records.read(turn_rows._plan_retention, now=100, max_age_seconds=51, max_turns=0, unsettled=unsettled)
+    assert "done-source" in plan.dropped
+    assert "owner-only" in plan.cleared
+
+    def touch_then_apply(tx: Transaction, agent_name: str) -> None:
+        tx.execute(
+            "UPDATE turns SET updated_at = ? WHERE agent_name = ? AND turn_key IN (?, ?)",
+            (101, agent_name, "done-source", "owner-only"),
+        )
+        assert turn_rows._drop_unchanged(tx, agent_name, plan.dropped, unsettled=unsettled) == len(plan.dropped) - 1
+        assert (
+            turn_rows._clear_settled_voice(tx, agent_name, plan.cleared, unsettled=unsettled) == len(plan.cleared) - 1
+        )
+        loaded = turn_rows._load_rows(tx, agent_name, ("done-source", "owner-only", "target-only"))
+        assert loaded["done-source"].turn.completed
+        assert loaded["owner-only"].sources[0].prepared_voice_json is not None
+        assert loaded["target-only"].sources[0].prepared_voice_json is None
+
+    await records.write(touch_then_apply)
+
+
+def test_retention_uses_narrow_indexes_for_age_and_prepared_voice(tmp_path: Path) -> None:
+    """Retention reads age and completion from a covering index, then finds voice candidates without scanning sources."""
+    with sqlite_plan_database(tmp_path / "retention-plan.db") as database:
+        recorder = PlanRecorder(database)
+        (turn_plan,) = recorder.record(
+            lambda tx: turn_rows._plan_retention(
+                tx,
+                "agent",
+                now=100,
+                max_age_seconds=50,
+                max_turns=20,
+                unsettled=frozenset(),
+            ),
+        )
+        (voice_plan,) = recorder.record(lambda tx: tx.fetchall(turn_rows._CLEARABLE_VOICE_CANDIDATES, ("agent",)))
+
+    assert "SEARCH turns USING COVERING INDEX turns_retention (agent_name=?)" in turn_plan, turn_plan
+    assert voice_plan.startswith(
+        (
+            "SEARCH s USING INDEX turn_sources_prepared_voice (agent_name=?)",
+            "SEARCH s USING COVERING INDEX turn_sources_prepared_voice (agent_name=?)",
+        ),
+    ), voice_plan
+    assert "(agent_name=? AND turn_key=?)" in voice_plan, voice_plan
 
 
 async def _edited(

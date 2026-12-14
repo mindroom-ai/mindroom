@@ -9,21 +9,31 @@ from typing import TYPE_CHECKING
 
 from mindroom.constants import resolve_session_state_root
 from mindroom.history.storage import new_scope_session
-from mindroom.llm.usage import HelperUsage
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
-from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME, request_usage
+from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.llm.runs import RunRecord
+    from mindroom.llm.usage import HelperUsage
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
     from mindroom.usage.storage import IndependentUsageKind
+
+__all__ = [
+    "HelperUsageOwner",
+    "get_helper_usage_owner",
+    "helper_usage_context",
+    "helper_usage_owner_context",
+    "record_helper_usage",
+    "record_system_usage",
+]
 
 
 @dataclass(frozen=True)
@@ -69,7 +79,7 @@ def helper_usage_owner_context(owner: HelperUsageOwner | None) -> Iterator[None]
 
 
 async def record_helper_usage(
-    usage: HelperUsage,
+    usage: HelperUsage | RunRecord,
     *,
     owner: HelperUsageOwner,
     kind: IndependentUsageKind,
@@ -86,31 +96,7 @@ async def record_helper_usage(
             usage=usage,
             initial_session=owner.initial_session,
         ),
-    )
-
-
-async def record_run_usage(
-    run: RunRecord,
-    *,
-    owner: HelperUsageOwner,
-    kind: IndependentUsageKind,
-    requester_id: str | None,
-) -> None:
-    """Keep the usage of a helper that ran as a whole agent run: a workflow participant's turn or a skill review."""
-    await record_helper_usage(_run_usage(run), owner=owner, kind=kind, requester_id=requester_id)
-
-
-def _run_usage(run: RunRecord) -> HelperUsage:
-    """Return the usage of ``run``: its model, time, and metrics, with each request its messages answered."""
-    assert run.metrics is not None
-    return HelperUsage(
-        run_id=run.run_id,
-        model=run.model,
-        provider=run.model_provider,
-        metrics=run.metrics,
-        requests=tuple(request for message in run.messages if (request := request_usage(message)) is not None),
-        created_at=run.created_at,
-        provider_calls=tuple(run.provider_calls),
+        session_id=owner.session_id,
     )
 
 
@@ -119,8 +105,10 @@ async def record_system_usage(
     *,
     runtime_paths: RuntimePaths,
     kind: IndependentUsageKind,
+    requester_id: str | None = None,
+    config: Config | None = None,
 ) -> None:
-    """Persist one internal provider result under an admin-only, content-free source that names no requester."""
+    """Persist a provider result under an admin-only source; pass config when startup hasn't pinned a backend."""
     try:
         session_root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
         owner = HelperUsageOwner(
@@ -128,10 +116,12 @@ async def record_system_usage(
                 SYSTEM_USAGE_STORAGE_NAME,
                 session_root / SYSTEM_USAGE_STORAGE_NAME,
                 SYSTEM_USAGE_OWNER,
+                runtime_paths=runtime_paths,
+                config=config,
             ),
             session_id=kind,
             initial_session=new_scope_session(session_id=kind, scope=SYSTEM_USAGE_OWNER),
         )
-        await record_helper_usage(usage, owner=owner, kind=kind, requester_id=None)
+        await record_helper_usage(usage, owner=owner, kind=kind, requester_id=requester_id)
     except Exception as exc:
         logger.warning("system_usage_recording_failed", kind=kind, error_type=type(exc).__name__)

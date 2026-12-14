@@ -50,7 +50,10 @@ def contains_cache_marker(body: object) -> bool:
         return False
 
     def marked_blocks(blocks: object) -> bool:
-        return isinstance(blocks, (list, tuple)) and any(has_cache_marker(block) for block in blocks)
+        return isinstance(blocks, (list, tuple)) and any(
+            has_cache_marker(block) or (isinstance(block, Mapping) and marked_blocks(block.get("content")))
+            for block in blocks
+        )
 
     messages = body.get("messages")
     return (

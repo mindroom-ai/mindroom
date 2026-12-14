@@ -25,18 +25,23 @@ from mindroom.history import native_checkpoint
 from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import compact_idle_scope
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
-from mindroom.history.native import configure_native_history, restore_native_history, with_native_history
+from mindroom.history.native import (
+    configure_native_history,
+    native_history_route,
+    restore_native_history,
+    with_native_history,
+)
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import compaction_marker
 from mindroom.history.request_messages import TurnMessages, replayed_history, scope_history_messages
-from mindroom.history.request_size import request_sizer
+from mindroom.history.request_size import RequestSizer, request_sizer
 from mindroom.history.runtime import (
     _ScopeCompactionLifecycleResult,
     finalize_history_preparation,
     prepare_scope_history,
 )
 from mindroom.history.session_context import ScopeSessionContext
-from mindroom.history.storage import read_scope_state, with_force_compaction
+from mindroom.history.storage import persist_native_after_checkpoint, read_scope_state
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import CompactionSummaryIncompleteError, SummaryBudgetExceededError
 from mindroom.history.summary_fork import remember_fork_frame, warm_frame_key
@@ -47,10 +52,14 @@ from mindroom.history.types import (
     CompactionOutcome,
     HistoryScope,
     ScopeSummary,
+    with_force_compaction,
 )
-from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, CompactionHookContext, HookRegistry, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.errors import ModelSafeguardRefusal
-from mindroom.llm.messages import EMPTY_META, Message, MessageMeta
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, complete
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
@@ -62,20 +71,20 @@ from mindroom.native_compaction import (
     extract_native_checkpoint,
     iter_readable_checkpoints,
     native_replay,
-    native_replay_messages,
     replay_basis,
     request_replay_basis,
 )
-from mindroom.providers.assistant_turn import stamp_model
-from mindroom.providers.openai.responses_wire import conversation_digest
+from mindroom.providers.anthropic.native_compaction import native_replay_messages_for_route
+from mindroom.providers.assistant_turn import _stamp_model
+from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
+from mindroom.providers.openai.responses_wire import _responses_replay, conversation_digest
 from mindroom.providers.registry import build_model_provider
 from mindroom.run_storage import RunStorage
+from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_state_storage
 from mindroom.session_storage.schema import quote_identifier
-from mindroom.session_storage.summary_rows import latest_top_level_seq
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.agent_loop.helpers import run_loop, spec
-from tests.conftest import install_model_providers, request_frame, runtime_paths_for, seed_session
 from tests.fakes.scripted_model import tool_call
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import (
@@ -104,13 +113,16 @@ from tests.providers.anthropic_family_support import (
 from tests.providers.bare_adapter import bare_adapter
 from tests.providers.golden_support import Wire, streamed_reply
 from tests.providers.openai_family_support import openai_family_adapter, responses_adapter
+from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_preparation import request_frame
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Sequence
+    from collections.abc import Iterator, Sequence
     from pathlib import Path
 
     from mindroom.config.main import Config
-    from mindroom.history.compaction import CompactionCommitGuard
     from mindroom.history.request_size import RequestFrame
     from mindroom.history.runtime import PreparedScopeHistory
     from mindroom.history.types import (
@@ -119,6 +131,7 @@ if TYPE_CHECKING:
         NativeHistory,
         PreparedHistoryState,
     )
+    from mindroom.hooks.context import CompactionHookContext
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import RunRecord
     from mindroom.providers.anthropic.messages import ClaudeProvider
@@ -451,7 +464,7 @@ async def _prepare_after_native_answer(
     answer = Message(role="assistant", content="Ready", metrics=MessageMetrics(tokens=TokenCounts(input_tokens=30000)))
     stamp_request_identity(answer, model, ModelRequest(messages=(transcript,), native_compaction=settings))
     record_native_checkpoint(answer, _CHECKPOINT if checkpoint else [], settings)
-    stamp_model(answer, model.identity)
+    _stamp_model(answer, model.identity)
     run = _completed_run("old", messages=[transcript, answer])
     run.model = model.identity.id
     run.model_provider = model.identity.provider
@@ -570,7 +583,7 @@ async def test_proxy_replay_budget_counts_tokens_and_discards_stored_chain(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["normal", "manual", "bounded", "custom_summary", "disabled", "built_in", "scheduled"],
+    ["normal", "manual", "bounded", "custom_summary", "disabled", "built_in", "scheduled", "ephemeral"],
 )
 @pytest.mark.parametrize("authored_claude", [False, True])
 async def test_native_activation_respects_history_policy(
@@ -624,6 +637,12 @@ async def test_native_activation_respects_history_policy(
         config,
         ScopeSessionContext(_SCOPE, db, session, "session", storage_factory=lambda: db),
         allow_native_compaction=case != "scheduled",
+        frame=replace(
+            _FRAME,
+            turn=replace(_FRAME.turn, transient=(Message(role="user", content="goal", ephemeral=True),)),
+        )
+        if case == "ephemeral"
+        else _FRAME,
     )
 
     native = prepared.native_history
@@ -656,9 +675,10 @@ async def test_text_summary_change_invalidates_checkpoint(tmp_path: Path) -> Non
 
 
 def test_native_requests_record_the_history_they_replay(tmp_path: Path) -> None:
-    """A request replaying from a checkpoint that skips runs records an empty basis; unknown history counts as covering.
+    """Whole-history replay rejects checkpoints known to skip intervening runs; legacy unknown history still counts.
 
-    A run that checkpointed before waiting for approval sorts after the turns it waited for, which replay then skips.
+    A run that checkpointed before waiting for approval sorts after the turns it waited for, so replaying from its
+    checkpoint would drop the intervening turns.
     """
     config, _ = _make_config(
         tmp_path,
@@ -668,7 +688,7 @@ def test_native_requests_record_the_history_they_replay(tmp_path: Path) -> None:
     model = responses_adapter(tmp_path, store=False)
     resolved = _inputs(config)
 
-    def configured(runs: list[RunRecord]) -> NativeCompactionReplay:
+    def configured_history(runs: list[RunRecord]) -> NativeCompactionReplay | None:
         native = configure_native_history(
             model,
             plan=resolved.execution_plan,
@@ -679,10 +699,15 @@ def test_native_requests_record_the_history_they_replay(tmp_path: Path) -> None:
             static_tokens=0,
         )
         assert native is not None
-        assert native.native_compaction is not None
         return native.native_compaction
 
-    first, waited = _completed_run("first"), _completed_run("waited")
+    def configured(runs: list[RunRecord]) -> NativeCompactionReplay:
+        native = configured_history(runs)
+        assert native is not None
+        return native
+
+    first = _completed_run("first", messages=[Message(role="user", content="First")])
+    waited = _completed_run("waited", messages=[Message(role="user", content="Intervening turn")])
     settings = configured([])
 
     def resumed(basis: str | None, *, route: str = settings.route, run_id: str = "resumed") -> RunRecord:
@@ -694,13 +719,26 @@ def test_native_requests_record_the_history_they_replay(tmp_path: Path) -> None:
     covering = resumed(replay_basis(None, [first, waited]))
     assert configured([first, waited, covering]).basis == replay_basis(None, [first, waited, covering])
     skipping = resumed(replay_basis(None, [first]))
-    assert configured([first, waited, skipping]).basis == ""
-    # A checkpoint recorded before bases existed counts as covering, as native replay assumes.
-    unknown = resumed(None)
+    assert request_replay_basis(None, [first, waited, skipping], settings.route) == ""
+    assert configured_history([first, waited, skipping]) is None
+    # Disabling the incomplete route forces canonical replay so the intervening turn is never dropped.
+    skipped_messages = [message for run in (first, waited, skipping) for message in run.messages]
+    assert waited.messages[0] in native_replay(skipped_messages, native_history_route(None)).messages
+    # A checkpoint recorded before bases existed counts as covering when no checkpoint on the route is known incomplete.
+    unknown = resumed(None, run_id="unknown")
     assert configured([first, waited, unknown]).basis == replay_basis(None, [first, waited, unknown])
-    # Replay starts from the latest checkpoint on its own route, so one on another route does not vouch for it.
+    # A legacy checkpoint after a known-skipping checkpoint on the same route cannot vouch for the skipped history.
+    assert request_replay_basis(None, [first, waited, skipping, unknown], settings.route) == ""
+    assert configured_history([first, waited, skipping, unknown]) is None
+    # Replay checks every checkpoint on its own route, so one on another route does not vouch for it.
     elsewhere = resumed(replay_basis(None, [first, waited, skipping]), route="other-route", run_id="elsewhere")
-    assert configured([first, waited, skipping, elsewhere]).basis == ""
+    assert request_replay_basis(None, [first, waited, skipping, elsewhere], settings.route) == ""
+    assert configured_history([first, waited, skipping, elsewhere]) is None
+    # A persisted checkpoint explicitly marked with an empty basis is also ignored directly by native_replay.
+    explicit_incomplete = resumed("", run_id="incomplete")
+    assert checkpoint_items(explicit_incomplete.messages[-1], settings.route) == []
+    incomplete_messages = [message for run in (first, waited, explicit_incomplete) for message in run.messages]
+    assert native_replay(incomplete_messages, settings.route).messages == incomplete_messages
 
     # An approval continuation records what the paused request replayed, so its checkpoints stay reusable.
     paused_settings = configured([first])
@@ -711,6 +749,21 @@ def test_native_requests_record_the_history_they_replay(tmp_path: Path) -> None:
     assert restored is not None
     assert restored.native_compaction is not None
     assert restored.native_compaction.basis == paused_settings.basis
+
+    # A paused run that recorded an empty basis cannot resume native replay on that route.
+    incomplete_waiting = Message(role="assistant", content="Waiting with incomplete basis")
+    record_native_checkpoint(incomplete_waiting, [], replace(paused_settings, basis=""))
+    incomplete_paused = _completed_run(
+        "paused-incomplete",
+        messages=[Message(role="user", content="Go"), incomplete_waiting],
+    )
+    restored_incomplete = restore_native_history(
+        responses_adapter(tmp_path, store=False),
+        persisted_run=incomplete_paused,
+        session=None,
+    )
+    assert restored_incomplete is not None
+    assert restored_incomplete.native_compaction is None
 
 
 @pytest.mark.asyncio
@@ -1067,10 +1120,15 @@ def test_native_replay_starts_over_at_the_later_of_a_checkpoint_and_a_reset() ->
     assert replayed(checkpoint_first, reset_scope="scope-1") == _NativeReplay(checkpoint_first, 4, 4)
     # A checkpoint after the reset stands for what precedes it, the reset included.
     after_checkpoint = [system, checkpoint, follow_up]
-    assert replayed(reset_first, reset_scope="scope-1") == _NativeReplay(after_checkpoint, 0, 4)
+    assert replayed(reset_first, reset_scope="scope-1") == _NativeReplay(after_checkpoint, 0, 4, route="route-1")
     # Another route's reset, or a route that records none, leaves the checkpoint standing.
-    assert replayed(checkpoint_first, reset_scope="scope-2") == _NativeReplay([system, *checkpoint_first[2:]], 0, 2)
-    assert replayed(checkpoint_first).messages == native_replay_messages(checkpoint_first, "route-1")
+    assert replayed(checkpoint_first, reset_scope="scope-2") == _NativeReplay(
+        [system, *checkpoint_first[2:]],
+        0,
+        2,
+        route="route-1",
+    )
+    assert replayed(checkpoint_first).messages == native_replay(checkpoint_first, "route-1").messages
     # A request resent without encrypted state replays everything rebuilt, and no earlier usage sizes it.
     assert replayed(checkpoint_first, reset_scope="scope-1", stripped=True) == _NativeReplay(checkpoint_first, 6, 6)
     assert native_replay(checkpoint_first, None) == _NativeReplay(checkpoint_first)
@@ -1131,7 +1189,7 @@ def _native_scope_fixture(
         record_native_checkpoint(earlier.messages[-1], [checkpoint], replace(native, basis=basis))
     warm = ModelRequest(messages=(*earlier.messages, current), native_compaction=native, portable_replay=True)
     stamp_request_identity(answer, model, warm)
-    stamp_model(answer, model.identity)
+    _stamp_model(answer, model.identity)
     session = _session("session", runs=[earlier, run])
     db = create_agent_state_storage("test_agent", tmp_path)
     seed_session(db, session)
@@ -1169,13 +1227,12 @@ def _direct_claude_scope(
     return model, native, config, context, warm
 
 
-async def _allow_commit(append: Callable[[], Awaitable[bool]]) -> bool:
-    return await append()
+def _forbid_checkpoint_persist(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_args: object, **_kwargs: object) -> bool:
+        msg = "A skipped compaction must not try to commit"
+        raise AssertionError(msg)
 
-
-async def _refuse_commit(_append: Callable[[], Awaitable[bool]]) -> bool:
-    msg = "A skipped compaction must not try to commit"
-    raise AssertionError(msg)
+    monkeypatch.setattr(native_checkpoint, "persist_native_after_checkpoint", refuse)
 
 
 async def _idle(
@@ -1183,7 +1240,6 @@ async def _idle(
     config: Config,
     context: ScopeSessionContext,
     *,
-    guard: CompactionCommitGuard = _allow_commit,
     age: float = 10,
     threshold: int = 8_000,
 ) -> CompactionOutcome | None:
@@ -1193,7 +1249,6 @@ async def _idle(
         model,
         config,
         idle_threshold=threshold,
-        guard_commit=guard,
         clock=lambda: _WARM_AT + age,
     )
 
@@ -1251,41 +1306,53 @@ def _assert_native_idle_completion(outcome: CompactionOutcome | None, logs: list
     assert event["duration_ms"] >= 0
 
 
+def _latest_top_level_seq(db: ConversationStore, session_id: str) -> int | None:
+    with db.transaction(write=False) as connection:
+        tail = summary_rows._latest_top_level_run(connection, db.names, session_id)
+    return tail[0] if tail is not None else None
+
+
+def _inject_native_idle_race(db: ConversationStore, session: ConversationSession, race: str) -> None:
+    separate = db.load_session(session.session_id)
+    assert separate is not None
+    if race == "same-seq-rewrite":
+        run = separate.runs[0]
+        assert run.messages[0].id == session.runs[0].messages[0].id
+        run.messages[0].content = "Edited in place without moving the log sequence."
+        assert db.save_interrupted_record(separate, run) == "written"
+    elif race == "paused-member":
+        _save_paused_member_without_moving_tail(db, separate)
+    elif race == "summary":
+        compact_runs(db, separate, ["earlier"], "A different summary.")
+
+
 def _save_paused_member_without_moving_tail(db: ConversationStore, session: ConversationSession) -> None:
-    tail = latest_top_level_seq(db, session_id=session.session_id)
+    tail = _latest_top_level_seq(db, session.session_id)
     assert tail is not None
     member = replace(_completed_run("paused"), parent_run_id=session.runs[-1].run_id, status=RunStatus.paused)
     assert db.save_interrupted_record(session, member) == "written"
-    assert latest_top_level_seq(db, session_id=session.session_id) == tail
+    assert _latest_top_level_seq(db, session.session_id) == tail
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("race", ["none", "same-seq-rewrite", "paused-member", "summary"])
 async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     race: str,
 ) -> None:
-    """Commit updates only the anchor JSON after the guard; a stale call is still billed."""
+    """Commit updates only the anchor JSON when SQLite CAS matches; a stale call is still billed."""
     wire = Wire(httpx.Response(200, json=claude_message([_SIGNED], stop_reason="compaction")))
     model, native, config, context, warm = _direct_claude_scope(tmp_path, wire)
     db, session = context.storage, context.session
     assert session is not None
     before = [message.to_dict() for run in session.runs for message in run.messages]
     marker = compaction_marker(session)
+    real_persist = persist_native_after_checkpoint
 
-    async def guard(append: Callable[[], Awaitable[bool]]) -> bool:
-        separate = db.load_session(session.session_id)
-        assert separate is not None
-        if race == "same-seq-rewrite":
-            run = separate.runs[0]
-            assert run.messages[0].id == session.runs[0].messages[0].id
-            run.messages[0].content = "Edited in place without moving the log sequence."
-            assert db.save_interrupted_record(separate, run) == "written"
-        elif race == "paused-member":
-            _save_paused_member_without_moving_tail(db, separate)
-        elif race == "summary":
-            compact_runs(db, separate, ["earlier"], "A different summary.")
-        appended = await append()
+    def persist_with_race(opened: ConversationStore, **kwargs: Any) -> bool:  # noqa: ANN401
+        _inject_native_idle_race(db, session, race)
+        appended = real_persist(opened, **kwargs)
         if appended:
             stored = db.load_session(session.session_id)
             # The checkpoint write itself only changes the anchor JSON.
@@ -1293,9 +1360,11 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
             assert stored.updated_at == session.updated_at
         return appended
 
+    monkeypatch.setattr(native_checkpoint, "persist_native_after_checkpoint", persist_with_race)
+
     if race == "none":
         with capture_logs() as logs:
-            outcome = await _idle(model, config, context, guard=guard)
+            outcome = await _idle(model, config, context)
         _assert_native_idle_completion(outcome, logs)
         stored = db.load_session(session.session_id)
         assert stored is not None
@@ -1317,7 +1386,7 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
         assert not sizing.reported
     else:
         with capture_logs() as logs, pytest.raises(ConversationChangedError):
-            await _idle(model, config, context, guard=guard)
+            await _idle(model, config, context)
         assert not any(log["event"] == "Idle compaction completed" for log in logs)
         assert not any(
             after_checkpoint_items(message, native.route) for run in session.runs for message in run.messages
@@ -1455,23 +1524,21 @@ async def test_native_preflight_keeps_the_entire_prefix_when_the_turn_is_empty(
 
 
 @pytest.mark.asyncio
-async def test_native_idle_rejects_an_oversize_checkpoint_before_hooks_or_write(tmp_path: Path) -> None:
+async def test_native_idle_rejects_an_oversize_checkpoint_before_hooks_or_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The provider's accepted call is billed even if its signed checkpoint would expand replay."""
     verbose = {**_SIGNED, "content": _LONG_PREFIX * 2}
     wire = Wire(httpx.Response(200, json=claude_message([verbose], stop_reason="compaction")))
     model, native, config, context, _warm = _direct_claude_scope(tmp_path, wire)
-    commits: list[bool] = []
-
-    async def commit(append: Callable[[], Awaitable[bool]]) -> bool:
-        commits.append(True)
-        return await append()
+    _forbid_checkpoint_persist(monkeypatch)
 
     with _observe_compaction(config, context) as events, capture_logs() as logs:
-        outcome = await _idle(model, config, context, guard=commit)
+        outcome = await _idle(model, config, context)
     assert outcome is None
     assert any(log["event"] == "Idle compaction skipped" for log in logs)
     assert not events
-    assert not commits
     assert len(wire.requests) == _compaction_usage_count(context.storage) == 1
     stored = context.storage.load_session(context.session_id)
     assert stored is not None
@@ -1502,7 +1569,7 @@ async def test_cancelled_foreground_native_write_finishes_checkpoint_hook_and_no
         session_id=context.session_id,
     )
     loop, writing, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
-    persist = native_checkpoint.persist_native_after_checkpoint
+    persist = persist_native_after_checkpoint
 
     def held_write(*args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
         loop.call_soon_threadsafe(writing.set)
@@ -1531,17 +1598,23 @@ async def test_cancelled_foreground_native_write_finishes_checkpoint_hook_and_no
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("expired", [True, False])
-async def test_direct_claude_idle_logs_a_skipped_checkpoint(tmp_path: Path, *, expired: bool) -> None:
+async def test_direct_claude_idle_logs_a_skipped_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    expired: bool,
+) -> None:
     """An expired cache sends nothing; an unsigned result is billed but not attached or logged as a commit."""
     unsigned = {**_SIGNED, "signature": ""}
     wire = Wire(httpx.Response(200, json=claude_message([unsigned], stop_reason="compaction")))
     model, _native, config, context, _warm = _direct_claude_scope(tmp_path, wire)
+    _forbid_checkpoint_persist(monkeypatch)
     policy = model.capabilities.prompt_cache
     assert policy is not None
     age = policy.warm_ttl_seconds + 1 if expired else 10
 
     with capture_logs() as logs:
-        outcome = await _idle(model, config, context, guard=_refuse_commit, age=age)
+        outcome = await _idle(model, config, context, age=age)
     assert outcome is None
     assert not any(log["event"] == "Idle compaction completed" for log in logs)
     (event,) = [log for log in logs if log["event"] == "Idle compaction skipped"]
@@ -1583,6 +1656,7 @@ async def test_foreground_native_compaction_precedes_persisting_tool_pruning(tmp
     assert _LONG_PREFIX in str(wire.body()["messages"])
     assert prepared.native_history is not None
     assert prepared.native_history.native_compaction is not None
+    assert prepared.compaction_reply_outcome == "success"
     assert prepared.session is not None
     assert not read_scope_state(prepared.session).pruned_tool_output_map()
     assert prepared.session.summary is None
@@ -1676,6 +1750,7 @@ async def test_direct_claude_foreground_compacts_the_persisted_prefix_or_falls_b
     session = context.session
     assert session is not None
     if signed:
+        assert prepared.compaction_reply_outcome == "success"
         assert session.summary is None
         assert portable.requests == []
         assert prepared.request_size is not None
@@ -1689,6 +1764,222 @@ async def test_direct_claude_foreground_compacts_the_persisted_prefix_or_falls_b
         assert prepared.compaction_reply_outcome == "success"
         (failure,) = [event for event in lifecycle.events if isinstance(event, CompactionLifecycleFailure)]
         assert "valid native compaction checkpoint" in failure.failure_reason
+
+
+@pytest.mark.asyncio
+async def test_foreground_native_compaction_records_outcome_stays_native_within_limit_and_avoids_redundant_sizing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Successful on-demand native compaction records its reply outcome without falling back when within limit."""
+    wire = Wire(httpx.Response(200, json=claude_message([_SIGNED], stop_reason="compaction")))
+    model, native, config, context, _warm = _direct_claude_scope(tmp_path, wire, threshold=10_000)
+    portable = summary_model("Unexpected portable fallback.")
+    install_model_providers(monkeypatch, {"default": portable})
+    # Large incoming prompt keeps the post-checkpoint request above trigger (10k) while staying well under limit (~119k).
+    frame = request_frame("Incoming prompt context. " * 2_200)
+    lifecycle = RecordingCompactionLifecycle()
+
+    prepared = await _prepare(model, config, context, lifecycle=lifecycle, frame=frame)
+
+    assert prepared.compaction_reply_outcome == "success"
+    assert prepared.compaction_decision.mode == "none"
+    assert prepared.compaction_decision.reason == "trigger_unreachable"
+    assert prepared.native_history is not None
+    assert prepared.native_history.native_compaction is not None
+    assert prepared.session is not None
+    assert prepared.session.summary is None
+    assert not portable.requests
+    assert after_checkpoint_items(prepared.session.runs[-1].messages[-1], native.route) == [_SIGNED]
+
+    # When prepare_native_before_reply declines (tiny prefix), runtime reuses the initial sizing instead of re-sizing.
+    tiny_wire = Wire()
+    tiny_model, _tiny_native, tiny_config, tiny_context, _tiny_warm = _direct_claude_scope(
+        tmp_path / "tiny",
+        tiny_wire,
+        threshold=10_000,
+        prefix_text="Brief prior work.",
+        reported_tokens=80,
+    )
+    sizer = request_sizer(tiny_model, tiny_config, "default")
+    sized_requests: list[ModelRequest] = []
+    real_size = RequestSizer.size
+
+    def counting_size(self: RequestSizer, request: ModelRequest, *, now: float | None = None) -> Any:  # noqa: ANN401
+        if self is sizer:
+            sized_requests.append(request)
+        return real_size(self, request, now=now)
+
+    monkeypatch.setattr(RequestSizer, "size", counting_size)
+    tiny_prepared = await prepare_scope_history(
+        sizer=sizer,
+        frame=request_frame("Incoming prompt. " * 5_000),
+        resolved_inputs=_inputs(tiny_config),
+        runtime_paths=runtime_paths_for(tiny_config),
+        config=tiny_config,
+        scope_context=tiny_context,
+        compaction_lifecycle=None,
+        pipeline_timing=None,
+        allow_native_compaction=True,
+    )
+    assert tiny_prepared.compaction_reply_outcome == "none"
+    assert tiny_prepared.compaction_decision.reason == "trigger_unreachable"
+    # Once for the provisional full request and once for the prefix eligibility check; no redundant re-sizing after decline.
+    assert len(sized_requests) == 2
+    assert sum("Incoming prompt." in str(req.messages[-1].content) for req in sized_requests) == 1
+    assert not tiny_wire.requests
+
+
+@pytest.mark.asyncio
+async def test_foreground_native_compaction_falls_back_when_post_checkpoint_request_exceeds_reachable_trigger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With fixed input below trigger, a post-checkpoint request still above trigger falls back to portable compaction."""
+    verbose_checkpoint = {
+        "type": "compaction",
+        "content": "<summary>" + "Detailed prior conversation recap. " * 1_100 + "</summary>",
+        "signature": "sig-verbose",
+    }
+    wire = Wire(httpx.Response(200, json=claude_message([verbose_checkpoint], stop_reason="compaction")))
+    model, _native, config, context, _warm = _direct_claude_scope(tmp_path, wire, threshold=10_000)
+    portable = summary_model("Portable soft-trigger fallback.")
+    install_model_providers(monkeypatch, {"default": portable})
+    # Fixed input stays below the 10k trigger (~7.2k tokens), while checkpoint (~5k) + fixed input exceeds 10k.
+    frame = request_frame("Incoming prompt context. " * 1_000)
+    static_tokens = model.request_tokens(frame.request(history=(), summary=None, native=None))
+    assert 4_000 < static_tokens < 10_000
+    lifecycle = RecordingCompactionLifecycle()
+
+    prepared = await _prepare(model, config, context, lifecycle=lifecycle, frame=frame)
+
+    assert len(wire.requests) == 1
+    assert len(portable.requests) == 1
+    assert prepared.compaction_reply_outcome == "success"
+    assert prepared.compaction_decision.mode == "required"
+    assert prepared.compaction_decision.reason == "over_trigger_native_disabled"
+    assert prepared.native_history is not None
+    assert prepared.native_history.native_compaction is None
+    assert prepared.session is not None
+    assert prepared.session.summary is not None
+    assert prepared.session.summary.text == "Portable soft-trigger fallback."
+
+
+def test_incomplete_checkpoint_suppresses_earlier_checkpoint_in_claude_and_responses_serializers(
+    tmp_path: Path,
+) -> None:
+    """When an incomplete checkpoint disables slicing on a route, neither Claude nor Responses emits earlier checkpoints."""
+    route = "route-shared"
+    claude_checkpoint = {
+        "type": "compaction",
+        "content": "<summary>Earlier Claude summary</summary>",
+        "signature": "sig",
+    }
+    responses_checkpoint = {"type": "compaction", "id": "cmp_old", "encrypted_content": "enc-old"}
+    earlier_claude = Message(
+        role="assistant",
+        content="Earlier Claude answer",
+        provider_data={CLAUDE_BLOCKS_KEY: [{"type": "text", "text": "Earlier Claude answer"}]},
+        meta=MessageMeta(
+            native_compaction={
+                "route": route,
+                "threshold": 10_000,
+                "basis": "valid-basis",
+                "checkpoint_prefix": True,
+                "items": [claude_checkpoint, {"type": "text", "text": "Earlier Claude answer"}],
+            },
+        ),
+    )
+    incomplete_claude = Message(
+        role="assistant",
+        content="Incomplete Claude answer",
+        provider_data={CLAUDE_BLOCKS_KEY: [{"type": "text", "text": "Incomplete Claude answer"}]},
+        meta=MessageMeta(
+            native_compaction={
+                "route": route,
+                "threshold": 10_000,
+                "basis": "",
+                "checkpoint_prefix": True,
+                "items": [
+                    {"type": "compaction", "content": "<summary>Incomplete</summary>", "signature": "sig-bad"},
+                    {"type": "text", "text": "Incomplete Claude answer"},
+                ],
+            },
+        ),
+    )
+    claude_messages = [
+        Message(role="user", content="Earlier canonical prompt"),
+        earlier_claude,
+        Message(role="user", content="Middle prompt"),
+        incomplete_claude,
+        Message(role="user", content="Latest prompt"),
+    ]
+    projected_claude = native_replay(claude_messages, route)
+    assert projected_claude.messages == claude_messages
+    assert projected_claude.route is None
+    replayed_claude, replays_checkpoint = native_replay_messages_for_route(
+        claude_messages,
+        route=route,
+        manual_thinking=False,
+    )
+    assert not replays_checkpoint
+    assert len(replayed_claude) == len(claude_messages)
+    assert replayed_claude[0].content == "Earlier canonical prompt"
+    assert not any(
+        block.get("type") == "compaction"
+        for msg in replayed_claude
+        for block in (msg.provider_data or {}).get(CLAUDE_BLOCKS_KEY, [])
+    )
+
+    earlier_responses = Message(
+        role="assistant",
+        content="Earlier Responses answer",
+        meta=MessageMeta(
+            native_compaction={
+                "route": route,
+                "threshold": 10_000,
+                "basis": "valid-basis",
+                "checkpoint_prefix": True,
+                "items": [responses_checkpoint],
+            },
+        ),
+    )
+    incomplete_responses = Message(
+        role="assistant",
+        content="Incomplete Responses answer",
+        meta=MessageMeta(
+            native_compaction={
+                "route": route,
+                "threshold": 10_000,
+                "basis": "",
+                "checkpoint_prefix": True,
+                "items": [{"type": "compaction", "id": "cmp_bad", "encrypted_content": "enc-bad"}],
+            },
+        ),
+    )
+    responses_messages = [
+        Message(role="user", content="Earlier canonical prompt"),
+        earlier_responses,
+        Message(role="user", content="Middle prompt"),
+        incomplete_responses,
+        Message(role="user", content="Latest prompt"),
+    ]
+    native_settings = NativeCompactionReplay(route=route, threshold=10_000, basis="next-basis")
+    replay_state = _responses_replay(
+        responses_messages,
+        store=False,
+        portable_replay=True,
+        native_compaction=native_settings,
+    )
+    assert replay_state.native_route is None
+    wire_input = responses_adapter(tmp_path)._request_kwargs(
+        ModelRequest(messages=tuple(responses_messages), portable_replay=True, native_compaction=native_settings),
+    )["input"]
+    assert not any(isinstance(item, dict) and item.get("type") == "compaction" for item in wire_input)
+    rendered = json.dumps(wire_input)
+    assert "Earlier canonical prompt" in rendered
+    assert "Middle prompt" in rendered
+    assert "Latest prompt" in rendered
 
 
 @pytest.mark.asyncio
@@ -1819,7 +2110,7 @@ async def test_portable_fold_starts_strictly_after_readable_after_checkpoint(
     assert chunk is not None
     assert chunk.included_runs == runs
     served = fallback_model if refusal else model
-    assert chunk.model.model is served
+    assert chunk.model_id == served.identity.id
     summary_input = str(served.requests[0].messages[-1].content)
     assert _SIGNED["content"] in summary_input
     assert "Answer already consumed" not in summary_input
@@ -1888,15 +2179,19 @@ async def test_openrouter_claude_idle_text_fork_respects_its_native_context(tmp_
 
 
 @pytest.mark.asyncio
-async def test_native_idle_frame_is_skipped_after_summary_model_hot_reload(tmp_path: Path) -> None:
+async def test_native_idle_frame_is_skipped_after_summary_model_hot_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A queued native frame cannot override a newly configured portable summary model."""
     wire = Wire()
     model, _native, config, context, _warm = _direct_claude_scope(tmp_path, wire)
+    _forbid_checkpoint_persist(monkeypatch)
     assert config.defaults.compaction is not None
     config.defaults.compaction.model = "default"  # Explicit even when the same route would serve.
 
     with capture_logs() as logs:
-        assert await _idle(model, config, context, guard=_refuse_commit) is None
+        assert await _idle(model, config, context) is None
     assert any(log.get("fork_skip_reason") == "native_compaction_active" for log in logs)
     assert not wire.requests
 

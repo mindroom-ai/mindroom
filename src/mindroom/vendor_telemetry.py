@@ -12,6 +12,8 @@ from mindroom.runtime_env_policy import VENDOR_TELEMETRY_ENV_VALUES
 if TYPE_CHECKING:
     from collections.abc import MutableMapping
 
+__all__ = ["disable_vendor_telemetry", "vendor_telemetry_env_values"]
+
 
 def disable_vendor_telemetry(environ: MutableMapping[str, str] | None = None) -> None:
     """Force known third-party telemetry and vendor update checks off."""

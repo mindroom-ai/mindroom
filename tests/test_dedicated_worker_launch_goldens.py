@@ -41,8 +41,8 @@ from tests.test_kubernetes_worker_backend import _backend as _kubernetes_test_ba
 from tests.test_kubernetes_worker_backend import _spec as _kubernetes_spec
 
 if TYPE_CHECKING:
-    from mindroom.workers.backends.docker import DockerWorkerBackend
-    from mindroom.workers.backends.kubernetes import KubernetesWorkerBackend
+    from mindroom.workers.backends.docker import _DockerWorkerBackend
+    from mindroom.workers.backends.kubernetes import _KubernetesWorkerBackend
 
 _GOLDEN_DIR = Path(__file__).parent / "fixtures" / "dedicated_worker_launch"
 _UPDATE_ENV = "MINDROOM_UPDATE_WORKER_LAUNCH_GOLDENS"
@@ -167,7 +167,7 @@ _KUBERNETES_CASES = {
 }
 
 
-def _kubernetes_backend(tmp_path: Path) -> KubernetesWorkerBackend:
+def _kubernetes_backend(tmp_path: Path) -> _KubernetesWorkerBackend:
     config_path = _write_config(tmp_path)
     storage_root = tmp_path / "storage"
     applied_config = load_config(resolve_primary_runtime_paths(config_path=config_path, storage_path=storage_root))
@@ -260,7 +260,7 @@ def _docker_backend_for(
     tmp_path: Path,
     *,
     computer: bool,
-) -> tuple[DockerWorkerBackend, _FakeDockerClient]:
+) -> tuple[_DockerWorkerBackend, _FakeDockerClient]:
     config_path = _write_config(tmp_path)
     storage_root = tmp_path / "storage"
     runtime_paths: RuntimePaths = resolve_primary_runtime_paths(

@@ -17,11 +17,13 @@ from typer.testing import CliRunner
 from mindroom.cli.config import activate_cli_runtime
 from mindroom.cli.config_bundle import initialize_runtime_bundle
 from mindroom.cli.main import app
-from mindroom.config.bundle import install_config_bundle
+from mindroom.config.bundle import _tree_digest, install_config_bundle
 from mindroom.config.main import Config
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.runtime import load_config
-from tests.conftest import make_config_reload_lifecycle
+from mindroom.storage_format import CURRENT_STORAGE_FORMAT_VERSION, StorageFormatError, check_storage_format
+from tests.support.common import normalize_console_output
+from tests.support.config_reload import make_config_reload_lifecycle
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -255,6 +257,86 @@ def test_run_revision_replaces_changed_bundle_before_runtime(tmp_path: Path, mon
     assert runner.invoke(app, [*args[:-1], "two"]).exit_code == 0
     assert observed == ["missing", "updated"]
     assert json.loads((target / ".mindroom-bundle.json").read_text())["revision"] == "two"
+
+
+def test_run_keeps_bundle_digest_intact_when_dashboard_needs_auth(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A keyless bundle refuses exposure without mutating the installed tree, so the next revision works."""
+    for name in ("MINDROOM_API_KEY", "SUPABASE_URL", "SUPABASE_ANON_KEY", "MINDROOM_TRUSTED_UPSTREAM_AUTH_ENABLED"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD", raising=False)
+    monkeypatch.setenv("MINDROOM_WORKER_BACKEND", "static_runner")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.yaml").write_text("agents: {}\n")
+    (source / ".env").write_text("BUNDLE_VALUE=one\n")
+    target = tmp_path / "active"
+    seen_keys: list[str | None] = []
+
+    async def start_runtime(*, runtime_paths: RuntimePaths, **_kwargs: object) -> None:
+        seen_keys.append(runtime_paths.env_value("MINDROOM_API_KEY"))
+
+    monkeypatch.setattr("mindroom.orchestrator.main", start_runtime)
+    args = ["run", "--config", str(target / "config.yaml"), "--storage-path", str(tmp_path / "state")]
+    bootstrap = ["--bootstrap-config-bundle", str(source), "--bootstrap-config-bundle-revision"]
+    first = runner.invoke(app, [*args, *bootstrap, "one"])
+    assert first.exit_code == 1, first.output
+    output = normalize_console_output(first.output)
+    assert "belongs to an installed config bundle" in output
+    assert "bind with --api-host 127.0.0.1" in output
+    assert "set 'MINDROOM_API_KEY=' in .env to explicitly opt out" in output
+    assert (target / ".env").read_text() == "BUNDLE_VALUE=one\n"
+    # A plain run also honors the installer receipt, not just flags supplied on this run.
+    assert runner.invoke(app, args).exit_code == 1
+    result = runner.invoke(app, args, env={"MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD": "true"})
+    assert result.exit_code == 0, result.output
+    assert "without MINDROOM_API_KEY" in normalize_console_output(result.output)
+    assert (target / ".env").read_text() == "BUNDLE_VALUE=one\n"
+
+    (source / ".env").write_text("BUNDLE_VALUE=two\nMINDROOM_API_KEY=operator-key\n")
+    second = runner.invoke(app, [*args, *bootstrap, "two"])
+    assert second.exit_code == 0, second.output
+    assert seen_keys == [None, "operator-key"]
+    assert (target / ".env").read_text() == (source / ".env").read_text()
+    assert json.loads((target / ".mindroom-bundle.json").read_text())["revision"] == "two"
+
+
+def test_run_without_api_warns_for_dedicated_workers_in_an_installed_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker-only key check warns without changing the bundle or preventing startup."""
+    for name in ("MINDROOM_API_KEY", "SUPABASE_URL", "SUPABASE_ANON_KEY", "MINDROOM_TRUSTED_UPSTREAM_AUTH_ENABLED"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MINDROOM_WORKER_BACKEND", "docker")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.yaml").write_text("agents: {}\n")
+    (source / ".env").write_text("BUNDLE_VALUE=one\n")
+    target = tmp_path / "active"
+    install_config_bundle(source, target, revision="one", process_env={})
+    receipt = target / ".mindroom-bundle.json"
+    original_receipt = receipt.read_bytes()
+    started: list[bool] = []
+
+    async def start_runtime(*, api: bool, **_kwargs: object) -> None:
+        started.append(api)
+
+    monkeypatch.setattr("mindroom.orchestrator.main", start_runtime)
+    args = ["run", "--no-api", "--config", str(target / "config.yaml"), "--storage-path", str(tmp_path / "state")]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    output = normalize_console_output(result.output)
+    assert "Warning: Dedicated workers can reach the dashboard API without MINDROOM_API_KEY" in output
+    assert "could not be updated: it belongs to an installed config bundle" in output
+    assert started == [False]
+    assert (target / ".env").read_text() == "BUNDLE_VALUE=one\n"
+    assert receipt.read_bytes() == original_receipt
+
+    (source / ".env").write_text("BUNDLE_VALUE=two\n")
+    assert install_config_bundle(source, target, revision="two", process_env={}).status == "installed"
 
 
 def test_install_bundle_cli_revision_is_stored(tmp_path: Path) -> None:
@@ -563,3 +645,148 @@ def test_a_config_that_fails_validation_is_reported_as_its_issues(
         "" if surface == "apply" else "The runtime rejected the candidate, and restoring the previous tree failed: "
     )
     assert receipt["detail"].startswith(f"{prefix}{_PROVIDER_ISSUE}"), receipt
+
+
+def test_run_bootstrap_preflights_the_candidate_storage_before_validation_or_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolve the candidate .env against the install target before native validation can touch storage."""
+    source, target = tmp_path / "candidate", tmp_path / "installed" / "config"
+    state = target.parent / "too-new" / "tracking"
+    state.mkdir(parents=True)
+    stamp = state / "storage_format.json"
+    stamp.write_text('{"format_version":99}\n')
+    source.mkdir()
+    (source / ".env").write_text("MINDROOM_STORAGE_PATH=../too-new\n")
+    (source / "config.yaml").write_text("invalid: [")  # If native validation ran first, it would exit 2.
+    monkeypatch.delenv("MINDROOM_STORAGE_PATH", raising=False)
+    result = runner.invoke(
+        app,
+        ["run", "--config", str(target / "config.yaml"), "--bootstrap-config-bundle", str(source)],
+    )
+    assert result.exit_code == 1, result.output
+    assert "has storage format v99" in result.output
+    assert not target.exists()
+    assert list(state.iterdir()) == [stamp]
+
+
+def test_run_bootstrap_replaces_old_incompatible_storage_configuration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check the retained revision if there is no install; a replacement uses its own storage path."""
+    source, target = tmp_path / "candidate", tmp_path / "installed" / "config"
+    source.mkdir()
+    (source / "config.yaml").write_text("agents: {}\n")
+    (source / ".env").write_text("MINDROOM_STORAGE_PATH=../too-new\n")
+    install_config_bundle(source, target, revision="one", process_env={})
+    state = target.parent / "too-new" / "tracking"
+    state.mkdir(parents=True)
+    (state / "storage_format.json").write_text('{"format_version":99}\n')
+    (source / ".env").write_text("MINDROOM_STORAGE_PATH=../compatible\n")
+    monkeypatch.delenv("MINDROOM_STORAGE_PATH", raising=False)
+    started = []
+
+    async def start_runtime(*, runtime_paths: RuntimePaths, **_kwargs: object) -> None:
+        started.append(runtime_paths.storage_root)
+
+    monkeypatch.setattr("mindroom.orchestrator.main", start_runtime)
+    args = [
+        "run",
+        "--no-api",
+        "--config",
+        str(target / "config.yaml"),
+        "--bootstrap-config-bundle",
+        str(source),
+        "--bootstrap-config-bundle-revision",
+    ]
+    retained = runner.invoke(app, [*args, "one"])
+    assert retained.exit_code == 1, retained.output
+    assert "has storage format v99" in retained.output
+    revision = runner.invoke(app, [*args, "two"])
+    assert revision.exit_code == 0, revision.output
+    assert started == [target.parent / "compatible"]
+    assert json.loads((target / ".mindroom-bundle.json").read_text())["revision"] == "two"
+
+
+@pytest.mark.parametrize("governing_bundle", ["candidate", "active", "pending"])
+def test_helm_bootstrap_does_not_touch_an_incompatible_storage_volume(
+    tmp_path: Path,
+    governing_bundle: str,
+) -> None:
+    """Refuse before creating the rotation lock or touching an interrupted publication."""
+    root = tmp_path / "storage"
+    target = root / "active"
+    pending = root / ".active.pending"
+    retired = root / ".active.retired"
+    source = tmp_path / "source"
+    governing = {"candidate": source, "active": target, "pending": pending}[governing_bundle]
+    source.mkdir()
+    (source / "config.yaml").write_text("agents: {}\n")
+    (source / ".env").write_text("MINDROOM_STORAGE_PATH=../compatible\n")
+    if governing_bundle != "candidate":
+        governing.mkdir(parents=True)
+        (governing / "config.yaml").write_text("agents: {}\n")
+        (governing / ".mindroom-bundle.json").write_text('{"revision":"one"}\n')
+    (governing / ".env").write_text("MINDROOM_STORAGE_PATH=..\n")
+    if governing_bundle == "pending":
+        retired.mkdir()
+        (retired / "config.yaml").write_text("# retired revision\n")
+        (root / ".active.transaction").write_text(
+            json.dumps({"pending": _tree_digest(pending), "retired": _tree_digest(retired)}),
+        )
+    tracking = root / "tracking"
+    tracking.mkdir(parents=True)
+    future_version = CURRENT_STORAGE_FORMAT_VERSION + 1
+    (tracking / "storage_format.json").write_text(json.dumps({"format_version": future_version}) + "\n")
+    before = {path.relative_to(root): path.read_bytes() if path.is_file() else None for path in root.rglob("*")}
+    with pytest.raises(StorageFormatError, match=rf"has storage format v{future_version}\b"):
+        install_config_bundle(
+            source,
+            target,
+            initialize_only=True,
+            revision="one",
+            process_env={},
+            storage_preflight=check_storage_format,
+        )
+    assert not (root / ".active.lock").exists()
+    assert not list(root.glob(".active.stage-*"))
+    assert {path.relative_to(root): path.read_bytes() if path.is_file() else None for path in root.rglob("*")} == before
+
+
+def test_bootstrap_expands_session_storage_before_applying_the_cli_primary_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bootstrap and run resolve the same session volume even when --storage-path overrides the primary."""
+    monkeypatch.delenv("MINDROOM_STORAGE_PATH", raising=False)
+    monkeypatch.delenv("MINDROOM_SESSION_STORAGE_PATH", raising=False)
+    source, target, primary = (tmp_path / name for name in ("source", "active", "primary"))
+    source.mkdir()
+    (source / "config.yaml").write_text("agents: {}\n")
+    (source / ".env").write_text("MINDROOM_SESSION_STORAGE_PATH=${MINDROOM_STORAGE_PATH:-..}/sessions\n")
+    session_tracking = tmp_path / "sessions" / "tracking"
+    session_tracking.mkdir(parents=True)
+    future_version = CURRENT_STORAGE_FORMAT_VERSION + 1
+    (session_tracking / "storage_format.json").write_text(json.dumps({"format_version": future_version}) + "\n")
+
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "--config",
+            str(target / "config.yaml"),
+            "--storage-path",
+            str(primary),
+            "--bootstrap-config-bundle",
+            str(source),
+        ],
+    )
+    assert result.exit_code == 1, result.output
+    output = normalize_console_output(result.output)
+    assert f"session_storage at {session_tracking.parent} has storage format v{future_version}" in output
+    assert not target.exists()
+    assert not (target.parent / ".active.lock").exists()
+    assert not list(target.parent.glob(".active.stage-*"))
+    assert not primary.exists()

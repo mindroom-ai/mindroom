@@ -12,6 +12,8 @@ from mindroom.worker_computer.protocol import BrowserSession, ComputerDisplay, C
 if TYPE_CHECKING:
     from playwright.async_api import Page
 
+__all__ = ["ComputerControlError", "WorkerComputerRuntime"]
+
 
 class ComputerControlError(RuntimeError):
     """A control transition or stale call cannot be applied."""

@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import sqlite3
 
+__all__ = ["migrate_legacy_script_run_columns"]
+
 _SCRIPT_RUN_COLUMN_MIGRATIONS = (
     # LEGACY_COMPAT: Script runs before durable turn restrictions.
     # Legacy format: No turn_restrictions_json; watch runs may carry a hook_source string.
@@ -58,7 +60,7 @@ _SCRIPT_CALL_COLUMN_MIGRATIONS = (
     # Legacy format: Script-call rows lacked effect_started_at and metadata_json.
     # Last legacy release: v2026.11.476; replacement: the next release adds both columns for workflow tool nodes.
     # Handling: Add the absent columns in place; old rows read both as null, so an old unfinished call stays unproven.
-    # Coverage: tests/test_script_run_store.py::test_run_store_migrates_existing_call_table_without_effect_columns.
+    # Coverage: tests/test_script_run_store.py::test_run_store_migrates_existing_run_and_call_columns_on_open.
     ("effect_started_at", "ALTER TABLE script_calls ADD COLUMN effect_started_at TEXT"),
     ("metadata_json", "ALTER TABLE script_calls ADD COLUMN metadata_json TEXT"),
 )

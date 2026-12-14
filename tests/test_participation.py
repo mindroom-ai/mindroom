@@ -12,18 +12,26 @@ import pytest
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
+from mindroom.config.main import Config
 from mindroom.judgment.state import JudgmentMessage
 from mindroom.llm.events import ToolStarted
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, RequestOverrides
 from mindroom.participation import ParticipationDecision, ParticipationGate
-from mindroom.participation_hook import parse_decision, participation_hook
+from mindroom.participation_hook import _parse_decision, participation_hook
 from mindroom.providers.tool_policy import disables_tools
+from mindroom.tool_system.context_scope import detached_requester_context
+from mindroom.tool_system.runtime_context import DetachedRequesterContext
+from mindroom.turn_restrictions import TurnRestrictions
 from tests.agent_loop.helpers import collect, context, spec, toolkit
+from tests.authorization_helpers import isolated_membership_index
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.runtime_fixture_helpers import test_runtime_paths as runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
+    from pathlib import Path
 
     from mindroom.llm.provider import StreamEvent
     from mindroom.llm.runs import RunRecord
@@ -149,6 +157,31 @@ async def test_the_decision_request_keeps_every_setting_of_the_reply_request() -
 
 
 @pytest.mark.asyncio
+async def test_tool_free_reply_does_not_make_participation_judgment_a_text_reply(tmp_path: Path) -> None:
+    """Both requests disable tools, but Gemini must still use JSON mode for the judgment."""
+    model = ScriptedModel([answer(_RESPOND), answer("Draft reply")])
+    config = Config()
+    authority = DetachedRequesterContext(
+        "@alice:test",
+        config,
+        runtime_paths(tmp_path),
+        isolated_membership_index(),
+        lambda: config,
+        None,
+        turn_restrictions=TurnRestrictions(no_tools=True),
+    )
+
+    with detached_requester_context(authority):
+        await _reply(model, ParticipationGate())
+
+    decision, reply = model.requests
+    assert decision.tool_choice == reply.tool_choice == "none"
+    assert not decision.tool_free_text
+    assert reply.tool_free_text
+    assert decision.tools == reply.tools == ()
+
+
+@pytest.mark.asyncio
 async def test_the_decision_request_disables_provider_managed_tools() -> None:
     """Only the decision request runs under the task policy that keeps providers from selecting tools."""
     model = _PolicyAwareModel([answer(_RESPOND), answer("Useful answer")])
@@ -176,7 +209,7 @@ async def test_the_decision_request_disables_provider_managed_tools() -> None:
 def test_single_decision_allows_surrounding_text(action: str, prefix: str, suffix: str) -> None:
     """Prose and fences must not hide a single valid verdict."""
     reason = 'An unanswered question about {"key": "value"} needs help.'
-    decision = parse_decision(prefix + json.dumps({"action": action, "reason": reason}) + suffix)
+    decision = _parse_decision(prefix + json.dumps({"action": action, "reason": reason}) + suffix)
     assert (decision.action, decision.reason) == (action, reason)
 
 
@@ -205,7 +238,7 @@ def test_single_decision_allows_surrounding_text(action: str, prefix: str, suffi
 def test_ambiguous_invalid_or_duplicate_key_decisions_are_rejected(content: str) -> None:
     """Extraction never picks a verdict from several objects, bypasses the schema, or accepts duplicate keys."""
     with pytest.raises(ValueError):  # noqa: PT011 - JSON, schema, and duplicate-key failures each word it differently
-        parse_decision(content)
+        _parse_decision(content)
 
 
 @pytest.mark.asyncio

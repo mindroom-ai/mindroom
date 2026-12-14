@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
-from dataclasses import asdict, dataclass, replace
+from collections import defaultdict
+from dataclasses import asdict, dataclass, fields, replace
 from itertools import count
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from mindroom.credentials.manager import CredentialsManager, CredentialsUnreadableError
@@ -18,30 +20,25 @@ from mindroom.custom_tools.desktop_shell import desktop_setup_error, run_desktop
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.desktop.client import DesktopRequestError, desktop_response_router
 from mindroom.desktop.configuration import (
+    COMPUTER_SELECTOR_DESCRIPTION,
+    DesktopComputer,
+    DesktopComputerError,
     DesktopConfigurationState,
     DesktopConfigurationStatus,
     desktop_configuration_state,
+    desktop_timeout_seconds,
+    resolve_desktop_computer,
 )
 from mindroom.desktop.credentials import load_desktop_credentials
-from mindroom.desktop.input import (
-    CLICK_MODIFIERS,
-    DESKTOP_SCROLL_DIRECTIONS,
-    PASTE_FORMATS,
-    normalize_click_modifiers,
-    normalize_key_chord,
-)
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media, download_encrypted_screenshot
 from mindroom.desktop.protocol import (
-    BATCH_STEP_ACTIONS,
     DEFAULT_WAIT_FOR_TIMEOUT_MS,
     DESKTOP_APP_ACTIONS,
     DESKTOP_APP_CONTROL_ACTIONS,
     DESKTOP_CONTROL_ACTIONS,
     DESKTOP_FILE_ACTIONS,
-    DESKTOP_SAFE_KEYS,
-    MAX_BATCH_STEP_WAIT_MS,
-    MAX_BATCH_STEPS,
-    MAX_BATCH_TOTAL_WAIT_MS,
+    DESKTOP_GUI_CONTROL_ACTIONS,
+    DESKTOP_NATIVE_CONTROL_ACTIONS,
     MAX_SETTLE_MS,
     MAX_WAIT_FOR_TIMEOUT_MS,
     DesktopCommand,
@@ -57,13 +54,15 @@ from mindroom.desktop.protocol import (
     desktop_wait_for_timeout_ms,
     desktop_wait_state,
     desktop_window_id,
+    gui_control_parameter_properties,
+    normalize_gui_control_action,
     validate_batch_steps,
 )
 from mindroom.llm.media import Image
 from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.output_files import ToolOutputFileHandled  # noqa: TC001 - runtime tool annotation
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget  # noqa: TC001 - runtime constructor reflection
@@ -72,11 +71,13 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.desktop.client import DeviceCapabilities
-    from mindroom.matrix.olm_to_device import PinnedMatrixDevice
+    from mindroom.desktop.protocol import DesktopAction
+    from mindroom.matrix.device_identity import PinnedMatrixDevice
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
 
 _READ_ACTIONS = [
+    "list_computers",
     "status",
     "request_status",
     "list_apps",
@@ -87,25 +88,8 @@ _READ_ACTIONS = [
     "list_directory",
     "read_file",
 ]
-_CONTROL_ACTIONS = [
-    "launch_app",
-    "click_element",
-    "set_value",
-    "scroll_element",
-    "perform_action",
-    "select_text",
-    "click",
-    "double_click",
-    "hover",
-    "drag",
-    "type_text",
-    "paste",
-    "scroll",
-    "keypress",
-    "batch",
-]
 _READ_ACTION_SET = frozenset(_READ_ACTIONS)
-_CONTROL_ACTION_SET = frozenset(_CONTROL_ACTIONS)
+_CONTROL_ACTION_SET = frozenset(DESKTOP_NATIVE_CONTROL_ACTIONS)
 _LOCAL_ACTIONS = DESKTOP_FILE_ACTIONS
 _MAX_LOCAL_PATH_LENGTH = 4096
 _APP_PROPERTY: dict[str, object] = {
@@ -116,6 +100,7 @@ _DESKTOP_READ_PARAMETERS: dict[str, object] = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
+        "computer": {"type": "string", "description": COMPUTER_SELECTOR_DESCRIPTION},
         "action": {"type": "string", "enum": _READ_ACTIONS},
         "request_id": {"type": "string", "description": "Request ID for request_status."},
         "app": _APP_PROPERTY,
@@ -209,153 +194,14 @@ _DESKTOP_READ_PARAMETERS: dict[str, object] = {
     },
     "required": ["action"],
 }
-_KEY_ENUM = sorted(DESKTOP_SAFE_KEYS | {"command", "cmd", "ctrl", "shift", "a", "c", "x", "v", "z", "f", "s", "l", "k"})
-_MODIFIER_ENUM = sorted(CLICK_MODIFIERS)
-_PASTE_FORMAT_ENUM = sorted(PASTE_FORMATS)
-_BATCH_STEP_SCHEMA: dict[str, object] = {
-    "type": "object",
-    "additionalProperties": False,
-    "properties": {
-        "action": {"type": "string", "enum": list(BATCH_STEP_ACTIONS)},
-        "state_id": {"type": "string", "description": "Optional state_id override for this step."},
-        "element_ref": {"type": "string"},
-        "element_index": {"type": "integer", "minimum": 0},
-        "action_name": {"type": "string"},
-        "value": {"type": "string", "maxLength": 2000},
-        "x": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "y": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "button": {"type": "string", "enum": ["left", "middle", "right"]},
-        "click_count": {"type": "integer", "minimum": 1, "maximum": 3},
-        "modifiers": {
-            "type": "array",
-            "items": {"type": "string", "enum": _MODIFIER_ENUM},
-            "maxItems": 4,
-        },
-        "start_x": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "start_y": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "end_x": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "end_y": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "duration_ms": {"type": "integer", "minimum": 100, "maximum": 2000},
-        "text": {"type": "string", "minLength": 1, "maxLength": 2000},
-        "format": {"type": "string", "enum": _PASTE_FORMAT_ENUM},
-        "start": {"type": "integer", "minimum": 0},
-        "end": {"type": "integer", "minimum": 0},
-        "direction": {"type": "string", "enum": sorted(DESKTOP_SCROLL_DIRECTIONS)},
-        "pages": {"type": "integer", "minimum": 1, "maximum": 10},
-        "keys": {
-            "type": "array",
-            "items": {"type": "string", "enum": _KEY_ENUM},
-            "minItems": 1,
-            "maxItems": 3,
-        },
-        "ms": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": MAX_BATCH_STEP_WAIT_MS,
-            "description": "Milliseconds to wait (wait step only).",
-        },
-        "role": {"type": "string", "minLength": 1, "maxLength": 256},
-        "state": {"type": "string", "enum": ["present", "absent"]},
-        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_BATCH_STEP_WAIT_MS},
-        "window_id": {"type": "integer", "minimum": 1},
-    },
-    "required": ["action"],
-}
 _DESKTOP_CONTROL_PARAMETERS: dict[str, object] = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "action": {"type": "string", "enum": _CONTROL_ACTIONS},
+        "computer": {"type": "string", "description": COMPUTER_SELECTOR_DESCRIPTION},
+        "action": {"type": "string", "enum": list(DESKTOP_NATIVE_CONTROL_ACTIONS)},
         "app": _APP_PROPERTY,
-        "state_id": {
-            "type": "string",
-            "description": "App state ID (required except launch_app; default for batch steps; expires after 120s).",
-        },
-        "element_ref": {
-            "type": "string",
-            "description": "Element ref from state_id (preferred over element_index).",
-        },
-        "element_index": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "Element index from state_id.",
-        },
-        "action_name": {
-            "type": "string",
-            "description": "Semantic action advertised by element.",
-        },
-        "value": {"type": "string", "maxLength": 2000},
-        "x": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "Fallback x in window."},
-        "y": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "Fallback y in window."},
-        "button": {"type": "string", "enum": ["left", "middle", "right"], "default": "left"},
-        "click_count": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 3,
-            "default": 1,
-            "description": "Optional click count (1-3) for click or click_element.",
-        },
-        "modifiers": {
-            "type": "array",
-            "items": {"type": "string", "enum": _MODIFIER_ENUM},
-            "maxItems": 4,
-            "description": "Optional modifier keys (cmd, shift, alt, ctrl) held during click or click_element.",
-        },
-        "start_x": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "start_y": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "end_x": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "end_y": {"type": "integer", "minimum": 0, "maximum": 1000},
-        "duration_ms": {"type": "integer", "minimum": 100, "maximum": 2000, "default": 500},
-        "text": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 2000,
-            "description": (
-                "Text for type_text (without element_ref/element_index, no newlines/tabs/control chars; "
-                "use keypress for Enter/Tab), paste (supports multiline text/md/html), or select_text substring match."
-            ),
-        },
-        "format": {
-            "type": "string",
-            "enum": _PASTE_FORMAT_ENUM,
-            "default": "text",
-            "description": "Paste format: text (default), md (Markdown->HTML), or html.",
-        },
-        "start": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "0-based inclusive start character index for select_text.",
-        },
-        "end": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "0-based exclusive end character index for select_text.",
-        },
-        "direction": {"type": "string", "enum": sorted(DESKTOP_SCROLL_DIRECTIONS)},
-        "pages": {"type": "integer", "minimum": 1, "maximum": 10, "default": 1},
-        "keys": {
-            "type": "array",
-            "items": {
-                "type": "string",
-                "enum": _KEY_ENUM,
-            },
-            "minItems": 1,
-            "maxItems": 3,
-            "description": (
-                "Navigation (including space), shift+nav/return, command/ctrl+a/c/x/v/z/f/s/l/k/enter, "
-                "or command/ctrl+shift+z/f (no OS shortcuts; optional element_ref/element_index targets one element)."
-            ),
-        },
-        "steps": {
-            "type": "array",
-            "items": _BATCH_STEP_SCHEMA,
-            "minItems": 1,
-            "maxItems": MAX_BATCH_STEPS,
-            "description": (
-                f"Ordered list of 1-{MAX_BATCH_STEPS} steps for action='batch' "
-                f"(sum of wait/drag ms + settle_ms <= {MAX_BATCH_TOTAL_WAIT_MS})."
-            ),
-        },
+        **gui_control_parameter_properties(),
         "observation": {
             "type": "string",
             "enum": ["none", "tree", "screenshot", "both"],
@@ -380,8 +226,9 @@ _DESKTOP_CONTROL_PARAMETERS: dict[str, object] = {
 }
 _DESKTOP_READ_DESCRIPTION = (
     "Inspect the requester's paired local computer.\n"
+    "Use list_computers to discover paired computers without contacting them. "
     "Status: status reports enabled capabilities (apps, folders, shell); gui_mode (observe_only/control) covers app "
-    "control only. Use action='request_status' with request_id to recover unknown/timed-out desktop or shell outcomes "
+    "control only. For a missing or timed-out desktop or shell reply, use action='request_status' with request_id and the receipt's computer selector "
     "without repeating the action.\n"
     "Apps: list_apps -> get_app_state, wait_for (poll until text/role is present or absent), or screenshot "
     "(pass window_id from state.windows to target a specific window). "
@@ -422,9 +269,9 @@ _DESKTOP_CONTROL_DESCRIPTION = (
     "Verification & anti-looping: verify each action's outcome from the returned fresh state before acting again. "
     "Never repeat an identical failing or no-op action more than twice—change strategy (e.g. full_state=true) or "
     "stop and ask the user. On interrupted_by_user=true (user pressed Esc), stop immediately and re-observe before "
-    "asking to resume. On partial batch completion, inspect the returned fresh state and never auto-repeat completed "
-    "steps. On unknown outcome or timeout, never auto-repeat—recover via "
-    "desktop_read(action='request_status', request_id=...)."
+    "asking to resume. On partial batch completion or a standalone partial, inspect fresh state and never auto-repeat "
+    "completed or partial steps. For an unknown-effect receipt, do not auto-repeat: inspect its observation or call "
+    "get_app_state. Only for a missing or timed-out reply, use request_status with the original computer selector."
 )
 
 
@@ -449,14 +296,16 @@ class DesktopTools(Toolkit):
         self._authored_timeout_seconds = timeout_seconds
         self._credentials_manager = credentials_manager
         self._worker_target = worker_target
-        self._command_session_id = uuid4().hex
-        self._command_sequences = count()
+        self._command_streams: defaultdict[PinnedMatrixDevice, tuple[str, count[int]]] = defaultdict(
+            lambda: (uuid4().hex, count()),
+        )
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
-        """Close run_desktop_shell's parameters schema."""
+        """Keep computer selectors literal and close the shell function's schema."""
+        parameters = function.parameters
         if function.name == "run_desktop_shell":
-            return replace(function, parameters=closed_parameters(self.run_desktop_shell, function.parameters))
-        return function
+            parameters = closed_parameters(self.run_desktop_shell, parameters)
+        return replace(function, parameters=parameters, literal_arguments=frozenset({"computer"}))
 
     @passthrough_tool(
         description=_DESKTOP_READ_DESCRIPTION,
@@ -484,6 +333,7 @@ class DesktopTools(Toolkit):
         root_id: str | None = None,
         path: str | None = None,
         offset: int | None = None,
+        computer: str | None = None,
     ) -> ToolValue:
         """Inspect paired desktop status, recover request receipts, inspect apps, or read selected folders."""
         return await self._execute_desktop(
@@ -491,6 +341,7 @@ class DesktopTools(Toolkit):
             _READ_ACTION_SET,
             sibling=("desktop_control", _CONTROL_ACTION_SET),
             action=action,
+            computer=computer,
             app_arguments=_AppArguments(
                 app=app,
                 request_id=request_id,
@@ -545,6 +396,7 @@ class DesktopTools(Toolkit):
         steps: list[dict[str, object]] | None = None,
         observation: str | None = None,
         settle_ms: int | None = None,
+        computer: str | None = None,
     ) -> ToolValue:
         """Launch or interact with an allowlisted app on the requester's paired desktop."""
         return await self._execute_desktop(
@@ -552,6 +404,7 @@ class DesktopTools(Toolkit):
             _CONTROL_ACTION_SET,
             sibling=("desktop_read", _READ_ACTION_SET),
             action=action,
+            computer=computer,
             app_arguments=_AppArguments(
                 app=app,
                 state_id=state_id,
@@ -590,6 +443,7 @@ class DesktopTools(Toolkit):
         *,
         sibling: tuple[str, frozenset[str]],
         action: str,
+        computer: str | None = None,
         app_arguments: _AppArguments,
         local_arguments: _LocalArguments,
         observation: str | None = None,
@@ -604,22 +458,58 @@ class DesktopTools(Toolkit):
             return _error_result(action, f"Unsupported {function_name} action: {action}.{hint}")
         context = get_tool_runtime_context()
         credential_scope = self._credential_scope(context)
-        configuration = self._current_configuration(credential_scope=credential_scope)
-        if configuration.status is not DesktopConfigurationStatus.READY or configuration.target is None:
-            return _setup_required_result(
-                action,
-                configuration.error,
-                chat_pairing=credential_scope is not None,
+        configuration = await asyncio.to_thread(self._current_configuration, credential_scope=credential_scope)
+        if action == "list_computers" and configuration.status is not DesktopConfigurationStatus.INVALID:
+            extras = bool(
+                computer is not None
+                or app_arguments.supplied()
+                or local_arguments.supplied()
+                or observation is not None
+                or return_attachment,
             )
+            return _list_computers(configuration, extras=extras)
+        try:
+            row = resolve_desktop_computer(configuration, computer)
+        except DesktopComputerError as exc:
+            if exc.code in {"invalid_configuration", "setup_required"}:
+                return _setup_required_result(
+                    action,
+                    configuration.error,
+                    chat_pairing=credential_scope is not None,
+                    code=exc.code,
+                )
+            return _error_result(action, str(exc), code=exc.code, computers=exc.choices)
         if context is None:
-            return _error_result(action, "Desktop tool requires a live Matrix runtime context.")
+            return _error_result(action, "Desktop tool requires a live Matrix runtime context.", computer=row.receipt())
         assert credential_scope is not None
+        return await self._run_desktop_action(
+            action,
+            row,
+            context,
+            credential_scope,
+            app_arguments,
+            local_arguments,
+            observation,
+            return_attachment,
+        )
+
+    async def _run_desktop_action(
+        self,
+        action: str,
+        row: DesktopComputer,
+        context: ToolRuntimeContext,
+        credential_scope: tuple[str, str],
+        app_arguments: _AppArguments,
+        local_arguments: _LocalArguments,
+        observation: str | None,
+        return_attachment: bool,
+    ) -> ToolValue:
         requester_id, agent_name = credential_scope
         validation_error = _return_attachment_validation_error(action, return_attachment)
         if validation_error is not None:
-            return _error_result(action, validation_error)
+            return _error_result(action, validation_error, computer=row.receipt())
         try:
-            transport_timeout = configuration.timeout_seconds
+            transport_timeout = row.timeout_seconds or desktop_timeout_seconds(self._authored_timeout_seconds) or 30.0
             mode, resolved_settle_ms = _resolve_observation_and_settle(
                 action,
                 observation=observation,
@@ -646,7 +536,7 @@ class DesktopTools(Toolkit):
                 notice,
             ) = await self._dispatch_with_downgrade(
                 client=context.client,
-                target=configuration.target,
+                target=row.pin,
                 action=action,
                 requester_id=requester_id,
                 agent_name=agent_name,
@@ -655,11 +545,12 @@ class DesktopTools(Toolkit):
                 settle_ms=resolved_settle_ms,
                 timeout_seconds=transport_timeout,
             )
-            result = await _tool_result_from_response(
+            return await _tool_result_from_response(
                 action,
                 client=context.client,
                 response=response,
-                timeout_seconds=configuration.timeout_seconds,
+                timeout_seconds=transport_timeout,
+                computer=row,
                 context=context,
                 return_attachment=return_attachment,
                 requested_mode=effective_mode,
@@ -668,20 +559,16 @@ class DesktopTools(Toolkit):
                 notice=notice,
             )
         except DesktopRequestError as exc:
-            result = ToolValue(
-                content=custom_tool_payload(
-                    "desktop",
-                    "error",
-                    action=action,
-                    message=str(exc),
-                    request_id=exc.request_id,
-                    action_outcome=exc.action_outcome,
-                    recovery_action="request_status" if exc.request_id is not None else None,
-                ),
+            return _error_result(
+                action,
+                f"{exc} Recover with {row.recovery_call(exc.request_id)}." if exc.request_id is not None else str(exc),
+                computer=row.receipt(),
+                request_id=exc.request_id,
+                action_outcome=exc.action_outcome,
+                recovery_action="request_status" if exc.request_id is not None else None,
             )
         except (DesktopMediaError, DesktopProtocolError, OlmToDeviceError, ValueError) as exc:
-            result = _error_result(action, str(exc))
-        return result
+            return _error_result(action, str(exc), computer=row.receipt())
 
     @tool
     async def run_desktop_shell(
@@ -690,6 +577,7 @@ class DesktopTools(Toolkit):
         tail: int = 100,
         kill_after: int | None = None,
         cwd: str | None = None,
+        computer: str | None = None,
     ) -> str | ToolOutputFileHandled:
         """Run a command on the requester's paired desktop computer via fresh non-interactive `/bin/sh`.
 
@@ -708,6 +596,7 @@ class DesktopTools(Toolkit):
             kill_after: Hard-kill the remote command after N seconds. For managed jobs, omit (null) unless it may hang.
                 Outside a managed job, omitting `kill_after` stops the command at 120s; set it above 120s for longer runs.
             cwd: Optional absolute local working directory (defaults to local home; does not confine the command).
+            computer: Computer selector from desktop_read(action="list_computers"); required when multiple are paired.
 
         Returns:
             The command output, an output-file receipt, or an error message.
@@ -715,7 +604,7 @@ class DesktopTools(Toolkit):
         """
         context = get_tool_runtime_context()
         credential_scope = self._credential_scope(context)
-        configuration = self._current_configuration(credential_scope=credential_scope)
+        configuration = await asyncio.to_thread(self._current_configuration, credential_scope=credential_scope)
         return await run_desktop_shell_command(
             args=args,
             tail=tail,
@@ -724,6 +613,8 @@ class DesktopTools(Toolkit):
             context=context,
             credential_scope=credential_scope,
             configuration=configuration,
+            computer=computer,
+            default_timeout_seconds=self._authored_timeout_seconds,
         )
 
     async def _dispatch_with_downgrade(
@@ -761,13 +652,14 @@ class DesktopTools(Toolkit):
             if send_settle_ms is not None:
                 wire_params["settle_ms"] = send_settle_ms
             now_ms = round(time.time() * 1000)
+            session_id, sequences = self._command_streams[target]
             cmd = DesktopCommand(
                 request_id=uuid4().hex,
-                session_id=self._command_session_id,
-                sequence=next(self._command_sequences),
+                session_id=session_id,
+                sequence=next(sequences),
                 issued_at_ms=now_ms,
                 expires_at_ms=now_ms + round(timeout_seconds * 1000),
-                action=action,  # ty: ignore[invalid-argument-type] - validated by the action parameter builders.
+                action=cast("DesktopAction", action),  # Validated by the action parameter builders.
                 requester_id=requester_id,
                 agent_name=agent_name,
                 parameters=wire_params,
@@ -824,7 +716,6 @@ class DesktopTools(Toolkit):
         return desktop_configuration_for_scope(
             self._credentials_manager,
             resolved_scope,
-            default_timeout_seconds=self._authored_timeout_seconds,
         )
 
 
@@ -847,26 +738,30 @@ def desktop_configuration_for_scope(
     credentials_manager: CredentialsManager | None,
     credential_scope: tuple[str, str] | None,
     *,
-    default_timeout_seconds: float,
+    fallback_pin: PinnedMatrixDevice | None = None,
 ) -> DesktopConfigurationState:
-    """Load and validate one requester-agent paired Desktop configuration."""
-    if credentials_manager is None or credential_scope is None:
-        return desktop_configuration_state({"timeout_seconds": default_timeout_seconds})
-    requester_id, agent_name = credential_scope
-    try:
-        credentials = load_desktop_credentials(
-            credentials_manager,
-            requester_id=requester_id,
-            agent_name=agent_name,
-        )
-    except CredentialsUnreadableError:
+    """Load a scoped roster; a standalone pin is allowed only before the first scoped pairing."""
+    credentials = None
+    if credentials_manager is not None and credential_scope is not None:
+        requester_id, agent_name = credential_scope
+        try:
+            credentials = load_desktop_credentials(
+                credentials_manager,
+                requester_id=requester_id,
+                agent_name=agent_name,
+            )
+        except CredentialsUnreadableError:
+            return DesktopConfigurationState(
+                status=DesktopConfigurationStatus.INVALID,
+                error="Stored Desktop credentials could not be read.",
+            )
+    configuration = desktop_configuration_state(credentials)
+    if configuration.never_paired and fallback_pin is not None:
         return DesktopConfigurationState(
-            status=DesktopConfigurationStatus.INVALID,
-            error="Stored Desktop credentials could not be read.",
+            DesktopConfigurationStatus.READY,
+            (DesktopComputer.from_legacy_pin(fallback_pin),),
         )
-    values = dict(credentials or {})
-    values.setdefault("timeout_seconds", default_timeout_seconds)
-    return desktop_configuration_state(values)
+    return configuration
 
 
 def _resolve_observation_and_settle(
@@ -1015,6 +910,7 @@ def _downgrade_notice(downgraded_flags: tuple[str, ...], *, helper_version: str 
 def _failed_response_error(
     action: str,
     response: DesktopResponse,
+    computer: dict[str, object],
     *,
     requested_mode: DesktopObservationMode,
     requested_settle_ms: int | None,
@@ -1034,6 +930,7 @@ def _failed_response_error(
                 action,
                 f"The paired desktop helper is an older version that does not support action={action!r}. "
                 f"No action was executed; {fallback_hint} or update the desktop helper.",
+                computer=computer,
             )
         legacy_option: str | None = None
         if requested_mode == "none" and error == "Desktop observation must be tree, screenshot, or both.":
@@ -1049,24 +946,30 @@ def _failed_response_error(
                 action,
                 f"The paired desktop helper is an older version that does not support {legacy_option}. "
                 f"No action was executed; retry without {legacy_option} or update the desktop helper.",
+                computer=computer,
             )
     if response.result.get("interrupted_by_user") is True:
-        return ToolValue(
-            content=custom_tool_payload(
-                "desktop",
-                "error",
-                action=action,
-                message=error or "Control interrupted by user pressing Esc — re-observe before asking to resume",
-                interrupted_by_user=True,
-                requires_requery=bool(response.result.get("requires_requery", True)),
-                **{
-                    key: response.result[key]
-                    for key in ("action_outcome", "completed_steps", "total_steps")
-                    if key in response.result
-                },
-            ),
+        return _error_result(
+            action,
+            error or "Control interrupted by user pressing Esc — re-observe before asking to resume",
+            computer=computer,
+            interrupted_by_user=True,
+            requires_requery=bool(response.result.get("requires_requery", True)),
+            **{
+                key: response.result[key]
+                for key in ("action_outcome", "completed_steps", "total_steps")
+                if key in response.result
+            },
         )
-    return _error_result(action, error or "Desktop device rejected the request.")
+    if response.result.get("refusal_reason") == "blocking_sheet":
+        return _error_result(
+            action,
+            error or "A blocking sheet prevented input. Request get_app_state before acting.",
+            computer=computer,
+            refusal_reason="blocking_sheet",
+            action_outcome="not_sent",
+        )
+    return _error_result(action, error or "Desktop device rejected the request.", computer=computer)
 
 
 async def _tool_result_from_response(
@@ -1075,6 +978,7 @@ async def _tool_result_from_response(
     client: nio.AsyncClient,
     response: DesktopResponse,
     timeout_seconds: float,
+    computer: DesktopComputer,
     context: ToolRuntimeContext,
     return_attachment: bool,
     requested_mode: DesktopObservationMode = "both",
@@ -1082,34 +986,34 @@ async def _tool_result_from_response(
     requested_parameters: dict[str, object] | None = None,
     notice: str | None = None,
 ) -> ToolValue:
+    receipt = computer.receipt()
     if not response.ok:
         return _failed_response_error(
             action,
             response,
+            computer=receipt,
             requested_mode=requested_mode,
             requested_settle_ms=requested_settle_ms,
             requested_parameters=requested_parameters,
         )
-    if action == "request_status" or action in _LOCAL_ACTIONS:
-        return (
-            await _receipt_result(client, response.result, timeout_seconds=timeout_seconds)
-            if action == "request_status"
-            else _ok_result(action, response.result)
+    if action == "request_status":
+        return await _receipt_result(
+            client,
+            response.result,
+            timeout_seconds=timeout_seconds,
+            computer=computer,
+            receipt=receipt,
         )
-    is_partial = response.result.get("action_outcome") == "partial"
-    notice_fields: dict[str, object] = {"notice": notice} if notice is not None else {}
-    content = custom_tool_payload(
-        "desktop",
-        "ok",
-        action=action,
-        result=response.result,
-        **notice_fields,
-    )
+    if action in _LOCAL_ACTIONS:
+        return _ok_result(action, response.result, computer=receipt)
+    outcome = response.result.get("action_outcome")
+    is_partial = isinstance(outcome, str) and outcome in {"partial", "unknown"}
     if response.screenshot is None:
         return _result_without_screenshot(
             action,
             response=response,
-            content=content,
+            computer=receipt,
+            is_partial=is_partial,
             requested_mode=requested_mode,
             notice=notice,
         )
@@ -1123,36 +1027,37 @@ async def _tool_result_from_response(
         return _screenshot_decryption_error_result(
             action,
             exc,
+            computer=receipt,
             result=response.result,
             is_partial=is_partial,
             notice=notice,
         )
     image = Image(content=image_bytes, mime_type=response.screenshot.mime_type)
-    if is_partial:
-        return _partial_result(
-            action,
-            result=response.result,
-            message=_partial_warning(response.result),
-            images=(image,),
-            notice=notice,
-        )
+    partial = is_partial or _app_state_omitted(action, response.result)
+    fields: dict[str, object] = {"action": action, "result": response.result, "computer": receipt}
+    if notice is not None:
+        fields["notice"] = notice
+    if partial:
+        fields["message"] = _partial_warning(response.result)
     if return_attachment:
         attachment = register_runtime_screenshot_attachment(
             context,
             response.screenshot,
             filename_prefix="desktop-screenshot",
         )
-        content = custom_tool_payload(
-            "desktop",
-            "ok",
-            action=action,
-            result=response.result,
-            **notice_fields,
-            **screenshot_attachment_result_fields(attachment),
-        )
+        fields.update(screenshot_attachment_result_fields(attachment))
     return ToolValue(
-        content=content,
+        content=custom_tool_payload("desktop", "partial" if partial else "ok", **fields),
         images=(image,),
+    )
+
+
+def _app_state_omitted(action: object, result: dict[str, object]) -> bool:
+    return (
+        isinstance(action, str)
+        and action in DESKTOP_APP_ACTIONS
+        and "state" not in result
+        and isinstance(result.get("warning"), str)
     )
 
 
@@ -1160,14 +1065,24 @@ def _screenshot_decryption_error_result(
     action: str,
     exc: DesktopMediaError,
     *,
+    computer: dict[str, object],
     result: dict[str, object],
     is_partial: bool,
     notice: str | None = None,
 ) -> ToolValue:
     partial_payload = _result_without_screenshot_dependent_state_id(result)
+    if _app_state_omitted(action, result):
+        return _partial_result(
+            action,
+            computer=computer,
+            result=partial_payload,
+            message=f"{_partial_warning(result)} The screenshot could not be decrypted; request get_app_state again before acting.",
+            notice=notice,
+        )
     if action in {"get_app_state", "wait_for"}:
         return _partial_result(
             action,
+            computer=computer,
             result=partial_payload,
             message=(
                 "Accessibility state was returned, but its app screenshot could not be decrypted; "
@@ -1190,19 +1105,20 @@ def _screenshot_decryption_error_result(
             f"do not repeat the action automatically. {follow_up}"
         )
     )
-    return _partial_result(action, result=partial_payload, message=message, notice=notice)
+    return _partial_result(action, computer=computer, result=partial_payload, message=message, notice=notice)
 
 
 def _result_without_screenshot(
     action: str,
     *,
     response: DesktopResponse,
-    content: str,
+    computer: dict[str, object],
+    is_partial: bool,
     requested_mode: DesktopObservationMode = "both",
     notice: str | None = None,
 ) -> ToolValue:
     if action in {"status", "list_apps"}:
-        return ToolValue(content=content)
+        return _ok_result(action, response.result, computer=computer, notice=notice)
     observation = response.result.get("observation")
     if (
         requested_mode == "none"
@@ -1212,32 +1128,31 @@ def _result_without_screenshot(
         and "warning" not in response.result
         and "state" not in response.result
     ):
-        return ToolValue(content=content)
+        return _ok_result(action, response.result, computer=computer, notice=notice)
     if (
         observation == {"mode": "tree"}
         and isinstance(response.result.get("state"), dict)
         and "warning" not in response.result
     ):
-        return ToolValue(content=content)
+        return _ok_result(action, response.result, computer=computer, notice=notice)
     if action in {"get_app_state", "wait_for"} and isinstance(response.result.get("warning"), str):
         return _partial_result(
             action,
+            computer=computer,
             result=response.result,
             message=_partial_warning(response.result),
             notice=notice,
         )
-    action_may_have_run = response.result.get("action_completed") is True or response.result.get("action_outcome") in {
-        "partial",
-        "unknown",
-    }
+    action_may_have_run = response.result.get("action_completed") is True or is_partial
     if action in DESKTOP_CONTROL_ACTIONS and action_may_have_run:
         return _partial_result(
             action,
+            computer=computer,
             result=response.result,
             message=_partial_warning(response.result),
             notice=notice,
         )
-    return _error_result(action, "Desktop response did not include the required app screenshot.")
+    return _error_result(action, "Desktop response did not include the required app screenshot.", computer=computer)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1343,15 +1258,9 @@ def _folder_parameters(action: str, arguments: _LocalArguments) -> dict[str, obj
     return parameters
 
 
-def _bounded_integer(value: int, *, name: str, minimum: int, maximum: int | None = None) -> int:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or value < minimum
-        or (maximum is not None and value > maximum)
-    ):
-        bounds = f"from {minimum} to {maximum}" if maximum is not None else f"of at least {minimum}"
-        msg = f"Desktop argument {name} must be an integer {bounds}."
+def _bounded_integer(value: int, *, name: str, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        msg = f"Desktop argument {name} must be an integer of at least {minimum}."
         raise ValueError(msg)
     return value
 
@@ -1366,22 +1275,19 @@ def _reject_unexpected_wait_arguments(action: str, arguments: _AppArguments) -> 
             ("role", arguments.role),
             ("state", arguments.state),
             ("timeout_ms", arguments.timeout_ms),
+            ("text", arguments.text),
         ]
-        if action not in {"type_text", "paste", "select_text"}:
-            checks.append(("text", arguments.text))
         rejected.extend(name for name, value in checks if value is not None)
-    if action not in {"click", "click_element"}:
-        if arguments.click_count != 1 or isinstance(arguments.click_count, bool):
-            rejected.append("click_count")
-        if arguments.modifiers is not None:
-            rejected.append("modifiers")
-    if action != "paste" and arguments.paste_format != "text":
+    if arguments.click_count != 1 or isinstance(arguments.click_count, bool):
+        rejected.append("click_count")
+    if arguments.modifiers is not None:
+        rejected.append("modifiers")
+    if arguments.paste_format != "text":
         rejected.append("format")
-    if action != "select_text":
-        if arguments.start is not None:
-            rejected.append("start")
-        if arguments.end is not None:
-            rejected.append("end")
+    if arguments.start is not None:
+        rejected.append("start")
+    if arguments.end is not None:
+        rejected.append("end")
     _reject_supplied(action, rejected)
 
 
@@ -1406,7 +1312,8 @@ def _action_parameters(
     settle_ms: int = 0,
     timeout_seconds: float = 30.0,
 ) -> dict[str, object]:
-    _reject_unexpected_wait_arguments(action, arguments)
+    if action not in DESKTOP_GUI_CONTROL_ACTIONS:
+        _reject_unexpected_wait_arguments(action, arguments)
     _reject_unexpected_app_state_filters(action, arguments)
     resolved_window_id = desktop_window_id(
         action,
@@ -1447,55 +1354,26 @@ def _action_parameters(
     return _stateful_action_parameters(action, app_id, arguments)
 
 
+_GUI_ENVELOPE_FIELDS = frozenset({"app", "state_id", "settle_ms"})
+
+
 def _stateful_action_parameters(action: str, app_id: str, arguments: _AppArguments) -> dict[str, object]:
     current_state_id = _required_argument(arguments.state_id, name="state_id")
-    common: dict[str, object] = {"app": app_id, "state_id": current_state_id}
-    if action == "drag":
-        return {
-            **common,
-            **_drag_parameters(
-                arguments.start_x,
-                arguments.start_y,
-                arguments.end_x,
-                arguments.end_y,
-                arguments.duration_ms,
-            ),
-        }
-    if action in {"type_text", "paste", "keypress", "scroll"}:
-        if arguments.element_ref is not None:
-            common["element_ref"] = _required_argument(arguments.element_ref, name="element_ref")
-        if arguments.element_index is not None:
-            common["element_index"] = _required_index(arguments.element_index)
-    if action in {"click_element", "set_value", "scroll_element", "perform_action", "select_text"}:
-        return _semantic_action_parameters(
-            action,
-            common=common,
-            element_index=arguments.element_index,
-            element_ref=arguments.element_ref,
-            value=arguments.value,
-            direction=arguments.direction,
-            pages=arguments.pages,
-            action_name=arguments.action_name,
-            click_count=arguments.click_count,
-            modifiers=arguments.modifiers,
-            text=arguments.text,
-            start=arguments.start,
-            end=arguments.end,
-        )
-    return _fallback_action_parameters(
-        action,
-        common=common,
-        x=arguments.x,
-        y=arguments.y,
-        button=arguments.button,
-        click_count=arguments.click_count,
-        modifiers=arguments.modifiers,
-        text=arguments.text,
-        paste_format=arguments.paste_format,
-        direction=arguments.direction,
-        pages=arguments.pages,
-        keys=arguments.keys,
-    )
+    raw: dict[str, object] = {}
+    for field_info in fields(arguments):
+        name = field_info.name
+        if name in _GUI_ENVELOPE_FIELDS:
+            continue
+        value = getattr(arguments, name)
+        default = _APP_ARGUMENT_DEFAULTS.get(name)
+        if value == default and type(value) is type(default):
+            continue
+        if name == "modifiers" and action in {"click", "click_element"} and isinstance(value, list) and not value:
+            continue
+        if name == "pages" and action not in {"scroll", "scroll_element"} and type(value) is int and value == 1:
+            continue
+        raw["format" if name == "paste_format" else name] = value
+    return {"app": app_id, "state_id": current_state_id, **normalize_gui_control_action(action, raw)}
 
 
 def _wait_for_parameters(
@@ -1575,192 +1453,8 @@ def _app_read_or_launch_parameters(
     return parameters
 
 
-def _validated_click_options(click_count: int, modifiers: list[str] | None) -> dict[str, object]:
-    options: dict[str, object] = {}
-    validated_count = _bounded_integer(click_count, name="click_count", minimum=1, maximum=3)
-    if validated_count != 1:
-        options["click_count"] = validated_count
-    if modifiers is not None:
-        normalized = normalize_click_modifiers(modifiers)
-        if normalized:
-            options["modifiers"] = list(normalized)
-    return options
-
-
-def _semantic_action_parameters(
-    action: str,
-    *,
-    common: dict[str, object],
-    element_index: int | None,
-    element_ref: str | None,
-    value: str | None,
-    direction: str | None,
-    pages: int | None,
-    action_name: str | None,
-    click_count: int = 1,
-    modifiers: list[str] | None = None,
-    text: str | None = None,
-    start: int | None = None,
-    end: int | None = None,
-) -> dict[str, object]:
-    if element_ref is not None:
-        reference: dict[str, object] = {"element_ref": _required_argument(element_ref, name="element_ref")}
-        if element_index is not None:
-            reference["element_index"] = _required_index(element_index)
-    else:
-        reference = {"element_index": _required_index(element_index)}
-    if action == "click_element":
-        return {**common, **reference, **_validated_click_options(click_count, modifiers)}
-    if action == "set_value":
-        return {
-            **common,
-            **reference,
-            "value": _value_argument(value),
-        }
-    if action == "scroll_element":
-        return {
-            **common,
-            **reference,
-            "direction": _required_direction(direction),
-            "pages": _validated_pages(1 if pages is None else pages),
-        }
-    if action == "select_text":
-        has_range = start is not None or end is not None
-        if (text is None) == (not has_range):
-            msg = "select_text requires either text or both start and end."
-            raise ValueError(msg)
-        if text is not None:
-            return {**common, **reference, "text": _required_argument(text, name="text")}
-        if start is None or end is None:
-            msg = "select_text requires both start and end."
-            raise ValueError(msg)
-        validated_start = _bounded_integer(start, name="start", minimum=0)
-        validated_end = _bounded_integer(end, name="end", minimum=validated_start)
-        return {**common, **reference, "start": validated_start, "end": validated_end}
-    return {
-        **common,
-        **reference,
-        "action_name": _required_argument(action_name, name="action_name"),
-    }
-
-
-def _fallback_action_parameters(
-    action: str,
-    *,
-    common: dict[str, object],
-    x: int | None,
-    y: int | None,
-    button: str,
-    click_count: int = 1,
-    modifiers: list[str] | None = None,
-    text: str | None,
-    paste_format: str = "text",
-    direction: str | None,
-    pages: int | None,
-    keys: list[str] | None,
-) -> dict[str, object]:
-    if action in {"click", "double_click", "hover"}:
-        if x is None or y is None:
-            msg = f"{action} requires normalized x and y coordinates."
-            raise ValueError(msg)
-        if button not in {"left", "middle", "right"}:
-            msg = "click button must be left, middle, or right."
-            raise ValueError(msg)
-        return {
-            **common,
-            "x": _normalized_coordinate(x, name="x"),
-            "y": _normalized_coordinate(y, name="y"),
-            **({"button": button} if action != "hover" else {}),
-            **(_validated_click_options(click_count, modifiers) if action == "click" else {}),
-        }
-    if action == "type_text":
-        return {**common, "text": _required_argument(text, name="text")}
-    if action == "paste":
-        if paste_format not in PASTE_FORMATS:
-            msg = "paste format must be text, md, or html."
-            raise ValueError(msg)
-        return {**common, "text": _required_argument(text, name="text"), "format": paste_format}
-    if action == "scroll":
-        return _scroll_fallback_parameters(common=common, direction=direction, pages=pages, x=x, y=y)
-    if action == "keypress":
-        return {**common, "keys": _validated_keys(keys)}
-    msg = f"Unsupported fallback desktop action: {action}."
-    raise ValueError(msg)
-
-
-def _scroll_fallback_parameters(
-    *,
-    common: dict[str, object],
-    direction: str | None,
-    pages: int | None,
-    x: int | None,
-    y: int | None,
-) -> dict[str, object]:
-    if "element_ref" in common or "element_index" in common:
-        if x is not None or y is not None:
-            msg = "scroll cannot combine element_ref/element_index with x or y coordinates."
-            raise ValueError(msg)
-        if direction is None:
-            if pages is not None:
-                msg = "scroll pages requires direction."
-                raise ValueError(msg)
-            return common
-        return {
-            **common,
-            "direction": _required_direction(direction),
-            "pages": _validated_pages(1 if pages is None else pages),
-        }
-    return {**common, **_scroll_parameters(direction=direction, pages=1 if pages is None else pages, x=x, y=y)}
-
-
-def _scroll_parameters(
-    *,
-    direction: str | None,
-    pages: int,
-    x: int | None,
-    y: int | None,
-) -> dict[str, object]:
-    parameters: dict[str, object] = {
-        "direction": _required_direction(direction),
-        "pages": _validated_pages(pages),
-    }
-    if x is None and y is None:
-        return parameters
-    if x is None or y is None:
-        msg = "scroll x and y must be supplied together."
-        raise ValueError(msg)
-    parameters.update(
-        {
-            "x": _normalized_coordinate(x, name="x"),
-            "y": _normalized_coordinate(y, name="y"),
-        },
-    )
-    return parameters
-
-
-def _drag_parameters(
-    start_x: int | None,
-    start_y: int | None,
-    end_x: int | None,
-    end_y: int | None,
-    duration_ms: int,
-) -> dict[str, object]:
-    values = {"start_x": start_x, "start_y": start_y, "end_x": end_x, "end_y": end_y}
-    if any(value is None for value in values.values()):
-        msg = "drag requires start_x, start_y, end_x, and end_y within the same app window."
-        raise ValueError(msg)
-    if type(duration_ms) is not int or not 100 <= duration_ms <= 2000:
-        msg = "drag duration_ms must be between 100 and 2000."
-        raise ValueError(msg)
-    return {
-        **{name: _normalized_coordinate(value, name=name) for name, value in values.items() if value is not None},
-        "duration_ms": duration_ms,
-    }
-
-
 _ARGUMENT_MAX_LENGTHS = {
     "text": 2000,
-    "value": 2000,
     "path": _MAX_LOCAL_PATH_LENGTH,
 }
 
@@ -1776,69 +1470,42 @@ def _required_argument(value: str | None, *, name: str) -> str:
     return value
 
 
-def _value_argument(value: str | None) -> str:
-    if value is None:
-        msg = "Desktop action requires value."
-        raise ValueError(msg)
-    if len(value) > 2000:
-        msg = "Desktop argument value must not exceed 2000 characters."
-        raise ValueError(msg)
-    return value
-
-
-def _required_index(element_index: int | None) -> int:
-    if isinstance(element_index, bool) or not isinstance(element_index, int) or element_index < 0:
-        msg = "Desktop action requires a non-negative integer element_index."
-        raise ValueError(msg)
-    return element_index
-
-
-def _required_direction(direction: str | None) -> str:
-    if direction not in DESKTOP_SCROLL_DIRECTIONS:
-        msg = "Desktop action direction must be up, down, left, or right."
-        raise ValueError(msg)
-    return direction
-
-
-def _validated_pages(pages: int) -> int:
-    if isinstance(pages, bool) or not isinstance(pages, int) or not 1 <= pages <= 10:
-        msg = "Desktop action pages must be an integer between 1 and 10."
-        raise ValueError(msg)
-    return pages
-
-
-def _normalized_coordinate(value: int, *, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 1000:
-        msg = f"Desktop action {name} must be an integer between 0 and 1000."
-        raise ValueError(msg)
-    return value
-
-
-def _validated_keys(keys: list[str] | None) -> list[str]:
-    if keys is None:
-        msg = "Desktop action keys must contain a safe app-local key chord."
-        raise ValueError(msg)
-    return list(normalize_key_chord(keys))
-
-
-def _error_result(action: str, message: str) -> ToolValue:
+def _error_result(action: str, message: str, **fields: object) -> ToolValue:
     return ToolValue(
         content=custom_tool_payload(
             "desktop",
             "error",
             action=action,
             message=message,
+            **fields,
         ),
     )
 
 
-def _setup_required_result(action: str, error: str | None, *, chat_pairing: bool) -> ToolValue:
+def _list_computers(state: DesktopConfigurationState, *, extras: bool) -> ToolValue:
+    if extras:
+        return _error_result(
+            "list_computers",
+            "list_computers does not accept a computer selector or action parameters.",
+        )
+    return ToolValue(
+        content=custom_tool_payload(
+            "desktop",
+            "ok",
+            action="list_computers",
+            computers=[{**row.summary.to_content(), "selector": row.summary.selector} for row in state.devices],
+        ),
+    )
+
+
+def _setup_required_result(action: str, error: str | None, *, chat_pairing: bool, code: str) -> ToolValue:
     return ToolValue(
         content=custom_tool_payload(
             "desktop",
             "setup_required",
             action=action,
             message=desktop_setup_error(error, chat=chat_pairing),
+            code=code,
         ),
     )
 
@@ -1856,6 +1523,7 @@ def _partial_warning(result: dict[str, object]) -> str:
 def _partial_result(
     action: str,
     *,
+    computer: dict[str, object],
     result: dict[str, object],
     message: str,
     images: tuple[Image, ...] = (),
@@ -1867,6 +1535,7 @@ def _partial_result(
             "desktop",
             "partial",
             action=action,
+            computer=computer,
             result=result,
             message=message,
             **notice_fields,
@@ -1875,18 +1544,26 @@ def _partial_result(
     )
 
 
-async def _receipt_result(client: nio.AsyncClient, result: dict[str, object], *, timeout_seconds: float) -> ToolValue:
+async def _receipt_result(
+    client: nio.AsyncClient,
+    result: dict[str, object],
+    *,
+    timeout_seconds: float,
+    computer: DesktopComputer,
+    receipt: dict[str, object],
+) -> ToolValue:
     """Expand shell output and screenshots inside a recovered reply without leaking encrypted media keys."""
     raw_response = result.get("response")
     recorded = DesktopResponse.from_content(raw_response) if raw_response is not None else None
     if recorded is None:
-        return _ok_result("request_status", result)
+        return _ok_result("request_status", result, computer=receipt)
 
     def sanitized(shown_result: dict[str, object]) -> dict[str, object]:
         response_content = {key: value for key, value in recorded.to_content().items() if key != "screenshot"}
         response_content["result"] = _without_attachment(shown_result)
         return {**result, "response": response_content}
 
+    recovery = computer.recovery_call(recorded.request_id)
     shown = _without_attachment(recorded.result)
     if "output_attachment" in recorded.result or "stderr_attachment" in recorded.result:
         try:
@@ -1894,15 +1571,16 @@ async def _receipt_result(client: nio.AsyncClient, result: dict[str, object], *,
         except (DesktopMediaError, DesktopProtocolError):
             return _partial_result(
                 "request_status",
+                computer=receipt,
                 result=sanitized(recorded.result),
                 message=(
                     "The recorded reply was found, but its full output could not be downloaded. "
-                    "Query desktop_read(action='request_status', request_id=...) again later; do not run the command again."
+                    f"Query {recovery} again later; do not run the command again."
                 ),
             )
     sanitized_result = sanitized(shown)
     if recorded.screenshot is None:
-        return _ok_result("request_status", sanitized_result)
+        return _ok_result("request_status", sanitized_result, computer=receipt)
     try:
         image_bytes = await download_encrypted_screenshot(
             client,
@@ -1912,20 +1590,36 @@ async def _receipt_result(client: nio.AsyncClient, result: dict[str, object], *,
     except DesktopMediaError:
         partial_shown = _result_without_screenshot_dependent_state_id(shown)
         guidance = (
-            "Query desktop_read(action='request_status', request_id=...) again later or request get_app_state before acting; do not repeat the action."
+            f"Query {recovery} again later or request get_app_state on the same computer before acting; do not repeat the action."
             if partial_shown is not shown
-            else "Query desktop_read(action='request_status', request_id=...) again later; do not repeat the action."
+            else f"Query {recovery} again later; do not repeat the action."
         )
         return _partial_result(
             "request_status",
+            computer=receipt,
             result=sanitized(partial_shown),
             message=(
                 f"The recorded reply was found, but its screenshot could not be downloaded or decrypted. {guidance}"
             ),
         )
+    images = (Image(content=image_bytes, mime_type=recorded.screenshot.mime_type),)
+    if _app_state_omitted(shown.get("action"), shown):
+        return _partial_result(
+            "request_status",
+            computer=receipt,
+            result=sanitized_result,
+            message=_partial_warning(shown),
+            images=images,
+        )
     return ToolValue(
-        content=custom_tool_payload("desktop", "ok", action="request_status", result=sanitized_result),
-        images=(Image(content=image_bytes, mime_type=recorded.screenshot.mime_type),),
+        content=custom_tool_payload(
+            "desktop",
+            "ok",
+            action="request_status",
+            computer=receipt,
+            result=sanitized_result,
+        ),
+        images=images,
     )
 
 
@@ -1969,8 +1663,17 @@ def _without_attachment(result: dict[str, object]) -> dict[str, object]:
     return {key: value for key, value in result.items() if key not in {"output_attachment", "stderr_attachment"}}
 
 
-def _ok_result(action: str, result: dict[str, object]) -> ToolValue:
-    return ToolValue(content=custom_tool_payload("desktop", "ok", action=action, result=result))
+def _ok_result(
+    action: str,
+    result: dict[str, object],
+    *,
+    computer: dict[str, object],
+    notice: str | None = None,
+) -> ToolValue:
+    notice_fields: dict[str, object] = {"notice": notice} if notice is not None else {}
+    return ToolValue(
+        content=custom_tool_payload("desktop", "ok", action=action, result=result, computer=computer, **notice_fields),
+    )
 
 
 __all__ = ["DesktopTools", "desktop_configuration_for_scope", "desktop_credential_scope"]

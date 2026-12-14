@@ -22,7 +22,9 @@ _REQUESTER = "@alice:example.org"
 
 def _owner(base: Path, key: str = _NEW, requester: str = _REQUESTER) -> Path:
     store.ensure_private_instance_identity(base, worker_key=key, requester_id=requester)
-    return private_instance_scope_root_path(base, key)
+    scope = private_instance_scope_root_path(base, key)
+    scope.mkdir(parents=True, exist_ok=True)
+    return scope
 
 
 @pytest.mark.parametrize(
@@ -67,8 +69,7 @@ def test_load_alias_requires_existing_namespace_provenance(tmp_path: Path) -> No
     old = private_instance_scope_root_path(tmp_path, _OLD)
     old.symlink_to(new.name, target_is_directory=True)
     assert compat.load_private_instance_legacy_alias(tmp_path, _NEW) == old
-    with pytest.raises(store.PrivateInstanceIdentityError):
-        store.load_private_instance_identity(tmp_path, old)
+    assert store.load_private_instance_identity(tmp_path, old) is None
 
 
 @pytest.mark.parametrize(
@@ -91,9 +92,9 @@ def test_load_alias_rejects_invalid_owner_or_link(tmp_path: Path, damage: str) -
     else:
         old.symlink_to(new.name)
         if damage == "missing":
-            (new / ".mindroom-private-instance.json").unlink()
+            store.private_instance_record_path(tmp_path, new).unlink()
         elif damage == "owner":
-            record = new / ".mindroom-private-instance.json"
+            record = store.private_instance_record_path(tmp_path, new)
             payload = json.loads(record.read_text())
             payload["requester_id"] = "@other:example.org"
             record.write_text(json.dumps(payload))

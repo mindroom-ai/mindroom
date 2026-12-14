@@ -15,6 +15,8 @@ from mindroom.path_confinement import open_directory_within_root, read_regular_f
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = ["apply_local_model"]
+
 
 def _updated_source(original: bytes, runtime: RuntimePaths, model: str, base_url: str, api_key: str) -> bytes:
     data = yaml.safe_load(original)

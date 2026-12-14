@@ -14,6 +14,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityElement,
     AccessibilityState,
     DesktopWindowInfo,
+    InputDestination,
     state_fingerprint,
 )
 from mindroom.desktop.os_safety import redact_sensitive_text
@@ -37,10 +38,7 @@ class ResolvedBatchStep:
 
     action: str
     parameters: dict[str, object]
-    state_id: str | None = None
-    allow_window_fallback: bool = False
-    pinned_window_id: int | None = None
-    window_id: int | None = None
+    destination: InputDestination | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,8 +52,25 @@ class _Observation:
     pinned_window_id: int | None = None
     rendered_full: bool = True
     diff_base_eligible: bool = True
+    delivered: bool = False
     include_bounds: bool = False
     raw_fingerprint: str | None = None
+
+    def input_destination(self) -> InputDestination:
+        state = self.state
+        window_fallback = (
+            state.app_id != PRIMARY_SCREEN_APP_ID
+            and not state.filtered
+            and self.screenshot_captured
+            and (not self.tree_captured or state.truncated or state.stability != "stable")
+        )
+        return InputDestination(
+            state.app_id,
+            state.state_id,
+            window_id=state.window_id,
+            pinned_window_id=self.pinned_window_id,
+            validation="same_window" if window_fallback else "fresh_state",
+        )
 
 
 @dataclass
@@ -157,16 +172,12 @@ class DesktopObservations:
             has_non_wait_step = True
             step_state_id = step.get("state_id", batch_state_id)
             observed = self._observed_state(command, step_state_id, controller_key=controller_key)
-            assert isinstance(step_state_id, str)
             step_body = {key: value for key, value in step.items() if key not in {"action", "state_id"}}
             resolved_steps.append(
                 ResolvedBatchStep(
                     action=step_action,
                     parameters=_resolve_target_parameters(observed, step_action, step_body),
-                    state_id=step_state_id,
-                    allow_window_fallback=self.allows_window_fallback(step_state_id),
-                    pinned_window_id=observed.pinned_window_id,
-                    window_id=observed.state.window_id,
+                    destination=observed.input_destination(),
                 ),
             )
         if batch_state_id is None and not has_non_wait_step:
@@ -208,6 +219,12 @@ class DesktopObservations:
         msg = "Desktop root_ref is unknown or expired; request get_app_state again."
         raise DesktopProtocolError(msg)
 
+    def mark_delivered(self, state_id: str, *, controller_key: str = "") -> None:
+        """Allow a retained full tree to become a diff base only once sent to its controller."""
+        observation = self._states.get(state_id)
+        if observation is not None and observation.scope[0] == controller_key and observation.diff_base_eligible:
+            self._states[state_id] = replace(observation, delivered=True)
+
     def invalidate_diff_bases(self, app_id: str) -> None:
         """Mark all retained observations for ``app_id`` ineligible as future diff bases."""
         for state_id, observation in list(self._states.items()):
@@ -224,7 +241,7 @@ class DesktopObservations:
         window_id: int | None = None,
         pinned_window_id: int | None = None,
     ) -> AccessibilityState | None:
-        """Return the newest eligible full-rendered, complete, unfiltered, stable retained state for ``app_id`` and window."""
+        """Return the newest delivered diff base for the same app and window."""
         self._prune()
         expected_scope = _scope(command, controller_key) if command is not None else None
         for observation in reversed(self._states.values()):
@@ -234,27 +251,11 @@ class DesktopObservations:
                 and (expected_scope is None or observation.scope == expected_scope)
                 and state.window_id == window_id
                 and observation.pinned_window_id == pinned_window_id
-                and observation.rendered_full
                 and observation.diff_base_eligible
-                and observation.tree_captured
-                and not state.truncated
-                and not state.filtered
-                and state.stability == "stable"
+                and observation.delivered
             ):
                 return state if (not include_bounds or observation.include_bounds) else None
         return None
-
-    def allows_window_fallback(self, state_id: object) -> bool:
-        """Return whether this retained returned observation should use window-level screenshot fallback."""
-        if not isinstance(state_id, str):
-            return False
-        observed = self._states.get(state_id)
-        return (
-            observed is not None
-            and not observed.state.filtered
-            and observed.screenshot_captured
-            and (not observed.tree_captured or observed.state.truncated or observed.state.stability != "stable")
-        )
 
     def state_fingerprint(self, state_id: object) -> str | None:
         """Return the structural fingerprint for an unmutated complete unfiltered retained tree observation.
@@ -297,12 +298,10 @@ class DesktopObservations:
             if observed.state.app_id == app_id and observed.fingerprint_valid:
                 self._states[state_id] = replace(observed, fingerprint_valid=False)
 
-    def pinned_window_id(self, state_id: object) -> int | None:
-        """Return the explicit window_id pinned to this retained observation, if any."""
-        if not isinstance(state_id, str):
-            return None
-        observed = self._states.get(state_id)
-        return None if observed is None else observed.pinned_window_id
+    def input_destination(self, state_id: object) -> InputDestination | None:
+        """Return the input binding for a previously validated observation ID, if supplied."""
+        observed = self._states.get(state_id) if isinstance(state_id, str) else None
+        return None if observed is None else observed.input_destination()
 
     def _observed_state(
         self,

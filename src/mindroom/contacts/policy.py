@@ -17,18 +17,22 @@ from uuid import uuid4
 from mindroom.ai_policy import agent_ai_policy_scope, with_ai_policy_scope
 from mindroom.config.judgment_resolution import contacts_judgment
 from mindroom.contacts.parties import party_name, party_reference
-from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, emit_policy
+from mindroom.hooks.context import ContactBeforeSendContext
+from mindroom.hooks.execution import emit_policy
+from mindroom.hooks.types import EVENT_CONTACT_BEFORE_SEND
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, build_judgment_request
 from mindroom.matrix.conversation_reads import consecutive_agent_messages
 from mindroom.matrix.guarded_rooms import guarded_room
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 
 if TYPE_CHECKING:
     from mindroom.config.judgment import JudgmentConfig
     from mindroom.config.main import Config
     from mindroom.contacts.store import ContactRecord, ContactSide, SideName
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+__all__ = ["NO_CONTACT_RULES", "ContactVerdict", "check_contact_message", "effective_rules"]
 
 _CONTACT_RULES_QUESTION_ID = "contact_rules"
 

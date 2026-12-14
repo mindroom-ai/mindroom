@@ -16,7 +16,8 @@ from mindroom.budgets.spend import collect_monthly_spend
 from mindroom.config.main import Config
 from mindroom.config.models import ModelPricing
 from mindroom.history.types import HistoryScope
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts
 from mindroom.session_storage.agent_storage import create_agent_state_storage
@@ -31,11 +32,12 @@ from mindroom.usage.storage import (
     USAGE_KINDS,
     IndependentUsageKind,
     _message_request_snapshot,
-    request_usage,
     run_usage_snapshot,
 )
-from tests.conftest import delete_runs, persist_entity_accounts, persist_runs, seed_session_row, test_runtime_paths
 from tests.history_helpers import compact_runs
+from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.sessions import delete_runs, persist_runs, seed_session_row
 
 if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
@@ -120,7 +122,11 @@ def _rows(storage: ConversationStore) -> list[tuple[str | None, object]]:
 
 def test_run_save_keeps_only_usage_fields(usage_db: ConversationStore) -> None:
     """Copying the full run or dropping provider counters breaks the durable usage contract."""
-    _save(usage_db, _run())
+    run = _run()
+    assert run.metrics is not None
+    run.metrics.decode_duration = 0.25
+    run.metrics.decode_output_tokens = 3
+    _save(usage_db, run)
 
     rows = _rows(usage_db)
     assert len(rows) == 1
@@ -132,6 +138,8 @@ def test_run_save_keeps_only_usage_fields(usage_db: ConversationStore) -> None:
     assert payload["metrics"]["total_tokens"] == 10
     assert payload["metrics"]["cache_read_tokens"] == 2
     assert payload["metrics"]["cache_write_tokens"] == 4
+    assert "decode_duration" not in payload["metrics"]
+    assert "decode_output_tokens" not in payload["metrics"]
     assert payload["metrics"]["details"]["model"][0]["provider"] == "test-provider"
     assert "private" not in json.dumps(payload)
     assert "messages" not in payload
@@ -332,7 +340,7 @@ def test_an_assistant_message_from_history_is_no_request_of_the_run() -> None:
         from_history=True,
     )
 
-    assert (request_usage(replayed), _message_request_snapshot(replayed)) == (None, None)
+    assert _message_request_snapshot(replayed) is None
 
 
 @pytest.mark.parametrize(
@@ -419,7 +427,7 @@ def test_legacy_dynamic_workflow_usage_row_is_preserved(tmp_path: Path) -> None:
         },
     )
     persist_entity_accounts(config, paths)
-    storage = create_agent_state_storage("planner", paths.storage_root / "agents" / "planner")
+    storage = create_agent_state_storage("planner", paths.storage_root / "agent_state" / "agents" / "planner")
     live_run = RunRecord(
         run_id="live-run-1",
         agent_id="planner",

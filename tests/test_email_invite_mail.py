@@ -14,6 +14,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.email_invites import mail
 
 if TYPE_CHECKING:
+    from email.message import EmailMessage
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -32,7 +33,7 @@ def _paths(tmp_path: Path, **env: str) -> RuntimePaths:
     )
 
 
-def _message(**overrides: Any) -> mail.EmailMessage:  # noqa: ANN401
+def _message(**overrides: Any) -> EmailMessage:  # noqa: ANN401
     values: dict[str, Any] = {
         "sender": "MindRoom <invites@example.org>",
         "recipient": "alice@example.com",
@@ -158,7 +159,7 @@ class _FakeSMTP:
     def login(self, user: str, password: str) -> None:
         self.calls.append(("login", (user, password)))
 
-    def send_message(self, message: mail.EmailMessage) -> None:
+    def send_message(self, message: EmailMessage) -> None:
         self.calls.append(("send_message", (message,)))
 
 

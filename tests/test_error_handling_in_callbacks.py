@@ -9,7 +9,7 @@ from structlog.testing import capture_logs
 
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import _create_best_effort_task_wrapper
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 
 @pytest.mark.asyncio

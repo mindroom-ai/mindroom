@@ -26,6 +26,8 @@ from mindroom.tools.native_helpers import reject_unexpected_args, require_enable
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["brightdata_tools"]
+
 logger = get_logger(__name__)
 
 _BrightDataAction = Literal["scrape_markdown", "screenshot", "search_engine", "web_data_feed"]

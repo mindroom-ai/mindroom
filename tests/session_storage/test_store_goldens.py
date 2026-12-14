@@ -23,10 +23,10 @@ from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames, run_from_row
 from mindroom.session_storage.legacy_scope_metadata import _flattened_history_metadata
 from mindroom.session_storage.types import ConversationSession
-from tests.conftest import persist_runs
 from tests.llm.agno_dict_helpers import upgraded_run_record
 from tests.session_storage.agno_layout import named_owner
 from tests.session_storage.goldens import GoldenStore, agno_loaded_session, golden_sessions, golden_stores, stored_rows
+from tests.support.sessions import persist_runs
 
 if TYPE_CHECKING:
     from collections.abc import Callable

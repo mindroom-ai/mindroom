@@ -9,14 +9,9 @@ from typing import TYPE_CHECKING, Literal
 import pytest
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalDecision,
-    EventClass,
-    EventKind,
-    InboundEvent,
-    turn_rows,
-)
+from mindroom.event_journal import turn_rows
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.response_sources import ResponseSources
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobAccessError

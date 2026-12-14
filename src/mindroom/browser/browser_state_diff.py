@@ -12,7 +12,7 @@ from mindroom.browser.browser_snapshot_models import SnapshotElement, format_sna
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-DIFF_FULL_FALLBACK_RATIO = 0.60
+_DIFF_FULL_FALLBACK_RATIO = 0.60
 
 type _ElementKey = tuple[str | None, str, str, int | None]
 type _QueryKey = tuple[str, bool, str | None, int, int]
@@ -176,7 +176,7 @@ def compute_snapshot_diff(
         has_el_changes = bool(diff.added or diff.changed or diff.removed)
         full_body = "\n".join(_full_body_lines(live))
         delta_body = "\n".join(_delta_body_lines(diff))
-        if (not has_el_changes) or (bool(full_body) and len(delta_body) <= DIFF_FULL_FALLBACK_RATIO * len(full_body)):
+        if (not has_el_changes) or (bool(full_body) and len(delta_body) <= _DIFF_FULL_FALLBACK_RATIO * len(full_body)):
             baseline = SnapshotBaseline(url, origin, title, live, revision, next_ref, query_key)
             text = _render_delta_text(url, title, diff)
             return BrowserSnapshotDiffResult(True, revision, live, text, diff, baseline)
@@ -189,7 +189,6 @@ def compute_snapshot_diff(
 
 
 __all__ = [
-    "DIFF_FULL_FALLBACK_RATIO",
     "BrowserSnapshotDiff",
     "BrowserSnapshotDiffResult",
     "SnapshotBaseline",

@@ -36,6 +36,15 @@ if TYPE_CHECKING:
     from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
+__all__ = [
+    "BrowserOAuthResetIntent",
+    "OAuthResetTargetError",
+    "consume_browser_oauth_reset_intent",
+    "issue_browser_oauth_reset_url",
+    "lookup_browser_oauth_reset_intent",
+    "resolve_oauth_reset_target",
+]
+
 _BROWSER_OAUTH_RESET_KIND = "browser_oauth_reset"
 _BROWSER_OAUTH_RESET_TTL_SECONDS = 10 * 60
 _UNAUTHORIZED_RESET = "The current requester is not authorized to manage this agent's credentials."

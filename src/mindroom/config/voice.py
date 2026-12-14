@@ -12,6 +12,8 @@ from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import CredentialServiceName, OptionalNonBlankStr  # noqa: TC001
 from mindroom.model_defaults import OPENAI_TRANSCRIPTION
 
+__all__ = ["SpeechServiceConfig", "VoiceConfig", "VoiceSTTConfig", "normalize_speech_base_url"]
+
 _RESERVED_SPEECH_OPTION_NAMES = frozenset({"api_key", "base_url", "client", "model"})
 
 

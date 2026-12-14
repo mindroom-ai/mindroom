@@ -16,7 +16,7 @@ from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
 from mindroom.history.types import history_scope_state_from_metadata
-from mindroom.llm.messages import is_continuation_notice, is_queued_notice_message
+from mindroom.llm.messages import is_continuation_notice, is_point_in_time_notice, is_queued_notice_message
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -33,20 +33,29 @@ class TurnMessages:
     """A new turn's input around its prompt.
 
     ``context`` holds the Matrix messages the scope has not stored yet, sent before the prompt and stored with the run.
-    ``transient`` holds turn context (``is_turn_context=True``), such as memory results, that follows the prompt
-    and is stored with the run where it was sent, unless the run stopped after a call. Later turns replay it there
-    outside a message limit, so each request extends the previous one whole: Codex's prompt cache reuses only a prompt
-    an earlier request sent whole, so a turn context left out of later requests would cap their cache hits at the first
-    message it followed.
+    Ephemeral ``transient`` messages precede the prompt and are omitted from stored history. Other turn context
+    follows the prompt and is stored there unless the run stopped after a call. Replaying it outside the history
+    message limit keeps the request prefix intact for provider caches.
     """
 
     prompt: Message
     context: tuple[Message, ...] = ()
     transient: tuple[Message, ...] = ()
 
+    def with_history_prompt(self, prompt: str | None) -> TurnMessages:
+        """Preserve the raw prompt instead of the augmented message when storing this turn."""
+        if prompt is None:
+            return self
+        return replace(self, prompt=replace(self.prompt, history_content=prompt))
+
     def in_request_order(self) -> tuple[Message, ...]:
-        """Return the turn's messages as a request sends them: the context, the prompt, then the transient context."""
-        return (*self.context, self.prompt, *self.transient)
+        """Send context, ephemeral instructions, the prompt, then the remaining transient context."""
+        return (
+            *self.context,
+            *(m for m in self.transient if m.ephemeral),
+            self.prompt,
+            *(m for m in self.transient if not m.ephemeral),
+        )
 
 
 def scope_history_messages(
@@ -64,8 +73,8 @@ def scope_history_messages(
     narrow from the configured policy. The run limit applies before the message limit, which counts only messages that
     replay; a tool result whose call the message limit cut off is dropped, since it cannot replay without that call.
     Turn context (``is_turn_context=True``) replays where it was sent, except under a message limit, which counts
-    conversation only. Continuation notices within the window stay without taking a slot, as does the marked stem
-    preceding a scope summary if the window still starts there.
+    conversation only. Continuation notices, context meters, and compaction status notices stay in place in that window
+    without taking a slot, as does the marked stem preceding a scope summary if the window still starts there.
     Each message is a copy marked ``from_history``, so a request never changes a stored run and is never stored again.
     Prompt messages never replay. Tool calls beyond ``max_tool_calls_from_history`` are left out, as is every media
     item except the newest viewed images.
@@ -82,11 +91,13 @@ def scope_history_messages(
         newest = list(dropwhile(lambda index: selected[index].role == "tool", newest))
         keep_stem = num_history_messages > 0 and len(newest) == len(conversation)
         stem = list(takewhile(summary_follows, selected)) if keep_stem else []
-        window = selected[max(len(stem), newest[0]) : newest[-1] + 1] if newest else []
-        selected = [
-            *stem,
-            *(message for message in window if not message.is_turn_context or is_continuation_notice(message)),
-        ]
+        window = selected[max(len(stem), newest[0]) :] if newest else []
+        selected = stem
+        selected.extend(
+            message
+            for message in window
+            if not message.is_turn_context or is_continuation_notice(message) or is_point_in_time_notice(message)
+        )
     history = [_history_copy(message) for message in selected]
     if pruned_tool_outputs:
         history = apply_pruned_tool_outputs(history, pruned_tool_outputs)

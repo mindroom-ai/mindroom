@@ -116,6 +116,7 @@ A hook with `rooms` set never fires for `config:reloaded` or for custom events e
   `agents` cannot be set with this scope.
 - `"service"` runs the hook once per MindRoom process and is accepted only on `bot:ready` and `config:reloaded`.
   A service-scoped `bot:ready` hook runs once when MindRoom has started, not once per agent, and its `ctx.rooms` lists every configured room and `ctx.joined_room_ids` every room an agent, a team, or MindRoom's own account is in.
+  It waits for the bots' first sync, up to the startup sync timeout, and may run after `config:reloaded` if the config changes while bots are still syncing.
   Its `ctx.entity_name` and `ctx.entity_type` are both `"router"`.
   `agents` cannot be set with this scope.
 
@@ -129,7 +130,7 @@ Replace the filter with the scope it stands for.
 
 ## Execution modes
 
-Each event runs its hooks in one of five modes.
+Each event runs its hooks in one of the following modes.
 
 ### Observer
 
@@ -205,6 +206,26 @@ async def block_secret_reads(ctx):
         ctx.decline("Sensitive files must stay unread.")
 ```
 
+### Planning tool batches
+
+Use `tool:before_batch` to apply policies that need to see sibling calls or to run some calls before others.
+It runs on provider-issued batches for agents and team leaders, including minimal mode, not on inner Code Mode `batch()` calls, CLI commands inside Bash, or concurrent workflow calls.
+`ctx.calls` lists admitted calls in assistant order, after tool resolution and admission checks.
+A `ToolBatchCall` has a `tool_call_id`, `tool_name`, zero-based original `index`, detached `arguments`, and `paused` flag for a call already gated on a decision.
+You can decline a call with `call.decline(reason)` or raise its `stage` with `call.set_stage(non_negative_integer)`, but you cannot add calls or rewrite their arguments.
+Hooks run in priority order; each sees the earlier hooks' decisions, cannot reverse a decline or change its `decline_reason`, and can only raise a stage.
+If a planner fails, times out, or makes an invalid plan, the remaining calls are declined with a generic reason, and no later planner runs.
+Reaching the hook recursion limit also declines the batch rather than letting it run without planning.
+Declined calls use their tool budget slots, return failed results, and skip per-call hooks and failure-breaker accounting.
+
+Calls default to stage `0`, and calls in the same stage can run concurrently.
+Later stages wait for earlier provider-facing calls to return, not for any detached background jobs they started to finish.
+Stages are numeric waves, not a dependency graph: neither a tool error nor `stop_after_call` skips later stages.
+Results from an uninterrupted batch reach the model in assistant call order.
+Later stages are skipped if the run itself pauses for approval or another decision, including for a delegated team member.
+Returning a managed background job handle does not pause the run.
+After resume, the model must request any skipped calls again.
+
 ### Policy
 
 Used by `contact:before_send`.
@@ -245,6 +266,7 @@ async def keep_prices_private(ctx):
 | `room:member_joined` | Observer | `RoomMemberJoinedContext` | Once per join, after a human joins a room | None | 3000 |
 | `room:member_left` | Observer | `RoomMemberLeftContext` | Once per leave, after a human leaves a room | None | 3000 |
 | `config:reloaded` | Observer | `ConfigReloadedContext` | After a new config is applied and affected entities restart or update in place | None | 5000 |
+| `tool:before_batch` | Planner | `ToolBeforeBatchContext` | After admission of a provider-issued batch, before any call dispatch | Per-call `decline()`, `set_stage()` | 200 |
 | `tool:before_call` | Gate | `ToolBeforeCallContext` | Immediately before each tool call | `decline()` | 200 |
 | `tool:environment` | Collector | `ToolEnvironmentContext` | Before each tool call runs, after `tool:before_call` hooks and any approval | `set_env()`, `unset_env()`, `pass_through()`, `prepend_path()`, `decline()` | 200 |
 | `tool:result_transform` | Transformer | `ToolResultTransformContext` | After a tool call returns a result, before the model and `tool:after_call` hooks read it | Return a `str` | 30000 |
@@ -544,8 +566,8 @@ await emit_custom_event("my-plugin", "todo:item_completed", {"item_id": "123"})
 - Event names must match `^[a-z0-9_.-]+(:[a-z0-9_.-]+)+$`, so they need at least one colon.
 - The namespaces `message`, `system`, `agent`, `bot`, `compaction`, `schedule`, `reaction`, `room`, `config`, `session`, `tool`, `contact`, `judgment`, `turn`, and `approval` are reserved.
 - Custom events run as observers.
-- Only code running during a tool call in the primary MindRoom process can emit them, which includes `tool:before_call` and `tool:after_call` hooks and custom-event hooks triggered by that call.
-- Hooks running outside a tool call and tools running in workers cannot emit them.
+- Code in the primary MindRoom process can emit them during an active tool call or durable external tool-hook phase, including `tool:before_call`, `tool:after_call`, and any custom-event hooks triggered by that call or phase.
+- Code cannot emit them after the call or phase returns or from a worker.
 - Emissions nested more than 3 levels deep are dropped with a warning.
 
 ## Errors and timeouts
@@ -604,8 +626,8 @@ All contexts include these fields:
 | --- | --- |
 | `MessageReceivedContext` | `envelope`, `suppress` |
 | `MessageEnrichContext`, `SystemEnrichContext` | `envelope`, `target_entity_name`, `target_member_names` (team members, or `None` for an agent) |
-| `BeforeResponseContext`, `FinalResponseTransformContext` | `draft` |
-| `AfterResponseContext` | `result`, `run` |
+| `BeforeResponseContext`, `FinalResponseTransformContext` | `draft`, `memory_exposures` |
+| `AfterResponseContext` | `result`, `run`, `memory_exposures` |
 | `CancelledResponseContext` | `info` with `envelope`, `visible_response_event_id`, `response_kind`, `failure_reason`; `run` |
 | `TurnPlanContext` | `envelope`, `agent_name`, `session_id`, `prompt`, `has_media`, `default_model_name`, `model_source`, `model_locked`, `default_agent_mode`, `mode_locked`, `available_models`, `available_tools`, `available_workflows`, `minimal_mode_available`, `prompt_cache_idle_estimate` (estimated from idle time, not an observed hit), `is_regeneration`, `is_rerun`, `rerun_of_event_id` |
 | `TurnLifecycleContext` | `envelope`, `outcome` (a `TurnOutcome` on `turn:ended`, otherwise `None`), `run`, `routing_metadata` (the winning plan's metadata keyed by plugin name, on `turn:ended` when available) |
@@ -620,6 +642,7 @@ All contexts include these fields:
 | `RoomMemberJoinedContext`, `RoomMemberLeftContext` | `agent_name`, `room_id`, `event_id`, `user_id`, `sender_id`, `display_name`, `avatar_url`, `membership`, `prev_membership` |
 | `ConfigReloadedContext` | `changed_entities`, `added_entities`, `removed_entities`, `plugin_changes` |
 | `CustomEventContext` | `payload`, `source_plugin`, `room_id`, `thread_id`, `sender_id` |
+| `ToolBeforeBatchContext` | `calls`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown` |
 | `ToolBeforeCallContext` | `tool_name`, `arguments`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown`, `chat_preview()`, `declined`, `decline_reason`, `decline(reason)` |
 | `ToolAfterCallContext` | `tool_name`, `arguments`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown`, `chat_preview()`, `result`, `error`, `blocked`, `duration_ms` |
 | `ToolResultTransformContext` | `tool_name`, `arguments`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown`, `result` (the text the model reads) |
@@ -633,6 +656,15 @@ Calls report false in [voice calls](voice-calls.md), [listening](configuration/a
 The call a [pre-approved scheduled call](scheduling.md#pre-approved-tool-calls) stores also reports false, since its reply shows only `run_scheduled_call`.
 Direct workflow replies also report `shown=False` for their workflow start, since they show no tool trace.
 `chat_preview()` returns the call's arguments as that reply's tool trace previews them, with secrets redacted, each value and the whole preview capped by [`defaults.tool_trace_preview`](configuration/agents.md#defaults) (2,000 and 2,500 characters by default), or `None` when `shown` is false, so a plugin that mirrors tool activity elsewhere shows no more than the chat does.
+
+### Reply memory exposures
+
+In plugin API `1.67`, `BeforeResponseContext`, `FinalResponseTransformContext`, and `AfterResponseContext` expose `ctx.memory_exposures`, an immutable `tuple[MemoryExposure, ...]` captured at each hook dispatch, or `()` if none were recorded.
+Each `MemoryExposure` has a `backend` selector and an opaque `token` recorded by a [memory provider](plugins.md#prompt-reuse-and-reply-references).
+These are the contributions recorded for this reply, in recording order with repetitions preserved, not a deduplicated log of provenance for the reply text or its history.
+In `message:after_response`, `ctx.result.response_event_id` identifies the delivered message; for an edit it is the original visible event's ID, not the Matrix edit receipt.
+A reply that pauses for tool approval retains these references when it resumes, and MindRoom can store them in the approval continuation in plaintext until the continuation is deleted.
+Tokens must therefore be non-secret references, never memory text, credentials, or permission to read a record.
 
 ### Message objects
 
@@ -697,9 +729,12 @@ ResponseResult(
 
 ### Sending messages
 
-**`await ctx.send_message(room_id, text, *, thread_id=None, extra_content=None, trigger_dispatch=False, mentions=None, wake_mentioned=True)`** sends a Matrix message and returns its event ID, or `None` when no sender is available.
+**`await ctx.send_message(room_id, text, *, thread_id=None, extra_content=None, trigger_dispatch=False, mentions=None, wake_mentioned=True, requester_id=None)`** sends a Matrix message and returns its event ID, or `None` when no sender is available.
 
-- For contexts that come from a message, the original human or configured bot-account requester is carried along, so routing, permissions, and memory attribution use that requester rather than the relaying bot.
+- Message, tool, schedule, reaction, approval, and compaction hooks preserve the requester already attached to their context, when present, so routing, permissions, and memory attribution use that requester rather than the relaying bot.
+- A hook without an existing requester can pass the Matrix user ID of a human or configured bot account as `requester_id`, for example when resuming work for a requester it previously authenticated.
+  Passing a different requester when the context already has one raises `ValueError`.
+  Caller-supplied `ORIGINAL_SENDER_KEY` (`com.mindroom.original_sender`) is ignored both in `extra_content` and in a Matrix edit's `m.new_content`.
 - In `schedule:fired`, omitting `thread_id` posts to `ctx.thread_id`, while an explicit `thread_id=None` posts at room level.
 - A plain send triggers agents only when it would as a normal message, for example when it mentions an agent.
 - `@name` mentions of agents and teams in `text` mention them, unless `mentions` lists the Matrix user IDs of everyone the message mentions.
@@ -717,10 +752,19 @@ ResponseResult(
 With a `state_key`, it returns that event's content `dict`, or `None` when the event is missing or Matrix returns an error.
 Without one, it returns a `{state_key: content}` dict for every event of that type, or `None` on a Matrix error.
 
+**`await ctx.query_room_state_events(room_id, event_type)`** returns `{state_key: RoomStateEvent}` for the current events of that type, `{}` if none match, or `None` if the state could not be read.
+Import `RoomStateEvent` from `mindroom.plugin_api`; its `sender` is the Matrix sender reported by the homeserver, not a value from `content`, and its `event_id` and `origin_server_ts` are optional.
+
+**`await ctx.query_room_state_snapshot(room_id, event_types)`** (plugin API `1.67`) reads several types from one Matrix state response and returns `{event_type: {state_key: RoomStateEvent}}`, including `{}` for each requested type with no events.
+Unlike the single-type reader, it rejects the entire response if any entry lacks a string type or a requested event has malformed fields or a duplicate `(type, state_key)`.
+An unavailable snapshot returns `None`; a steward retry reads the whole snapshot again, never combining two responses.
+
 **`await ctx.put_room_state(room_id, event_type, state_key, content)`** writes one room state event and returns `True` on success or `False` on a Matrix error.
 
-Both return `None` or `False` when no Matrix client is available.
-When the current bot gets a Matrix error, MindRoom retries the call as the MindRoom account with the highest power level in the room.
+Reads return `None` and writes return `False` when no Matrix client is available.
+Bot and service contexts can use the room steward, the MindRoom account with the highest power level in the room.
+If a bot's own client gets a Matrix error, MindRoom retries through the steward, except that a keyed `query_room_state` returns `None` on `M_NOT_FOUND` in a room the bot has joined.
+`schedule:fired` uses only its bound Matrix client and does not retry through the steward.
 Network errors raise in the hook.
 
 **`await ctx.get_latest_agent_message_snapshot(room_id, sender, *, thread_id=None)`** returns the latest visible message from `sender` in the given thread, with `content` and `origin_server_ts`.

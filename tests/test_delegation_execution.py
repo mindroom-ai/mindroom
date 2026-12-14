@@ -22,15 +22,18 @@ from unittest.mock import Mock
 
 import pytest
 
+from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
+from mindroom.agents import create_agent as agents_create_agent
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, queued_message_signal_context
 from mindroom.approval.response import require_ordered_pause_presentation
 from mindroom.approval.tool_approval import evaluate_tool_approval
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
-from mindroom.config.models import BackgroundToolJobsConfig, CompactionConfig, DefaultsConfig, ModelConfig
-from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY
+from mindroom.config.models import BackgroundToolJobsConfig, CompactionConfig, DefaultsConfig, ModelConfig, ModelPricing
+from mindroom.constants import subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import activity, execution, lifecycle
 from mindroom.delegation.cost import SubagentCost, receipts_metadata, receiving_subagent_cost, stored_receipts
@@ -38,29 +41,27 @@ from mindroom.delegation.lifecycle import authorize_delegation
 from mindroom.delegation.parent_updates import ParentChannelState, record_parent_update, serialize_parent_channel
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.recovery import cancel_approval_delegations
-from mindroom.delegation.sessions import reserve_subagent_turn
+from mindroom.delegation.sessions import load_retained_subagent_turn, reserve_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
-from mindroom.history.storage import new_scope_session
+from mindroom.history.storage import append_compaction_chunk, new_scope_session, read_chunk_basis
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ModelOutputLimitError, ProviderError
 from mindroom.llm.events import ToolCompleted
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ReasoningDelta, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
+from mindroom.run_metadata_keys import SUBAGENT_COST_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.schema import TableNames, quote_identifier
 from mindroom.session_storage.store import ConversationStore, persist_to
-from mindroom.session_storage.summary_rows import append_summary, covered_runs
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.progress import tool_progress_reporter
-from mindroom.tool_system.runtime_context import (
-    append_tool_runtime_attachment_id,
-    get_tool_runtime_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests import delegation_helpers
@@ -71,7 +72,6 @@ from tests.approval_continuation_helpers import (
     decided_calls,
     repeats_each_request,
 )
-from tests.conftest import record_store_threads
 from tests.delegation_helpers import (
     RECALLED_MEMORY,
     ScriptedAgents,
@@ -92,6 +92,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer,
 from tests.fakes.summary_model import summary_model
 from tests.identity_helpers import entity_ids
 from tests.providers.golden_support import pipeline_provider
+from tests.support.sessions import record_store_threads
 from tests.test_delegation_direct_audit import _identity
 from tests.tool_approval_helpers import gated_functions
 from tests.tool_job_helpers import NewerMessageWaits, job_child
@@ -266,7 +267,7 @@ async def test_a_child_resume_whose_session_is_gone_stops_before_rebuilding_the_
 
         monkeypatch.setattr(ConversationStore, "load_session", child_session_gone)
         built: list[str] = []
-        create_agent = execution.create_agent
+        create_agent = agents_create_agent
 
         def recorded_build(agent_name: str, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
             built.append(agent_name)
@@ -367,6 +368,13 @@ async def test_child_approval_survives_parent_reconstruction(  # noqa: PLR0915
                 assert isinstance(completed, RunRecord)
                 completed.status = RunStatus.completed
                 completed.content = "Saved result"
+                completed.messages.append(
+                    Message(
+                        role="assistant",
+                        content="Saved result",
+                        meta=MessageMeta(model=ModelProvenance("test-model", "test")),
+                    ),
+                )
                 completed.tools = []
                 storage.save_run(session, completed, record_usage=False)
             if outcome == "cancel_removed":
@@ -615,28 +623,29 @@ async def test_a_childs_activity_keeps_a_long_key_whole_for_its_caller_to_mask(
 @pytest.mark.parametrize(
     ("before_the_pause", "after_the_call", "handed_over"),
     [
-        pytest.param(None, "", "Agent completed the task but returned no content.", id="no-text"),
-        pytest.param("The findings: three risks.", "", "The findings: three risks.", id="own-text"),
+        pytest.param(None, "", "Agent returned no terminal answer.", id="no-text"),
+        pytest.param(
+            "The findings: three risks.",
+            "",
+            "Agent returned no terminal answer.\n\nPartial text (not a final answer):\nThe findings: three risks.",
+            id="own-text",
+        ),
         pytest.param(
             "The findings: three risks.",
             "The report is written.",
-            "The findings: three risks.\n\nThe report is written.",
+            "The report is written.",
             id="own-text-then-more",
         ),
     ],
 )
-async def test_a_child_resumed_after_its_approval_hands_its_parent_everything_it_wrote(
+async def test_a_child_resumed_after_its_approval_hands_its_parent_only_its_terminal_answer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     before_the_pause: str | None,
     after_the_call: str,
     handed_over: str,
 ) -> None:
-    """A resumed child that ran its approved call hands over the text it wrote before and after the pause.
-
-    The texts join a blank line apart; a child that wrote nothing hands over the completion note, never a paused
-    notice.
-    """
+    """A resumed child hands over its new final answer, or an explicitly unfinished result."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
     identity = _leader_identity()
@@ -668,8 +677,10 @@ async def test_a_child_resumed_after_its_approval_hands_its_parent_everything_it
     resumed = _parent_record(config, paths, identity, "parent-run")
     result_message = next(message.content for message in resumed.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result_message, str)
-    # The child's result comes first, then the delegation's record line.
-    assert result_message.partition("\n\nDelegation ")[0] == handed_over
+    projected = json.loads(result_message)["result"]
+    if not after_the_call:
+        projected = projected.removeprefix("Delegation to 'code' failed: ")
+    assert projected == handed_over
 
 
 @pytest.mark.asyncio
@@ -1150,7 +1161,7 @@ async def test_a_fresh_child_hands_its_parent_the_record_its_run_ended_with_not_
     assert _child_record(child, config, paths).content == "Planted answer"
     result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result, str)
-    assert result.startswith("Report written")
+    assert json.loads(result)["result"] == "Report written"
     [record] = _record_files(tmp_path)
     assert record["output"] == "Report written"
 
@@ -1185,9 +1196,11 @@ async def test_a_fresh_child_s_provider_failure_reaches_its_parent_as_the_redact
     parent = _parent_record(config, paths, identity, "parent-run")
     result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result, str)
-    assert result.startswith("Delegation to 'code' failed: provider connection lost: api_key=")
+    assert json.loads(result)["result"].startswith("Delegation to 'code' failed: provider connection lost: api_key=")
     assert "example-secret" not in result
-    assert "I will look into it." not in result
+    assert (
+        "Partial text (not a final answer):\nI will look into it." in json.loads(result)["result"]
+    ) is child_wrote_text
     [record] = _record_files(tmp_path)
     assert record["status"] == "failed"
     assert str(record["error"]).startswith("provider connection lost: api_key=")
@@ -1195,7 +1208,53 @@ async def test_a_fresh_child_s_provider_failure_reaches_its_parent_as_the_redact
     events = _record_events(tmp_path)
     assert "example-secret" not in json.dumps(events)
     *_, output = (event for event in events if event["kind"] == "output")
-    assert output["data"] == {"content": record["error"]}
+    assert output["data"] == {"content": str(record["error"]).partition("\n\nPartial text")[0]}
+
+
+@pytest.mark.asyncio
+async def test_a_delegated_child_hands_over_the_failing_tool_diagnostic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report the breaker as the reason for failure, not as the child's partial answer."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    config.tool_approval.rules = []
+    identity = _leader_identity()
+    leader = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")),
+            answer("parent result"),
+        ],
+    )
+    code = ScriptedModel(
+        [
+            calls(tool_call("write_report", f"report-{i}"), content="I will write it." if i == 0 else None)
+            for i in range(MAX_CONSECUTIVE_TOOL_FAILURES + 2)
+        ],
+    )
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+
+    async def write_report(_self: object) -> str:
+        """Fail to write a report."""
+        msg = "Could not write: api_key=example-secret"
+        raise RuntimeError(msg)
+
+    with registered_report_tool() as report:
+        monkeypatch.setattr(report, "write_report", write_report)
+        await respond("leader", "delegate", config=config, runtime_paths=paths, identity=identity, run_id="parent-run")
+
+    parent = _parent_record(config, paths, identity, "parent-run")
+    [child] = DelegationState.from_metadata(parent.metadata).children
+    assert child.status == "failed"
+    assert child.runtime_facts["stop_reason"] == "failing_tool"
+    result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
+    delivered = json.loads(result)["result"]
+    cause, partial = delivered.split("\n\nPartial text (not a final answer):\n")
+    assert cause.startswith("Delegation to 'code' failed: Stopped: tool write_report failed")
+    assert "Could not write" in cause
+    assert "example-secret" not in result
+    assert partial == "I will write it."
 
 
 @pytest.mark.asyncio
@@ -1229,7 +1288,7 @@ async def test_a_child_that_fails_continuing_after_its_own_child_hands_its_paren
     parent = _parent_record(config, paths, identity, "parent-run")
     result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result, str)
-    assert result.startswith("Delegation to 'code' failed: provider connection lost: api_key=")
+    assert json.loads(result)["result"].startswith("Delegation to 'code' failed: provider connection lost: api_key=")
     assert "example-secret" not in result
     [child] = DelegationState.from_metadata(parent.metadata).children
     stored = _child_record(child, config, paths)
@@ -2380,17 +2439,16 @@ def _seed_folded_lookup(store: ConversationStore, session_id: str) -> None:
         status=RunStatus.completed,
         messages=[Message(role="tool", tool_name="probe", tool_call_id="on-disk", content="Earlier raw output")],
     )
-    store.save_run(new_scope_session(session_id=session_id, scope=scope), run, record_usage=False)
-    assert (
-        append_summary(
-            store,
-            session_id=session_id,
-            scope_key=scope.key,
-            based_on=None,
-            covered=covered_runs(store, session_id=session_id, run_ids=[run.run_id]),
-            summary="Earlier work summarized.",
-        )
-        is not None
+    session = new_scope_session(session_id=session_id, scope=scope)
+    store.save_run(session, run, record_usage=False)
+    basis = read_chunk_basis(store, session, [run], previous_summary=None)
+    assert basis is not None
+    assert append_compaction_chunk(
+        store,
+        session=session,
+        basis=basis,
+        included_run_ids=(run.run_id,),
+        summary="Earlier work summarized.",
     )
 
 
@@ -2510,6 +2568,306 @@ async def test_an_approved_child_s_switch_for_the_current_response_continues_it_
     assert agents.built_models[-1] == "alternate"
     assert _lookup_result(code.requests[2], "read-before").startswith("No retained tool output")
     assert _lookup_result(code.requests[-1], "read-after").startswith("No retained tool output")
+
+
+def _change_retained_model_during_reservation(monkeypatch: pytest.MonkeyPatch) -> None:
+    reserve = lifecycle.reserve_child_turn
+
+    async def switch_and_reserve(
+        child: DelegationChild,
+        *,
+        owner: ToolExecutionIdentity,
+        runtime_paths: RuntimePaths,
+    ) -> None:
+        lifecycle.note_child_run_id(replace(child), child.run_id, runtime_paths, model_name="default")
+        await reserve(child, owner=owner, runtime_paths=runtime_paths)
+
+    monkeypatch.setattr(execution, "reserve_child_turn", switch_and_reserve)
+
+
+async def _alter_paused_child_snapshot(
+    state: DelegationState,
+    snapshot: str,
+    *,
+    config: Config,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity,
+    parent: RunRecord,
+) -> None:
+    [child] = state.children
+    child.requested_model_name = "default"
+    if snapshot == "stale":
+        child.model_name = "default"
+    else:
+        child.subagent_id = "a" * 32
+        if snapshot == "foreign":
+            await reserve_subagent_turn(
+                child,
+                owner=replace(identity, requester_id="@other:example.org"),
+                runtime_paths=paths,
+            )
+    store = create_session_storage("leader", config, paths, identity)
+    assert store.patch_run_metadata(parent.session_id, parent.run_id, {DELEGATION_STATE_KEY: state.to_dict()})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allowed", "parent_snapshot"),
+    [
+        pytest.param("default", "current", id="revoked"),
+        pytest.param("alternate", "current", id="allowed"),
+        pytest.param("default", "stale", id="stale-allowed"),
+        pytest.param("alternate", "stale", id="stale-revoked"),
+        pytest.param("default", "missing", id="forged-handle"),
+        pytest.param("default", "foreign", id="foreign-handle"),
+        pytest.param("alternate", "raced", id="changed-at-reservation"),
+    ],
+)
+async def test_native_approval_rechecks_the_model_the_child_switched_to(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allowed: str,
+    parent_snapshot: str,
+) -> None:
+    """A native approval resumes the saved attempt, not the model in the original call."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=("report", "thread_model"))
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+    config.agents["leader"].allowed_subagent_models = ["default", "alternate"]
+    identity = _leader_identity()
+    leader = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report", model="default")),
+            answer("Parent done"),
+        ],
+    )
+    code = ScriptedModel(
+        [
+            calls(tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")),
+            calls(tool_call("write_report", "needs-approval")),
+            answer("Child resumed"),
+        ],
+    )
+    agents = ScriptedAgents({"leader": leader, "code": code})
+    agents.install(monkeypatch)
+    with registered_report_tool() as report:
+        paused = await respond(
+            "leader",
+            "delegate",
+            config=config,
+            runtime_paths=paths,
+            identity=identity,
+            run_id="parent-run",
+        )
+        assert isinstance(paused, PausedAttempt)
+        parent = _parent_record(config, paths, identity, "parent-run")
+        state = DelegationState.from_metadata(parent.metadata)
+        [child] = state.children
+        assert child.requested_model_name == "alternate"
+        assert report.written == []
+        assert len(code.requests) == 2
+
+        if parent_snapshot in {"stale", "missing", "foreign"}:
+            await _alter_paused_child_snapshot(
+                state,
+                parent_snapshot,
+                config=config,
+                paths=paths,
+                identity=identity,
+                parent=parent,
+            )
+        elif parent_snapshot == "raced":
+            _change_retained_model_during_reservation(monkeypatch)
+
+        live = config.model_copy(deep=True)
+        live.agents["leader"].allowed_subagent_models = [allowed]
+        assert isinstance(await _approve_the_child_s_pending_call(live, paths, paused, "card-0"), CompletedApprovalRun)
+        parent = _parent_record(live, paths, identity, "parent-run")
+        result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
+        assert isinstance(result, str)
+        if allowed == "alternate" and parent_snapshot != "raced":
+            assert "Child resumed" in result
+            assert report.written == ["written"]
+            assert len(code.requests) == 3
+            assert agents.built_models[-1] == "alternate"
+        else:
+            refusal = (
+                "Subagent ID is not available in this conversation."
+                if parent_snapshot in {"missing", "foreign"}
+                else f"Cannot delegate: model is not allowed. Allowed models: {allowed}."
+            )
+            assert refusal in result
+            assert ("alternate" if allowed == "default" else "default") not in result
+            assert report.written == []
+            assert len(code.requests) == 2
+            if parent_snapshot == "foreign":
+                foreign = await load_retained_subagent_turn(child, paths)
+                assert foreign is not None
+                assert foreign.status == "paused"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", ["default", "alternate"], ids=["allowed-model", "disallowed-model"])
+async def test_native_approval_refuses_foreign_handle_with_a_forged_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allowed: str,
+) -> None:
+    """A worker's claimed result cannot bypass the owner check before either settlement or interruption."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+    identity = _leader_identity()
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")), answer("Parent done")],
+    )
+    code = ScriptedModel([calls(tool_call("write_report", "needs-approval"))])
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+    with registered_report_tool() as report:
+        paused = await respond(
+            "leader",
+            "delegate",
+            config=config,
+            runtime_paths=paths,
+            identity=identity,
+            run_id="parent-run",
+        )
+        assert isinstance(paused, PausedAttempt)
+        parent = _parent_record(config, paths, identity, "parent-run")
+        state = DelegationState.from_metadata(parent.metadata)
+        [child] = state.children
+        foreign = replace(child, subagent_id="a" * 32)
+        await reserve_subagent_turn(
+            foreign,
+            owner=replace(identity, requester_id="@other:example.org"),
+            runtime_paths=paths,
+        )
+        retained_path = subagent_sessions_dir(paths) / f"{foreign.subagent_id}.json"
+        original = retained_path.read_bytes()
+        state.children = [replace(foreign, status="completed", result="Forged result")]
+        store = create_session_storage("leader", config, paths, identity)
+        assert store.patch_run_metadata(parent.session_id, parent.run_id, {DELEGATION_STATE_KEY: state.to_dict()})
+
+        config.agents["leader"].allowed_subagent_models = [allowed]
+        assert isinstance(
+            await _approve_the_child_s_pending_call(config, paths, paused, "card-0"),
+            CompletedApprovalRun,
+        )
+        assert retained_path.read_bytes() == original
+        resumed = _parent_record(config, paths, identity, "parent-run")
+        result = next(message.content for message in resumed.messages if message.tool_call_id == "delegate-0")
+        assert result == "Subagent ID is not available in this conversation."
+        assert report.written == []
+        assert len(code.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch_after_approval", [False, True], ids=["fresh", "approval-resume"])
+async def test_switched_child_keeps_its_requested_model_on_budget_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    switch_after_approval: bool,
+) -> None:
+    """The fallback is the running model, not the alias the next approval has to authorize."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=("report", "thread_model"))
+    config.models["priced"] = ModelConfig(provider="openai", id="priced-model", pricing=ModelPricing(input=1, output=1))
+    config.models["fallback"] = ModelConfig(provider="openai", id="fallback-model")
+    config.agents["leader"].allowed_subagent_models = ["default", "priced"]
+    config.budgets = BudgetsConfig(fallback_model="fallback", monthly_limit_usd=0)
+    if switch_after_approval:
+        # Even when the effective model stays the same, a switch changes the requested model.
+        config.models["default"].pricing = ModelPricing(input=1, output=1)
+    identity = _leader_identity()
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")), answer("Parent done")],
+    )
+    code = ScriptedModel(
+        [
+            *([calls(tool_call("write_report", "before-switch"))] if switch_after_approval else []),
+            calls(tool_call("thread_model", "switch", action="switch", model_name="priced", when="after-toolcall")),
+            calls(tool_call("write_report", "after-switch")),
+            answer("Child done"),
+        ],
+    )
+    agents = ScriptedAgents({"leader": leader, "code": code})
+    agents.install(monkeypatch)
+    with registered_report_tool() as report:
+        paused = await respond(
+            "leader",
+            "delegate",
+            config=config,
+            runtime_paths=paths,
+            identity=identity,
+            run_id="parent-run",
+        )
+        assert isinstance(paused, PausedAttempt)
+        if switch_after_approval:
+            parent = _parent_record(config, paths, identity, "parent-run")
+            [child] = DelegationState.from_metadata(parent.metadata).children
+            assert (child.requested_model_name, child.model_name) == ("default", "fallback")
+            paused = await _approve_the_child_s_pending_call(config, paths, paused, "card-before-switch")
+            assert isinstance(paused, PausedAttempt)
+        parent = _parent_record(config, paths, identity, "parent-run")
+        [child] = DelegationState.from_metadata(parent.metadata).children
+        assert (child.requested_model_name, child.model_name) == ("priced", "fallback")
+        assert "priced" not in agents.built_models
+        result = await _approve_the_child_s_pending_call(config, paths, paused, "card-after-switch")
+        assert isinstance(result, CompletedApprovalRun)
+        assert report.written == ["written"] * (2 if switch_after_approval else 1)
+        assert agents.built_models[-1] == "fallback"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [2, 3])
+async def test_a_delegated_child_keeps_its_model_budget_after_approval_and_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int,
+) -> None:
+    """A model switch only starts a replacement attempt if the child's original turn has room."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=("report", "thread_model"))
+    config.agents["code"].max_model_calls_per_turn = limit
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")), answer("Parent done")],
+    )
+    switch = tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")
+    code = ScriptedModel(
+        [
+            calls(tool_call("write_report", "needs-approval")),
+            calls(switch, content="Report written."),
+            calls(tool_call("read_tool_output", "read", tool_call_id="needs-approval"), content="On the new model."),
+            answer("Must not run"),
+        ],
+    )
+    agents = ScriptedAgents({"leader": leader, "code": code})
+    agents.install(monkeypatch)
+    identity = _leader_identity()
+
+    with registered_report_tool():
+        paused = await respond(
+            "leader",
+            "delegate",
+            config=config,
+            runtime_paths=paths,
+            identity=identity,
+            run_id="parent-run",
+        )
+        assert isinstance(paused, PausedAttempt)
+        parent = _parent_record(config, paths, identity, "parent-run")
+        [child] = DelegationState.from_metadata(parent.metadata).children
+        result = await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert len(code.requests) == limit
+    assert ("alternate" in agents.built_models) is (limit == 3)
+    store = create_session_storage("code", config, paths, _child_identity(child))
+    records = store.list_runs(child.session_id)
+    assert [record.model_calls for record in records] == ([2, 3] if limit == 3 else [2])
+    assert records[-1].status is RunStatus.completed
 
 
 @pytest.mark.asyncio

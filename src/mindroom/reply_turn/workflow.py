@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 
 from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.config.resolution import entity_timezone
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.execution_preparation import render_current_prompt
 from mindroom.history.interrupted_replay import persist_interrupted_replay_snapshot
 from mindroom.llm.messages import Message
@@ -17,6 +16,7 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import build_matrix_run_metadata
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_telemetry import workflow_reply_summary
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.types import ConversationSession
@@ -38,6 +38,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.store import WorkflowRunStore
+
+__all__ = ["stream_workflow_reply"]
 
 
 @contextmanager
@@ -114,7 +116,7 @@ async def _settle_reply(
                         snapshot=snapshot,
                     )
 
-                await run_session_storage_operation(storage, save)
+                await run_session_storage_operation(storage, save, session_id=session.session_id)
     assert recorder.telemetry is not None
     assert sinks.run_metadata_collector is not None
     with _observing(run_id, status, "summary"):
@@ -211,7 +213,11 @@ async def stream_workflow_reply(
         text = _workflow_text(await engine.attend(origin, reserve, context, limits))
         record.content, record.status = text, RunStatus.completed
         record.messages = [Message(role="user", content=recorder.user_message), Message(role="assistant", content=text)]
-        await run_session_storage_operation(storage, lambda store: store.save_run(session, record, record_usage=False))
+        await run_session_storage_operation(
+            storage,
+            lambda store: store.save_run(session, record, record_usage=False),
+            session_id=session.session_id,
+        )
         recorder.record_completed(run_id=run_id, run_metadata=metadata, assistant_text=text, completed_tools=())
     except asyncio.CancelledError as error:
         record.status, record.content, call_error = RunStatus.cancelled, None, error

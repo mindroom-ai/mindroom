@@ -18,13 +18,14 @@ import jwt
 import pytest
 import yaml
 from fastapi import HTTPException
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle, connections, egress_credentials, egress_status, main, oauth
 from mindroom.api.connection_agents import build_connection_agent_target
+from mindroom.api.egress_credentials import egress_services_for_agent
 from mindroom.config.egress_broker import RESERVED_PLACEHOLDER_NAMES, RESERVED_PLACEHOLDER_PREFIXES, EgressService
 from mindroom.config.egress_presets import EGRESS_PRESETS
 from mindroom.config.main import Config
@@ -35,7 +36,7 @@ from mindroom.credentials.policy import RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY
 from mindroom.egress_broker import oauth_source, secrets
 from mindroom.egress_broker.agent_scope import egress_agent_scope
 from mindroom.egress_broker.audit import AuditLog, AuditRecord
-from mindroom.egress_broker.oauth_source import resolve_oauth_token
+from mindroom.egress_broker.oauth_source import resolve_oauth_token, shared_worker_oauth
 from mindroom.egress_broker.rules import EgressRules, route_request
 from mindroom.egress_broker.tokens import WorkerClaims
 from mindroom.egress_broker.user_services import (
@@ -50,9 +51,11 @@ from mindroom.egress_broker.user_services import (
     effective_config,
 )
 from mindroom.oauth import credential_store as oauth_credential_store
+from mindroom.oauth import discovery as oauth_discovery
 from mindroom.oauth import github as github_oauth
+from mindroom.oauth import google as google_oauth
 from mindroom.oauth import registry as oauth_registry
-from mindroom.oauth.github import LOGIN_LOOKUP_TIMEOUT_SECONDS, github_oauth_provider
+from mindroom.oauth.github import _LOGIN_LOOKUP_TIMEOUT_SECONDS, github_oauth_provider
 from mindroom.oauth.providers import OAuthProvider
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.api.conftest import (
@@ -68,9 +71,9 @@ from tests.api.test_oauth_api import (
     _oauth_credential_context,
     _runtime_paths,
 )
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.oauth_test_utils import corrupt_oauth_credential_payload
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -579,9 +582,11 @@ def test_every_route_is_a_404_while_the_broker_is_off(
     monkeypatch.setattr(egress_credentials, "get_runtime_credentials_manager", stores_opened.append)
     routes = sorted(
         (method, route.path)
-        for route in main.app.routes
-        if isinstance(route, APIRoute) and route.path.startswith("/api/connections/egress")
-        for method in route.methods
+        for route in iter_route_contexts(main.app.routes)
+        if isinstance(route.original_route, APIRoute)
+        and route.path
+        and route.path.startswith("/api/connections/egress")
+        for method in route.methods or ()
     )
     assert {("GET", "/api/connections/egress"), ("GET", "/api/connections/egress/presets")} <= set(routes)
 
@@ -906,7 +911,7 @@ def test_portal_state_reads_no_egress_state_while_the_broker_is_off(
     """Without a broker port the portal sends no egress rows and reads no egress store or scope directory."""
     _restart_with_env(egress_portal, MINDROOM_EGRESS_BROKER_PORT="off")
     services_read: list[object] = []
-    read_services = egress_status.effective_config
+    read_services = effective_config
     monkeypatch.setattr(
         egress_status,
         "effective_config",
@@ -1219,6 +1224,98 @@ def test_listing_finds_logins_without_provisioning_an_oauth_client(
     provision.assert_not_called()
 
 
+def test_agent_keys_offers_connect_before_provisioning_an_oauth_client(
+    egress_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Paired localhost users can connect Drive; only their connect POST fetches the client."""
+    portal = egress_portal
+    portal["payload"]["egress_broker"]["services"]["drive"] = _oauth_services()["drive"]
+    _restart_with_env(portal, MINDROOM_PROVISIONING_URL="https://provisioning.example.org")
+    pairing = Mock(return_value=None)
+    monkeypatch.setattr(google_oauth, "local_provisioning_client_credentials_from_env", pairing)
+    provision = AsyncMock(return_value=("test-client", "test-secret"))
+    monkeypatch.setattr(google_oauth, "_fetch_provisioned_google_client", provision)
+    remote = portal["client"]
+    local = TestClient(main.app, base_url="http://localhost")
+    portal["client"] = local
+
+    assert _egress_row(portal, "alice", "personal", "drive")["oauth"]["can_connect"] is False
+    pairing.return_value = ("test-pairing-id", "test-pairing-proof")
+    portal["client"] = remote
+    assert _egress_row(portal, "alice", "personal", "drive")["oauth"]["can_connect"] is False
+
+    portal["client"] = local
+    agent = _listed_agents(portal, "alice")["personal"]
+    drive = next(row for row in agent["services"] if row["name"] == "drive")["oauth"]
+    assert not drive["connected"]
+    assert not agent["oauth_logins"]  # The preset picker still requires an already configured client.
+    provision.assert_not_awaited()
+    assert drive["can_connect"]
+
+    response = _account_action(portal, "alice", "personal", "drive", "connect")
+    assert response.status_code == 200, response.text
+    assert parse_qs(urlparse(response.json()["auth_url"]).query)["client_id"] == ["test-client"]
+    provision.assert_awaited_once()
+
+
+@pytest.mark.parametrize("registration_enabled", [True, False])
+def test_agent_keys_offers_mcp_connect_before_dynamic_client_registration(
+    egress_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    registration_enabled: bool,
+) -> None:
+    """An operator-configured MCP service can register its client when Connect is clicked, not while listing."""
+    portal = egress_portal
+    origin = "https://mindroom.example.dev"
+    portal["payload"]["mcp_servers"] = {
+        "wiki": {
+            "transport": "streamable-http",
+            "url": "https://mcp.example.test/mcp",
+            "auth": {
+                "type": "oauth",
+                "discovery": "manual",
+                "authorization_url": "https://auth.example.test/authorize",
+                "token_url": "https://auth.example.test/token",
+                "registration_url": "https://auth.example.test/register",
+                "dynamic_client_registration": registration_enabled,
+            },
+        },
+    }
+    portal["payload"]["egress_broker"]["services"]["wiki"] = {
+        "oauth_provider": "mcp_wiki",
+        "rules": [{"host": "mcp.example.test", "auth": {"type": "bearer"}}],
+    }
+    _restart_with_env(portal, MINDROOM_PUBLIC_URL=origin)
+    discover = AsyncMock(wraps=oauth_discovery._discover_metadata)
+    monkeypatch.setattr(oauth_discovery, "_discover_metadata", discover)
+    register = AsyncMock(
+        return_value={
+            "client_id": "registered-client",
+            "redirect_uris": [f"{origin}/api/oauth/mcp_wiki/callback"],
+        },
+    )
+    monkeypatch.setattr(oauth_discovery, "_post_registration", register)
+
+    assert _egress_row(portal, "alice", "personal", "wiki")["oauth"]["can_connect"] is False  # Wrong callback host.
+    portal["client"] = TestClient(main.app, base_url=origin)
+    portal["headers"]["alice"]["Origin"] = origin
+    wiki = _egress_row(portal, "alice", "personal", "wiki")["oauth"]
+    discover.assert_not_awaited()
+    register.assert_not_awaited()
+    assert not wiki["connected"]
+    assert wiki["can_connect"] is registration_enabled
+
+    if registration_enabled:
+        response = _account_action(portal, "alice", "personal", "wiki", "connect")
+        assert response.status_code == 200, response.text
+        query = parse_qs(urlparse(response.json()["auth_url"]).query)
+        assert query["client_id"] == ["registered-client"]
+        assert query["redirect_uri"] == [f"{origin}/api/oauth/mcp_wiki/callback"]
+        register.assert_awaited_once()
+
+
 def test_listing_offers_a_localhost_only_client_only_on_a_loopback_host(
     egress_portal: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
@@ -1285,7 +1382,7 @@ def _use_real_github_provider(
     monkeypatch.setattr(
         github_oauth,
         "_login_lookup_client",
-        lambda: httpx.Client(transport=httpx.MockTransport(record), timeout=LOGIN_LOOKUP_TIMEOUT_SECONDS),
+        lambda: httpx.Client(transport=httpx.MockTransport(record), timeout=_LOGIN_LOOKUP_TIMEOUT_SECONDS),
     )
     return lookups
 
@@ -1649,7 +1746,7 @@ def test_portal_routes_never_load_egress_oauth_status(
     portal = oauth_egress_portal
     client, headers = portal["client"], portal["headers"]["alice"]
     calls: list[str] = []
-    real = connections.egress_services_for_agent
+    real = egress_services_for_agent
 
     async def counted(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         calls.append(args[1])
@@ -2615,7 +2712,7 @@ def test_an_unreadable_worker_backend_degrades_one_service_without_failing_the_p
     if failure == "unsupported backend":
         _restart_with_env(portal, MINDROOM_WORKER_BACKEND="no-such-backend")
     else:
-        real = egress_status.shared_worker_oauth
+        real = shared_worker_oauth
 
         def broken(provider: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
             if provider.requester_scoped_credentials:
@@ -3352,6 +3449,14 @@ def test_an_add_of_any_stored_name_is_a_412_before_anything_changes(
 
 
 # --- Inactive entries ---
+
+
+def test_inactive_reason_keeps_its_openapi_component_name() -> None:
+    """Preserve the public schema name of the reason an entry is inactive."""
+    schemas = main.app.openapi()["components"]["schemas"]
+    assert "InactiveReason" in schemas
+    assert "_InactiveReason" not in schemas
+    assert schemas["InactiveUserService"]["properties"]["reason"]["$ref"] == "#/components/schemas/InactiveReason"
 
 
 def test_active_services_are_not_listed_as_inactive(egress_portal: dict[str, Any]) -> None:

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import json
 import sqlite3
 import sys
 import threading
+import time
 import uuid
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -16,7 +18,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
-from fastapi import FastAPI
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from starlette.requests import Request
@@ -24,6 +28,7 @@ from starlette.requests import Request
 from mindroom import integrations, plugin_http
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api.app_state import ensure_app_state
+from mindroom.api.client_sessions import client_session_store
 from mindroom.api.config_lifecycle import ApiSnapshot, ApiState
 from mindroom.api.plugin_routes import mount_plugin_routes
 from mindroom.config.agent import AgentConfig
@@ -38,48 +43,67 @@ from mindroom.config.triggers import (
     HmacEventSourceConfig,
     TriggersConfig,
 )
-from mindroom.constants import HOOK_SOURCE_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import (
+    EXACT_MENTIONS_KEY,
+    HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
+    HOOK_SOURCE_KEY,
+    PER_FIRE_THREAD_ROOT_KEY,
+    ROUTER_AGENT_NAME,
+    SKIP_MENTIONS_KEY,
+    SOURCE_KIND_KEY,
+    TURN_RESTRICTIONS_KEY,
+)
 from mindroom.custom_tools.triggers import _READ_ALLOWED_PARAMS, _WRITE_ALLOWED_PARAMS, TriggersTools
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, hook_source_from_content
 from mindroom.event_sources import (
     EventSource,
     EventSourceAccessDenial,
     EventSourceContext,
+    EventSourceDeliveryReceipt,
+    EventSourceDeliveryReceipts,
     EventSourceDescriptor,
     EventSourceEmitter,
     EventSourceInactiveError,
+    EventSourceNoticeError,
+    EventSourceNoticeReceipt,
+    EventSourceReceiptReadError,
     EventSourceRegistry,
     ValidatedSubscription,
 )
 from mindroom.integrations import _SLACK_INTEGRATION
+from mindroom.matrix import client_delivery
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired
+from mindroom.plugin_http import event_source_delivery_receipts
 from mindroom.plugin_lifecycle import PluginLifecycle, PluginLifespans
-from mindroom.reactive_triggers import (
+from mindroom.reactive_triggers import store as store_mod
+from mindroom.reactive_triggers.dispatch import (
     DispatchResult,
+    _build_dispatch_content,
+    check_reactive_source_access,
+    dispatch_reactive_trigger,
+)
+from mindroom.reactive_triggers.external_sources import check_external_event_source_access, fan_out_external_event
+from mindroom.reactive_triggers.matching import EVENT_SOURCE_NOTICE_KEY, matches_external_event
+from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     FiringRecord,
+    GitHubPRSourceSpec,
     ReactiveTriggerRecord,
-    ReactiveTriggerService,
-    ReactiveTriggerStore,
     RoomMessageSourceSpec,
-    TriageOutcome,
     TriageSpec,
     TriggerEvent,
     TriggerTargetSpec,
-    check_external_event_source_access,
-    check_reactive_source_access,
-    dispatch_reactive_trigger,
-    fan_out_external_event,
-    matches_external_event,
 )
-from mindroom.reactive_triggers import store as store_mod
-from mindroom.reactive_triggers.dispatch import _build_dispatch_content
-from mindroom.reactive_triggers.models import GitHubPRSourceSpec
+from mindroom.reactive_triggers.notices import EventSourceNoticeLock
+from mindroom.reactive_triggers.service import ReactiveTriggerService
+from mindroom.reactive_triggers.store import FIRING_RETENTION_SECONDS, ReactiveTriggerStore
+from mindroom.reactive_triggers.triage import TriageOutcome
+from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY, PluginInactiveError
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -91,20 +115,21 @@ from mindroom.turn_restrictions import (
     github_allowed_repos_digest,
     turn_restrictions_from_trusted_content,
 )
+from tests.access_schema_support import joined_member_state_response
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    _TEST_PROBE_PREFIX,
-    bind_runtime_paths,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    publish_test_plugins,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.event_source_fakes import FakeEventSource, room_active_members
 from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.delivery import legacy_default_store_client
+from tests.support.plugins import _TEST_PROBE_PREFIX, publish_test_plugins
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
@@ -120,6 +145,7 @@ _ADMIN = "@admin:localhost"
 _ROOM_B = "!roomB:localhost"
 _PRIVATE_ROOM = "!priv:localhost"
 _SHARED_ROOM = "!shared:localhost"
+_ADMIN_ROOM = "!admin:example.org"
 _SAMPLE_PUBLIC_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 
@@ -214,6 +240,7 @@ def _bot(
 ) -> SimpleNamespace:
     client = AsyncMock()
     client.rooms = {room_id: SimpleNamespace(room_id=room_id) for room_id in joined_rooms}
+    client.room_get_state_event.side_effect = functools.partial(joined_member_state_response, joined_users=(_OWNER,))
     return SimpleNamespace(
         running=True,
         client=client,
@@ -431,6 +458,8 @@ async def test_event_source_registry_reload_token_fencing(tmp_path: Path) -> Non
 
     assert isinstance(old_emitter, EventSourceEmitter)
     assert new_emitter.token != old_emitter.token
+    with pytest.raises(EventSourceReceiptReadError, match="handler"):
+        await new_emitter.delivery_receipts(owner_user_id=_OWNER, event_id="ev")
 
     # Old lifespan teardown must NOT remove replacement; old emitter fails closed.
     assert registry.unregister("acme_builds", old_emitter.token) is False
@@ -455,19 +484,43 @@ async def test_event_source_registry_reload_token_fencing(tmp_path: Path) -> Non
         await new_emitter.emit(kind="message", event_id="after-stop")
 
 
+@pytest.mark.asyncio
+async def test_delivery_receipts_fence_before_and_after_read(tmp_path: Path) -> None:
+    """A replacement during an in-flight lookup fences the old emitter's result."""
+    config, _ = _make_config(tmp_path)
+    source = _SimpleSource()
+
+    async def replace_during_read(*_args: object, **_kwargs: object) -> EventSourceDeliveryReceipts:
+        registry.register(_SimpleSource(), owner_plugin="acme")
+        return EventSourceDeliveryReceipts(
+            source_id=source.source_id,
+            outcome="unknown",
+            receipts=(),
+            retention_seconds=FIRING_RETENTION_SECONDS,
+        )
+
+    read = AsyncMock(side_effect=replace_during_read)
+    registry = EventSourceRegistry(lambda: config, AsyncMock(), receipt_handler=read)
+    stale = registry.register(source, owner_plugin="acme")
+    for _ in range(2):
+        with pytest.raises(EventSourceInactiveError):
+            await stale.delivery_receipts(owner_user_id=_OWNER, event_id="ev")
+    read.assert_awaited_once()
+
+
 def test_store_v3_migrations_import_once_and_bound_thread_keys(tmp_path: Path) -> None:
     """Schema v2->v3 auto-migrates, import_triggers_once is idempotent, and thread keys batch-query + prune."""
     _, runtime_paths = _make_config(tmp_path)
     store = ReactiveTriggerStore(runtime_paths)
     with closing(sqlite3.connect(store.db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 6
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 9
         conn.execute("DROP TABLE applied_migrations")
         conn.execute("UPDATE schema_version SET version = 2")
         conn.commit()
 
     upgraded = ReactiveTriggerStore(runtime_paths)
     with closing(sqlite3.connect(upgraded.db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 6
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 9
         assert "applied_migrations" in {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
@@ -694,7 +747,7 @@ async def test_dispatch_event_source_thread_key_sliding_ttl_hook_source_and_acce
 
 @pytest.mark.asyncio
 async def test_service_emit_event_fanout_aliases_audience_thread_binding_and_access(tmp_path: Path) -> None:
-    """Service.emit_event enforces policy, alias expansion, owner allowlist, thread bindings, and pre-triage access."""
+    """Service._emit_event enforces policy, alias expansion, owner allowlist, thread bindings, and pre-triage access."""
     config, runtime_paths = _make_config(tmp_path, aliases={_OWNER: [_OWNER_ALIAS]})
     store = ReactiveTriggerStore(runtime_paths)
     service = ReactiveTriggerService(
@@ -733,11 +786,11 @@ async def test_service_emit_event_fanout_aliases_audience_thread_binding_and_acc
 
     emit = functools.partial(emitter.emit, kind="message", owner_user_ids=[_OWNER], audience={"U_ALICE"})
 
-    # Empty owner_user_ids matches 0 rules; direct emit_event rejects forged source_id / blank dedupe_key.
+    # Empty owner_user_ids matches 0 rules; direct _emit_event rejects forged source_id / blank dedupe_key.
     assert await emit(event_id="ev-empty", owner_user_ids=[]) == 0
     assert source.match_calls == []
     with pytest.raises(ValueError, match="mismatch"):
-        await service.emit_event("acme_personal", _ext_event("other", "e", timestamp=1.0))
+        await service._emit_event("acme_personal", _ext_event("other", "e", timestamp=1.0))
     with pytest.raises(ValueError, match="dedupe_key"):
         await emitter.emit(kind="message", event_id="e", dedupe_key="   ")
 
@@ -771,13 +824,13 @@ async def test_service_emit_event_fanout_aliases_audience_thread_binding_and_acc
             new=AsyncMock(return_value=DeliveredMatrixEvent(event_id="$delivered-ok", content_sent={})),
         ) as send_mock,
     ):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
         triage_mock.assert_not_awaited()
         assert store.list_firings(trigger_id="alias_rule")[0].error_message == "account_changed"
 
         source.delivery_decision = None
         assert await emit(event_id="ev-ok", thread_key="C1:thread1") == 2
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
     assert send_mock.await_count == 2
     assert store.list_firings(trigger_id="alias_rule")[0].status == "delivered"
 
@@ -822,7 +875,7 @@ async def test_registered_source_denials_union_enqueue_and_live_policy(tmp_path:
         ),
         patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send),
     ):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
     send.assert_awaited_once()
     restrictions = send.await_args.kwargs["provenance"].restrictions
     assert restrictions == TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY, "acme:old", "acme:new"}))
@@ -836,6 +889,7 @@ def _write_event_source_plugin(
     probe_name: str | None = None,
     version: int = 1,
     fail_before_yield: bool = False,
+    replay_notice: bool = False,
     with_routes: bool = False,
 ) -> Path:
     root = tmp_path / "plugins" / name
@@ -866,6 +920,8 @@ async def lifespan(lifecycle):
     _probe.emitters[{version}] = emitter
     if {fail_before_yield!r}:
         raise RuntimeError("startup boom")
+    if {replay_notice!r}:
+        await _probe.replay_notice(emitter)
     _probe.events.append(("start", {version}))
     try:
         yield
@@ -878,9 +934,12 @@ async def lifespan(lifecycle):
         manifest["routes_module"] = "routes.py"
         (root / "routes.py").write_text(
             """
-from fastapi import APIRouter, Request
+from typing import Annotated
 
-from mindroom.plugin_http import event_source_emitter
+from fastapi import APIRouter, Depends, Request
+
+from mindroom.plugin_api import EventSourceDeliveryReceipts
+from mindroom.plugin_http import ClientUser, event_source_delivery_receipts, event_source_emitter, require_client_user
 
 router = APIRouter()
 
@@ -890,6 +949,13 @@ async def emit_route(request: Request, source_id: str) -> dict[str, int]:
     emitter = event_source_emitter(request, source_id)
     enqueued = await emitter.emit(kind="build.failed", event_id=f"http-{source_id}")
     return {"enqueued": enqueued}
+
+
+@router.get("/receipts/{source_id}")
+async def receipts_route(
+    request: Request, source_id: str, user: Annotated[ClientUser, Depends(require_client_user)], event_id: str,
+) -> EventSourceDeliveryReceipts:
+    return await event_source_delivery_receipts(request, user, source_id, event_id=event_id)
 """,
             encoding="utf-8",
         )
@@ -928,6 +994,194 @@ def _make_service(
         store=store,
     )
     return store, service
+
+
+@pytest.mark.asyncio
+async def test_delivery_receipt_survives_restart_and_newer_firings(tmp_path: Path) -> None:
+    """An exact receipt is not paged out by newer events and is readable with delivery disabled."""
+    config, paths = _make_config(tmp_path)
+    store, service = _make_service(paths, lambda: config, trigger_id="durable")
+    emitter = service.event_sources.register(_SimpleSource(), owner_plugin="acme")
+    assert await emitter.emit(kind="build.failed", event_id="original", text="not in the receipt") == 1
+    with (
+        patch(
+            "mindroom.reactive_triggers.dispatch.read_room_state",
+            new=AsyncMock(return_value=_room_state(_ROOM_B, _OWNER)),
+        ),
+        patch(
+            "mindroom.reactive_triggers.dispatch.send_matrix_message",
+            new=AsyncMock(return_value=DeliveredMatrixEvent(event_id="$original", content_sent={})),
+        ) as send,
+    ):
+        await service._drain_due_firings_once()
+    send.assert_awaited_once()
+    (original,) = store.list_firings(trigger_id="durable")
+    for i in range(101):
+        assert await emitter.emit(kind="build.failed", event_id=f"newer-{i}") == 1
+    assert original not in store.list_firings(trigger_id="durable", limit=100)
+
+    config.triggers.reactive_enabled = False
+    restarted = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=dict,
+        memberships=AgentReplyMembershipIndex(),
+    )
+    emitter = restarted.event_sources.register(_SimpleSource(), owner_plugin="acme")
+    assert await emitter.delivery_receipts(owner_user_id=_OWNER, event_id="original") == EventSourceDeliveryReceipts(
+        source_id="acme_builds",
+        outcome="found",
+        receipts=(
+            EventSourceDeliveryReceipt(
+                trigger_id="durable",
+                room_id=_ROOM_B,
+                event_id="original",
+                dedupe_key="original",
+                state="delivered",
+                firing_status="delivered",
+                matrix_event_id="$original",
+                created_at=original.created_at,
+                updated_at=original.updated_at,
+            ),
+        ),
+        retention_seconds=30 * 86400,
+    )
+
+
+@pytest.mark.asyncio
+async def test_delivery_receipts_scope_fanout_and_keys(tmp_path: Path) -> None:
+    """Aliases are equivalent, but keys cannot cross owners, origins, sources or rule identities."""
+    config, paths = _make_config(tmp_path, aliases={_OWNER: [_OWNER_ALIAS]})
+    store, service = _make_service(paths, lambda: config, trigger_id="acme_rule")
+    state = MatrixState()
+    state.add_room("private", _PRIVATE_ROOM, "#private:localhost", "Private")
+    save_matrix_state(state, paths)
+    room_rule = _make_rule(
+        trigger_id="room_rule",
+        owner_user_id=_OWNER_ALIAS,
+        target=TriggerTargetSpec(agent="research", room_id="private", prompt="Handle event."),
+    )
+    store.create_trigger(room_rule)
+    source = _SimpleSource()
+    emitter = service.event_sources.register(source, owner_plugin="acme")
+    other = service.event_sources.register(FakeEventSource("other"), owner_plugin="other")
+    emit = functools.partial(emitter.emit, kind="build.failed", event_id="original")
+    assert await emit(dedupe_key="one") == 2
+    assert await emit(dedupe_key="two") == 2
+    assert await emit(event_id="coalesced", dedupe_key="one") == 0
+
+    for rule in (
+        _make_rule(trigger_id="yaml_rule", source_origin="yaml"),
+        _make_rule(trigger_id="other_rule", source_id="other"),
+        _make_rule(trigger_id="stale_rule"),
+        _make_rule(trigger_id="corrupt_rule"),
+    ):
+        store.create_trigger(rule)
+        assert isinstance(rule.source, ExternalEventSourceSpec)
+        assert store.enqueue_firing(rule.trigger_id, "one", _ext_event(rule.source.source_id, "original"))
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("UPDATE trigger_firings SET rule_uid = 'stale' WHERE trigger_id = 'stale_rule'")
+        conn.execute("UPDATE reactive_triggers SET spec_json = 'corrupt' WHERE trigger_id = 'corrupt_rule'")
+
+    lookup = functools.partial(emitter.delivery_receipts, owner_user_id=f" {_OWNER} ", event_id=" original ")
+    with (
+        patch.object(source, "check_delivery_access", side_effect=AssertionError("not a delivery")),
+        patch.object(source, "check_history_access", side_effect=AssertionError("not a payload read")),
+    ):
+        receipts = (await lookup()).receipts
+    assert [(r.trigger_id, r.dedupe_key) for r in receipts] == [
+        ("acme_rule", "one"),
+        ("room_rule", "one"),
+        ("acme_rule", "two"),
+        ("room_rule", "two"),
+    ]
+    assert (await lookup(dedupe_key=" one ")).receipts == receipts[:2]
+    assert (await lookup(event_id=None, dedupe_key="one")).receipts == receipts[:2]
+    assert (await lookup(event_id="coalesced", dedupe_key="one")).outcome == "unknown"
+    assert (await lookup(trigger_id=" acme_rule ", dedupe_key="one")).receipts == (receipts[0],)
+    assert receipts[1].room_id == _PRIVATE_ROOM
+    for room_id in (_PRIVATE_ROOM, " private ", "#private:localhost"):
+        assert (await lookup(room_id=room_id, dedupe_key="one")).receipts == (receipts[1],)
+    assert (await lookup(room_id=_SHARED_ROOM)).outcome == "unknown"
+    denied = await lookup(owner_user_id=_OTHER, trigger_id="room_rule")
+    assert (denied.outcome, denied.receipts) == ("unknown", ())
+    assert (await other.delivery_receipts(owner_user_id=_OWNER, dedupe_key="one")).receipts[
+        0
+    ].trigger_id == "other_rule"
+    for bad_args in (
+        {"owner_user_id": " "},
+        {"event_id": None},
+        {"event_id": " "},
+        {"dedupe_key": " "},
+        {"trigger_id": " "},
+        {"room_id": " "},
+    ):
+        with pytest.raises(ValueError, match=next(iter(bad_args))):
+            await lookup(**bad_args)
+
+
+@pytest.mark.asyncio
+async def test_delivery_receipts_status_and_corruption(tmp_path: Path) -> None:
+    """All ledger states map to payload-free receipts; bad status or delivery metadata fails closed."""
+    config, paths = _make_config(tmp_path)
+    store, service = _make_service(paths, lambda: config, trigger_id="statuses")
+    emitter = service.event_sources.register(_SimpleSource(), owner_plugin="acme")
+    statuses = ("pending", "claimed", "delivered", "triaged_no", "failed", "skipped")
+    for status in statuses:
+        assert await emitter.emit(kind="build.failed", event_id="status-test", dedupe_key=status) == 1
+    ids = {f.dedupe_key: f.id for f in store.list_firings()}
+    for status in ("claimed", "delivered", "failed"):
+        assert store.claim_firing(ids[status]) == "claimed"
+    assert store.mark_delivered(ids["delivered"], "$delivered")
+    assert store.mark_triaged_no(ids["triaged_no"], "internal triage reason")
+    assert store.mark_delivery_retry(ids["failed"], "internal failure text", max_attempts=1) == "failed"
+    assert store.mark_skipped(ids["skipped"], "internal skip reason")
+
+    lookup = functools.partial(emitter.delivery_receipts, owner_user_id=_OWNER, event_id="status-test")
+    receipts = (await lookup()).receipts
+    assert tuple(r.firing_status for r in receipts) == statuses
+    assert tuple(r.state for r in receipts) == ("pending", "pending", "delivered", *("not_delivered",) * 3)
+    assert tuple(r.matrix_event_id for r in receipts) == (None, None, "$delivered", None, None, None)
+    for corrupt_status, matrix_event_id, error in (
+        ("delivered", None, "Matrix event ID"),
+        ("delivered", "  ", "Matrix event ID"),
+        ("other", None, "status"),
+    ):
+        with closing(sqlite3.connect(store.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE trigger_firings SET status = ?, matrix_event_id = ? WHERE id = ?",
+                (corrupt_status, matrix_event_id, ids["delivered"]),
+            )
+        with pytest.raises(EventSourceReceiptReadError, match=error):
+            await lookup()
+
+
+@pytest.mark.asyncio
+async def test_delivery_receipts_for_retired_rules_until_pruned_or_deleted(tmp_path: Path) -> None:
+    """Retirement does not remove retained receipts or pin a rule after its ledger expires."""
+    config, paths = _make_config(tmp_path)
+    store, service = _make_service(paths, lambda: config, trigger_id="disabled")
+    emitter = service.event_sources.register(_SimpleSource(), owner_plugin="acme")
+    once_rule = _make_rule(trigger_id="once").model_copy(update={"once": True})
+    store.create_trigger(once_rule)
+    store.create_trigger(_make_rule(trigger_id="expired", expires_at=1.0))
+    event = _ext_event("acme_builds", "retained", kind="build.failed")
+    for trigger_id in ("once", "disabled", "expired"):
+        assert store.enqueue_firing(trigger_id, "key", event)
+    (once,) = store.list_firings(trigger_id="once")
+    assert store.claim_firing(once.id, now=1.0) == "claimed"
+    assert store.mark_delivered(once.id, "$retired")
+    assert store.set_enabled("disabled", False) is not None
+    assert store.prune_old_firings() == 0
+
+    lookup = functools.partial(emitter.delivery_receipts, owner_user_id=_OWNER, dedupe_key="key")
+    receipts = (await lookup()).receipts
+    assert [r.trigger_id for r in receipts] == ["once", "disabled", "expired"]
+    assert receipts[0].matrix_event_id == "$retired"
+    assert store.delete_trigger("disabled")
+    assert (await lookup(trigger_id="disabled")).outcome == "unknown"
+    assert store.prune_old_firings(now=receipts[0].updated_at + FIRING_RETENTION_SECONDS + 1) == 1
+    assert (await lookup(trigger_id="once")).outcome == "unknown"
 
 
 @pytest.mark.asyncio
@@ -995,6 +1249,65 @@ async def test_plugin_lifespan_event_source_registration_reload_and_cleanup(tmp_
         ended_lifecycle.register_event_source(FakeEventSource("acme_builds"))
 
 
+async def _assert_http_delivery_receipts(
+    app: FastAPI,
+    client: TestClient,
+    store: ReactiveTriggerStore,
+    registry: EventSourceRegistry,
+) -> None:
+    receipts_url = "/api/plugins/acme/receipts/acme_builds"
+    params = {"event_id": "http-acme_builds", "owner_user_id": _OWNER}
+    sessions = client_session_store(app)
+    owner_headers = {"Authorization": f"Bearer {sessions.create(_OWNER).token}"}
+    other_headers = {"Authorization": f"Bearer {sessions.create(_OTHER).token}"}
+    assert client.get(receipts_url, params=params).status_code == 401
+    found = client.get(receipts_url, headers=owner_headers, params=params)
+    assert found.status_code == 200
+    assert found.json()["outcome"] == "found"
+    assert found.json()["receipts"][0]["trigger_id"] == "acme_http_rule"
+    denied = client.get(receipts_url, headers=other_headers, params=params)
+    assert (denied.status_code, denied.json()["outcome"], denied.json()["receipts"]) == (200, "unknown", [])
+    assert (
+        client.get(receipts_url.replace("/acme/", "/other/"), headers=owner_headers, params=params).status_code == 503
+    )
+    request = Request({"type": "http", "app": app, "headers": [], PLUGIN_NAME_SCOPE_KEY: "acme"})
+    user = plugin_http.ClientUser(_OWNER)
+    emitter = registry.emitter_for_plugin("acme", "acme_builds")
+    assert emitter is not None
+    for filters, message in (
+        ({"event_id": " "}, "event_id must be a non-empty string"),
+        ({"event_id": "http-acme_builds", "dedupe_key": " "}, "dedupe_key must be a non-empty string"),
+        ({"event_id": "http-acme_builds", "trigger_id": ""}, "trigger_id must be a non-empty string"),
+        ({"event_id": "http-acme_builds", "room_id": 123}, "room_id must be a non-empty string"),
+        ({}, "At least one of event_id or dedupe_key is required"),
+    ):
+        with pytest.raises(HTTPException, match=message) as exc:
+            await event_source_delivery_receipts(request, user, "acme_builds", **filters)
+        assert exc.value.status_code == 400
+        with pytest.raises(ValueError, match=message):
+            await emitter.delivery_receipts(owner_user_id=_OWNER, **filters)
+    with patch.object(store, "delivery_receipts", side_effect=sqlite3.OperationalError("ledger unavailable")):
+        assert client.get(receipts_url, headers=owner_headers, params=params).status_code == 503
+    with (
+        patch.object(store, "delivery_receipts", side_effect=ValueError("unexpected ledger error")),
+        pytest.raises(ValueError, match="unexpected ledger error"),
+    ):
+        await event_source_delivery_receipts(request, user, "acme_builds", event_id="http-acme_builds")
+
+    # Unregister only after the lookup has completed, exercising the in-flight fence as well as HTTP translation.
+    read_receipts = store.delivery_receipts
+
+    def read_then_unregister(**kwargs: Any) -> tuple[EventSourceDeliveryReceipt, ...]:  # noqa: ANN401
+        receipts = read_receipts(**kwargs)
+        assert registry.unregister(emitter.source_id, emitter.token)
+        return receipts
+
+    with patch.object(store, "delivery_receipts", side_effect=read_then_unregister):
+        unavailable = client.get(receipts_url, headers=owner_headers, params=params)
+    assert unavailable.status_code == 503
+    assert unavailable.json()["detail"] == "Event source delivery receipts are unavailable."
+
+
 @pytest.mark.asyncio
 async def test_plugin_http_event_source_emitter_ownership_and_fail_closed(
     tmp_path: Path,
@@ -1020,8 +1333,12 @@ async def test_plugin_http_event_source_emitter_ownership_and_fail_closed(
     await lifespans.apply_published()
 
     try:
+        plain_request = Request({"type": "http", "app": app, "headers": []})
+        owner = plugin_http.ClientUser(_OWNER)
         with pytest.raises(RuntimeError, match="event_source_emitter"):
-            plugin_http.event_source_emitter(Request({"type": "http", "app": app, "headers": []}), "acme_builds")
+            plugin_http.event_source_emitter(plain_request, "acme_builds")
+        with pytest.raises(RuntimeError, match="event_source_emitter"):
+            await event_source_delivery_receipts(plain_request, owner, "acme_builds")
 
         client = TestClient(app)
         assert client.post("/api/plugins/acme/emit/acme_builds").status_code == 503
@@ -1038,6 +1355,8 @@ async def test_plugin_http_event_source_emitter_ownership_and_fail_closed(
             "/api/plugins/other/emit/acme_builds",
         ):
             assert client.post(path).status_code == 503
+
+        await _assert_http_delivery_receipts(app, client, store, service.event_sources)
 
         # Integration binding forwards explicit reactive_triggers and defaults to None when omitted.
         seen_triggers: list[object] = []
@@ -1062,6 +1381,8 @@ async def test_plugin_http_event_source_emitter_ownership_and_fail_closed(
         stale_request = Request({"type": "http", "app": app, "headers": [], PLUGIN_NAME_SCOPE_KEY: "acme"})
         with pytest.raises(PluginInactiveError):
             plugin_http.event_source_emitter(stale_request, "acme_builds")
+        with pytest.raises(PluginInactiveError):
+            await event_source_delivery_receipts(stale_request, owner, "acme_builds")
     finally:
         await lifespans.stop()
 
@@ -1272,11 +1593,11 @@ class _SeamEnv:
         return json.loads(result.failure_text)
 
     async def admin_call(self, action: str, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
-        return await self.call(action, requester_id=_ADMIN, room_id=_SHARED_ROOM, **kwargs)
+        return await self.call(action, requester_id=_ADMIN, room_id=_ADMIN_ROOM, **kwargs)
 
     async def subscribe(
         self,
-        trigger_id: str = "sl_1",
+        trigger_id: str | None = "sl_1",
         *,
         source_id: str = "slack_private",
         kind: str = "message",
@@ -1331,6 +1652,7 @@ def _seam_env(tmp_path: Path, *, connected_users: set[str] | None = None) -> _Se
     matrix_state = MatrixState.load(runtime_paths)
     matrix_state.add_room("priv", _PRIVATE_ROOM, "#priv:localhost", "Private")
     matrix_state.add_room("shared", _SHARED_ROOM, "#shared:localhost", "Shared")
+    matrix_state.add_account("agent_research", "mindroom_research", None)
     save_matrix_state(matrix_state, runtime_paths)
 
     registry = EventSourceRegistry(lambda: config, AsyncMock(return_value=0))
@@ -1343,6 +1665,7 @@ def _seam_env(tmp_path: Path, *, connected_users: set[str] | None = None) -> _Se
     )
     room_members = {
         _PRIVATE_ROOM: [_OWNER, "@mindroom_research:localhost"],
+        _ADMIN_ROOM: [_ADMIN],
         _SHARED_ROOM: [_OWNER, _OTHER, _ADMIN, "@mindroom_research:localhost"],
     }
     return _SeamEnv(
@@ -1380,7 +1703,7 @@ async def test_triggers_tool_registered_event_source_discovery_subscribe_and_bin
     }
 
     other_list = await env.call("list", requester_id=_OTHER, room_id=_SHARED_ROOM)
-    other_sub = await env.subscribe(requester_id=_OTHER, room_id=_SHARED_ROOM, prompt="Watch")
+    other_sub = await env.subscribe(None, requester_id=_OTHER, room_id=_SHARED_ROOM, prompt="Watch")
     assert other_list["event_sources"] == []
     assert other_sub["status"] == "error"
     assert "unavailable" in other_sub["message"]
@@ -1463,7 +1786,7 @@ async def test_triggers_tool_registered_event_source_paused_test_history_and_wat
     assert "binding" not in json.dumps(active_list)
 
     env.room_members[_PRIVATE_ROOM] = [_OWNER, _OTHER, "@mindroom_research:localhost"]
-    assert (await env.call("list"))["reactive_triggers"][0]["paused_reason"] == "Room is no longer private"
+    assert (await env.call("list"))["reactive_triggers"] == []
     env.room_members[_PRIVATE_ROOM] = [_OWNER, "@mindroom_research:localhost"]
 
     dry_hit = await env.call("test", trigger_id="sl_1", sample_data={"channel_id": "C3"})
@@ -1642,10 +1965,6 @@ async def test_queued_hmac_firing_cannot_gain_github_authority_after_source_relo
     assert firing.event.denied_capabilities == (AUTOMATION_WRITE_CAPABILITY,)
     env.config.triggers.event_sources["shared"] = github
     with (
-        patch(
-            "mindroom.reactive_triggers.dispatch.read_room_state",
-            new=AsyncMock(return_value=_room_state(_PRIVATE_ROOM, _OWNER)),
-        ),
         patch(
             "mindroom.reactive_triggers.dispatch.send_matrix_message",
             new=AsyncMock(return_value=DeliveredMatrixEvent(event_id="$wake", content_sent={})),
@@ -1870,16 +2189,14 @@ async def test_registered_source_history_redaction_and_per_event_checks(tmp_path
     ) == ("admin-ev-allow", "Allowed admin DM", "T_TEAM:C_ALLOWED:1700000.001", "allowable note")
     _assert_redacted(denied_row, "another person is in this room", "T_TEAM:C_SECRET", "Top secret")
 
-    # In a shared room, both firings are redacted.
-    redacted_hist = await env.admin_call("history", trigger_id="admin_priv")
-    assert redacted_hist["count"] == 2
-    for row in redacted_hist["firings"]:
-        _assert_redacted(row)
+    # The same admin in a shared room cannot even learn that the trigger exists.
+    shared_hist = await env.call("history", requester_id=_ADMIN, room_id=_SHARED_ROOM, trigger_id="admin_priv")
+    assert (shared_hist["status"], shared_hist["message"]) == ("error", "Reactive trigger not found: admin_priv")
 
 
 @pytest.mark.asyncio
 async def test_registered_and_yaml_external_sources_are_strictly_isolated(tmp_path: Path) -> None:
-    """YAML webhooks never match/authorize registered rules, emit_event never matches YAML rules, and subscribe fails closed on conflicts."""
+    """YAML webhooks never match/authorize registered rules, _emit_event never matches YAML rules, and subscribe fails closed on conflicts."""
     gh_cfg = GitHubEventSourceConfig(
         kind="github",
         secret_env="GH_SECRET",  # noqa: S106
@@ -1935,7 +2252,7 @@ async def test_registered_and_yaml_external_sources_are_strictly_isolated(tmp_pa
     )
     assert reg_dispatch_check == DispatchResult(status="skipped", reason="source_removed")
 
-    # Service emit_event matches ONLY source_origin=="registered" rules, NEVER source_origin=="yaml" rules.
+    # Service _emit_event matches ONLY source_origin=="registered" rules, NEVER source_origin=="yaml" rules.
     config_no_yaml, runtime_paths2 = _make_config(tmp_path / "svc")
     store2 = ReactiveTriggerStore(runtime_paths2)
     store2.create_trigger(reg_rule)
@@ -2044,3 +2361,749 @@ async def test_dry_run_test_unavailable_registered_source_errors_without_yaml_fa
     assert "plugin_alerts" in res["message"]
     assert res.get("would_fire") is not True
     assert triage_mock.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_shared_room_hides_rule_after_descriptor_only_plugin_reload(tmp_path: Path) -> None:
+    """A reloaded descriptor can make an existing public rule private without changing its saved spec."""
+    env = _seam_env(tmp_path)
+    source_id = "example_alerts"
+
+    async def shared_call(action: str, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
+        return await env.call(action, room_id=_SHARED_ROOM, **kwargs)
+
+    args = {"source_id": source_id, "kind": "alert", "prompt": "Watch"}
+    invalid_requests = ({"prompt": "x" * 4_001}, {"new_thread": True, "target_thread_id": "$example"})
+    unavailable = {"status": "error", "tool": "triggers", "message": f"Event source {source_id!r} is unavailable."}
+    for overrides in invalid_requests:
+        assert await shared_call("subscribe_event", **(args | overrides)) == unavailable
+
+    source = FakeEventSource(source_id, allowed_kinds=("alert",))
+    env.registry.register(source, owner_plugin="example")
+    created = await shared_call("subscribe_event", **args)
+    assert created["status"] == "ok", created
+    trigger_id = created["trigger"]["trigger_id"]
+    assert [row["trigger_id"] for row in (await shared_call("list"))["reactive_triggers"]] == [trigger_id]
+    with patch.object(source, "describe_for_user", wraps=source.describe_for_user) as describe:
+        updated = await shared_call("update", trigger_id=trigger_id, match={"label": "example"})
+        assert updated["status"] == "ok", updated
+        describe.assert_awaited_once()
+    before = env.store.get_trigger(trigger_id)
+    assert before is not None
+    assert isinstance(before.source, ExternalEventSourceSpec)
+    assert not before.source.private_room_only
+
+    private = FakeEventSource(source_id, allowed_kinds=("alert",), descriptor_private_room_only=True)
+    env.registry.register(private, owner_plugin="example")
+    assert (await shared_call("list"))["reactive_triggers"] == []
+    for overrides in ({}, *invalid_requests):
+        assert await shared_call("subscribe_event", **(args | overrides)) == unavailable
+    for action, kwargs in (
+        ("history", {}),
+        ("test", {}),
+        ("update", {"match": {"label": "example"}}),
+        ("set_enabled", {"enabled": False}),
+        ("delete", {}),
+        ("rotate_key", {"public_key": "unused"}),
+    ):
+        absent = await shared_call(action, trigger_id="absent", **kwargs)
+        denied = await shared_call(action, trigger_id=trigger_id, **kwargs)
+        assert absent["status"] == "error"
+        assert denied == {**absent, "message": absent["message"].replace("absent", trigger_id)}
+    assert private.match_calls == private.delivery_contexts == []
+    assert env.store.get_trigger(trigger_id) == before
+
+
+_NOTICE_SCOPE = {"owner_user_id": _OWNER, "room_id": _PRIVATE_ROOM, "event_id": "build-42"}
+
+
+def _notice_poster(user: str, device: str, joined: set[str]) -> SimpleNamespace:
+    client = AsyncMock(user_id=user, device_id=device, olm=SimpleNamespace(device_id=device))
+    client.rooms = {_PRIVATE_ROOM: nio.MatrixRoom(_PRIVATE_ROOM, user, encrypted=True)}
+
+    def room_get_state_event(room_id: str, event_type: str, state_key: str = "") -> object:
+        if event_type == "m.room.encryption":
+            if client.rooms[room_id].encrypted:
+                return nio.RoomGetStateEventResponse(
+                    {"algorithm": "m.megolm.v1.aes-sha2"},
+                    event_type,
+                    state_key,
+                    room_id,
+                )
+            return nio.RoomGetStateEventError("Not encrypted", "M_NOT_FOUND", room_id=room_id)
+        return joined_member_state_response(room_id, event_type, state_key, joined_users=joined)
+
+    client.room_get_state_event.side_effect = room_get_state_event
+    gate = ResponseAdmissionGate()
+
+    async def wait_for_admission() -> bool:
+        await gate.wait_until_open()
+        return True
+
+    return SimpleNamespace(
+        running=True,
+        client=client,
+        latest_thread_event_id_if_needed=AsyncMock(return_value="$latest"),
+        new_work_admission_fence=functools.partial(admitted_response_decision, gate, wait_for_admission),
+        gate=gate,
+    )
+
+
+@dataclass
+class _NoticeWorld:
+    config: Config
+    paths: RuntimePaths
+    bots: dict[str, Any]
+    poster: SimpleNamespace
+    joined: set[str]
+    accepted: dict[tuple[str, str, str, str, str], dict[str, Any]]
+
+    def service(self) -> tuple[ReactiveTriggerService, EventSourceEmitter]:
+        service = ReactiveTriggerService(
+            runtime_paths=self.paths,
+            config_provider=lambda: self.config,
+            bots=lambda: self.bots,
+            memberships=AgentReplyMembershipIndex(),
+        )
+        source = _SimpleSource()
+        source.denied_capabilities = frozenset({"test.notice-denial"})
+        source.check_delivery_access = AsyncMock(side_effect=AssertionError("not a subscription delivery"))
+        return service, service.event_sources.register(source, owner_plugin="acme")
+
+
+@pytest.fixture
+def notice_world(tmp_path: Path) -> _NoticeWorld:
+    """Use real delivery and ledger paths with a transaction-deduplicating homeserver at the nio boundary."""
+    config, paths = _make_config(tmp_path, reactive_enabled=False, aliases={_OWNER: [_OWNER_ALIAS]})
+    state = MatrixState()
+    state.add_room("private", _PRIVATE_ROOM, "#private:localhost", "Private")
+    save_matrix_state(state, paths)
+    joined = {_OWNER_ALIAS}
+    poster = _notice_poster("@notice_poster:localhost", "DEVICE", joined)
+    accepted: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+
+    async def room_send(*, tx_id: str, content: dict[str, Any], **kwargs: Any) -> nio.RoomSendResponse:  # noqa: ANN401
+        assert poster.gate.in_flight_response_count == 1
+        assert kwargs["ignore_unverified_devices"]
+        assert kwargs["message_type"] == "m.room.message"
+        assert tx_id.startswith("es_notice_")
+        room_id = kwargs["room_id"]
+        wire_type = "m.room.encrypted" if poster.client.rooms[room_id].encrypted else kwargs["message_type"]
+        accepted.setdefault((poster.client.user_id, poster.client.device_id, room_id, wire_type, tx_id), content)
+        await asyncio.sleep(0)  # Allow competing callers to reach the per-key lock.
+        return nio.RoomSendResponse(f"${tx_id}", kwargs["room_id"])
+
+    poster.client.room_send.side_effect = room_send
+    return _NoticeWorld(config, paths, {ROUTER_AGENT_NAME: poster}, poster, joined, accepted)
+
+
+@pytest.mark.asyncio
+async def test_notice_lock_rejects_revoked_emitter_before_reporting_contention(notice_world: _NoticeWorld) -> None:
+    """A held notice key does not make revocation retryable."""
+    service, revoked = notice_world.service()
+    replacement = service.event_sources.register(_SimpleSource(), owner_plugin="acme")
+    lock = EventSourceNoticeLock()
+    async with lock.for_emitter(replacement):
+        with pytest.raises(EventSourceInactiveError):
+            async with lock.for_emitter(revoked):
+                pytest.fail("Revoked emitter acquired the notice lock")
+
+
+@pytest.mark.asyncio
+async def test_notice_is_neutral_and_identical_concurrent_calls_share_one_delivery(notice_world: _NoticeWorld) -> None:
+    """Equivalent IDs and canonical JSON coalesce without a subscription or any target agent."""
+    service, emitter = notice_world.service()
+    poster = notice_world.poster
+    other = service.event_sources.register(FakeEventSource("other"), owner_plugin="other")
+    text = " **Build finished** @alice:localhost "
+    send = functools.partial(emitter.deliver_notice, **_NOTICE_SCOPE, text=text, thread_id="$root")
+    first, second = await asyncio.gather(
+        send(content={"com.example.card": {"b": 1, "a": 2}}),
+        send(owner_user_id=_OWNER_ALIAS, room_id="private", content={"com.example.card": {"a": 2, "b": 1}}),
+    )
+    assert first == second
+    assert not service._notice_locks
+    poster.client.room_send.assert_awaited_once()
+    poster.client._send.assert_not_awaited()  # No unencrypted bypass in an encrypted room.
+    poster.latest_thread_event_id_if_needed.assert_awaited_once_with(_PRIVATE_ROOM, "$root")
+    (content,) = notice_world.accepted.values()
+    assert (content["msgtype"], content["body"], content["m.mentions"]) == ("m.notice", text, {})
+    assert {"format", "formatted_body"}.isdisjoint(content)
+    assert content[SKIP_MENTIONS_KEY] is content[EXACT_MENTIONS_KEY] is True
+    assert content[EVENT_SOURCE_NOTICE_KEY] is True
+    assert content[HOOK_SOURCE_KEY] == "event_source:acme_builds"
+    assert content[HOOK_MESSAGE_RECEIVED_DEPTH_KEY] == 1
+    assert content["m.relates_to"]["m.in_reply_to"]["event_id"] == "$latest"
+    assert turn_restrictions_from_trusted_content(content).denied == {AUTOMATION_WRITE_CAPABILITY, "test.notice-denial"}
+
+    lookup = functools.partial(emitter.notice_receipt, **_NOTICE_SCOPE)
+    receipt = await lookup(owner_user_id=_OWNER_ALIAS, room_id="#private:localhost")
+    assert receipt == EventSourceNoticeReceipt(
+        source_id=emitter.source_id,
+        room_id=_PRIVATE_ROOM,
+        event_id="build-42",
+        state="delivered",
+        matrix_event_id=first,
+        created_at=receipt.created_at,
+        updated_at=receipt.updated_at,
+        retention_seconds=FIRING_RETENTION_SECONDS,
+    )
+    assert receipt.created_at is not None
+    assert receipt.updated_at is not None
+    assert receipt.created_at <= receipt.updated_at
+    assert (await lookup(owner_user_id=_OTHER)).state == "unknown"
+    assert (await lookup(room_id=_ROOM_B)).state == "unknown"
+    assert (await other.notice_receipt(**_NOTICE_SCOPE)).state == "unknown"
+    poster.client.room_get_state_event.reset_mock()
+    notice_world.bots.clear()
+    assert await send(content={"com.example.card": {"a": 2, "b": 1}}) == first
+    with pytest.raises(EventSourceNoticeError) as conflict:
+        await send(text=text.strip(), content={"com.example.card": {"a": 2, "b": 1}})
+    assert (conflict.value.reason, conflict.value.retry) == ("payload_conflict", False)
+    poster.client.room_get_state_event.assert_not_awaited()
+    poster.client.room_send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_notice_crash_replay_pins_payload_and_sender_and_rechecks_owner(notice_world: _NoticeWorld) -> None:
+    """After Matrix accepts but the receipt write fails, a restarted service must reuse the pending intent."""
+    service, emitter = notice_world.service()
+    store = service.store
+    assert store is not None
+    with (
+        patch.object(store, "mark_event_source_notice_delivered", side_effect=sqlite3.OperationalError("write failed")),
+        pytest.raises(EventSourceNoticeError) as error,
+    ):
+        await emitter.deliver_notice(**_NOTICE_SCOPE, text="Notice", thread_id="$root")
+    assert (error.value.reason, error.value.retry) == ("store_unavailable", True)
+    poster = notice_world.poster
+    first_send = poster.client.room_send.await_args
+    assert first_send is not None
+    ((_, _, _, _, tx_id),) = notice_world.accepted
+    poster.latest_thread_event_id_if_needed.return_value = "$new-latest"
+
+    _, restarted = notice_world.service()
+    send = functools.partial(restarted.deliver_notice, **_NOTICE_SCOPE, text="Notice", thread_id="$root")
+    pending = await restarted.notice_receipt(**_NOTICE_SCOPE)
+    assert (pending.state, pending.matrix_event_id) == ("pending", None)
+    poster.client.device_id = "REPLACEMENT"
+    fallback = _notice_poster("@fallback:localhost", "DEVICE", notice_world.joined)
+    notice_world.bots["fallback"] = fallback
+    with pytest.raises(EventSourceNoticeError) as error:
+        await send()
+    assert (error.value.reason, error.value.retry) == ("pinned_sender_unavailable", True)
+    fallback.client.room_send.assert_not_awaited()
+    poster.client.device_id = "DEVICE"
+    notice_world.joined.clear()
+    with pytest.raises(EventSourceNoticeError) as error:
+        await send()
+    assert (error.value.reason, error.value.retry) == ("owner_not_joined", False)
+    poster.client.room_send.assert_awaited_once()
+
+    notice_world.joined.add(_OWNER_ALIAS)
+    assert await send() == f"${tx_id}"
+    assert poster.client.room_send.await_args_list == [first_send, first_send]
+    poster.latest_thread_event_id_if_needed.assert_awaited_once()
+    assert len(notice_world.accepted) == 1
+    assert (await restarted.notice_receipt(**_NOTICE_SCOPE)).matrix_event_id == f"${tx_id}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_synced", [True, False], ids=["synced", "stale-plaintext-cache"])
+async def test_notice_replay_cannot_change_the_wire_event_type(
+    notice_world: _NoticeWorld,
+    *,
+    cache_synced: bool,
+) -> None:
+    """A plaintext acceptance may not be replayed in the encrypted transaction namespace after a restart."""
+    notice_world.poster.client.rooms[_PRIVATE_ROOM].encrypted = False
+    service, emitter = notice_world.service()
+    store = service.store
+    assert store is not None
+    with (
+        patch.object(store, "mark_event_source_notice_delivered", side_effect=sqlite3.OperationalError),
+        pytest.raises(EventSourceNoticeError, match="store_unavailable"),
+    ):
+        await emitter.deliver_notice(**_NOTICE_SCOPE, text="Notice")
+    ((_, _, _, wire_type, _),) = notice_world.accepted
+    assert wire_type == "m.room.message"
+
+    client = notice_world.poster.client
+    client.rooms[_PRIVATE_ROOM].encrypted = cache_synced
+    previous_state_read = client.room_get_state_event.side_effect
+
+    def state_after_enabling_encryption(room_id: str, event_type: str, state_key: str = "") -> object:
+        if event_type == "m.room.encryption":
+            return nio.RoomGetStateEventResponse({"algorithm": "m.megolm.v1.aes-sha2"}, event_type, state_key, room_id)
+        return previous_state_read(room_id, event_type, state_key)
+
+    client.room_get_state_event.side_effect = state_after_enabling_encryption
+    _, restarted = notice_world.service()
+    with pytest.raises(EventSourceNoticeError, match="send_failed") as error:
+        await restarted.deliver_notice(**_NOTICE_SCOPE, text="Notice")
+    assert error.value.retry
+    notice_world.poster.client.room_send.assert_awaited_once()
+    assert len(notice_world.accepted) == 1
+    assert (await restarted.notice_receipt(**_NOTICE_SCOPE)).state == "pending"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [False, True], ids=["fresh", "pending"])
+async def test_notice_rechecks_aliases_after_retrying_reload(notice_world: _NoticeWorld, *, pending: bool) -> None:
+    """Refuse during reload; after it, removing an owner's only joined alias denies both new sends and replays."""
+    _, emitter = notice_world.service()
+    poster = notice_world.poster
+    send = functools.partial(emitter.deliver_notice, **_NOTICE_SCOPE, text="Notice")
+    if pending:
+        with (
+            patch.object(poster.client, "room_send", return_value=nio.RoomSendError("unavailable")),
+            pytest.raises(EventSourceNoticeError, match="send_failed"),
+        ):
+            await send()
+    gate = poster.gate
+    gate.close()
+    try:
+        with pytest.raises(EventSourceNoticeError, match="send_failed") as deferred:
+            await send()
+        assert deferred.value.retry
+        notice_world.config = notice_world.config.model_copy(update={"authorization": AuthorizationConfig()})
+    finally:
+        gate.reopen()
+    with pytest.raises(EventSourceNoticeError) as error:
+        await send()
+    assert (error.value.reason, error.value.retry) == ("owner_not_joined", False)
+    poster.client.room_send.assert_not_awaited()
+    assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == ("pending" if pending else "unknown")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_flight", [False, True], ids=["closed-admission", "old-send-in-flight"])
+async def test_notice_replay_in_replacement_lifespan_does_not_wait_for_reload(  # noqa: PLR0915 - Full reload lifecycle.
+    notice_world: _NoticeWorld,
+    tmp_path: Path,
+    *,
+    in_flight: bool,
+) -> None:
+    """The replacement can yield after a retryable refusal and then reconcile on the surviving poster."""
+    service, _ = notice_world.service()
+    probe = _plugin_probe()
+    lifespans = PluginLifespans(notice_world.paths, lambda: notice_world.config, event_sources=service.event_sources)
+    poster = notice_world.poster
+    accept = poster.client.room_send.side_effect
+    accepted = asyncio.Event()
+    finish_send = asyncio.Event()
+    old_send: asyncio.Task[str] | None = None
+
+    async def delayed_acknowledgment(**kwargs: Any) -> nio.RoomSendResponse:  # noqa: ANN401
+        result = await accept(**kwargs)
+        accepted.set()
+        await finish_send.wait()
+        return result
+
+    async def replay_notice(emitter: EventSourceEmitter) -> None:
+        assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == "pending"
+        with pytest.raises(EventSourceNoticeError, match="send_failed") as deferred:
+            await emitter.deliver_notice(**_NOTICE_SCOPE, text="Notice")
+        assert deferred.value.retry
+
+    probe.replay_notice = replay_notice
+
+    async def publish(version: int) -> None:
+        _write_event_source_plugin(
+            tmp_path,
+            "acme",
+            source_id="acme_builds",
+            probe_name=probe.__name__,
+            version=version,
+            replay_notice=version == 2,
+        )
+        notice_world.config = _with_plugins(notice_world.config, notice_world.paths, "acme")
+        publish_test_plugins(notice_world.config, notice_world.paths)
+        await lifespans.apply_published()
+
+    async def leave_pending(emitter: EventSourceEmitter) -> asyncio.Task[str] | None:
+        send = functools.partial(emitter.deliver_notice, **_NOTICE_SCOPE, text="Notice")
+        if in_flight:
+            # A plugin-only reload need not drain the poster. Keep the old call in its send until v2 yields.
+            poster.client.room_send.side_effect = delayed_acknowledgment
+            return asyncio.create_task(send())
+        with (
+            patch.object(poster.client, "room_send", return_value=nio.RoomSendError("unavailable")),
+            pytest.raises(EventSourceNoticeError, match="send_failed"),
+        ):
+            await send()
+        poster.gate.close()
+        return None
+
+    try:
+        await publish(1)
+        old_send = await leave_pending(probe.emitters[1])
+        if old_send is not None:
+            await asyncio.wait_for(accepted.wait(), timeout=5)
+
+        await publish(2)
+        assert ("start", 2) in probe.events
+        assert ("stop", 1, "reload") in probe.events
+        if old_send is not None:
+            assert not old_send.done()
+            poster.client.room_send.assert_awaited_once()
+            finish_send.set()
+            with pytest.raises(EventSourceInactiveError):
+                await old_send
+            # Acknowledgment arrived after revocation, but the original call still settles the accepted receipt.
+            assert (await probe.emitters[2].notice_receipt(**_NOTICE_SCOPE)).state == "delivered"
+        else:
+            poster.client.room_send.assert_not_awaited()
+            poster.gate.reopen()
+        assert await probe.emitters[2].deliver_notice(**_NOTICE_SCOPE, text="Notice")
+        assert (await probe.emitters[2].notice_receipt(**_NOTICE_SCOPE)).state == "delivered"
+        poster.client.room_send.assert_awaited_once()
+    finally:
+        poster.gate.reopen()
+        if old_send is not None:
+            old_send.cancel()
+            await asyncio.gather(old_send, return_exceptions=True)
+        await lifespans.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke_before_write", [True, False])
+async def test_notice_revocation_fences_write_but_not_receipt_commit(
+    notice_world: _NoticeWorld,
+    *,
+    revoke_before_write: bool,
+) -> None:
+    """A revoked emitter cannot start a Matrix write or hide an already accepted send from its replacement."""
+    service, emitter = notice_world.service()
+    registry = service.event_sources
+    revoke = functools.partial(registry.unregister, emitter.source_id, emitter.token)
+    resolve = client_delivery.resolve_room_encryption_outcome
+    original_send = notice_world.poster.client.room_send.side_effect
+
+    async def revoke_after_encryption_read(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401
+        result = await resolve(*args, **kwargs)
+        if revoke_before_write and kwargs["operation"] == "deliver_event_source_notice":
+            assert revoke()
+        return result
+
+    async def revoke_after_accept(**kwargs: Any) -> nio.RoomSendResponse:  # noqa: ANN401
+        result = await original_send(**kwargs)
+        assert revoke()
+        return result
+
+    if not revoke_before_write:
+        notice_world.poster.client.room_send.side_effect = revoke_after_accept
+    with (
+        patch.object(client_delivery, "resolve_room_encryption_outcome", side_effect=revoke_after_encryption_read),
+        pytest.raises(EventSourceInactiveError),
+    ):
+        await emitter.deliver_notice(**_NOTICE_SCOPE, text="Notice")
+    new = registry.register(_SimpleSource(), owner_plugin="acme")
+    receipt = await new.notice_receipt(**_NOTICE_SCOPE)
+    assert receipt.state == ("pending" if revoke_before_write else "delivered")
+    assert len(notice_world.accepted) == (0 if revoke_before_write else 1)
+    with pytest.raises(EventSourceInactiveError):
+        await emitter.notice_receipt(**_NOTICE_SCOPE)
+
+
+@pytest.mark.asyncio
+async def test_notice_revocation_during_key_sharing_refuses_room_event_put(notice_world: _NoticeWorld) -> None:
+    """Revocation inside nio's room_send must stop the PUT, but let the replacement replay the pending notice."""
+    service, emitter = notice_world.service()
+    registry = service.event_sources
+    puts: list[str] = []
+
+    async def accept(request: web.Request) -> web.Response:
+        puts.append(request.path)
+        return web.json_response({"event_id": "$accepted"})
+
+    async def revoke_during_share(*_args: object, **_kwargs: object) -> None:
+        await asyncio.sleep(0)
+        assert registry.unregister(emitter.source_id, emitter.token)
+
+    app = web.Application()
+    app.router.add_put("/_matrix/client/v3/rooms/{room_id}/send/m.room.encrypted/{tx_id}", accept)
+    async with TestServer(app) as server:
+        poster = notice_world.poster
+        old_client = poster.client
+        client = legacy_default_store_client(
+            str(server.make_url("")),
+            old_client.user_id,
+            old_client.device_id,
+            "fixture",
+            notice_world.paths,
+        )
+        poster.client = client
+        client.rooms = old_client.rooms
+        client.rooms[_PRIVATE_ROOM].members_synced = True
+        assert client.olm is not None
+        try:
+            with (
+                patch.object(client, "room_get_state_event", old_client.room_get_state_event),
+                patch.object(client.olm, "should_share_group_session", side_effect=[True, False, False]),
+                patch.object(client, "share_group_session", side_effect=revoke_during_share) as share,
+                patch.object(client, "encrypt", return_value=("m.room.encrypted", {"ciphertext": "test"})),
+            ):
+                with pytest.raises(EventSourceInactiveError):
+                    await emitter.deliver_notice(**_NOTICE_SCOPE, text="Notice")
+                share.assert_awaited_once()
+                assert not puts
+                new = registry.register(_SimpleSource(), owner_plugin="acme")
+                assert (await new.notice_receipt(**_NOTICE_SCOPE)).state == "pending"
+                assert await new.deliver_notice(**_NOTICE_SCOPE, text="Notice") == "$accepted"
+                assert len(puts) == 1
+        finally:
+            await client.close()
+
+
+@pytest.mark.asyncio
+async def test_notice_receipt_revocation_during_read(notice_world: _NoticeWorld) -> None:
+    """Even a successful store read is fenced before returning to a revoked plugin."""
+    service, emitter = notice_world.service()
+    store = service.store
+    assert store is not None
+
+    def revoke_during_read(*_args: object, **kwargs: object) -> None:
+        assert kwargs["receipt_only"] is True
+        assert service.event_sources.unregister(emitter.source_id, emitter.token)
+
+    with (
+        patch.object(store, "get_event_source_notice", side_effect=revoke_during_read) as read,
+        pytest.raises(EventSourceInactiveError),
+    ):
+        await emitter.notice_receipt(**_NOTICE_SCOPE)
+    read.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"owner_user_id": "not a user"},
+        {"event_id": " "},
+        {"room_id": "#unresolved:localhost"},
+        {"thread_id": " "},
+        {"text": "  "},
+        {"content": [("com.example.test", 1)]},
+        {"content": {"com.example.test": float("nan")}},
+        {"content": {"com.example.test": object()}},
+        {"content": {"com.example.test": {1: "not a JSON key"}}},
+        {"content": {"m.mentions": {}}},
+        {"content": {"com.example.test": [{"io.mindroom.metadata": True}]}},
+    ],
+)
+async def test_notice_rejects_invalid_arguments_before_matrix(
+    notice_world: _NoticeWorld,
+    overrides: dict[str, Any],
+) -> None:
+    """Invalid notice arguments are a loud ValueError, never coerced to an unintended message."""
+    _, emitter = notice_world.service()
+    with pytest.raises(ValueError, match="must"):
+        await emitter.deliver_notice(**({**_NOTICE_SCOPE, "text": "Notice"} | overrides))
+    notice_world.poster.client.room_get_state_event.assert_not_awaited()
+    assert not notice_world.accepted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("number", [1.5, 2**53, -(2**53)])
+async def test_notice_rejects_noncanonical_numbers_without_reserving_key(
+    notice_world: _NoticeWorld,
+    number: float,
+) -> None:
+    """Invalid nested numbers cannot strand a key with a payload the homeserver would reject."""
+    _, emitter = notice_world.service()
+    send = functools.partial(emitter.deliver_notice, **_NOTICE_SCOPE, text="Notice")
+    with pytest.raises(ValueError, match="Matrix canonical JSON"):
+        await send(content={"com.example.metadata": [{"number": number}]})
+    notice_world.poster.client.room_get_state_event.assert_not_awaited()
+    assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == "unknown"
+    assert await send(content={"com.example.metadata": [{"number": 2**53 - 1, "enabled": True}]})
+
+
+@pytest.mark.asyncio
+async def test_notice_thread_journal_failure_is_retryable(notice_world: _NoticeWorld) -> None:
+    """An optional PostgreSQL-backed projection can fail without leaking its driver error to the plugin."""
+    psycopg = pytest.importorskip("psycopg")
+    _, emitter = notice_world.service()
+    send = functools.partial(emitter.deliver_notice, **_NOTICE_SCOPE, text="Notice", thread_id="$root")
+    lookup = notice_world.poster.latest_thread_event_id_if_needed
+    lookup.side_effect = psycopg.OperationalError("unavailable")
+    with pytest.raises(EventSourceNoticeError) as error:
+        await send()
+    assert (error.value.reason, error.value.retry) == ("store_unavailable", True)
+    assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == "unknown"
+    lookup.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await send()
+    lookup.side_effect = None
+    assert await send()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encrypted", [False, True], ids=["plaintext", "encrypted"])
+async def test_notice_inline_size_uses_room_encryption(notice_world: _NoticeWorld, *, encrypted: bool) -> None:
+    """A 50 kB body fits in plaintext, but Megolm's base64 envelope pushes it past the event limit."""
+    _, emitter = notice_world.service()
+    client = notice_world.poster.client
+    client.rooms[_PRIVATE_ROOM].encrypted = encrypted
+    text = "x" * 50_000
+
+    if encrypted:
+        with pytest.raises(EventSourceNoticeError) as error:
+            await emitter.deliver_notice(**_NOTICE_SCOPE, text=text)
+        assert (error.value.reason, error.value.retry) == ("payload_too_large", False)
+        client.room_send.assert_not_awaited()
+    else:
+        assert await emitter.deliver_notice(**_NOTICE_SCOPE, text=text)
+        (content,) = notice_world.accepted.values()
+        assert content["body"] == text
+
+
+@pytest.mark.asyncio
+async def test_notice_homeserver_payload_too_large_is_not_retryable(notice_world: _NoticeWorld) -> None:
+    """A server size rejection is permanent even when the payload passes local sizing."""
+    _, emitter = notice_world.service()
+    client = notice_world.poster.client
+    with (
+        patch.object(client, "room_send", return_value=nio.RoomSendError("Event too large", "M_TOO_LARGE")) as send,
+        pytest.raises(EventSourceNoticeError) as error,
+    ):
+        await emitter.deliver_notice(**_NOTICE_SCOPE, text="Notice")
+    assert (error.value.reason, error.value.retry) == ("payload_too_large", False)
+    send.assert_awaited_once()
+    assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == "pending"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oversize", ["text", "metadata"])
+async def test_notice_rejects_oversized_content_without_upload_or_reservation(
+    notice_world: _NoticeWorld,
+    oversize: str,
+) -> None:
+    """A notice must deliver every byte inline; no sidecar or preview may stand in for the requested payload."""
+    _, emitter = notice_world.service()
+    oversized = "x" * 70_000
+    with (
+        patch("mindroom.matrix.large_messages.upload_json_sidecar", return_value=(None, None)) as upload,
+        pytest.raises(EventSourceNoticeError) as error,
+    ):
+        await emitter.deliver_notice(
+            **_NOTICE_SCOPE,
+            text=oversized if oversize == "text" else "Notice",
+            content={"com.acme.card": oversized} if oversize == "metadata" else None,
+        )
+    assert (error.value.reason, error.value.retry) == ("payload_too_large", False)
+    upload.assert_not_awaited()
+    notice_world.poster.client.room_send.assert_not_awaited()
+    assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_notice_uses_registration_plugin_namespaces(notice_world: _NoticeWorld, tmp_path: Path) -> None:
+    """A source inherits its plugin's namespace even when its own ID has a suffix."""
+    config = notice_world.config
+    for name in ("acme", "other"):
+        root = tmp_path / name
+        root.mkdir()
+        (root / "mindroom.plugin.json").write_text(json.dumps({"name": name, "reserved_namespaces": [f"com.{name}."]}))
+        config.plugins.append(PluginEntryConfig(path=f"./{name}"))
+    publish_test_plugins(config, notice_world.paths)
+    _, emitter = notice_world.service()
+    send = functools.partial(emitter.deliver_notice, **_NOTICE_SCOPE, text="Notice")
+    with pytest.raises(ValueError, match="another plugin reserves"):
+        await send(content={"com.acme.card": [{"com.other.card": 1}]})
+    assert not notice_world.accepted
+    assert await send(content={"com.acme.card": {"title": "My plugin's card"}})
+
+
+@pytest.mark.asyncio
+async def test_delivered_notice_retry_survives_narrower_plugin_namespace(
+    notice_world: _NoticeWorld,
+    tmp_path: Path,
+) -> None:
+    """A newly reserved namespace blocks new sends, not returning an existing Matrix event ID."""
+    for name, namespace in (("acme", "com.acme."), ("builds", "com.acme.builds.")):
+        root = tmp_path / "plugins" / name
+        root.mkdir(parents=True)
+        (root / "mindroom.plugin.json").write_text(json.dumps({"name": name, "reserved_namespaces": [namespace]}))
+
+    notice_world.config = _with_plugins(notice_world.config, notice_world.paths, "acme")
+    publish_test_plugins(notice_world.config, notice_world.paths)
+    _, emitter = notice_world.service()
+    send = functools.partial(emitter.deliver_notice, **_NOTICE_SCOPE, text="Notice", content={"com.acme.builds.id": 42})
+    matrix_event_id = await send()
+
+    notice_world.config = _with_plugins(notice_world.config, notice_world.paths, "acme", "builds")
+    publish_test_plugins(notice_world.config, notice_world.paths)
+    assert await send() == matrix_event_id
+    with pytest.raises(ValueError, match="another plugin reserves"):
+        await send(event_id="build-43")
+    notice_world.poster.client.room_send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_notice_access_and_store_fail_closed(notice_world: _NoticeWorld) -> None:
+    """Unavailable room state and ledger are retryable; a managed owner is refused without Matrix I/O."""
+    service, emitter = notice_world.service()
+    store = service.store
+    assert store is not None
+    send = functools.partial(emitter.deliver_notice, **_NOTICE_SCOPE, text="Notice")
+    with pytest.raises(EventSourceNoticeError) as error:
+        await send(owner_user_id="@mindroom_research:localhost")
+    assert (error.value.reason, error.value.retry) == ("owner_not_human", False)
+    notice_world.poster.client.room_get_state_event.assert_not_awaited()
+    notice_world.poster.client.room_get_state_event.side_effect = TimeoutError
+    with pytest.raises(EventSourceNoticeError) as error:
+        await send()
+    assert (error.value.reason, error.value.retry) == ("room_state_unreadable", True)
+    assert (await emitter.notice_receipt(**_NOTICE_SCOPE)).state == "unknown"
+    with patch.object(store, "get_event_source_notice", side_effect=sqlite3.OperationalError("read failed")):
+        with pytest.raises(EventSourceReceiptReadError):
+            await emitter.notice_receipt(**_NOTICE_SCOPE)
+        with pytest.raises(EventSourceNoticeError) as error:
+            await send()
+        assert (error.value.reason, error.value.retry) == ("store_unavailable", True)
+    assert not notice_world.accepted
+
+
+@pytest.mark.asyncio
+async def test_notice_cancellation_waits_for_accepted_receipt(notice_world: _NoticeWorld) -> None:
+    """A cancellation racing Matrix's acknowledgment must not interrupt the delivered commit."""
+    _, emitter = notice_world.service()
+    send = notice_world.poster.client.room_send.side_effect
+
+    async def cancel_after_accept(**kwargs: Any) -> nio.RoomSendResponse:  # noqa: ANN401
+        response = await send(**kwargs)
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        return response
+
+    notice_world.poster.client.room_send.side_effect = cancel_after_accept
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.create_task(emitter.deliver_notice(**_NOTICE_SCOPE, text="Notice"))
+    receipt = await emitter.notice_receipt(**_NOTICE_SCOPE)
+    assert receipt.state == "delivered"
+    assert await emitter.deliver_notice(**_NOTICE_SCOPE, text="Notice") == receipt.matrix_event_id
+    notice_world.poster.client.room_send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_notice_opportunistically_prunes_when_reactive_loop_is_inactive(notice_world: _NoticeWorld) -> None:
+    """The first delivery after restart can prune delivered rows without a polling service."""
+    service, emitter = notice_world.service()
+    assert await emitter.deliver_notice(**_NOTICE_SCOPE, text="Notice")
+    store = service.store
+    assert store is not None
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        old = time.time() - FIRING_RETENTION_SECONDS - 1
+        conn.execute("UPDATE event_source_notices SET updated_at = ?", (old,))
+    restarted_service, restarted = notice_world.service()
+    restarted_store = restarted_service.store
+    assert restarted_store is not None
+    send = functools.partial(restarted.deliver_notice, text="Notice", **_NOTICE_SCOPE)
+    with patch.object(restarted_store, "prune_old_firings", wraps=restarted_store.prune_old_firings) as prune:
+        assert await send(event_id="new")
+        assert await send(event_id="newer")
+    prune.assert_called_once()
+    assert (await restarted.notice_receipt(**_NOTICE_SCOPE)).state == "unknown"

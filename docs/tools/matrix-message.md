@@ -6,6 +6,7 @@ icon: lucide/send
 
 `matrix_message` lets an agent send, read, edit, and react to Matrix messages, and ask other agents to respond in a visible conversation.
 It acts on the current room and thread unless the call selects another one.
+When a normal Matrix reply is available, use it for unaddressed text-only replies in the current conversation.
 For room details, available agents, members, thread discovery, and room state, use [`matrix_room`](matrix-and-attachments.md#matrix_room).
 To get another agent's answer back inside the same tool call, use [`run_subagent`](agent-orchestration.md#agent-delegation) instead.
 
@@ -24,9 +25,6 @@ agents:
 ## Common calls
 
 ```python
-# Post an update in the current conversation.
-matrix_message(action="send", message="The checks passed.")
-
 # Ask another agent to respond in the current conversation.
 matrix_message(action="send", recipient="code", message="Review the failing check.")
 
@@ -102,7 +100,7 @@ A new thread may not appear in `matrix_room(action="threads")` until it has a re
 | `action` | `"send" \| "read" \| "edit" \| "react"` | required | Message operation. |
 | `message` | `str \| None` | `None` | Text for send/edit; emoji for react, defaulting to 👍. |
 | `recipient` | `str \| None` | `None` | Available agent or team name to request a response from; send only. |
-| `room_id` | `str \| None` | `None` | Matrix room ID, alias, or configured room name; current room by default. |
+| `room_id` | `str \| None` | `None` | Matrix room ID, alias, configured room name, or joined-room display name; current room by default. |
 | `thread_id` | `str \| None` | `None` | Thread root ID, or `"room"` for the room timeline; current conversation by default. |
 | `new_thread` | `bool` | `False` | Start a separate thread; send only, cannot be combined with `thread_id`. |
 | `title` | `str \| None` | `None` | Optional plain-text thread title (max 300 chars) pinned immediately; `send` with `new_thread=True` only. |
@@ -115,6 +113,7 @@ The tool also takes the standard [`mindroom_output_path`](execution-and-coding.m
 
 `send` requires text, attachments, or both.
 `edit` requires non-empty text and can only edit messages the agent's own account sent.
+Edit a native Matrix poll through [`polls(action="edit")`](polls.md) instead.
 [Interactive prompts](../interactive.md) cannot be sent or edited through this tool and return `Interactive prompts are only supported in normal agent responses.`; put them in the agent's normal reply instead.
 `read` returns recent messages with their event IDs, and thread reads also list which messages can be edited.
 Room-timeline reads skip encrypted messages the agent cannot decrypt, and `limit` counts fetched events, so edits and unreadable messages can leave fewer visible messages than `limit`.
@@ -146,7 +145,8 @@ matrix_message(action="send", message="Review this result.", recipient="code", n
 
 A key is scoped to the requester, the sending agent, and the destination room; using it in another room creates a separate send.
 A retry with the same key delivers the first call's message, recipient, thread target, and title, even if the retry's text, recipient, current thread, or title differs.
-Only `status="ok"` confirms delivery; after any error or lost result, keep the key and retry, because an error does not prove the message was not delivered.
+Only `status="ok"` confirms delivery; if delivery is uncertain after a timeout, a transient transport error, or a lost result, retry with the same key.
+Do not retry a definite validation error, such as an instruction to reply normally.
 Errors that end in `retry with the same idempotency_key.`, such as the 60-second `Idempotent Matrix send timed out; retry with the same idempotency_key.`, are safe to retry.
 Retries recheck authorization for the sender and the original recipient, and they still count toward the rate limit.
 There is no automatic retry; the agent decides when to retry.

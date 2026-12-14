@@ -30,6 +30,15 @@ if TYPE_CHECKING:
     from mindroom.shell.local_sandbox import LocalSandboxPolicy, PreparedLocalSandbox
     from mindroom.shell.output_capture import ShellOutputDestination, ShellSpillPolicy
 
+__all__ = [
+    "POST_EXIT_READER_GRACE_SECONDS",
+    "SUPERVISOR_MAX_LINE_BYTES",
+    "ActiveCommand",
+    "ShellRunResult",
+    "cancel_pending_tasks",
+    "run_foreground",
+]
+
 POST_EXIT_READER_GRACE_SECONDS = 0.5
 SUPERVISOR_MAX_LINE_BYTES = 4 * 1024 * 1024
 # Two buffers can appear in one JSON frame, with up to six encoded bytes per raw byte.
@@ -265,8 +274,11 @@ class ActiveCommand:
             self.spill.close()
             self.spill = None
 
-    async def _drain_readers(self, *, grace_seconds: float = POST_EXIT_READER_GRACE_SECONDS) -> None:
-        done, pending = await asyncio.wait((self.stdout_reader, self.stderr_reader), timeout=grace_seconds)
+    async def _drain_readers(self) -> None:
+        done, pending = await asyncio.wait(
+            (self.stdout_reader, self.stderr_reader),
+            timeout=POST_EXIT_READER_GRACE_SECONDS,
+        )
         try:
             for task in done:
                 await task

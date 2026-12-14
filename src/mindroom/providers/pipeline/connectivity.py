@@ -16,10 +16,10 @@ import httpx
 
 from mindroom.constants import runtime_matrix_homeserver, runtime_matrix_ssl_verify
 from mindroom.llm.errors import CONNECTION_ERROR, STREAM_STALLED, TRANSPORT_TIMEOUT, ProviderUnavailable
-from mindroom.llm.provider import ModelSelected, ReportedUsage
+from mindroom.llm.provider import ModelSelected, ReportedUsage, commits_attempt
 from mindroom.llm.usage import add_usage
 from mindroom.logging_config import get_logger
-from mindroom.providers.pipeline.wrapped import commits_attempt, with_carried_usage
+from mindroom.providers.pipeline.wrapped import with_carried_usage
 from mindroom.tls_trust import verifying_ssl_context
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
@@ -30,11 +30,11 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
     from mindroom.llm.usage import MessageMetrics
 
-__all__ = ["CONNECTIVITY_ERROR_CODES", "connectivity_retry_stream"]
+__all__ = ["connectivity_retry_stream"]
 
 logger = get_logger(__name__)
 
-CONNECTIVITY_ERROR_CODES = frozenset({TRANSPORT_TIMEOUT, CONNECTION_ERROR, STREAM_STALLED})
+_CONNECTIVITY_ERROR_CODES = frozenset({TRANSPORT_TIMEOUT, CONNECTION_ERROR, STREAM_STALLED})
 _CONNECTIVITY_WAIT_LIMIT_SECONDS = 1800.0
 _MAX_RECONNECT_ATTEMPTS = 3
 _PROBE_TIMEOUT_SECONDS = 3.0
@@ -127,6 +127,7 @@ class _AttemptState:
 
     def observe(self, event: StreamEvent) -> None:
         if isinstance(event, ModelSelected):
+            self.committed = False
             self.selected_count += 1
             self.model_id = event.identity.id
             self.provider = event.identity.provider
@@ -208,7 +209,7 @@ async def _connectivity_retry_stream(
         except ProviderUnavailable as error:
             if (
                 attempt.committed
-                or error.code not in CONNECTIVITY_ERROR_CODES
+                or error.code not in _CONNECTIVITY_ERROR_CODES
                 or reconnect_attempts >= _MAX_RECONNECT_ATTEMPTS
                 or await _probe_homeserver_reachable(runtime_paths) is not False
             ):

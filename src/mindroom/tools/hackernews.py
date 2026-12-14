@@ -17,6 +17,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.hackernews import HackerNewsTools
 
+__all__ = ["hackernews_tools"]
+
 
 @register_tool_with_metadata(
     name="hackernews",
@@ -44,6 +46,7 @@ if TYPE_CHECKING:
     docs_url="https://docs.mindroom.chat/tools/research-sources/#hackernews",
     function_names=("hackernews",),
     action_scoped_grants=("hackernews",),
+    function_action_toggles={"hackernews": ("enable_get_top_stories", "enable_get_user_details")},
 )
 def hackernews_tools() -> type[HackerNewsTools]:
     """Return Hacker News tools for getting stories and user details."""

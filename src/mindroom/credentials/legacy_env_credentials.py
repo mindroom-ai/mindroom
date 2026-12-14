@@ -20,11 +20,13 @@ if TYPE_CHECKING:
 
     from mindroom.credentials.manager import CredentialsManager
 
+__all__ = ["remove_environment_copies"]
+
 logger = get_logger(__name__)
 
 
-def remove_environment_copies(manager: CredentialsManager, *, declared_services: Collection[str]) -> None:
-    """Delete the copies earlier releases imported from the environment."""
+def remove_environment_copies(manager: CredentialsManager, *, declared_services: Collection[str]) -> int:
+    """Delete old environment copies and return how many saved documents could not be read."""
     removal = manager.remove_saved_documents(lambda credentials: credentials.get("_source") == "env")
     undeclared = sorted(set(removal.removed) - set(declared_services))
     if undeclared:
@@ -37,3 +39,4 @@ def remove_environment_copies(manager: CredentialsManager, *, declared_services:
             "Some stored credentials could not be read to remove environment copies; retrying at the next start",
             unreadable=removal.unreadable,
         )
+    return removal.unreadable

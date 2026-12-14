@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
     from mindroom.workers.backend import WorkerBackend
 
+__all__ = ["WorkerRelay", "open_worker_relay"]
+
 _REFUSED_HEADER = "x-mindroom-relay-refused"
 # Headers aiohttp adds to a request that lacks them, which the relay leaves to the route.
 _AIOHTTP_DEFAULT_HEADERS = ("Accept", "User-Agent", "Accept-Encoding", "Content-Type")

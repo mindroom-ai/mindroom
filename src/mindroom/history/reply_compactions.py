@@ -26,6 +26,8 @@ if TYPE_CHECKING:
         PendingIdleCompaction,
     )
 
+__all__ = ["ReplyCompactionLifecycle", "ReplyCompactions"]
+
 # Every later write of the reply repeats the entry, so a provider's long error or a long model alias must not crowd
 # out its answer: the strings an entry takes from outside are cut to these lengths.
 _MAX_CHARS = {"failure_reason": 300, "summary_model": 120}

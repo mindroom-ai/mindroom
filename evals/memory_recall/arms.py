@@ -29,14 +29,14 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.config.memory import MemorySearchConfig
 from mindroom.constants import runtime_paths_with_storage_root
-from mindroom.knowledge.chunking import collapse_whitespace
+from mindroom.knowledge.chunking import _collapse_whitespace
 from mindroom.knowledge.file_memory_knowledge import resolve_file_memory_knowledge
 from mindroom.knowledge.manager import KnowledgeManager
 from mindroom.knowledge.memory_entries import MEMORY_ENTRIES_STRATEGY_ID, split_memory_entries
 from mindroom.knowledge.read_protocol import SOURCE_PATH_KEY
 from mindroom.knowledge.utils import resolve_knowledge_base_access_async
-from mindroom.memory._file_backend import _RECALL_SEARCH_LIMIT, _RECALL_SELECTION, _retrieve_memories
 from mindroom.memory._semantic_file_search import _memory_results_from_hits
+from mindroom.memory.file_backend import _RECALL_SEARCH_LIMIT, _RECALL_SELECTION, _retrieve_memories
 from mindroom.path_globs import matches_root_glob
 from mindroom.runtime_resolution import resolve_knowledge_binding
 from mindroom.token_counting.families import load_o200k
@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.file_memory_knowledge import _FileMemoryKnowledgeResolution
     from mindroom.knowledge.read_protocol import SearchHit
     from mindroom.knowledge.search import AgentKnowledge
-    from mindroom.memory._shared import MemoryResult
+    from mindroom.memory.shared import MemoryResult
 
     from .turns import Turn
 
@@ -375,11 +375,11 @@ class _HitTimes:
         if source not in self._files:
             text = self._corpus.get(source, b"").decode("utf-8", errors="replace")
             relative = PurePosixPath(source).relative_to("memory")
-            flat = collapse_whitespace(text)
+            flat = _collapse_whitespace(text)
             spans: list[tuple[int, int, _Written]] = []
             cursor = 0
             for entry, written in _written_entries(text, relative, self._first_added):
-                piece = collapse_whitespace(entry).strip()
+                piece = _collapse_whitespace(entry).strip()
                 start = flat.find(piece, cursor)
                 if start == -1:
                     continue

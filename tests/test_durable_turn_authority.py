@@ -43,9 +43,9 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.tool_function import check_turn_restrictions
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
     ALL_CAPABILITIES,
     AUTOMATION_WRITE_CAPABILITY,
-    MALFORMED_TURN_RESTRICTIONS,
     SCRIPT_CHECK_WRITE_CAPABILITY,
     UNRESTRICTED,
     GitHubPRScope,
@@ -56,21 +56,21 @@ from mindroom.workflow_runs.models import WorkflowRun
 from mindroom.workflow_runs.store import WorkflowRunStore
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
-    make_latest_thread_event_id_mock,
     make_matrix_client_mock,
     make_relation_lookup,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
+from tests.support.delivery import make_latest_thread_event_id_mock
 from tests.tool_job_helpers import saved_jobs, start_job, tool_job_runtime
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 _ROOM = "!room:example.org"
 _REQUESTER = "@alice:example.org"
@@ -143,7 +143,7 @@ async def test_follow_up_journal_authority(
         "derived": _DENIALS,
         "null": UNRESTRICTED,
         "legacy": TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
-        "malformed": MALFORMED_TURN_RESTRICTIONS,
+        "malformed": _MALFORMED_TURN_RESTRICTIONS,
     }[codec]
     expected = TurnRestrictions.combine((persisted, _SCRIPT_CHECK))
     assert await principal.record_follow_up_turn_restrictions(event_id, envelope.origin.restrictions) == expected
@@ -175,6 +175,9 @@ async def test_tool_job_authority(tmp_path: Path, context: ToolRuntimeContext) -
             assert not job_visible_to_current_follow_up(denied_job)
         wildcard_only = TurnRestrictions(frozenset({ALL_CAPABILITIES}))
         with tool_runtime_context(replace(context, turn_restrictions=wildcard_only)):
+            assert job_visible_to_current_follow_up(job)
+            assert not job_visible_to_current_follow_up(denied_job)
+        with tool_runtime_context(replace(context, turn_restrictions=replace(wildcard_only, no_tools=True))):
             assert job_visible_to_current_follow_up(job)
             assert job_visible_to_current_follow_up(denied_job)
     finally:
@@ -235,7 +238,7 @@ def test_script_run_authority(context: ToolRuntimeContext) -> None:
         connection.execute("UPDATE script_runs SET turn_restrictions_json = 'null'")
     assert (
         resolver.resolve(store.get_run(run.run_id), correlation_id="test").turn_restrictions
-        == MALFORMED_TURN_RESTRICTIONS
+        == _MALFORMED_TURN_RESTRICTIONS
     )
 
 
@@ -385,12 +388,13 @@ def test_tool_runtime_context_field_classification() -> None:
         "routing": "transport_agent_name persona _delegated_child fork_parent_scopes",  # identity/child routing
         "inherited": "turn_restrictions",  # only exact approval keeps the PR exception
         "provenance": (
-            "correlation_id message_received_depth membership_turn_id source_kind hook_source "
+            "correlation_id message_received_depth membership_turn_id source_kind silent hook_source "
             "turn_id parent_turn_id automation_origin"
         ),  # source journal and run/approval records
         "turn_local": (
             "active_model_name attachment_ids runtime_attachment_ids runtime_media_attachments "
-            "tool_function_filter tool_output_paths tool_calls_shown _resolved_thread_ids"
+            "tool_function_filter tool_output_paths tool_calls_shown _matrix_reply_available _resolved_thread_ids "
+            "_memory_exposures _memory_exposure_turn_id"
         ),
     }
     classification = {name: kind for kind, names in by_kind.items() for name in names.split()}

@@ -12,23 +12,26 @@ from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.history.policy import classify_compaction_decision
 from mindroom.history.session_context import create_scope_session_storage
-from mindroom.history.storage import read_scope_state, with_force_compaction
+from mindroom.history.storage import read_scope_state
 from mindroom.history.types import (
     CompactionOutcome,
     HistoryScope,
     PreparedHistoryState,
     ResolvedHistoryExecutionPlan,
     ResolvedReplayPlan,
+    with_force_compaction,
 )
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import bind_runtime_paths, seed_session, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -206,16 +209,16 @@ def test_ai_run_metadata_separates_compaction_and_prepared_context_tokens(tmp_pa
     )
 
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=RunRecord(
+            run_id="run-1",
+            model="test-model",
+            model_provider="openai",
+            metrics=RunMetrics(tokens=TokenCounts(input_tokens=123, output_tokens=45, total_tokens=168)),
+        ),
         config=config,
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="test-model",
-        model_provider="openai",
-        tool_count=0,
-        metrics=RunMetrics(tokens=TokenCounts(input_tokens=123, output_tokens=45, total_tokens=168)),
         prepared_history=prepared_history,
     )
 
@@ -259,17 +262,16 @@ def test_ai_run_metadata_bounds_context_cache_split_to_displayed_context(tmp_pat
     )
 
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=replace(
+            RunRecord(run_id="run-1", agent_id="test_agent", status=RunStatus.completed, messages=[answer]),
+            model="test-model",
+            model_provider="OpenAI",
+            metrics=RunMetrics(tokens=counts),
+        ),
         config=config,
         model_name="default",
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="test-model",
-        model_provider="OpenAI",
-        tool_count=0,
-        metrics=RunMetrics(tokens=counts),
-        context_run=RunRecord(run_id="run-1", agent_id="test_agent", status=RunStatus.completed, messages=[answer]),
     )
 
     context = metadata[AI_RUN_METADATA_KEY]["context"]

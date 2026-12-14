@@ -9,6 +9,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+__all__ = [
+    "APPROVAL_TABLES",
+    "OUTBOX_PAYLOAD_OR_INTENT_CHECK",
+    "OUTBOX_TABLE",
+    "PENDING_STATE",
+    "POSTGRES_DIALECT",
+    "SETTLED_STATE",
+    "SQLITE_DIALECT",
+    "TOOL_JOB_METADATA_COLUMNS",
+    "UNRESOLVED_EDITS_TABLE",
+    "SchemaDialect",
+    "create_statement",
+    "render",
+    "schema_statements",
+]
+
 _BYTE_ORDER_MARKER = "/*bytes*/"
 
 PENDING_STATE = "pending"
@@ -23,6 +39,20 @@ TOOL_JOB_METADATA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("delegation_id", "TEXT"),
     ("session_id", "TEXT"),
 )
+
+UNRESOLVED_EDITS_TABLE = """
+    CREATE TABLE IF NOT EXISTS unresolved_edits (
+        principal_id TEXT NOT NULL,
+        room_id TEXT NOT NULL,
+        target_event_id TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        edit_event_id {ordered_text} NOT NULL,
+        edit_ts BIGINT NOT NULL,
+        content_json TEXT NOT NULL,
+        event_type TEXT NOT NULL DEFAULT 'm.room.message',
+        PRIMARY KEY (principal_id, room_id, target_event_id, sender, event_type)
+    )
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +302,38 @@ APPROVAL_TABLES = (
 
 _TABLES = (
     """
+    CREATE TABLE IF NOT EXISTS conversation_goals (
+        room_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        goal_id TEXT NOT NULL UNIQUE,
+        owner_entity TEXT NOT NULL,
+        owner_entity_kind TEXT NOT NULL CHECK (owner_entity_kind IN ('agent', 'team')),
+        requester_id TEXT NOT NULL,
+        objective TEXT NOT NULL CHECK (length(objective) BETWEEN 1 AND 4000),
+        origin_invocation TEXT NOT NULL,
+        bound_reply_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'waiting', 'paused', 'completed')),
+        revision INTEGER NOT NULL DEFAULT 1,
+        outcome TEXT CHECK (outcome IN ('achieved', 'partial', 'blocked')),
+        reason TEXT,
+        auto_wake_count INTEGER NOT NULL DEFAULT 0,
+        consecutive_empty_replies INTEGER NOT NULL DEFAULT 0,
+        last_wake_at TEXT,
+        completed_at TEXT,
+        CHECK ((status='completed') = (outcome IS NOT NULL)),
+        PRIMARY KEY (room_id, thread_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_goal_sources (
+        goal_id TEXT NOT NULL REFERENCES conversation_goals(goal_id) ON DELETE CASCADE ON UPDATE CASCADE,
+        event_id TEXT NOT NULL,
+        PRIMARY KEY (goal_id, event_id)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS approval_grant_locks (
         principal_id TEXT PRIMARY KEY
     )
@@ -337,21 +399,11 @@ _TABLES = (
         content_json TEXT,
         refresh_token BIGINT,
         membership_epoch BIGINT NOT NULL,
+        event_type TEXT NOT NULL DEFAULT 'm.room.message',
         PRIMARY KEY (principal_id, room_id, logical_event_id)
     )
     """,
-    """
-    CREATE TABLE IF NOT EXISTS unresolved_edits (
-        principal_id TEXT NOT NULL,
-        room_id TEXT NOT NULL,
-        target_event_id TEXT NOT NULL,
-        sender TEXT NOT NULL,
-        edit_event_id {ordered_text} NOT NULL,
-        edit_ts BIGINT NOT NULL,
-        content_json TEXT NOT NULL,
-        PRIMARY KEY (principal_id, room_id, target_event_id, sender)
-    )
-    """,
+    UNRESOLVED_EDITS_TABLE,
     """
     CREATE TABLE IF NOT EXISTS room_membership (
         principal_id TEXT NOT NULL,
@@ -731,6 +783,7 @@ _TABLES = (
 
 
 _INDEXES = (
+    "CREATE INDEX IF NOT EXISTS reply_messages_by_id ON reply_messages (reply_id)",
     """
     CREATE INDEX IF NOT EXISTS approval_card_scopes_scope ON approval_card_scopes (principal_id, scope_key)
     """,
@@ -863,6 +916,11 @@ _INDEXES = (
     CREATE INDEX IF NOT EXISTS reply_messages_state ON reply_messages (principal_id, state, created_at_ns)
     """,
     """
+    CREATE INDEX IF NOT EXISTS reply_messages_finished_updated
+    ON reply_messages (principal_id, updated_at_ns)
+    WHERE state IN ('completed', 'cancelled', 'failed', 'gone')
+    """,
+    """
     -- Startup and recovery scan only open replies, not the full history of terminal replies.
     CREATE INDEX IF NOT EXISTS reply_messages_open
     ON reply_messages (principal_id, created_at_ns, reply_id)
@@ -886,11 +944,20 @@ _INDEXES = (
     ON matrix_delivery_outbox (principal_id, reply_id, reply_sequence)
     WHERE reply_id IS NOT NULL
     """,
+    "CREATE INDEX IF NOT EXISTS event_redactions_room_event ON event_redactions (room_id, event_id)",
     """
     CREATE INDEX IF NOT EXISTS turns_response ON turns (agent_name, response_event_id)
     """,
     """
     CREATE INDEX IF NOT EXISTS turns_final_delivery ON turns (agent_name, final_delivery_id)
+    """,
+    """
+    -- Retention sorts in Python; only the narrow turn metadata needs to be covered.
+    CREATE INDEX IF NOT EXISTS turns_retention ON turns (agent_name, updated_at, turn_key, completed)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS turn_sources_prepared_voice ON turn_sources (agent_name, turn_key)
+    WHERE prepared_voice_json IS NOT NULL
     """,
     """
     -- Partial: few sources hold a selected revision or a discovery alias, and

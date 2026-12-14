@@ -8,6 +8,7 @@ on:
       - "src/mindroom/browser/**"
       - "src/mindroom/desktop/**"
       - "src/mindroom/matrix/**"
+      - "tests/test_desktop_macos_input.py"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/macos-tests.yml"
@@ -19,6 +20,7 @@ on:
       - "src/mindroom/browser/**"
       - "src/mindroom/desktop/**"
       - "src/mindroom/matrix/**"
+      - "tests/test_desktop_macos_input.py"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/macos-tests.yml"
@@ -42,6 +44,17 @@ jobs:
           persist-credentials: false
       - name: Build and test native app
         run: swift test --package-path macos/MindRoom
+
+  desktop-macos-tests:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - name: Test native desktop input
+        run: uv run --extra desktop pytest tests/test_desktop_macos_input.py -q
 
   packaging:
     runs-on: macos-latest

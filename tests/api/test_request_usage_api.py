@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts, VoiceDuration
 from mindroom.session_storage.agent_storage import create_agent_state_storage
@@ -18,7 +18,7 @@ from tests.api.test_usage_service_auth import (
     _service_assertion,
     usage_service_auth,  # noqa: F401
 )
-from tests.conftest import delete_runs, persist_runs
+from tests.support.sessions import delete_runs, persist_runs
 from tests.test_request_usage import _run
 
 if TYPE_CHECKING:
@@ -43,7 +43,7 @@ def test_live_voice_duration_exports_separately_from_delegate_tokens(
         env = {"MINDROOM_API_KEY": "test-usage-key"}
         headers = {"Authorization": "Bearer test-usage-key"}
     client, storage_root = _initialize_usage_runtime(temp_config_file, tmp_path, env)
-    storage = create_agent_state_storage("test_agent", storage_root / "agents/test_agent")
+    storage = create_agent_state_storage("test_agent", storage_root / "agent_state/agents/test_agent")
     run = _run()
     run.agent_id = "test_agent"
     assert run.metrics is not None
@@ -99,7 +99,7 @@ def test_live_voice_duration_exports_separately_from_delegate_tokens(
         assert payload["voice_coverage"]["unavailable_sources"] == 0
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
 
 @pytest.mark.parametrize("route", ["/api/usage", "/api/usage/export"])
@@ -117,7 +117,7 @@ def test_request_export_flag_authentication_and_cache_variants(
     else:
         headers = {"Cf-Access-Jwt-Assertion": _service_assertion(key)}
     client, storage_root = _initialize_usage_runtime(temp_config_file, tmp_path, env)
-    storage = create_agent_state_storage("test_agent", storage_root / "agents/test_agent")
+    storage = create_agent_state_storage("test_agent", storage_root / "agent_state/agents/test_agent")
     run = _run()
     run.agent_id = "test_agent"
     assert run.metrics is not None
@@ -154,7 +154,7 @@ def test_request_export_flag_authentication_and_cache_variants(
         assert workers.targets == []
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
 
 @pytest.mark.parametrize("kind", ["memory_auto_flush", "claude_agent"])
@@ -165,7 +165,7 @@ def test_helper_usage_exports_once_without_counting_another_reply(
 ) -> None:
     """The authenticated API must include independent helper usage from the real SQLite store."""
     client, storage_root = _initialize_usage_runtime(temp_config_file, tmp_path, {"MINDROOM_API_KEY": "test-usage-key"})
-    storage = create_agent_state_storage("test_agent", storage_root / "agents/test_agent")
+    storage = create_agent_state_storage("test_agent", storage_root / "agent_state/agents/test_agent")
     run = RunRecord(
         run_id="ordinary",
         model="test-model",
@@ -207,7 +207,7 @@ def test_helper_usage_exports_once_without_counting_another_reply(
         assert payload["request_breakdown"][0]["totals"]["total_tokens"] == 22
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
 
 def test_private_usage_rejects_request_details(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

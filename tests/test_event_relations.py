@@ -2,7 +2,7 @@
 
 import pytest
 
-from mindroom.event_journal import replacement_target, thread_root
+from mindroom.event_journal.projection import replacement_target, thread_root
 from mindroom.matrix.event_info import EventInfo, origin_server_ts_from_event_source, reply_to_event_id_from_content
 from mindroom.matrix_identifiers import storable_matrix_id
 

@@ -1,6 +1,6 @@
-"""SQLite backend: one queued writer per backend, readers in WAL.
+"""SQLite journals: WAL readers and a queued writer on disk, one serial connection in memory.
 
-The runtime shares its backend across bots and thread exports, so their writes
+The Matrix runtime shares its disk backend across bots and thread exports, so their writes
 are serialized by one writer task, which commits the writes queued at once in
 one transaction. ``mindroom threads export`` calls the running API and uses
 that same writer. Separate processes have separate queues and rely on SQLite's
@@ -17,14 +17,14 @@ import asyncio
 import sqlite3
 import threading
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
-from mindroom.logging_config import get_logger
 from mindroom.sqlite_utils import enter_wal
 
 from .offloading import ThreadOffload, settled
-from .schema import SQLITE_DIALECT, SchemaDialect, render
+from .schema import SQLITE_DIALECT, SchemaDialect, render, schema_statements
 from .upgrades import upgrade_schema
 from .write_queue import CLOSED_MESSAGE, WriteOutcome, WriteQueue
 
@@ -35,8 +35,7 @@ if TYPE_CHECKING:
 
     from .backend import Operation, PublishSignals, Row
 
-
-logger = get_logger(__name__)
+__all__ = ["MemorySqliteBackend", "SqliteBackend"]
 
 _BUSY_TIMEOUT_MILLISECONDS = 10_000
 # The first SQLite release with a built-in ``octet_length``.
@@ -94,25 +93,29 @@ def _octet_length(value: str | bytes | None) -> int | None:
     return len(value.encode() if isinstance(value, str) else value)
 
 
-def _configure(connection: sqlite3.Connection, *, synchronous: str) -> None:
-    """Open one connection onto the journal, durable as far as its role needs.
-
-    ``synchronous`` is asked for rather than assumed because the writer and the
-    readers do not need the same thing, and the difference is expensive in one
-    direction and unsafe in the other.
-
-    ``busy_timeout`` is set before anything that can meet another process, so
-    every statement below it waits rather than failing on the spot.
-    """
+def _configure_connection(connection: sqlite3.Connection) -> None:
     connection.row_factory = sqlite3.Row
     if sqlite3.sqlite_version_info < _OCTET_LENGTH_VERSION:
         # Reads size rows with ``octet_length``, which older libraries lack.
         # This stand-in loads each value to measure it, as ``length`` would.
         connection.create_function("octet_length", 1, _octet_length, deterministic=True)
-    connection.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MILLISECONDS}")
-    enter_wal(connection, timeout_seconds=_BUSY_TIMEOUT_MILLISECONDS / 1000)
-    connection.execute(f"PRAGMA synchronous = {synchronous}")
     connection.execute("PRAGMA foreign_keys = ON")
+
+
+def _configure(connection: sqlite3.Connection, *, writer: bool) -> None:
+    """Open one connection onto the journal, durable as far as its role needs.
+
+    ``busy_timeout`` is set before anything that can meet another process, so
+    every statement below it waits rather than failing on the spot.
+    """
+    connection.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MILLISECONDS}")
+    _configure_connection(connection)
+    enter_wal(connection, timeout_seconds=_BUSY_TIMEOUT_MILLISECONDS / 1000)
+    synchronous = "FULL" if writer else "NORMAL"
+    connection.execute(f"PRAGMA synchronous = {synchronous}")
+    # Negative sizes are in KiB. Readers get a smaller budget because each worker can open one.
+    cache_size = -65_536 if writer else -16_384
+    connection.execute(f"PRAGMA cache_size = {cache_size}")
 
 
 @dataclass
@@ -151,7 +154,7 @@ class SqliteBackend:
         backend._writer = backend._connect_writer()
         backend._writes = WriteQueue(
             apply=backend._apply,
-            offload=backend._offload,
+            offload=ThreadOffload.serial(thread_name_prefix="mindroom-event-journal-writer"),
             task_name=f"event_journal_sqlite_writer_{database_path.name}",
             publish=publish,
         )
@@ -170,9 +173,8 @@ class SqliteBackend:
         return self._writer_connection()
 
     def _writer_connection(self) -> sqlite3.Connection:
-        # The writer runs on whichever owned-pool thread is free, so the
-        # connection has to outlive its creating thread. Only ever one write is
-        # in flight, because a single task drains the queue.
+        # The writer connection opens before the worker starts, so the write
+        # queue uses it serially from a different thread.
         connection = sqlite3.connect(
             self.database_path,
             isolation_level=None,
@@ -183,7 +185,7 @@ class SqliteBackend:
         # could lose committed WAL frames after Nio has released that batch.
         # FULL makes the application commit durable before acknowledgement.
         # Readers commit nothing, so this is the writer's cost alone.
-        _configure(connection, synchronous="FULL")
+        _configure(connection, writer=True)
         return connection
 
     def _reader(self) -> sqlite3.Connection:
@@ -197,7 +199,7 @@ class SqliteBackend:
                 isolation_level=None,
                 check_same_thread=False,
             )
-            _configure(connection, synchronous="NORMAL")
+            _configure(connection, writer=False)
             self._readers.connection = connection
             with self._reader_lock:
                 self._open_readers.append(connection)
@@ -308,15 +310,87 @@ class SqliteBackend:
                 self._offload.drain(),
                 self._recovery_offload.drain(),
             )
-            await self._offload.run(self._writer.close)
+            await self._writes.offload.run(self._writer.close)
             with self._reader_lock:
                 readers = tuple(self._open_readers)
                 self._open_readers.clear()
             for reader in readers:
                 await self._offload.run(reader.close)
         finally:
+            self._writes.offload.shutdown()
             self._offload.shutdown()
             self._recovery_offload.shutdown()
             hold, self._hold = self._hold, None
             if hold is not None:
                 release_file_lock(hold)
+
+
+@dataclass(slots=True)
+class MemorySqliteBackend:
+    """A single-loop, session-private journal with one serial worker for all transactions."""
+
+    _connection: sqlite3.Connection
+    _offload: ThreadOffload = field(
+        default_factory=lambda: ThreadOffload.serial(thread_name_prefix="mindroom-tool-jobs-memory"),
+        init=False,
+    )
+    _closed: bool = field(default=False, init=False)
+    _close_task: asyncio.Task[None] | None = field(default=None, init=False)
+
+    @classmethod
+    def open(cls) -> MemorySqliteBackend:
+        """Create the schema on a new private connection before allocating the worker."""
+        connection = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+        try:
+            _configure_connection(connection)
+            connection.execute("PRAGMA temp_store = MEMORY")
+            connection.execute("BEGIN IMMEDIATE")
+            for statement in schema_statements(SQLITE_DIALECT):
+                connection.execute(statement)
+            connection.execute("COMMIT")
+            return cls(connection)
+        except BaseException:
+            try:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+            finally:
+                connection.close()
+            raise
+
+    async def write[T](self, operation: Operation[T]) -> T:
+        """Run one write on the serial worker and await its commit."""
+        if self._closed:
+            raise RuntimeError(CLOSED_MESSAGE)
+        return await settled(self._offload.submit(partial(self._apply, operation, write=True)))
+
+    async def read[T](self, operation: Operation[T]) -> T:
+        """Run one read on the same serial worker, without committing changes."""
+        if self._closed:
+            raise RuntimeError(CLOSED_MESSAGE)
+        return await settled(self._offload.submit(partial(self._apply, operation, write=False)))
+
+    def _apply[T](self, operation: Operation[T], *, write: bool) -> T:
+        connection = self._connection
+        connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        try:
+            result = operation(_SqliteTransaction(connection))
+            if write:
+                connection.execute("COMMIT")
+            return result
+        finally:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+
+    async def close(self) -> None:
+        """Stop accepting transactions and wait for the one shared teardown."""
+        if self._close_task is None:
+            self._closed = True
+            self._close_task = asyncio.create_task(self._finish_close(), name="event_journal_memory_close")
+        await settled(self._close_task)
+
+    async def _finish_close(self) -> None:
+        try:
+            await self._offload.drain()
+            await self._offload.run(self._connection.close)
+        finally:
+            self._offload.shutdown()

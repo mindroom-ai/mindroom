@@ -28,12 +28,12 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.history.types import HistoryScope
 from mindroom.session_storage import legacy_session_columns, preflight
 from mindroom.session_storage.agent_storage import create_state_storage, prepare_conversation_database
+from mindroom.session_storage.codec import decoded_mapping
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
-from mindroom.session_storage.legacy_conversion_backup import ConversionSpaceError
-from mindroom.session_storage.legacy_session_columns import BACKUP_SUFFIX
+from mindroom.session_storage.legacy_conversion_backup import ConversionSpaceError, leave_write_ahead_log
+from mindroom.session_storage.legacy_session_columns import _BACKUP_SUFFIX
 from mindroom.session_storage.preflight import session_storage_preflight
 from mindroom.session_storage.schema import LOG_VERSION, SESSION_COLUMNS, TableNames
-from mindroom.session_storage.store import decoded_mapping
 from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
 from tests.session_storage.layout_3_readers import observe_database
 from tests.storage_oracle.determinism import deterministic
@@ -115,9 +115,13 @@ _RETIRED_USAGE_ROW_FIELDS = ("session_metrics", "session_model_metrics", "sessio
 def _recorded(name: str) -> dict[str, Any]:
     recorded = json.loads((_FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
     for entry in recorded["usage_rows"]:
+        row = entry["row"]
         for field in _RETIRED_USAGE_ROW_FIELDS:
-            entry["row"].pop(field)
-        entry["row"]["totals_available"] = True
+            row.pop(field)
+        row["totals_available"] = True
+        # These recordings predate attempt integrity reporting; an absent attempt list is not damaged.
+        for run in row["runs"]:
+            run.setdefault("provider_calls_complete", True)
     return recorded
 
 
@@ -237,7 +241,7 @@ def test_a_converted_database_converts_once(name: str, tmp_path: Path) -> None:
     _open(name, tmp_path)
 
     assert _dump(database) == converted
-    assert database.with_name(f"{database.name}{BACKUP_SUFFIX}").read_bytes() == original
+    assert database.with_name(f"{database.name}{_BACKUP_SUFFIX}").read_bytes() == original
 
 
 @pytest.mark.parametrize("name", sorted(_OWNERS))
@@ -308,7 +312,7 @@ def test_the_version_is_read_again_under_the_write_lock(tmp_path: Path, monkeypa
     database = _restore("agent_code", tmp_path)
     original = database.read_bytes()
     names = TableNames.of_database(database)
-    leave = legacy_session_columns.leave_write_ahead_log
+    leave = leave_write_ahead_log
     converted: list[str] = []
 
     def other_opener_converts_first(connection: sqlite3.Connection, path: Path) -> None:
@@ -322,7 +326,7 @@ def test_the_version_is_read_again_under_the_write_lock(tmp_path: Path, monkeypa
     prepare_conversation_database(database, names, _OWNERS["agent_code"])
 
     assert _dump(database) == converted[0]
-    assert database.with_name(f"{database.name}{BACKUP_SUFFIX}").read_bytes() == original
+    assert database.with_name(f"{database.name}{_BACKUP_SUFFIX}").read_bytes() == original
 
 
 # The startup sweep.
@@ -334,7 +338,7 @@ async def test_the_startup_sweep_converts_agent_team_and_system_databases(tmp_pa
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state", process_env={})
     root = paths.storage_root
     databases = {
-        "agent_code": _restore("agent_code", root / "agents/code"),
+        "agent_code": _restore("agent_code", root / "agent_state/agents/code"),
         "team_crew": _restore("team_crew", root / "teams" / _storage_name("team_crew")),
         "system": _restore("system", root / SYSTEM_USAGE_STORAGE_NAME),
     }
@@ -395,7 +399,7 @@ def test_converting_needs_twice_the_databases_size_free(
     with pytest.raises(ConversionSpaceError, match=f"needs {needed} bytes"):
         _open("agent_code", tmp_path)
     assert _dump(database) == original
-    assert not database.with_name(f"{database.name}{BACKUP_SUFFIX}").exists()
+    assert not database.with_name(f"{database.name}{_BACKUP_SUFFIX}").exists()
 
 
 def test_a_write_ahead_log_database_is_checkpointed_before_its_backup(tmp_path: Path) -> None:
@@ -415,7 +419,7 @@ def test_a_write_ahead_log_database_is_checkpointed_before_its_backup(tmp_path: 
 
     assert not Path(f"{database}-wal").exists()
     assert _query(database, "PRAGMA journal_mode") == [("delete",)]
-    for copy in (database, database.with_name(f"{database.name}{BACKUP_SUFFIX}")):
+    for copy in (database, database.with_name(f"{database.name}{_BACKUP_SUFFIX}")):
         assert {metadata for (metadata,) in _query(copy, "SELECT metadata FROM code_sessions")} == {
             '{"only": "in the log"}',
         }
@@ -458,7 +462,7 @@ def test_an_older_release_archives_a_converted_sessions_directory_and_reads_the_
     database = _restore(name, tmp_path)
     original = database.read_bytes()
     _open(name, tmp_path)
-    backup = database.with_name(f"{database.name}{BACKUP_SUFFIX}")
+    backup = database.with_name(f"{database.name}{_BACKUP_SUFFIX}")
     monkeypatch.setattr(preflight, "_REQUIRED_SESSION_COLUMNS", _OLDER_RELEASE_SESSION_COLUMNS)
     names = TableNames.of_database(database)
 

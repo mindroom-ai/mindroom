@@ -26,9 +26,10 @@ from mindroom.judgment.typesafe import _PINNED_MODEL, SYSTEM_ONE
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.usage import MessageMetrics
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
-from tests.conftest import install_model_providers, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.gemini_helpers import gemini_decision_response
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Callable

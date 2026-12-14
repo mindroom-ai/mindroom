@@ -12,61 +12,54 @@ import pytest
 
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.config.models import ModelConfig, ModelPricing, ToolConfigEntry
-from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
+from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
-from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.run_visibility import replays_in_scope
-from mindroom.history.storage import remove_history_of_redacted_events
-from mindroom.hooks import (
+from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext, ToolEnvironmentContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import (
     EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_REACTION_RECEIVED,
     EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TURN_ENDED,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    ToolEnvironmentContext,
     TurnOutcome,
-    hook,
 )
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
-from mindroom.matrix.visible_body import visible_content_from_content
-from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_lifecycle import ReplyState, SpanKind
-from mindroom.script_runs import manager
+from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
+from mindroom.script_runs.manager import ScriptRuntimeNotReadyError
 from mindroom.script_runs.reasons import RUNTIME_SHUTDOWN
-from mindroom.script_runs.store import ScriptRunStore
 from mindroom.tool_jobs.instances import tool_job_instance
+from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.turn_record import SourceDisposition
+from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
 from mindroom.workflow_runs import start as workflow_start
 from mindroom.workflow_runs.answers import answer_question
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
+from mindroom.workflow_runs.start import authorize_direct_start
 from mindroom.workflow_runs.store import WorkflowRunStoreError
-from mindroom.workflow_runs.view import RunViews
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.goal_helpers import assert_completed
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
-from tests.test_reply_endings_characterization import _stop, _turn
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_mocks import install_model_providers
+from tests.test_reply_endings_characterization import _stop
 from tests.test_turn_rerun import _emit, _original
 from tests.test_workflow_direct_accounting import _SOURCE, _payload, _planner, _start, _wire, direct  # noqa: F401
-from tests.test_workflow_local_integration import local_stack  # noqa: F401 - pytest fixture
 from tests.usage_helpers import usage_rows
 
 if TYPE_CHECKING:
-    from pathlib import Path
     from typing import Any
 
-    from mindroom.config.models import ToolDeferMode
-    from mindroom.hooks import BeforeResponseContext, ReactionReceivedContext
+    from mindroom.hooks.context import BeforeResponseContext, ReactionReceivedContext
     from mindroom.reply_turn.request import ResponseRequest
     from tests.test_reply_endings_characterization import _Turn
-    from tests.test_workflow_local_integration import LocalWorkflowStack
     from tests.workflow_helpers import WorkflowStack
 
 pytestmark = pytest.mark.asyncio
@@ -113,93 +106,6 @@ def _attributed_request(*, structured: bool) -> tuple[ResponseRequest, str]:
         current_prompt_is_structured=structured,
         member_display_names={speaker: "Relay"},
     ), block
-
-
-@pytest.mark.parametrize(
-    ("structured", "defer"),
-    [(False, False), (True, False), (True, "code_mode")],
-    ids=["plain", "structured", "code-mode"],
-)
-@pytest.mark.skipif(
-    not manager.background_script_supervision_supported(),
-    reason="Local execution requires process supervision",
-)
-async def test_saved_workflow_creates_one_reply_and_an_independent_graph_card(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    local_stack: LocalWorkflowStack,  # noqa: F811 - pytest fixture
-    structured: bool,
-    defer: ToolDeferMode,
-) -> None:
-    """The planner starts a saved workflow even when its toolkit is hidden from ordinary model calls."""
-    turn = await _turn(
-        tmp_path / "bot",
-        monkeypatch,
-        streaming=True,
-        scripts={"default": []},
-        tools=(ToolConfigEntry(name="workflow", defer=defer),),
-    )
-    local_stack.script_store = ScriptRunStore(turn.bot.runtime_paths)
-    local_stack.scripts.store = local_stack.broker.store = local_stack.script_store
-    context = _wire(turn, local_stack)
-    assert turn.bot.config.agents["general"].show_tool_calls is True
-    events: list[ToolBeforeCallContext | ToolAfterCallContext] = []
-    plans, ended = _planner(turn, *_tool_hooks(events))
-    request, prompt_block = _attributed_request(structured=structured)
-    views = RunViews(
-        local_stack.engine,
-        client=lambda _: turn.bot.client,
-        homeserver_url="http://localhost",
-        live_frames=lambda: False,
-    )
-    views.start()
-    try:
-        await turn.runner.generate_response(request)
-        (run,) = local_stack.store.list_runs()
-        assert run.state == WorkflowRunState.COMPLETED, (run.state, run.error)
-        await views.show(run.run_id)
-    finally:
-        await views.close()
-    assert [ctx.available_workflows for ctx in plans] == [("report",)]
-    assert turn.models["default"].requests == []
-    cards = [visible_content_from_content(write) for write in turn.homeserver.writes]
-    card = next(content for content in reversed(cards) if WORKFLOW_RUN_CONTENT_KEY in content)
-    assert card["msgtype"] == "m.notice"
-    assert "graph" in card[WORKFLOW_RUN_CONTENT_KEY]
-    (record,) = turn.agent_runs()
-    assert record.model is record.model_name is record.metrics is None
-    assert record.metadata is not None
-    assert record.metadata["workflow_run_id"] == run.run_id
-    assert record.metadata[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] == (await turn.reply()).event_id
-    assert record.messages[0].role == "user"
-    after = _after_start(events)
-    assert (after.result, after.error, after.blocked) == ("Saved answer", None, False)
-    payload = _payload(turn)
-    assert payload["status"] == "completed"
-    assert payload["usage"].keys() == {"duration"}
-    assert ended[-1].run is not None
-    assert ended[-1].run.provider_calls == ()
-    storage = turn.runner.deps.state_writer.create_storage(context.execution_identity)
-    assert usage_rows(storage, record.run_id) == []
-    scope = turn.runner.deps.state_writer.history_scope()
-    session = storage.load_session(context.session_id)
-    assert session is not None
-    history = scope_history_messages(
-        session.runs,
-        scope=scope,
-        num_history_runs=1,
-        num_history_messages=None,
-        max_tool_calls_from_history=None,
-    )
-    intro = turn.bot.config.get_prompt("CURRENT_MESSAGE_PROMPT_INTRO")
-    assert [(m.role, m.content) for m in history] == [("user", intro + prompt_block), ("assistant", "Saved answer")]
-
-    async def redacted(event_ids: tuple[str, ...]) -> dict[str, str | None]:
-        assert "$event" in event_ids
-        return {"$event": None}
-
-    assert await remove_history_of_redacted_events(storage, session, redacted) == ["$event"]
-    assert storage.get_run(record.run_id) is None
 
 
 async def _assert_interruption(turn: _Turn, stack: WorkflowStack, status: RunStatus) -> RunRecord:
@@ -311,7 +217,7 @@ async def test_a_workflow_planner_cannot_replace_the_goal_turn(
     turn, stack = direct
     plans, _ = _planner(turn)
     model = turn.models["default"]
-    model.turns.extend([calls(tool_call("complete_goal", "finish")), answer("Goal done.")])
+    model.turns.extend([calls(tool_call("complete_goal", "finish", status="achieved")), answer("Goal done.")])
     request = replace(_plain_request(_target()), prompt="/goal Check the report", disposition=SourceDisposition.GOAL)
 
     await turn.runner.generate_response(request)
@@ -320,7 +226,7 @@ async def test_a_workflow_planner_cannot_replace_the_goal_turn(
     assert stack.store.list_runs() == []
     assert "complete_goal" in {tool.name for tool in model.requests[0].tools}
     [run] = turn.agent_runs()
-    assert restore_owner_run(run) == OwnerRun(OwnerRunOption.GOAL, request.sources.delivery_id, fulfilled=True)
+    assert_completed(run, request.sources.delivery_id, "Check the report")
     assert any("Goal done." in body for body in turn.homeserver.bodies)
 
 
@@ -393,6 +299,8 @@ async def test_workflow_partial_spend_survives_stop_or_cost_failure(
         await stack.submit("@1", "agent", {"prompt": "Wait."})
         await stack.until(lambda: len(child.requests) == 2)
         assert await _stop(turn)
+    else:
+        assert (await stack.submit("@1", "agent", {"prompt": "More work."})).state == "queued"
     await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
     assert ended[-1].outcome is (TurnOutcome.CANCELLED if needs_stop else TurnOutcome.FAILED)
     summary = ended[-1].run
@@ -418,8 +326,40 @@ async def test_workflow_partial_spend_survives_stop_or_cost_failure(
         assert "Stopped at the cost limit" in str(record.content)
 
 
+def _draft_request(request: ResponseRequest) -> ResponseRequest:
+    envelope = request.response_envelope
+    origin = replace(envelope.origin, restrictions=TurnRestrictions(no_tools=True))
+    return replace(request, response_envelope=replace(envelope, origin=origin))
+
+
+async def test_draft_only_reply_cannot_select_a_saved_workflow(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+) -> None:
+    """Do not expose or start workflows, and persist the draft's policy with its model reply."""
+    turn, stack = direct
+    plans, _ = _planner(turn)
+    model = turn.models["default"]
+    model.turns.append(answer("Draft reply."))
+
+    await turn.runner.generate_response(_draft_request(_plain_request(_target())))
+
+    [plan] = plans
+    assert plan.available_workflows == plan.available_tools == ()
+    assert not stack.store.list_runs()
+    assert model.requests[0].tool_choice == "none"
+    [run] = turn.agent_runs()
+    policy = TurnRestrictions(no_tools=True)
+    assert run.metadata is not None
+    assert run.metadata[TURN_RESTRICTIONS_KEY] == policy.to_dict()
+    with pytest.raises(WorkflowRunStoreError, match=NO_TOOLS_DENIAL_MESSAGE):
+        await authorize_direct_start(stack.context.with_turn_restrictions(policy), {})
+
+
+@pytest.mark.parametrize("no_tools", [False, True], ids=["normal", "draft-only"])
 async def test_replay_joins_saved_run_before_plugins_and_never_reads_changed_file(
     direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+    *,
+    no_tools: bool,
 ) -> None:
     """A crash between completion and delivery reuses both the reservation and the no-model record."""
     turn, stack = direct
@@ -441,12 +381,23 @@ async def test_replay_joins_saved_run_before_plugins_and_never_reads_changed_fil
     (stack.context.agent_workspace_root() / "workflows" / "report.py").unlink()
     turn.bot._reply_runtime.generation += "-replacement"
     await turn.bot._reply_runtime.start()
-    await turn.runner.generate_response(_plain_request(_target()))
-    assert len(plans) == 1
+    replay = _plain_request(_target())
+    if no_tools:
+        replay = _draft_request(replay)
+        turn.models["default"].turns.append(answer("Draft replay."))
+    await turn.runner.generate_response(replay)
+    assert len(plans) == (2 if no_tools else 1)
     assert len(stack.scripts.launched) == 1
     assert (await turn.reply()).state is ReplyState.COMPLETED
-    assert turn.homeserver.bodies.count("Saved answer") == 1
-    assert len(turn.agent_runs()) == 1
+    if no_tools:
+        assert plans[-1].available_workflows == ()
+        [request] = turn.models["default"].requests
+        assert request.tool_choice == "none"
+        assert "Draft replay." in turn.homeserver.bodies
+        assert "Saved answer" not in turn.homeserver.bodies
+    else:
+        assert turn.homeserver.bodies.count("Saved answer") == 1
+        assert len(turn.agent_runs()) == 1
 
 
 async def test_rerun_of_workflow_reply_uses_only_the_requested_model(
@@ -482,7 +433,7 @@ async def test_observation_failures_do_not_mask_stop(
     turn, stack = direct
     _, ended = _planner(turn)
     observed = []
-    dispatch = workflow_start.dispatch_external_tool_hooks
+    dispatch = dispatch_external_tool_hooks
 
     async def failed_after(*, before: bool, **kwargs: Any) -> str | None:  # noqa: ANN401 - dispatcher arguments
         if before:
@@ -609,3 +560,61 @@ async def test_shutdown_during_workflow_leaves_history_empty_until_replay(
     (answer_record,) = turn.agent_runs()
     assert not is_interrupted_replay_run(answer_record)
     assert answer_record.content == "Saved answer"
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["fence-clears", "user-stop"])
+async def test_replayed_workflow_reply_waits_for_script_launch_fence(
+    direct: tuple[_Turn, WorkflowStack],  # noqa: F811 - pytest fixture
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stop: bool,
+) -> None:
+    """An open reply can retry its reserved first attempt, or cancel it while launches are fenced."""
+    turn, stack = direct
+    _planner(turn)
+    monkeypatch.setattr(stack.engine, "launch", lambda *_args, **_options: asyncio.Event().wait())
+    request = _plain_request(_target())
+    task = asyncio.create_task(turn.runner.generate_response(request))
+    await stack.until(stack.store.list_runs)
+    (reserved,) = stack.store.list_runs()
+    assert reserved.job_id is None
+    assert (reserved.owner or "").startswith("turn:")
+    assert (reserved.state, reserved.attempt, reserved.script_run_id) == (WorkflowRunState.STARTING, 0, None)
+    request_task_cancel(task, process_shutdown=True)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await turn.pending()
+
+    await stack.restart()
+    _wire(turn, stack)
+    stack.run_id = reserved.run_id
+    assert await stack.maintain(reply_open=turn.bot.orchestrator._workflow_runtime.reply_open) == []
+    assert stack.store.get_run(stack.run_id).state is WorkflowRunState.STARTING
+    assert stack.scripts.launched == []
+    stack.scripts.refuse_launch = ScriptRuntimeNotReadyError("Background script runtime reconciliation is in progress.")
+
+    turn.bot._reply_runtime.generation += "-replacement"
+    await turn.bot._reply_runtime.start()
+    replay = asyncio.create_task(turn.runner.generate_response(request))
+    await stack.until(lambda: stack.scripts.refused >= 2 or replay.done())
+    waiting = stack.store.get_run(stack.run_id)
+    assert (waiting.state, waiting.attempt) == (WorkflowRunState.STARTING, 0), turn.homeserver.bodies
+    assert (waiting.script_run_id, waiting.idle_resumes) == (None, 0)
+    assert stack.scripts.refused >= 2
+
+    if stop:
+        assert await _stop(turn)
+    else:
+        stack.scripts.refuse_launch = None
+        await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING)
+        await stack.finish_attempt("Saved answer")
+    await asyncio.wait_for(replay, SETTLE_TIMEOUT_SECONDS)
+    run = stack.store.get_run(stack.run_id)
+    if stop:
+        assert (run.state, run.attempt, run.script_run_id) == (WorkflowRunState.CANCELLED, 0, None)
+        assert (await turn.reply()).state is ReplyState.CANCELLED
+        assert stack.scripts.launched == []
+    else:
+        assert (run.state, run.attempt, run.idle_resumes) == (WorkflowRunState.COMPLETED, 1, 0)
+        assert (await turn.reply()).state is ReplyState.COMPLETED
+        assert turn.homeserver.bodies.count("Saved answer") == 1

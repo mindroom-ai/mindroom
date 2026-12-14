@@ -2,24 +2,65 @@
 
 from __future__ import annotations
 
+import json
 import math
-from dataclasses import asdict, dataclass, replace
-from sys import float_info
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
+from itertools import chain
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any
 
+from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.budgets.limits import limit_reached, validate_max_cost_usd
+from mindroom.budgets.run_budget import (
+    BudgetLimit,
+    binding_budget_facts,
+    lookup_workflow_budget_binding,
+)
+from mindroom.delegation.cost import receive_subagent_cost
+from mindroom.delegation.lifecycle import budget_for_child_admission, receiving_budget_status
 from mindroom.delegation.state import SubagentPersona
-from mindroom.workflow_runs.models import WorkflowRunState
-from mindroom.workflow_runs.store import WorkflowRunStoreError
+from mindroom.workflow_runs.graph import AGENT_KINDS, redacted_title
+from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES, WorkflowRunState
+from mindroom.workflow_runs.store import WorkflowRunStoreError, sum_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
+    from mindroom.budgets.run_budget import BudgetStatus
+    from mindroom.config.main import Config
     from mindroom.tool_system.runtime_context import ToolExecutionContext
-    from mindroom.workflow_runs.models import WorkflowRun
-    from mindroom.workflow_runs.store import UsageSummary, WorkflowRunStore
+    from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
+    from mindroom.workflow_runs.store import UsageSummary, UsageTotals, WorkflowRunStore
+
+__all__ = [
+    "WorkflowBudgetCutoff",
+    "WorkflowLimits",
+    "budget_exceeded",
+    "ceiling",
+    "duration_seconds",
+    "fits_ceiling",
+    "node_runtime_facts",
+    "receive_workflow_attempt_cost",
+    "received_workflow_budget_stop",
+    "run_usage",
+    "run_usage_with_breakdown",
+    "usd",
+    "workflow_cost_limit",
+    "workflow_delivery",
+    "workflow_delivery_envelope",
+    "workflow_runtime_facts",
+]
 
 _OVER_BUDGET = "Stopped at the cost limit (${spent} of ${limit})."
 _FILTERED_TURN = "A turn that is limited to some of its agent's tools cannot start or resume a workflow."
+_USAGE_COUNTS = ("input_tokens", "output_tokens", "tool_calls")
+_RESULT_NODES = 10
+_EARLIER = "earlier attempts"
+_BUCKET_LIMIT = 20
+type _UsageRow = dict[str, Any]
+type _ChildUsage = tuple[WorkflowRun, _UsageRow]
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,46 +144,375 @@ def run_usage(
     """
     run = store.get_run(run_id)
     summary = root_summary or store.usage_summary(run_id, attempt=run.attempt)
-    used: dict[str, Any] = {**summary.totals, "attempt_cost_usd": summary.attempt_cost_usd}
-    for child in store.child_runs(run_id):
-        inner = run_usage(store, child.run_id)
-        for name in ("input_tokens", "output_tokens", "tool_calls", "cost_usd"):
-            used[name] += inner[name]
-        used["cost_unknown"] = used["cost_unknown"] or inner["cost_unknown"]
-        group = store.get_node(run_id, f"{child.parent_node_key}/{child.run_id}")
+    return _run_usage(store, run, summary, _child_usage(store, run_id))
+
+
+async def receive_workflow_attempt_cost(
+    store: WorkflowRunStore,
+    run: WorkflowRun,
+    *,
+    nested: bool,
+    owner: str | None = None,
+    receipt_id: str | None = None,
+) -> None:
+    """Give an inline caller its invocation's spend, excluding work already charged to an enclosing workflow."""
+    if nested:
+        return
+    key = receipt_id or run.budget_scope_key
+    if (resolved_owner := owner or run.owner) is not None:
+        if (cost := await run_blocking_until_complete(store.invocation_cost, run.run_id, resolved_owner)) is not None:
+            receive_subagent_cost(key, cost.usd, unknown=cost.unknown)
+    elif run.script_run_id is not None:
+        usage = await run_blocking_until_complete(run_usage, store, run.run_id)
+        if usage["attempt_cost_usd"] or usage["cost_unknown"]:
+            receive_subagent_cost(key, usage["attempt_cost_usd"] or None, usage["cost_unknown"])
+
+
+def _child_usage(store: WorkflowRunStore, run_id: str) -> Iterator[_ChildUsage]:
+    return ((child, run_usage(store, child.run_id)) for child in store.child_runs(run_id))
+
+
+def _run_usage(
+    store: WorkflowRunStore,
+    run: WorkflowRun,
+    summary: UsageSummary,
+    children: Iterable[_ChildUsage],
+) -> _UsageRow:
+    entries = [summary.totals]
+    attempt_costs = [summary.attempt_cost_usd]
+    for child, inner in children:
+        entries.append(inner)
+        group = store.get_node(run.run_id, f"{child.parent_node_key}/{child.run_id}")
         if group is not None and group.attempt == run.attempt:
             if group.generation == 1:
-                used["attempt_cost_usd"] += inner["cost_usd"]
+                attempt_costs.append(inner["cost_usd"])
             elif child.state is not WorkflowRunState.STARTING:
-                used["attempt_cost_usd"] += inner["attempt_cost_usd"]
-    return used
+                attempt_costs.append(inner["attempt_cost_usd"])
+    return {**sum_usage(entries), "attempt_cost_usd": math.fsum(attempt_costs)}
 
 
-def validate_max_cost_usd(value: object) -> float | None:
-    """Return *value* as a positive finite USD amount, None when omitted, or raise."""
-    if value is None:
+def run_usage_with_breakdown(
+    store: WorkflowRunStore,
+    run_id: str,
+    summary: UsageSummary,
+    listed: Sequence[WorkflowNode],
+) -> tuple[_UsageRow, dict[str, list[_UsageRow]]]:
+    """Read nested usage once for the totals and the breakdown of non-stale calls and past spend."""
+    run = store.get_run(run_id)
+    children = list(_child_usage(store, run_id))
+    return _run_usage(store, run, summary, children), _breakdown(summary.by_generation, listed, children)
+
+
+@dataclass(slots=True)
+class _PhaseBucket:
+    calls: list[WorkflowNode] = field(default_factory=list)
+    nested: list[tuple[WorkflowNode, WorkflowRun]] = field(default_factory=list)
+    usage: list[UsageTotals] = field(default_factory=list)
+
+    def row(self, phase: str | None) -> _UsageRow:
+        states = Counter(node.state.value for node in self.calls)
+        start = _phase_time(
+            chain(
+                (node.started_at for node in self.calls),
+                (group.started_at or child.created_at for group, child in self.nested),
+            ),
+        )
+        # An independent resume can outlast the lifetime recorded on the parent's group.
+        live = any(node.state in LIVE_NODE_STATES for node in self.calls) or any(
+            group.state in LIVE_NODE_STATES or child.state not in TERMINAL_RUN_STATES for group, child in self.nested
+        )
+        ends = chain(
+            (node.ended_at for node in self.calls),
+            (stamp for group, child in self.nested for stamp in (group.ended_at, child.finished_at)),
+        )
+        end = None if live else _phase_time(ends, latest=True)
+        return {
+            "phase": phase,
+            "calls": states.total(),
+            "states": states,
+            **sum_usage(self.usage),
+            "started_at": start,
+            "ended_at": end,
+            "duration_seconds": duration_seconds(start, end),
+        }
+
+
+def _owns_child_group(parent: WorkflowNode, group: WorkflowNode) -> bool:
+    if parent.kind == "group":
+        return False
+    if (parent_gen := group.links.get("parent_generation")) is not None:
+        return parent_gen == str(parent.generation)
+    if parent.generation == 1:
+        return True
+    # An unstamped group that predates the current call belongs to an earlier generation.
+    group_start, parent_start = _utc_timestamp(group.started_at), _utc_timestamp(parent.started_at)
+    return group_start is None or parent_start is None or group_start >= parent_start
+
+
+def _add_child_to_phase(
+    group: WorkflowNode,
+    child_usage: _ChildUsage,
+    nodes_by_key: Mapping[str, WorkflowNode],
+    phase_buckets: defaultdict[str | None, _PhaseBucket],
+) -> bool:
+    child, inner = child_usage
+    key = child.parent_node_key
+    parent = nodes_by_key.get(key) if key is not None else None
+    if parent is not None and not _owns_child_group(parent, group):
+        # Its group can still be visible after a failed edit; leave its usage for earlier attempts.
+        return False
+    phase = parent.phase if group.phase is None and parent is not None else group.phase
+    bucket = phase_buckets[phase]
+    bucket.nested.append((group, child))
+    bucket.usage.append(inner)
+    return True
+
+
+def _breakdown(
+    by_generation: Mapping[tuple[str, int], UsageTotals],
+    listed: Sequence[WorkflowNode],
+    children: Sequence[_ChildUsage],
+) -> dict[str, list[_UsageRow]]:
+    phase_buckets: defaultdict[str | None, _PhaseBucket] = defaultdict(_PhaseBucket)
+    model_usage: defaultdict[str | None, list[UsageTotals | None]] = defaultdict(list)
+    top: list[tuple[WorkflowNode, UsageTotals]] = []
+    residual = dict(by_generation)
+    nodes_by_key = {node.key: node for node in listed}
+    children_by_group = {f"{child.parent_node_key}/{child.run_id}": (child, used) for child, used in children}
+    for node in listed:
+        if node.kind == "group":
+            child_usage = children_by_group.get(node.key)
+            if child_usage is not None and _add_child_to_phase(node, child_usage, nodes_by_key, phase_buckets):
+                del children_by_group[node.key]
+            continue
+        bucket = phase_buckets[node.phase]
+        bucket.calls.append(node)
+        used = residual.pop((node.key, node.generation), None)
+        model = node.links.get("model")
+        if used is not None or (model is not None and node.kind in AGENT_KINDS):
+            model_usage[model].append(used)
+        if used is not None:
+            bucket.usage.append(used)
+            if _has_usage(used):
+                top.append((node, used))
+
+    phases = [bucket.row(phase) for phase, bucket in phase_buckets.items()]
+    models: list[_UsageRow] = [
+        {"model": model, "calls": len(entries), **sum_usage(entry for entry in entries if entry is not None)}
+        for model, entries in model_usage.items()
+    ]
+    # Synthetic rows live outside the real-name maps, even when their displayed names match.
+    stale_children = [used for _, used in children_by_group.values() if _has_usage(used)]
+    if residual or stale_children:
+        phases.append(_PhaseBucket(usage=[*residual.values(), *stale_children]).row(_EARLIER))
+    if residual:
+        models.append({"model": _EARLIER, "calls": 0, **sum_usage(residual.values())})
+    if nested := [used for _, used in children if _has_usage(used)]:
+        models.append({"model": "nested", "calls": len(nested), **sum_usage(nested)})
+
+    # Stable sorting breaks ties in phase order of first appearance.
+    phases.sort(key=lambda row: (-row["cost_usd"], -row["calls"]))
+    models.sort(key=lambda row: (-row["cost_usd"], -row["calls"], str(row["model"])))
+    top.sort(key=lambda pair: (-pair[1]["cost_usd"], -pair[1]["tool_calls"], pair[0].seq))
+    return {
+        "by_phase": _bounded_rows(phases, "phase"),
+        "by_model": _bounded_rows(models, "model"),
+        "top_nodes": [
+            {
+                "id": f"n{node.seq}",
+                "label": _display_name(node.label),
+                "phase": _display_name(node.phase),
+                "model": _display_name(node.links.get("model")),
+                "status": node.state.value,
+                **used,
+                "duration_seconds": duration_seconds(node.started_at, node.ended_at),
+            }
+            for node, used in top[:5]
+        ],
+    }
+
+
+def _has_usage(used: UsageTotals) -> bool:
+    return used["cost_usd"] > 0 or bool(used["cost_unknown"]) or any(used[name] > 0 for name in _USAGE_COUNTS)
+
+
+def _display_name(name: str | None) -> str | None:
+    # Unlike a card title, these fields distinguish an explicitly empty string from an absent name.
+    return redacted_title(name) if name else name
+
+
+def _bounded_rows(rows: list[_UsageRow], name: str) -> list[_UsageRow]:
+    visible = [row | {name: _display_name(row[name])} for row in rows[:_BUCKET_LIMIT]]
+    if len(rows) <= _BUCKET_LIMIT:
+        return visible
+    rest = rows[_BUCKET_LIMIT:]
+    other: _UsageRow = {name: "other", "calls": sum(row["calls"] for row in rest), **sum_usage(rest)}
+    if name == "phase":
+        states: Counter[str] = Counter()
+        for row in rest:
+            states.update(row["states"])
+        other |= {"states": states, "started_at": None, "ended_at": None, "duration_seconds": None}
+    return [*visible, other]
+
+
+def _phase_time(stamps: Iterable[str | None], *, latest: bool = False) -> str | None:
+    # Keep the original timestamp text on the wire.
+    dates = ((date, text) for text in stamps if (date := _utc_timestamp(text)) is not None)
+    return (max if latest else min)(dates, key=itemgetter(0), default=(None, None))[1]
+
+
+def _utc_timestamp(text: str | None) -> datetime | None:
+    """Treat offset-free timestamps as UTC when ordering events."""
+    date = _timestamp(text)
+    return date.replace(tzinfo=UTC) if date is not None and date.tzinfo is None else date
+
+
+def _timestamp(text: str | None) -> datetime | None:
+    try:
+        return datetime.fromisoformat(text) if text is not None else None
+    except (TypeError, ValueError):
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= float_info.max:
-        msg = "max_cost_usd must be a positive amount in USD."
-        raise WorkflowRunStoreError(msg)
-    return float(value)
 
 
-def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> str | None:
-    """Return the stop reason when *run* or any ancestor has reached its `max_cost_usd`, else None."""
-    current: WorkflowRun | None = run
-    while current is not None:
+def duration_seconds(started_at: str | None, ended_at: str | None) -> float | None:
+    """Return elapsed wall-clock seconds from the stored timestamps, if both are usable."""
+    start, end = _timestamp(started_at), _timestamp(ended_at)
+    if start is None or end is None or (start.tzinfo is None) != (end.tzinfo is None):
+        return None
+    return round(max(0.0, (end - start).total_seconds()), 3)
+
+
+def _runtime_facts(status: str, elapsed: float | None, usage: Mapping[str, Any]) -> dict[str, object]:
+    """Select the scalar facts shown beside a tool result."""
+    return {
+        "status": status,
+        **({"elapsed_seconds": elapsed} if elapsed is not None else {}),
+        **{key: usage[key] for key in ("steps", "cost_usd", "cost_unknown", "ctx_peak_tokens") if key in usage},
+    }
+
+
+def node_runtime_facts(node: WorkflowNode, usage: Mapping[str, Any]) -> dict[str, object]:
+    """Summarize a node without reading its output or preview."""
+    facts = _runtime_facts(node.state.value, duration_seconds(node.started_at, node.ended_at), usage)
+    stop = node.links.get("stop_reason") or (node.error or {}).get("cause") or (node.error or {}).get("kind")
+    return facts | ({"stop_reason": stop} if isinstance(stop, str) else {})
+
+
+def workflow_runtime_facts(run: WorkflowRun, usage: Mapping[str, Any]) -> dict[str, object]:
+    """Report what ended the run, independently of any node's advisory budget stop."""
+    facts = _runtime_facts(run.state.value, duration_seconds(run.created_at, run.finished_at), usage)
+    if run.error:
+        stop = run.budget_stop or {}
+        spent, cap = stop.get("binding_spend_usd"), stop.get("binding_cap_usd")
+        # A workflow cutoff saves this reason alongside the binding figures, unlike a node wrap-up.
+        cutoff = (
+            run.state is WorkflowRunState.INTERRUPTED
+            and isinstance(spent, (int, float))
+            and isinstance(cap, (int, float))
+            and run.error == _cost_limit_reason(spent, cap)
+        )
+        facts["stop_reason"] = "cost_limit" if cutoff else run.error[:160]
+    return facts
+
+
+def received_workflow_budget_stop(
+    config: Config,
+    facts: BudgetStatus | None,
+    *,
+    parent_workflow_id: str | None = None,
+) -> BudgetStatus | None:
+    """Project an inline stop for the model or script receiving that result."""
+    if facts is None:
+        return None
+    budget, _, scope = budget_for_child_admission(config, parent_workflow_id=parent_workflow_id)
+    return binding_budget_facts(facts) | receiving_budget_status(budget, scope_key=scope)
+
+
+def workflow_delivery(
+    store: WorkflowRunStore,
+    run: WorkflowRun,
+    *,
+    report: str | None = None,
+    stop: BudgetStatus | None = None,
+) -> str:
+    """Serialize the result envelope for tool delivery."""
+    return json.dumps(workflow_delivery_envelope(store, run, report=report, stop=stop), ensure_ascii=False)
+
+
+def workflow_delivery_envelope(
+    store: WorkflowRunStore,
+    run: WorkflowRun,
+    *,
+    report: str | None = None,
+    stop: BudgetStatus | None = None,
+) -> dict[str, object]:
+    """Build the delivery facts, with a display report for inline tools or a separate error for headless."""
+    if report is None:
+        outcome = {"report": run.result} if run.state is WorkflowRunState.COMPLETED else {"error": run.error}
+    else:
+        raw = run.outcome_text()
+        # "notices" is reserved for updates from other background jobs.
+        outcome = {"report": raw, **({"notice": report.removesuffix(f"\n\n{raw}")} if report != raw else {})}
+    nodes = [node for node in store.nodes(run.run_id, light=True) if not node.stale and node.kind != "group"]
+    used = store.usage_summary(
+        run.run_id,
+        attempt=run.attempt,
+        current_generations={node.key: node.generation for node in nodes},
+    )
+    return {
+        "run_id": run.run_id,
+        "status": run.state.value,
+        **outcome,
+        "runtime": workflow_runtime_facts(run, run_usage(store, run.run_id, root_summary=used)),
+        "nodes": [
+            {"id": f"n{node.seq}", "kind": node.kind, **node_runtime_facts(node, used.by_node.get(node.key, {}))}
+            for node in nodes[:_RESULT_NODES]
+        ],
+        "node_count": len(nodes),
+        "details": 'Use workflow_read(action="get", nodes="all") or workflow_read(action="node") with this run_id.',
+        **({"budget_stopped": stop} if stop is not None else {}),
+    }
+
+
+def workflow_cost_limit(value: object) -> float | None:
+    """Validate a workflow cap, reporting invalid input as a workflow error."""
+    try:
+        return validate_max_cost_usd(value)
+    except ValueError as exc:
+        raise WorkflowRunStoreError(str(exc)) from exc
+
+
+def _cost_limit_reason(spent: float, cap: float) -> str:
+    return _OVER_BUDGET.format(spent=usd(spent), limit=usd(cap))
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowBudgetCutoff:
+    """The evidence for a workflow cutoff, including durable spend from earlier attempts."""
+
+    limit: BudgetLimit
+
+    @property
+    def reason(self) -> str:
+        """Keep the human-readable error paired with the spend and cap that caused it."""
+        return _cost_limit_reason(self.limit.spent_usd, self.limit.cap_usd)
+
+
+def budget_exceeded(store: WorkflowRunStore, run: WorkflowRun) -> WorkflowBudgetCutoff | None:
+    """Return the reached cap of the run, an ancestor, or a bound ledger."""
+    for current in (run, *(store.owner_chain(run) or ())):
         if current.max_cost_usd is not None:
             spent = run_usage(store, current.run_id)["cost_usd"]
             if limit_reached(spent, current.max_cost_usd):
-                return _OVER_BUDGET.format(spent=usd(spent), limit=usd(current.max_cost_usd))
-        current = store.get_run(current.parent_run_id) if current.parent_run_id is not None else None
+                return WorkflowBudgetCutoff(BudgetLimit("explicit_cap", spent, current.max_cost_usd))
+        # A ledger created for the workflow's own durable ceiling is not an additional cap.
+        if (
+            (binding := lookup_workflow_budget_binding(current.run_id)) is not None
+            and binding.has_outer_cap
+            and (stop := binding.budget.exhausted_run_limit()) is not None
+        ):
+            return WorkflowBudgetCutoff(stop)
     return None
-
-
-def limit_reached(spent: float, limit: float) -> bool:
-    """Return whether *spent* has reached *limit*, tolerating binary float drift on summed turn costs."""
-    return spent >= limit or math.isclose(spent, limit, rel_tol=1e-9, abs_tol=0.0)
 
 
 def usd(amount: float) -> str:

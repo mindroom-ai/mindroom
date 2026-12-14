@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from contextvars import Context
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
@@ -18,7 +19,8 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.coalescing.batch import active_follow_up_coalescing_key, pending_event_addressing
-from mindroom.coalescing.gate import CoalescingGate, ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -47,21 +49,25 @@ from mindroom.delivery_gateway import ResponseIdentity
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
-from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Failed, FailureCause, Suppressed, Suppression
-from mindroom.hooks import (
-    EVENT_MESSAGE_RECEIVED,
-    EVENT_REACTION_RECEIVED,
-    EVENT_TOOL_BEFORE_CALL,
-    HookRegistry,
+from mindroom.hooks.context import (
+    BeforeResponseContext,
     MessageEnvelope,
     MessageReceivedContext,
     ReactionReceivedContext,
+    ResponseDraft,
     ToolBeforeCallContext,
-    hook,
-    render_system_enrichment_block,
 )
-from mindroom.hooks.context import ResponseDraft
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.enrichment import render_system_enrichment_block
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
+    EVENT_MESSAGE_BEFORE_RESPONSE,
+    EVENT_MESSAGE_RECEIVED,
+    EVENT_REACTION_RECEIVED,
+    EVENT_TOOL_BEFORE_CALL,
+)
 from mindroom.llm.media import Audio
 from mindroom.logging_config import get_logger
 from mindroom.matrix.guarded_rooms import guarded_room, send_refused
@@ -85,21 +91,6 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy, TurnPolicyDeps
 from mindroom.voice import handler as voice_handler
 from tests.bot_helpers import _hook_plugin, dispatch_reaction_durably, make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    drain_coalescing,
-    install_model_providers,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    make_pending_event,
-    make_visible_message,
-    message_origin,
-    patch_response_runner_module,
-    publish_hook_plugin,
-    publish_test_plugins,
-    test_runtime_paths,
-)
 from tests.contacts.test_tools import _setup as setup_without_contacts
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
@@ -107,6 +98,12 @@ from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.plugins import publish_hook_plugin, publish_test_plugins
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import drain_coalescing, make_pending_event, message_origin
+from tests.support.turn_mocks import install_model_providers, make_visible_message, patch_response_runner_module
 from tests.test_generated_agents import BASE, CO_OWNER, OWNER, _load, _personal
 from tests.tool_job_helpers import tool_job_runtime
 from tests.turn_dispatch_helpers import dispatch_test_turn, mentioned_voice_event
@@ -119,7 +116,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactStatus
     from mindroom.final_delivery import FinalDeliveryOutcome
-    from mindroom.hooks import EnrichmentItem
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.response_turn import ResponseTurnContext
 
 CAROL = "@carol:localhost"
@@ -856,7 +853,7 @@ def _sent_after_eyes(bot: AgentBot) -> list[Any]:
     return rest
 
 
-async def _run(bot: AgentBot, room_id: str) -> _Turn:
+async def _run(bot: AgentBot, room_id: str, *, request: ResponseRequest | None = None) -> _Turn:
     """Run one turn in ``room_id`` in a room that streams."""
     turn = _Turn()
 
@@ -877,7 +874,7 @@ async def _run(bot: AgentBot, room_id: str) -> _Turn:
         stream_agent_response=record_context,
         create_mid_turn_gate=record_gate,
     ):
-        await bot._response_runner.generate_response(_request(room_id))
+        await bot._response_runner.generate_response(request or _request(room_id))
     return turn
 
 
@@ -1021,6 +1018,57 @@ async def test_a_silent_schedule_run_as_a_contact_turn_shows_no_eyes() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("suppression", [Suppression.SILENT_NO_REPORT, Suppression.HOOK])
+async def test_a_silent_contact_schedule_leaves_no_audit_for_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suppression: Suppression,
+) -> None:
+    """A post-sync drain without the contact guard must have no payload to deliver."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    bot = _bot(config, paths)
+    text = "NO_REPLY" if suppression is Suppression.SILENT_NO_REPORT else "I found an answer."
+    install_model_providers(monkeypatch, {"default": ScriptedModel([answer(text)])})
+    request = _request(CONTACT_ROOM)
+    origin = message_origin(sender_id=CO_OWNER, source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+    request = replace(
+        request,
+        response_envelope=replace(request.response_envelope, origin=origin),
+        silent_schedule={"task_id": "poll", "trigger_event_id": EVENT_ID, "thread_id": THREAD_ID},
+    )
+    principal = bot.journal_principal()
+    await principal.admit(
+        InboundEvent(
+            event_id=EVENT_ID,
+            room_id=CONTACT_ROOM,
+            thread_id=THREAD_ID,
+            kind=EventKind.SCHEDULE_TRIGGER,
+            event_class=EventClass.ACTIONABLE,
+            sender=CO_OWNER,
+            origin_server_ts=1,
+            source={},
+        ),
+    )
+
+    @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
+    async def before_response(ctx: BeforeResponseContext) -> None:
+        ctx.draft.suppress = suppression is Suppression.HOOK
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins(
+        [_hook_plugin("suppress", [before_response])],
+    )
+    [delivery] = (await _run(bot, CONTACT_ROOM, request=request)).ended
+    assert delivery.ending == Suppressed(suppression)
+    assert not await principal.is_pending(EVENT_ID)
+    bot.client.room_send.assert_not_awaited()
+    drained = await asyncio.create_task(bot._delivery_gateway.recover_deliveries(), context=Context())
+    assert drained.complete
+    assert drained.recovered == 0
+    bot.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_contact_turn_runs_its_tools_inline_while_the_instance_runs_background_jobs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1151,17 +1199,27 @@ async def test_the_same_agent_answers_visibly_outside_its_contact_room(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Elsewhere the agent's turn shows its progress and answer and keeps its whole surface."""
+    """Outside a contact turn, send plain text through the normal reply, not the tool."""
     config, paths = _setup(tmp_path)
     _contact(paths)
-    install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Friday works.")])})
+    model = ScriptedModel(
+        [
+            calls(tool_call("matrix_message", "call-1", action="send", message="Duplicate update.")),
+            answer("Friday works."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
     bot = _bot(config, paths)
 
     turn = await _run(bot, OTHER_ROOM)
 
     [delivery], [context] = turn.ended, turn.contexts
-    assert delivery.final_visible_body == "Friday works."
-    bot.client.room_send.assert_awaited()
+    assert "normal response" in str(model.requests[-1].messages[-1].content)
+    assert delivery.final_visible_body is not None
+    assert delivery.final_visible_body.endswith("Friday works.")
+    assert all(
+        call.kwargs["content"].get("body") != "Duplicate update." for call in bot.client.room_send.await_args_list
+    )
     assert [on_defer is not None for on_defer in turn.on_defer] == [True]
     assert context.tool_names is None
     assert (context.supports_native_tool_approval, context.include_interactive_questions) == (True, True)
@@ -1348,11 +1406,11 @@ async def test_a_contact_turn_writes_no_memory_and_teaches_no_skill(tmp_path: Pa
     _contact(paths)
     bot = _bot(config, paths)
     store_memory = AsyncMock()
-    count_review = AsyncMock()
+    maybe_review = AsyncMock()
 
     with (
         patch("mindroom.reply_turn.locked_turn.store_conversation_memory", new=store_memory),
-        patch.object(SkillReviewRunner, "count", new=count_review),
+        patch.object(SkillReviewRunner, "maybe_review", new=maybe_review),
         patch_response_runner_module(
             should_use_streaming=AsyncMock(return_value=False),
             stream_agent_response=streamed_answer(AsyncMock(return_value="Friday works.")),
@@ -1363,7 +1421,7 @@ async def test_a_contact_turn_writes_no_memory_and_teaches_no_skill(tmp_path: Pa
 
     expected = room_id == OTHER_ROOM
     assert store_memory.called is expected
-    assert count_review.called is expected
+    assert maybe_review.called is expected
 
 
 @pytest.mark.asyncio
@@ -1551,7 +1609,7 @@ def test_only_another_deployments_agent_itself_speaks_for_it(tmp_path: Path) -> 
     config, paths = _setup(tmp_path)
     _contact(paths, _record(requester=remote_party(REMOTE)))
     admitted = contact_admission(config, paths, room_id=CONTACT_ROOM, agent_name="mind_bob", sender_ids=[REMOTE])
-    assert admitted == _ContactAdmission(CO_OWNER)
+    assert admitted == _ContactAdmission(CO_OWNER, remote_agent_id=REMOTE)
     refused = contact_admission(config, paths, room_id=CONTACT_ROOM, agent_name="mind_bob", sender_ids=[REMOTE_OWNER])
     assert refused == _ContactAdmission(None)
 

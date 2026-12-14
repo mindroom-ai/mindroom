@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     import nio
     from fastapi import FastAPI
 
+__all__ = ["bounded_room_read", "read_in_room"]
+
 # A client can tell the condition that lasts until a bot joins the room from a failure worth retrying.
 _NO_BOT_IN_ROOM = "No running MindRoom bot is in this room."
 # As long as the computers API waits for the same membership check.
@@ -39,9 +41,14 @@ async def read_in_room[T](
     client = None if steward is None else steward.client
     if client is None:
         raise HTTPException(503, _NO_BOT_IN_ROOM)
+    return await bounded_room_read(room_id, lambda: read(client), failed)
+
+
+async def bounded_room_read[T](room_id: str, read: Callable[[], Awaitable[T]], failed: str) -> T:
+    """Bound a Matrix read by the room read timeout and translate failures to HTTP 503."""
     try:
         async with asyncio.timeout(_ROOM_READ_TIMEOUT_SECONDS):
-            return await read(client)
+            return await read()
     except Exception as error:
         # A failed or timed-out read leaves the answer unknown, which must never pass for a yes or a no.
         logger.warning("Room read failed", room_id=room_id, detail=failed, error_type=type(error).__name__)

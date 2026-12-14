@@ -10,7 +10,7 @@ import nio
 import pytest
 from nio.durable import DurableSyncConfig
 
-from mindroom.event_journal import EventJournalStore
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix import _owned_session, users
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.state import MatrixState

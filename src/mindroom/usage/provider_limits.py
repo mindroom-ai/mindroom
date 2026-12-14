@@ -8,6 +8,7 @@ import hashlib
 import json
 import time
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from datetime import time as dt_time
@@ -15,9 +16,10 @@ from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
 
 from mindroom.ai_policy import is_model_allowed
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.logging_config import get_logger
 from mindroom.providers.key_checks import model_uses_probe_endpoint
-from mindroom.providers.openai.codex_auth import CODEX_BASE_URL
+from mindroom.providers.openai.codex_auth import CODEX_BASE_URL, shared_codex_home
 from mindroom.usage.limit_store import PassiveWindow, format_utc_iso, get_passive_windows
 from mindroom.usage.provider_accounts import AccountSpec, discover_accounts
 from mindroom.usage.provider_analytics import (
@@ -48,26 +50,16 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
-    "CACHE_TTL_SECONDS",
-    "REFRESH_COOLDOWN_SECONDS",
-    "USAGE_REPORT_TTL_SECONDS",
-    "USAGE_REPORT_WAIT_SECONDS",
-    "AgentUsage7d",
-    "DailyAccountUsage",
-    "ModelUsage7d",
     "ProviderLimitAccount",
     "ProviderUsageSnapshot",
-    "TokenMix",
-    "UnavailableReason",
-    "clear_cache",
     "fit_to_device_budget",
     "get_provider_usage_snapshot",
 ]
 
-CACHE_TTL_SECONDS = 60.0
-REFRESH_COOLDOWN_SECONDS = 10.0
-USAGE_REPORT_TTL_SECONDS = 300.0
-USAGE_REPORT_WAIT_SECONDS = 2.5
+_CACHE_TTL_SECONDS = 60.0
+_REFRESH_COOLDOWN_SECONDS = 10.0
+_USAGE_REPORT_TTL_SECONDS = 300.0
+_USAGE_REPORT_WAIT_SECONDS = 2.5
 _MAX_CACHE_ENTRIES = 16
 _MAX_LAST_GOOD_ENTRIES = 64
 logger = get_logger(__name__)
@@ -180,7 +172,7 @@ def _monotonic() -> float:
     return time.monotonic()
 
 
-def clear_cache() -> None:
+def _clear_cache() -> None:
     """Clear cached snapshots, 7-day usage reports, and last-good probe readings (intended for tests)."""
     _CACHE_EPOCH[0] += 1
     _CACHE.clear()
@@ -257,12 +249,17 @@ def _usage_sources_signature(config: Config) -> str:
     for section, entries in (("agents", config.agents), ("teams", config.teams)):
         for name in sorted(entries):
             digest.update(f"{section}\x00{name}\x00{entries[name].model_dump_json()}\n".encode())
+    for name, model in sorted(config.models.items()):
+        if model.pricing is not None:
+            digest.update(
+                f"pricing\x00{name}\x00{model.provider}\x00{model.id}\x00{model.pricing.model_dump_json()}\n".encode(),
+            )
     return digest.hexdigest()
 
 
-async def _probe_account(account: AccountSpec, now: datetime, config: Config) -> ProbeResult:
+async def _probe_account(account: AccountSpec, now: datetime, config: Config, paths: RuntimePaths) -> ProbeResult:
     # Discovery binds each probe to its configured models; only official OpenRouter endpoints receive that probe kind.
-    if (
+    if account.probe_kind == "unsupported" or (
         config.ai_policy is not None
         and account.probe_kind in {"codex", "claude_code", "openrouter"}
         and not any(
@@ -273,13 +270,19 @@ async def _probe_account(account: AccountSpec, now: datetime, config: Config) ->
     ):
         return ProbeResult(unavailable_reason="unsupported")
     if account.probe_kind == "codex":
-        return await probe_codex(account.target, now)
+        try:
+            manager = get_runtime_credentials_manager(paths) if account.managed_credentials else None
+        except (OSError, ValueError):
+            return ProbeResult(unavailable_reason="not_signed_in")
+        return (
+            await probe_codex(account.target, now, credentials_manager=manager, expected_scope=account.scope_key)
+            if manager is not None
+            else await probe_codex(account.target, now)
+        )
     if account.probe_kind == "claude_code":
         return await probe_claude_code(account.target, now)
     if account.probe_kind == "openrouter":
         return await probe_openrouter(account.target, now)
-    if account.probe_kind == "unsupported":
-        return ProbeResult(unavailable_reason="unsupported")
     return ProbeResult(plan="Pay-as-you-go", account_label="Pay-as-you-go", observed_at=now, succeeded=True)
 
 
@@ -350,7 +353,7 @@ async def _resolve_daily_usage(
     if fallback_usage is not None or usage_task is None:
         return fallback_usage
     try:
-        return await asyncio.wait_for(asyncio.shield(usage_task), timeout=USAGE_REPORT_WAIT_SECONDS)
+        return await asyncio.wait_for(asyncio.shield(usage_task), timeout=_USAGE_REPORT_WAIT_SECONDS)
     except TimeoutError:
         return _get_cached_usage(usage_key)
     except Exception:
@@ -372,13 +375,13 @@ async def _compute_snapshot(
     runtime_key = (cache_key[0], cache_key[1])
     usage_key: _CacheKey = (*runtime_key, _usage_sources_signature(config))
     cached_usage, cached_monotonic = _USAGE_REPORT_CACHE.get(usage_key, (None, None))
-    usage_ttl = REFRESH_COOLDOWN_SECONDS if force_refresh else USAGE_REPORT_TTL_SECONDS
+    usage_ttl = _REFRESH_COOLDOWN_SECONDS if force_refresh else _USAGE_REPORT_TTL_SECONDS
     usage_task = (
         _ensure_usage_refresh(config, runtime_paths, usage_key, since, epoch)
         if cached_monotonic is None or (_monotonic() - cached_monotonic) >= usage_ttl
         else None
     )
-    probe_results = await asyncio.gather(*(_probe_account(spec, current_utc, config) for spec in specs))
+    probe_results = await asyncio.gather(*(_probe_account(spec, current_utc, config, runtime_paths) for spec in specs))
     usage_scan = await _resolve_daily_usage(usage_key, usage_task, cached_usage)
     attribution = (
         UsageAttribution() if usage_scan is None else attribute_7d_usage(specs, usage_scan, config, current_utc)
@@ -414,6 +417,20 @@ async def _compute_snapshot(
     return snapshot
 
 
+def _shared_auth_stat(paths: RuntimePaths) -> tuple[bool, int, int]:
+    home = shared_codex_home(paths.storage_root)
+    try:
+        stat = (home / "auth.json").stat()
+    except FileNotFoundError:
+        # An unlink must not reuse a host reading cached before the dashboard login was connected.
+        with suppress(OSError):
+            return False, home.stat().st_mtime_ns, 0
+        return False, 0, 0
+    except OSError:
+        return True, 0, 0  # An unreadable dashboard login still shadows the host login.
+    return True, stat.st_mtime_ns, stat.st_size
+
+
 async def get_provider_usage_snapshot(
     *,
     config: Config,
@@ -422,8 +439,9 @@ async def get_provider_usage_snapshot(
     now: datetime | None = None,
 ) -> ProviderUsageSnapshot:
     """Return cached or freshly probed per-account limits and 7-day usage."""
-    cache_key = (runtime_paths.config_path, runtime_paths.storage_root, _config_signature(config))
-    min_age = REFRESH_COOLDOWN_SECONDS if force_refresh else CACHE_TTL_SECONDS
+    signature = f"{_config_signature(config)}:{_shared_auth_stat(runtime_paths)}"
+    cache_key = (runtime_paths.config_path, runtime_paths.storage_root, signature)
+    min_age = _REFRESH_COOLDOWN_SECONDS if force_refresh else _CACHE_TTL_SECONDS
     if (cached := _CACHE.get(cache_key)) is not None and (_monotonic() - cached[1]) < min_age:
         _CACHE.move_to_end(cache_key)
         return cached[0]

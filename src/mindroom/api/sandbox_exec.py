@@ -27,12 +27,12 @@ from mindroom.runtime_env_policy import (
     KUBERNETES_POD_CPU_LIMIT_ENV,
     KUBERNETES_POD_LIMIT_ENV_NAMES,
     KUBERNETES_POD_MEMORY_LIMIT_BYTES_ENV,
-    KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY,
     SANDBOX_RUNTIME_ENV_BY_KEY,
     SHARED_CREDENTIALS_PATH_ENV,
     is_trusted_tool_runtime_env_file_name,
     sandbox_runner_runtime_state_env,
     sandbox_subprocess_system_env,
+    scrub_active_service_venv_env,
     strip_authenticated_proxy_env,
 )
 from mindroom.tool_system.worker_routing import worker_dir_name
@@ -44,6 +44,28 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.workers.backends.local import LocalWorkerStatePaths
 
+__all__ = [
+    "WorkspaceEnvHookError",
+    "generic_subprocess_env",
+    "request_execution_env",
+    "resolve_subprocess_worker_context",
+    "resolve_workspace_env_hook_path",
+    "runner_dedicated_worker_key",
+    "runner_dedicated_worker_root",
+    "runner_storage_root",
+    "runner_subprocess_timeout_seconds",
+    "runner_uses_dedicated_worker",
+    "runner_uses_forkserver",
+    "runner_uses_subprocess",
+    "source_workspace_env_hook",
+    "subprocess_env_for_request",
+    "subprocess_worker_command",
+    "tool_runtime_paths_with_request_env",
+    "worker_resource_limit_env",
+    "worker_subprocess_env",
+    "worker_tmp_dir",
+]
+
 _DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 120.0
 _TMPDIR_LINK_ROOT = Path("/tmp")  # noqa: S108
 _WORKSPACE_ENV_HOOK_RELATIVE_PATH = Path(".mindroom") / "worker-env.sh"
@@ -52,8 +74,6 @@ _WORKSPACE_ENV_HOOK_MAX_SCRIPT_BYTES = 64 * 1024
 _WORKSPACE_ENV_HOOK_MAX_OUTPUT_BYTES = 256 * 1024
 _WORKSPACE_ENV_HOOK_MAX_VALUE_BYTES = 32 * 1024
 _WORKSPACE_ENV_HOOK_MAX_OVERLAY_BYTES = 128 * 1024
-_KUBERNETES_STORAGE_SUBPATH_PREFIX_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["storage_subpath_prefix"]
-_DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX = "workers"
 _WORKER_CPUS_ENV = "MINDROOM_WORKER_CPUS"
 _WORKER_MEMORY_BYTES_ENV = "MINDROOM_WORKER_MEMORY_BYTES"
 _DERIVED_WORKER_CPU_ENV_NAMES = (
@@ -61,7 +81,6 @@ _DERIVED_WORKER_CPU_ENV_NAMES = (
     "PYTEST_XDIST_AUTO_NUM_WORKERS",
     "PYTHON_CPU_COUNT",
 )
-EXECUTION_ENV_TOOL_NAMES = constants.EXECUTION_ENV_TOOL_NAMES
 
 
 def _runner_execution_mode(runtime_paths: RuntimePaths) -> str:
@@ -121,7 +140,7 @@ def _shared_root_from_dedicated_worker_root(
     if resolved_dedicated_root.name != worker_dir_name(worker_key):
         return None
 
-    prefix_parts = tuple(Path(storage_subpath_prefix.strip("/")).parts)
+    prefix_parts = Path(storage_subpath_prefix).parts
     parent = resolved_dedicated_root.parent
     for expected_part in reversed(prefix_parts):
         if parent.name != expected_part:
@@ -140,10 +159,7 @@ def _runner_shared_storage_root(runtime_paths: RuntimePaths) -> Path | None:
     if worker_key is None:
         return None
 
-    storage_subpath_prefix = runtime_paths.env_value(
-        _KUBERNETES_STORAGE_SUBPATH_PREFIX_ENV,
-        default=_DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX,
-    ).strip()
+    storage_subpath_prefix = constants.configured_kubernetes_worker_storage_subpath_prefix(runtime_paths)
     return _shared_root_from_dedicated_worker_root(
         dedicated_root=runner_dedicated_worker_root(runtime_paths),
         worker_key=worker_key,
@@ -171,7 +187,7 @@ def request_execution_env(
     extra_env_passthrough: str | None = None,
 ) -> dict[str, str]:
     """Return the effective runtime-scoped execution env for one request."""
-    if tool_name not in EXECUTION_ENV_TOOL_NAMES:
+    if tool_name not in constants.EXECUTION_ENV_TOOL_NAMES:
         return {}
     if execution_env:
         protected_env_names = _protected_dedicated_worker_execution_env_names(runtime_paths)
@@ -290,7 +306,7 @@ def generic_subprocess_env() -> dict[str, str]:
     if existing_python_path:
         python_path_parts.append(existing_python_path)
     env["PYTHONPATH"] = os.pathsep.join(python_path_parts)
-    return env
+    return scrub_active_service_venv_env(env)
 
 
 def worker_tmp_dir(paths: LocalWorkerStatePaths) -> Path:
@@ -342,6 +358,7 @@ def worker_resource_limit_env(environ: Mapping[str, str] | None = None) -> dict[
 
 def worker_subprocess_env(paths: LocalWorkerStatePaths) -> dict[str, str]:
     """Build the subprocess env for one prepared local worker."""
+    # The generic env has already scrubbed the service venv from inherited PATH.
     env = generic_subprocess_env()
     env.update(worker_resource_limit_env())
     env["HOME"] = str(paths.root)
@@ -357,6 +374,8 @@ def worker_subprocess_env(paths: LocalWorkerStatePaths) -> dict[str, str]:
         prepend_entries=(str(paths.venv_dir / "bin"),),
     ) or str(paths.venv_dir / "bin")
 
+    # The worker interpreter needs the service dependencies to import the runner or script shim.
+    # The shell tool scrubs these paths from command envs; background scripts share the shim's env.
     python_path_parts = [str(_project_src_path()), *_current_runtime_site_packages()]
     existing_python_path = env.get("PYTHONPATH", "")
     if existing_python_path:

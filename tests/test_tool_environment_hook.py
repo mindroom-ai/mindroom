@@ -17,7 +17,7 @@ import pytest
 
 from mindroom import secret_requests
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv, bound_agent_cli_shell_env
-from mindroom.api import sandbox_runner
+from mindroom.api import sandbox_runner, sandbox_worker_prep
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_primary_runtime_paths, resolve_runtime_paths
@@ -25,19 +25,21 @@ from mindroom.credentials.manager import CredentialsManager
 from mindroom.egress_broker import service as egress_service
 from mindroom.egress_broker.secrets import save_secret
 from mindroom.egress_broker.service import serve_egress_broker
-from mindroom.hooks import (
+from mindroom.hooks.context import (
+    ToolAfterCallContext,
+    ToolBeforeCallContext,
+    ToolEnvironmentContext,
+    ToolResultTransformContext,
+)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
-    HookRegistry,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    ToolEnvironmentContext,
-    ToolResultTransformContext,
     default_timeout_ms_for_event,
-    hook,
 )
 from mindroom.redaction import REDACTED
 from mindroom.secret_requests import _TemporarySecrets, secret_holder
@@ -59,7 +61,8 @@ from mindroom.workers.protocol import CallEnvironment
 from tests.agent_tool_helpers import detached_policy
 from tests.api.sandbox_runner_support import execute_call
 from tests.api.test_sandbox_runner_api import SANDBOX_TOKEN, _write_general_agent_config
-from tests.conftest import publish_test_plugins, runtime_paths_for
+from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.support.plugins import publish_test_plugins
 from tests.test_plugins import _bind_runtime_paths
 from tests.test_sandbox_proxy import (
     _MIND_EXECUTION_IDENTITY,
@@ -522,7 +525,7 @@ async def test_a_hook_s_path_keeps_the_entries_a_dedicated_worker_adds(tmp_path:
     prepared = sandbox_runner._prepare_execute_request(
         execute_call(
             worker_runtime,
-            prepared_worker=sandbox_runner.sandbox_worker_prep.PreparedWorkerRequest(
+            prepared_worker=sandbox_worker_prep.PreparedWorkerRequest(
                 handle=handle,
                 paths=worker_paths,
                 base_dir=workspace,

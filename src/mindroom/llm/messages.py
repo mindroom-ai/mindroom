@@ -8,13 +8,13 @@ conversion still reads. The record is mutable: history replay, compaction, and n
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from time import time
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.message_meta import EMPTY_META, UNSET, InvalidStamp, MessageMeta, ModelProvenance, Unset
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.usage import MessageMetrics
 from mindroom.logging_config import get_logger
 
@@ -24,6 +24,9 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import MediaKind
 
 logger = get_logger(__name__)
+
+COMPACTION_STATUS_KEY = "compaction_status"
+CONTEXT_GAUGE_KEY = "context_budget"
 
 
 def stable_serialize(value: object) -> str:
@@ -77,6 +80,24 @@ def is_continuation_notice(message: Message) -> bool:
     return message.meta.runtime_event == "continuation"
 
 
+def is_context_gauge_message(message: Message) -> bool:
+    """Return whether this runtime notice is an appended context budget meter."""
+    return message.meta.runtime_event == "notice" and f'<item key="{CONTEXT_GAUGE_KEY}"' in message.get_content_string()
+
+
+def is_compaction_status_message(message: Message) -> bool:
+    """Return whether this runtime notice reports the outcome of a requested compaction."""
+    return (
+        message.meta.runtime_event == "notice"
+        and f'<item key="{COMPACTION_STATUS_KEY}"' in message.get_content_string()
+    )
+
+
+def is_point_in_time_notice(message: Message) -> bool:
+    """Return whether the message is a context gauge or compaction status notice."""
+    return is_context_gauge_message(message) or is_compaction_status_message(message)
+
+
 def is_consumable_runtime_event(message: Message) -> bool:
     """Return whether the runtime sent a one-shot event, rather than standing context or live queue state."""
     return message.meta.runtime_event is not None or is_parent_steering_message(message)
@@ -94,8 +115,10 @@ def is_standing_turn_context(message: Message) -> bool:
 
 def included_in_summary_input(message: Message) -> bool:
     """Return whether portable compaction should read this message."""
+    if message.ephemeral:
+        return False
     event = message.meta.runtime_event
-    return event in ("handoff", "wake") or (
+    return event in ("handoff", "wake", "workflow_peer") or (
         not message.is_turn_context and event is None and not is_queued_notice_message(message)
     )
 
@@ -168,6 +191,18 @@ class Message:
     created_at: int = field(default_factory=_now)
     from_history: bool = False
     is_turn_context: bool = False
+    # Standing owner instructions are reconstructed from journal authority, never serialized or replayed.
+    ephemeral: bool = False
+    # An otherwise model-only prompt augmentation should not enter the next turn's history.
+    history_content: str | None = field(default=None, repr=False)
+    # Only the live batch's hooks need the typed file receipt; the stored message has its presentation text.
+    saved_tool_output: dict[str, object] | None = field(default=None, repr=False, compare=False)
+
+    def for_history(self) -> Message:
+        """Snapshot the caller's message without its optional model-only augmentation."""
+        if self.history_content is None:
+            return self
+        return replace(self, content=self.history_content, history_content=None)
 
     def get_content_string(self) -> str:
         """Return the text of ``content``: the first text block of a block list, else its JSON."""
@@ -181,6 +216,16 @@ class Message:
                 return first["text"]
             return json.dumps(self.content, ensure_ascii=False)
         return ""
+
+    def authored_text(self) -> str:
+        """Return all text blocks in order, without serializing non-text blocks as prose."""
+        if isinstance(self.content, list):
+            return "\n\n".join(
+                block["text"]
+                for block in self.content
+                if isinstance(block, dict) and isinstance(block.get("text"), str)
+            )
+        return self.content or ""
 
     def to_dict(self) -> dict[str, Any]:
         """Return the stored dict: None and empty values dropped, media as dicts, ``created_at`` always.
@@ -414,22 +459,21 @@ def stored_tool_call(call_id: str, name: str | None, arguments: str) -> dict[str
 
 
 __all__ = [
-    "EMPTY_META",
+    "COMPACTION_STATUS_KEY",
+    "CONTEXT_GAUGE_KEY",
     "MEDIA_FOLLOW_UP_TEXT",
     "PRUNED_MEDIA_FOLLOW_UP_TEXT",
-    "UNSET",
-    "InvalidStamp",
     "Message",
-    "MessageMeta",
-    "ModelProvenance",
     "ToolResultView",
-    "Unset",
     "included_in_summary_input",
+    "is_compaction_status_message",
     "is_consumable_runtime_event",
+    "is_context_gauge_message",
     "is_continuation_notice",
     "is_media_follow_up",
     "is_own_model_message",
     "is_parent_steering_message",
+    "is_point_in_time_notice",
     "is_queued_notice_message",
     "is_standing_turn_context",
     "media_items",

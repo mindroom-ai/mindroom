@@ -2,7 +2,7 @@
 
 A run stores its terminal record once, when it ends. Its hooks also save its progress before follow-up requests
 and tool dispatch as a cancelled row, which history never replays until recovery.
-Recovery turns such a row, or the cancelled row a stop or an orderly shutdown left, into a finished turn that holds the
+Recovery turns such a row, or one a stop or a recoverable failure left, into a finished turn that holds the
 stored messages as the run sent them. Later requests replay them unchanged, so they extend the interrupted run's
 requests and a provider's prompt cache still matches them. A run a restart cut short is recovered once it produced
 prose or called a tool; a run its user stopped, once a response of it had begun.
@@ -16,18 +16,22 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.agent_loop.tools import tool_result_message
-from mindroom.ai_run_metadata import merge_usage, prior_usage_by_run
-from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, LEGACY_COST_ID, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_visibility import is_model_history_visible_run, run_in_scope
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
-from mindroom.llm.usage import team_run_usage
+from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import restore_owner_run
-from mindroom.session_storage.store import source_event_ids, write_with_session_state
+from mindroom.run_metadata_keys import (
+    CONTINUED_RUNS_METADATA_KEY,
+    LEGACY_COST_ID,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+)
+from mindroom.session_storage.codec import source_event_ids
+from mindroom.session_storage.store import write_with_session_state
 from mindroom.session_storage.summary_rows import folded_tool_call_ids, has_folded_wake
 from mindroom.usage.storage import carry_request_usage
+from mindroom.usage.turn import merge_usage, turn_metrics_by_run
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -52,6 +56,7 @@ INTERRUPTED_CALL_RESULT = (
 # What a run its user stopped ends with, after the text of the response the stop cut off, so the model reads why its
 # work ends there. It follows everything the run's requests sent, so they still match a provider's prompt cache.
 STOPPED_BY_USER_NOTE = "(turn stopped by the user before completion)"
+FAILED_TURN_NOTE = "(turn failed before completion)"
 # Set in the metadata of a run recovery finished, which did not end on its own.
 _RECOVERED_RUN_KEY = "mindroom_recovered_run"
 _CRASH_LOOP_ERROR = "Left out of history: the turn kept being interrupted while it continued from this run."
@@ -71,6 +76,7 @@ async def save_run_checkpoint(store: ConversationStore, session: ConversationSes
     until recovery finishes it. The run and the session state its tools ran with commit together, without its usage.
     """
     run.status = RunStatus.cancelled
+    run.messages = [message.for_history() for message in run.messages if not message.ephemeral]
     return await write_with_session_state(
         store,
         session,
@@ -86,8 +92,8 @@ def checkpoint_hooks(
     """Return the hooks that checkpoint a run stored in ``storage``, or None for a run that stores no turn.
 
     The hooks save the run before a tool batch runs, so its row ends in the calls about to take effect, and before
-    each further request, so it holds accepted prose or the batch's results, including a subagent's answer the run
-    paused for. A checkpoint a reply can do without: a failed save is logged. ``on_saved``, when given, runs after
+    each further request, so it holds settled usage, accepted prose and tool results, including a subagent's answer
+    the run paused for. A checkpoint a reply can do without: a failed save is logged. ``on_saved``, when given, runs after
     each checkpoint whose row is written.
     """
     if storage is None or storage.store is None or storage.usage_kind is not None:
@@ -96,7 +102,7 @@ def checkpoint_hooks(
 
     async def checkpoint(state: LoopState) -> None:
         # The run's task waits here, so nothing changes the live record and messages the copy shares.
-        run = replace(state.record, messages=list(state.messages))
+        run = replace(state.record, messages=list(state.history_messages))
         try:
             outcome = await save_run_checkpoint(store, session, run)
         except Exception:
@@ -106,7 +112,12 @@ def checkpoint_hooks(
             await on_saved(run)
 
     async def before_request(state: LoopState) -> RequestDecision:
-        if state.record.tools or (state.record.content or "").strip():
+        if (
+            state.request_index > 0
+            or state.record.tools
+            or (state.record.content or "").strip()
+            or (isinstance(state.record, RunRecord) and state.record.child_budget_stop is not None)
+        ):
             await checkpoint(state)
         return SendRequest()
 
@@ -121,12 +132,20 @@ def is_recovered_run(run: AnyRunRecord) -> bool:
     return bool((run.metadata or {}).get(_RECOVERED_RUN_KEY))
 
 
+def checkpoint_has_settled_usage(run: AnyRunRecord) -> bool:
+    """Return whether an unrecovered checkpoint has usage or observed calls to record separately from history."""
+    metrics = run.metrics
+    return (
+        run.status is RunStatus.cancelled
+        and not is_recovered_run(run)
+        and (bool(run.provider_calls) or (metrics is not None and (metrics.reported or bool(metrics.details))))
+    )
+
+
 def recover_interrupted_run(
     store: ConversationStore,
     session: ConversationSession,
     run: AnyRunRecord,
-    *,
-    stopped: bool = False,
 ) -> bool:
     """Finish the cancelled top-level ``run`` of ``session`` as a turn history replays; return whether it is one now.
 
@@ -136,13 +155,21 @@ def recover_interrupted_run(
     message gets one, the result its execution recorded when a sibling finished before the stop, the denial of a call
     its approval denied, else ``INTERRUPTED_CALL_RESULT``. A run that produced no prose and called no tool, not even
     one a mid-turn fold took into the scope's summary, holds no work to keep. Recovery records the run's usage.
-
-    ``stopped`` says the run's user stopped it, so no replay continues it: its turn then ends with one more assistant
-    message, the text of the response the stop cut off (``meta.cut_off_text``), which the reply showed, and
-    ``STOPPED_BY_USER_NOTE``. A stopped run that called no tool is kept too, once a response of it had begun.
     """
     if run.status is not RunStatus.cancelled or run.parent_run_id is not None:
         return False
+    return _recover_run_tail(store, session, run, ending_note=None)
+
+
+def _recover_run_tail(
+    store: ConversationStore,
+    session: ConversationSession,
+    run: AnyRunRecord,
+    *,
+    ending_note: str | None,
+    keep_cut_off_only: bool = False,
+) -> bool:
+    """Keep the sent prefix, finish its last batch without dispatch, and optionally add an ending."""
     messages = list(run.messages)
     cut_off: list[Message] = []
     while (
@@ -153,16 +180,16 @@ def recover_interrupted_run(
     if (
         calling is None
         and not (run.content or "").strip()
-        and not (stopped and cut_off)
+        and not (keep_cut_off_only and cut_off)
         and not folded_tool_call_ids(store, session_id=session.session_id, run_id=run.run_id)
     ):
         return False
-    # The batch's results follow its assistant message; a batch cut short stored none of them. A run without one
-    # called no tool, or a mid-turn fold took every call into the scope's summary: its messages stay as they are.
+    # A resumed approval can answer a call after a media message from the calls that finished before the pause.
+    # Look past that media, but insert any missing results next to the leading results without moving what was sent.
     start = end = len(messages) if calling is None else calling + 1
     while end < len(messages) and messages[end].role == "tool":
         end += 1
-    answered = {message.tool_call_id for message in messages[start:end]}
+    answered = {message.tool_call_id for message in messages[start:] if message.role == "tool"}
     tools = list(run.tools or ())
     # A provider may reuse a call id within one run; the last batch's executions are the last recorded.
     places = {tool.tool_call_id: place for place, tool in enumerate(tools)}
@@ -171,14 +198,15 @@ def recover_interrupted_run(
         call_id = call["id"]
         if call_id in answered:
             continue
-        if call_id not in places:
-            places[call_id] = len(tools)
+        place = places.get(call_id)
+        if place is None:
+            places[call_id] = place = len(tools)
             tools.append(ToolExecution(tool_call_id=call_id, tool_name=call["function"]["name"]))
-        execution = tools[places[call_id]]
+        execution = tools[place]
         # A call its approval denied never ran: it is answered with the denial the run recorded.
         denial = execution.confirmation_note if execution.confirmed is False else None
         if execution.result is None and (execution.is_error is None or denial is not None):
-            execution = tools[places[call_id]] = replace(
+            execution = tools[place] = replace(
                 execution,
                 result=denial or INTERRUPTED_CALL_RESULT,
                 is_error=True,
@@ -187,9 +215,9 @@ def recover_interrupted_run(
             )
         results.append(tool_result_message(execution))
     ending = []
-    if stopped:
+    if ending_note is not None:
         shown = "".join(message.meta.cut_off_text or "" for message in reversed(cut_off))
-        ending = [Message(role="assistant", content=f"{shown.strip()}\n\n{STOPPED_BY_USER_NOTE}".lstrip())]
+        ending = [Message(role="assistant", content=joined_texts((shown, ending_note)))]
     recovered = replace(
         run,
         messages=[*messages[:end], *results, *messages[end:], *ending],
@@ -210,17 +238,40 @@ def recover_stopped_run(
 ) -> bool:
     """Finish run ``run_id``, of a reply its user stopped, as a turn of its own messages; return whether it is one now.
 
-    That is the stored cancelled run of an agent whose first response had begun (``recover_interrupted_run``), linked
-    to the message that shows the reply, so redacting the message removes it. A team's reply shows its members' text,
-    which its leader's run does not hold, so a team's run stays as it is, for the turn's own record of what it showed.
-    A run that finished before the stop reached it, such as one stopped while its toolkits closed, is its answer and
-    stays as it is.
+    Link the run to the message that shows the reply, so redacting the message removes it. A team's reply shows its
+    members' text, which its leader's run does not hold, so a team's run stays as it is. A run that finished before
+    the stop reached it, such as one stopped while its toolkits closed, also stays as it is.
+
+    A recovered run ends with an assistant message holding the text the stop cut off (``meta.cut_off_text``) and
+    ``STOPPED_BY_USER_NOTE``; no replay continues it. Even a run that called no tool is kept once it responded.
     """
     run = store.get_run(run_id)
-    if not isinstance(run, RunRecord):
+    if not isinstance(run, RunRecord) or run.parent_run_id is not None:
         return False
-    finished = run.status is RunStatus.completed and run.parent_run_id is None
-    if not finished and not recover_interrupted_run(store, session, run, stopped=True):
+    if run.status is not RunStatus.completed and (
+        run.status is not RunStatus.cancelled
+        or not _recover_run_tail(store, session, run, ending_note=STOPPED_BY_USER_NOTE, keep_cut_off_only=True)
+    ):
+        return False
+    if response_event_id is not None:
+        link_response_event(store, session.session_id, run_id, response_event_id)
+    return True
+
+
+def recover_failed_run(
+    store: ConversationStore,
+    session: ConversationSession,
+    run_id: str,
+    response_event_id: str | None,
+) -> bool:
+    """Keep the native messages of a failed agent turn that produced work, and link its error reply.
+
+    The caller decides which failures are safe to replay. Only history becomes completed; the reply still failed.
+    """
+    run = store.get_run(run_id)
+    if not isinstance(run, RunRecord) or run.parent_run_id is not None or run.status is not RunStatus.error:
+        return False
+    if not _recover_run_tail(store, session, run, ending_note=FAILED_TURN_NOTE):
         return False
     if response_event_id is not None:
         link_response_event(store, session.session_id, run_id, response_event_id)
@@ -234,12 +285,28 @@ class InterruptedTurn(NamedTuple):
     usage: dict[str, RunMetrics]
     ran: dict[str, dict[str, Any] | None]
     prompt_folded: bool = False
-    owner_run_fulfilled: bool = False
+    owner_run: OwnerRun | None = None
+    model_calls: int = 0
 
 
 async def wake_was_folded(store: ConversationStore, session_id: str, scope: HistoryScope, ids: Collection[str]) -> bool:
     """Check the stored scope off the event loop before resuming a wake turn."""
     return await asyncio.to_thread(has_folded_wake, store, session_id=session_id, scope_key=scope.key, event_ids=ids)
+
+
+def _recover_interrupted_attempt(
+    store: ConversationStore,
+    session: ConversationSession,
+    run: AnyRunRecord,
+    *,
+    natively: bool,
+) -> bool:
+    """Recover a replayable turn, or record the checkpoint's usage without making it visible."""
+    if natively and recover_interrupted_run(store, session, run):
+        return True
+    if checkpoint_has_settled_usage(run):
+        store.save_run(session, run, record_usage=True)
+    return False
 
 
 def recover_interrupted_turn(
@@ -249,7 +316,7 @@ def recover_interrupted_turn(
     event_ids: Collection[str],
     *,
     natively: bool,
-    owner_run: OwnerRun | None = None,
+    owner_run_invocation: str | None = None,
 ) -> InterruptedTurn:
     """Recover the runs of ``scope`` cut short while they answered ``event_ids``; return the attempts their replay continues.
 
@@ -270,38 +337,53 @@ def recover_interrupted_turn(
     attempts: list[str] = []
     usage: list[Mapping[str, RunMetrics]] = []
     ran: dict[str, dict[str, Any] | None] = {}
-    owner_run_fulfilled = False
+    owner_run = None
+    model_calls = 0
     prompt_folded = has_folded_wake(store, session_id=session_id, scope_key=scope.key, event_ids=event_ids)
     # The loaded session leaves out the runs a summary covers, so the turn's attempts are read from every stored run.
     runs = store.list_runs(session_id)
     for run in runs:
         if run.parent_run_id is not None or not run_in_scope(run, scope):
             continue
-        restored = restore_owner_run(run) if owner_run is not None else None
-        # A reaction rerun's rows retain the original sources for redaction, not its synthetic source.
-        if (
-            restored is not None
-            and owner_run is not None
-            and restored.option is owner_run.option
-            and restored.invocation == owner_run.invocation
-        ):
-            owner_run_fulfilled |= restored.fulfilled
-        elif not source_event_ids(run.metadata).intersection(event_ids):
+        restored = restore_owner_run(run) if owner_run_invocation is not None else None
+        matches_invocation = restored is not None and restored.invocation == owner_run_invocation
+        if matches_invocation:
+            assert restored is not None
+            owner_run = (
+                restored
+                if owner_run is None
+                else replace(
+                    owner_run,
+                    fulfilled=owner_run.fulfilled or restored.fulfilled,
+                    objective=owner_run.objective or restored.objective,
+                    goal_status=owner_run.goal_status if owner_run.fulfilled else restored.goal_status,
+                )
+            )
+        # Reruns can have only the original sources in storage. Source overlap can recover history, not consent.
+        if not matches_invocation and not source_event_ids(run.metadata).intersection(event_ids):
             continue
-        if natively:
-            recover_interrupted_run(store, session, run)
-        elif is_recovered_run(run) and is_model_history_visible_run(run) and run.run_id in loaded:
+        recovered = _recover_interrupted_attempt(store, session, run, natively=natively)
+        was_recovered = is_recovered_run(run)
+        if not natively and was_recovered and is_model_history_visible_run(run) and run.run_id in loaded:
             store.save_interrupted_record(session, replace(run, status=RunStatus.error, error=_CRASH_LOOP_ERROR))
         if MATRIX_RESPONSE_EVENT_ID_METADATA_KEY not in (run.metadata or {}):
             attempts.append(run.run_id)
+            # An unfinished attempt spends its requests even if it left nothing to recover into history. A goal's
+            # stopped proposal is completed, but that invocation still spends its requests before its next attempt.
+            if matches_invocation or recovered or was_recovered or run.status is not RunStatus.completed:
+                # Current counts include earlier attempts; legacy rows only tell us their own spend.
+                if run.model_calls is None:
+                    model_calls += run.model_calls_before_resume
+                else:
+                    model_calls = max(model_calls, run.model_calls)
             prompt_folded = prompt_folded or stored_turn_input(run.messages).prompt_folded
-            # A team run's stored member rows are the member runs its usage counts (``team_usage_runs``).
-            members = [member for member in runs if member.parent_run_id == run.run_id]
-            own = team_run_usage(run.metrics, (member.metrics for member in members))
-            usage += [prior_usage_by_run(run.metadata), {} if own is None else {run.run_id: own}]
+            members = [
+                member for member in runs if isinstance(member, RunRecord) and member.parent_run_id == run.run_id
+            ]
+            usage.append(turn_metrics_by_run(run, member_overrides=members))
             ran.update({record.run_id: record.metadata for record in (run, *members)})
     spent = {run_id: used for run_id, used in merge_usage(*usage).items() if run_id != LEGACY_COST_ID}
-    return InterruptedTurn(attempts, spent, ran, prompt_folded, owner_run_fulfilled)
+    return InterruptedTurn(attempts, spent, ran, prompt_folded, owner_run, model_calls)
 
 
 def link_response_event(store: ConversationStore, session_id: str, run_id: str, response_event_id: str) -> None:
@@ -318,13 +400,16 @@ def link_response_event(store: ConversationStore, session_id: str, run_id: str, 
 
 
 __all__ = [
+    "FAILED_TURN_NOTE",
     "INTERRUPTED_CALL_RESULT",
     "STOPPED_BY_USER_NOTE",
     "CheckpointHooks",
     "InterruptedTurn",
+    "checkpoint_has_settled_usage",
     "checkpoint_hooks",
     "is_recovered_run",
     "link_response_event",
+    "recover_failed_run",
     "recover_interrupted_run",
     "recover_interrupted_turn",
     "recover_stopped_run",

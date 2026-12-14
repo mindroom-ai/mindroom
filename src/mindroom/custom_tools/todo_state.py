@@ -11,12 +11,32 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
+from mindroom.turn_restrictions import TurnRestrictions, parse_turn_restrictions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+
+__all__ = [
+    "PRIORITY_ORDER",
+    "TERMINAL_STATUSES",
+    "VALID_STATUSES",
+    "NoWriteResult",
+    "TodoItemSnapshot",
+    "is_actionable",
+    "is_blocked",
+    "locked_update_json",
+    "no_write",
+    "parse_todo_item",
+    "read_json",
+    "require_string",
+    "state_root",
+    "todo_item",
+    "todo_turn_restrictions",
+    "todos_path",
+]
 
 _T = TypeVar("_T")
 
@@ -170,6 +190,11 @@ def read_json(path: Path) -> dict[str, Any]:
         if not path.exists():
             return {}
         return json.loads(path.read_text(encoding="utf-8"))
+
+
+def todo_turn_restrictions(data: Mapping[str, Any]) -> TurnRestrictions:
+    """Read the thread's deferred denials; only a missing field is unrestricted."""
+    return parse_turn_restrictions(data.get("turn_restrictions"), allow_none="turn_restrictions" not in data).derived()
 
 
 def locked_update_json(

@@ -2,24 +2,33 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from math import isclose, isfinite
+from dataclasses import dataclass
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from mindroom.llm.usage import TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import provider_reports_cache_tokens_outside_input
 from mindroom.providers.identity import model_identity
-from mindroom.usage.legacy_usage_storage import current_provider_name
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Mapping
 
     from mindroom.config.main import Config
-    from mindroom.config.models import ModelPricing
-    from mindroom.llm.usage import ProviderCall, RunMetrics
+    from mindroom.config.models import ModelPricing, _TokenRates
+    from mindroom.llm.usage import TokenCounts
+
+__all__ = [
+    "PricedModel",
+    "aggregate_cost_usd",
+    "cache_savings_usd",
+    "cost_usd",
+    "format_cost_usd",
+    "model_prices",
+]
 
 logger = get_logger(__name__)
+
+type _Rates = tuple[float, float, float, float]
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,18 +39,72 @@ class PricedModel:
     input_includes_cache: bool
 
 
+def _prompt_input_tokens(totals: TokenCounts, priced: PricedModel) -> int:
+    """Return prompt input including cache, independent of the provider's usage convention."""
+    if priced.input_includes_cache:
+        return totals.input_tokens
+    return totals.input_tokens + totals.cache_read_tokens + totals.cache_write_tokens
+
+
 def cost_usd(totals: TokenCounts, priced: PricedModel) -> float:
-    """Return the USD cost of token counters at the model's per-million prices."""
+    """Price one request in full at its prompt-length tier."""
+    rates = priced.pricing.rates_for_input_tokens(_prompt_input_tokens(totals, priced))
+    return _cost_at_rates(totals, priced, (rates.input, rates.cache_read_price, rates.cache_write_price, rates.output))
+
+
+def aggregate_cost_usd(totals: TokenCounts, priced: PricedModel) -> tuple[float, bool]:
+    """Price unsplit usage at a safe lower bound, exact when every request must fit the base tier."""
+    base = priced.pricing
+    threshold = base.first_tier_tokens
+    total_input = _prompt_input_tokens(totals, priced)
+    if threshold is None or total_input <= threshold:
+        return cost_usd(totals, priced), True
+    # With no request boundaries, no component can cost less than its cheapest reachable rate.
+    reachable = (base, *(tier for tier in base.tiers if total_input > tier.above_input_tokens))
+    rates = (
+        min(rate.input for rate in reachable),
+        min(rate.cache_read_price for rate in reachable),
+        min(rate.cache_write_price for rate in reachable),
+        min(rate.output for rate in reachable),
+    )
+    return _cost_at_rates(totals, priced, rates), False
+
+
+def cache_savings_usd(totals: TokenCounts, priced: PricedModel, *, per_request: bool) -> float | None:
+    """Net cache discount, unavailable for aggregates that can reach different discounts."""
+    if not (totals.cache_read_tokens or totals.cache_write_tokens):
+        return 0.0
     pricing = priced.pricing
+    prompt = _prompt_input_tokens(totals, priced)
+    read, write = _cache_discounts(pricing.rates_for_input_tokens(prompt) if per_request else pricing)
+    if not per_request:
+        for tier in pricing.tiers:
+            if prompt <= tier.above_input_tokens:
+                break
+            tier_read, tier_write = _cache_discounts(tier)
+            if (totals.cache_read_tokens and read != tier_read) or (totals.cache_write_tokens and write != tier_write):
+                return None
+    return float(totals.cache_read_tokens * read + totals.cache_write_tokens * write) / 1_000_000
+
+
+def _cache_discounts(rates: _TokenRates) -> tuple[Decimal, Decimal]:
+    return (
+        Decimal(str(rates.input)) - Decimal(str(rates.cache_read_price)),
+        Decimal(str(rates.input)) - Decimal(str(rates.cache_write_price)),
+    )
+
+
+def _cost_at_rates(totals: TokenCounts, priced: PricedModel, rates: _Rates) -> float:
+    input_rate, cache_read, cache_write, output_rate = rates
     uncached_input = totals.input_tokens
     if priced.input_includes_cache:
         uncached_input = max(0, uncached_input - totals.cache_read_tokens - totals.cache_write_tokens)
     # Recorded output already includes reasoning and thinking tokens for every provider.
     return (
-        uncached_input * pricing.input
-        + totals.cache_read_tokens * pricing.cache_read_price
-        + totals.cache_write_tokens * pricing.cache_write_price
-        + totals.output_tokens * pricing.output
+        uncached_input * input_rate
+        + totals.cache_read_tokens * cache_read
+        + totals.cache_write_tokens * cache_write
+        + totals.output_tokens * output_rate
     ) / 1_000_000
 
 
@@ -75,8 +138,17 @@ def _price_table(config: Config) -> dict[tuple[str, str], PricedModel]:
     return table
 
 
-def _price_weight(pricing: ModelPricing) -> tuple[float, float, float]:
-    return (pricing.input + pricing.output, pricing.cache_read_price, pricing.cache_write_price)
+type _RateWeight = tuple[float, float, float, float, float]
+
+
+def _rate_weight(rates: _TokenRates) -> _RateWeight:
+    return rates.input + rates.output, rates.cache_read_price, rates.cache_write_price, rates.input, rates.output
+
+
+def _price_weight(pricing: ModelPricing) -> tuple[_RateWeight, int, _RateWeight, tuple[tuple[_RateWeight, int], ...]]:
+    base = _rate_weight(pricing)
+    tiers = tuple((_rate_weight(tier), -tier.above_input_tokens) for tier in pricing.tiers)
+    return max((base, *(weight for weight, _ in tiers))), len(tiers), base, tiers
 
 
 # The table is kept for one config object, so a price conflict is logged once per config instead of on every reply.
@@ -92,117 +164,6 @@ def model_prices(config: Config) -> Mapping[tuple[str, str], PricedModel]:
     table = _price_table(config)
     _cached_prices = (config, table)
     return table
-
-
-def _priced_counts(counts: TokenCounts) -> TokenCounts:
-    """Return only the counters prices apply to, so usage with none of them stays unpriced."""
-    return TokenCounts(
-        input_tokens=counts.input_tokens,
-        output_tokens=counts.output_tokens,
-        cache_read_tokens=counts.cache_read_tokens,
-        cache_write_tokens=counts.cache_write_tokens,
-    )
-
-
-def price_provider_calls(
-    calls: Iterable[ProviderCall],
-    prices: Mapping[tuple[str, str], PricedModel],
-) -> tuple[tuple[ProviderCall, ...], bool]:
-    """Fill absent attempt prices and report whether any spend is unknown or only partially reported."""
-    priced_calls = []
-    unknown = False
-    for attempt in calls:
-        call = attempt
-        tokens = call.tokens
-        call_unknown = call.cost_unknown or call.outcome == "interrupted"
-        if tokens is None:
-            call_unknown |= call.outcome == "completed" or call.time_to_first_token_ms is not None
-        elif call.cost_usd is None and (counts := _priced_counts(tokens)) != TokenCounts():
-            model_id = call.model_id
-            priced = prices.get((current_provider_name(call.provider), model_id)) if model_id is not None else None
-            if priced is not None and isfinite(amount := cost_usd(counts, priced)):
-                call = replace(call, cost_usd=amount)
-            else:
-                call_unknown = True
-        if call_unknown != call.cost_unknown:
-            call = replace(call, cost_unknown=call_unknown)
-        unknown |= call_unknown
-        priced_calls.append(call)
-    return tuple(priced_calls), unknown
-
-
-def run_cost_usd(
-    metrics: RunMetrics | None,
-    *,
-    model_provider: str | None,
-    model_id: str | None,
-    prices: Mapping[tuple[str, str], PricedModel],
-) -> float | None:
-    """Return the USD cost of one run's usage, or None when none of it used a priced model.
-
-    Per-model details price every model the run used, such as team members on other models,
-    as budgets do; without them the run's usage counters are priced at the run's own model.
-    """
-    return _run_cost_summary(metrics, model_provider=model_provider, model_id=model_id, prices=prices)[0]
-
-
-def _run_cost_summary(
-    metrics: RunMetrics | None,
-    *,
-    model_provider: str | None,
-    model_id: str | None,
-    prices: Mapping[tuple[str, str], PricedModel],
-) -> tuple[float | None, bool]:
-    """Return the known spend and whether any billable run counters were not priced."""
-    if metrics is None:
-        return None, False
-    # A run paused before its route's per-API name was retired resumes with entries under that name.
-    entries = [
-        ((current_provider_name(entry.provider), entry.id), _priced_counts(entry.tokens))
-        for model_type_entries in (metrics.details or {}).values()
-        for entry in model_type_entries
-    ]
-    root = _priced_counts(metrics.tokens)
-    unknown = False
-    if entries:
-        # A carried or member run without per-model details can leave counters outside the breakdown.
-        covered = sum((totals for _, totals in entries), TokenCounts())
-        unknown = any(count > 0 for count in (root - covered).to_dict().values())
-    elif model_provider is not None and model_id is not None:
-        entries = [((model_provider, model_id), root)]
-    else:
-        return None, root != TokenCounts()
-    cost: float | None = None
-    for key, totals in entries:
-        if totals == TokenCounts():
-            continue
-        if (priced := prices.get(key)) is None:
-            unknown = True
-        else:
-            cost = (cost or 0.0) + cost_usd(totals, priced)
-    return cost, unknown
-
-
-def price_run_usage(
-    metrics: RunMetrics | None,
-    calls: Iterable[ProviderCall],
-    *,
-    model_provider: str | None,
-    model_id: str | None,
-    prices: Mapping[tuple[str, str], PricedModel],
-    zero_when_known_empty: bool = True,
-) -> tuple[float | None, bool, tuple[ProviderCall, ...]]:
-    """Price a run's own usage and attempts without adding the same spend twice."""
-    cost, unknown = _run_cost_summary(metrics, model_provider=model_provider, model_id=model_id, prices=prices)
-    priced, calls_unknown = price_provider_calls({call.provider_attempt_id: call for call in calls}.values(), prices)
-    unknown |= calls_unknown
-    # A request can have a priced provisional report that never made it into the run metrics.
-    calls_usd = sum((call.cost_usd for call in priced if call.cost_usd is not None), 0.0)
-    if calls_usd > (cost or 0.0) and not isclose(calls_usd, cost or 0.0, rel_tol=1e-9, abs_tol=1e-12):
-        return calls_usd, True, priced
-    if cost is None and zero_when_known_empty and priced and not unknown:
-        cost = 0.0
-    return cost, unknown, priced
 
 
 def format_cost_usd(value: float) -> str:

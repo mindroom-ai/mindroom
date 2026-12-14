@@ -17,7 +17,7 @@ from mindroom.shell.runner import run_foreground
 
 logger = get_logger(__name__)
 
-LOGIN_ENVIRONMENT_TIMEOUT_SECONDS = 5.0
+_LOGIN_ENVIRONMENT_TIMEOUT_SECONDS = 5.0
 _SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 _PACKAGE_MANAGER_PATHS = ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin")
 _HELPER_ALLOWLIST = ("TMPDIR", "LANG")
@@ -28,7 +28,7 @@ _SHELL_STATE_NAMES = frozenset({"OLDPWD", "PWD", "SHLVL", "_"})
 async def capture_login_environment(
     *,
     shell: str | None = None,
-    timeout_seconds: float = LOGIN_ENVIRONMENT_TIMEOUT_SECONDS,
+    timeout_seconds: float = _LOGIN_ENVIRONMENT_TIMEOUT_SECONDS,
 ) -> dict[str, str]:
     """Return the login shell's exported environment, or a fixed allowlist when capture fails."""
     account = pwd.getpwuid(os.getuid())
@@ -91,4 +91,4 @@ def _parse_environment(listing: bytes, sentinel: str) -> dict[str, str] | None:
     return environment if "PATH" in environment else None
 
 
-__all__ = ["LOGIN_ENVIRONMENT_TIMEOUT_SECONDS", "capture_login_environment"]
+__all__ = ["capture_login_environment"]

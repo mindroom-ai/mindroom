@@ -62,6 +62,8 @@ agents:
 | `model` | string | `"default"` | Key of an entry under `models:` |
 | `allow_ai_tags` | list of tags, `"any"`, or `null` | `null` | Restrict AI destinations for this agent; see [Agent Trust Zones](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags) |
 | `cheap_model` | string or null | `null` | Cheaper model key this agent may switch to; used by `cold_cache`. Inherits `defaults.cheap_model`. See [Cold-Cache Model](https://docs.mindroom.chat/configuration/models/#cold-cache-model) |
+| `default_subagent_model` | string or null | `null` | Alias under `models:` (optionally `name@level`) for new self-copies started by `run_subagent` (when the agent lists itself in `delegate_to`) or workflow `agent()` when neither the call nor its profile specifies a model. Delegations to other named agents are unaffected, `continue_subagent` keeps the child's saved model, and changes apply only to new self-copies |
+| `allowed_subagent_models` | list of strings or null | `null` | Nonempty list of distinct aliases under `models:` (without `@<level>`) that this agent may select for subagents and workflow `agent()` calls, including follow-ups; `null` allows all configured models. If this agent can run self-copies, include its own model alias or set `default_subagent_model` to an allowed model. To delegate to a named agent whose own model is outside the list, pass an allowed `model` explicitly |
 | `tools` | list | `[]` | Tool names or single-key dicts with per-agent overrides; see [Tools](https://docs.mindroom.chat/tools/) and [Per-Agent Tool Configuration](https://docs.mindroom.chat/tools/#per-agent-tool-configuration). The agent gets these plus `defaults.tools`, without duplicates |
 | `include_default_tools` | bool | `true` | Set `false` to leave out `defaults.tools` and its overrides for this agent |
 | `skills` | list | `[]` | Skill names the agent can use; see [Skills](https://docs.mindroom.chat/skills/) |
@@ -72,6 +74,7 @@ agents:
 | `accept_invites` | bool or list | `true` | `true` accepts every room invitation, `false` or `[]` accepts none, and a list accepts only inviters matching an exact or wildcard Matrix user ID. Rooms joined this way are kept across restarts. Joining a room never grants its members access; see [Authorization](https://docs.mindroom.chat/authorization/) |
 | `access` | object | `null` | Who may converse with the agent: `current_room_members`, `members_of_rooms`, and `users`. When omitted, members of the agent's own managed `rooms` have access. See [Responder access](https://docs.mindroom.chat/authorization/#responder-access) |
 | `credential_managers` | list | `[]` | Concrete Matrix user IDs (no wildcards) allowed to manage this agent's credentials and shared OAuth connections; grants no conversation access. See [OAuth](https://docs.mindroom.chat/oauth-framework/) |
+| `desktop_pairing_users` | list | `[]` | Up to 32 distinct, exact same-server human Matrix user IDs (no wildcards) eligible for new Desktop pairing with this ordinary configured agent on a linked `mindroom.chat` install; configure on at most 16 agents. Normal agent access and `defaults.desktop_pairing` still apply. See [sharing and removal](https://docs.mindroom.chat/deployment/hosted-matrix/#share-a-linked-agent-for-desktop-pairing). |
 | `mcp_gateway_shared_credentials` | bool | `false` | Let users who may use this agent call its tools through the [MCP gateway](https://docs.mindroom.chat/deployment/mcp-gateway/#agent-eligibility) even though its worker scope is `shared` or unset. Every caller then runs them with the agent's shared credentials and worker, without its instructions. Agents with `private` or `worker_scope: user` or `user_agent` are available without it |
 | `participation` | object or null | `defaults.participation` | Override adaptive replies in existing multi-human threads or opt out with `enabled: false`; see [Adaptive Participation](https://docs.mindroom.chat/configuration/threads/#adaptive-participation) |
 | `mid_turn` | object or null | `defaults.mid_turn` | Override judgments of messages queued during a response or opt out with `enabled: false`; see [Mid-Turn Coalescing](https://docs.mindroom.chat/configuration/threads/#mid-turn-coalescing) |
@@ -85,7 +88,7 @@ agents:
 | `knowledge_graph` | bool | `null` | Build a [knowledge graph](https://docs.mindroom.chat/knowledge-graph/) from this agent's conversations and give it the `knowledge_graph` tool |
 | `knowledge_graph_edits` | bool | `null` | Let the agent correct its knowledge graph: delete wrong facts and entities, merge duplicate entities, and rewrite summaries; needs `knowledge_graph`. See [Letting the Agent Fix Its Graph](https://docs.mindroom.chat/knowledge-graph/#letting-the-agent-fix-its-graph) |
 | `timezone` | string | `null` | IANA timezone for this agent's dates, times, and schedules, such as `Europe/Amsterdam`; inherits the top-level `timezone`. See [Timezone](https://docs.mindroom.chat/scheduling/#timezone) |
-| `memory_backend` | string | `null` | `mem0`, `file`, or `none`, overriding `memory.backend`; `none` disables memory. See [Memory](https://docs.mindroom.chat/memory/) |
+| `memory_backend` | string or null | `null` | `mem0`, `file`, `none`, or `plugin:<name>`; `null` inherits `memory.backend`, and `none` disables memory; see [Choosing a Backend](https://docs.mindroom.chat/memory/#choosing-a-backend) and [team compatibility](https://docs.mindroom.chat/memory/#memory-scopes) |
 | `memory_search` | object | `null` | File-memory search override (`mode`, `include`, `exclude`, `include_entrypoint`, `rerank`) when the backend is `file`; omitted fields inherit `memory.search`. See [Searching file memory](https://docs.mindroom.chat/memory/#searching-file-memory) |
 | `automations` | list | `null` | Automations such as `prompt_curation`, `dreaming`, or one a plugin provides; `null` inherits the `defaults.automations` entries the agent can run and `[]` turns them off. See [Automations](https://docs.mindroom.chat/scheduling/#automations) |
 | `knowledge_bases` | list | `[]` | Keys under top-level `knowledge_bases`, each at most once; see [Knowledge Bases](https://docs.mindroom.chat/knowledge/) |
@@ -94,6 +97,7 @@ agents:
 | `num_history_runs`, `num_history_messages`, `max_tool_calls_from_history` | | | See [History Settings](https://docs.mindroom.chat/configuration/history/#history-settings) |
 | `compaction` | object | `defaults.compaction` | Per-agent compaction overrides; `enabled: false` turns automatic compaction off. See [Agent Compaction Settings](https://docs.mindroom.chat/configuration/history/#agent-compaction-settings) |
 | `max_tool_calls_per_turn` | int, >= 1 | `null` | Tool calls one turn may execute. Further calls return a tool error, and after this many plus two model requests the turn ends with the text produced so far, which also stops loops of unknown or malformed tool calls. Separately, a tool whose calls failed in 8 model requests of one turn, with no success in between, is refused for the rest of the turn with its last error, redacted; several failed calls in one request count once, and calls that never ran (unknown tools, undecodable arguments, the call limit) do not count. Only failed calls count: a tool that returns an error as its ordinary output, such as a `shell` command that exits with an error, is never refused. If the model calls the refused tool again, the turn ends with the text so far and a line naming the tool and its last error |
+| `max_model_calls_per_turn` | int, >= 1 | `null` | Logical model requests the agent may start in one turn; `null` inherits `defaults.max_model_calls_per_turn`. The turn keeps its text and settled tool results when a further request would exceed this limit |
 | `created_agents_per_owner` | int, >= 0 | `0` | How many agents each person may create through this agent with `agent_manager_write(action="create", ...)`; `0` turns agent creation off. It applies to this agent only and is not inherited from `defaults`. See [Created Agents and Self-Updates](https://docs.mindroom.chat/personal-agents/#created-agents-and-self-updates) |
 | `show_tool_calls` | bool | `null` | Show tool-call markers and trace metadata in Matrix messages; see [Tool Calls During Streaming](https://docs.mindroom.chat/streaming/#tool-calls-during-streaming) |
 | `show_reasoning` | bool | `null` | Show the model's reasoning on streamed replies to everyone in the room; see [Reasoning](https://docs.mindroom.chat/streaming/#reasoning) |
@@ -106,6 +110,8 @@ agents:
 | `dedicated_subagent_workers` | bool | `false` | Let this agent run a subagent in a worker of its own on the Docker or Kubernetes worker backend; see [Dedicated workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) |
 | `named_workers` | int | `0` | How many [named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) this agent's shell commands may have at once for one requester on the Kubernetes worker backend; the agent's workers must be per requester and agent (`worker_scope: user_agent`, or `private.per: user_agent`); `0` turns named workers off |
 | `thread_exports` | bool or object | `null` | Keep YAML exports of the agent's threads under `<workspace>/thread_exports/`; `true` uses the defaults. See [Thread Exports](https://docs.mindroom.chat/thread-exports/#thread-exports) |
+
+The model-call limit counts requests at start, including requests that fail or are interrupted. It spans retries of empty replies, model switches, and approval resumes of the same turn. Provider-level retries and fallbacks, requests to compact history, and requests made by subagents do not spend the caller's limit. Each subagent applies its own configured limit.
 
 Unset fields that appear in the inheritance table under [Defaults](#defaults) take the `defaults` value; a per-agent value overrides it.
 `memory_backend` and `memory_search` inherit from the top-level `memory:` section instead.
@@ -314,6 +320,7 @@ See [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/#
 defaults:
   tools: [scheduler]
   max_tool_calls_per_turn: 200
+  max_model_calls_per_turn: 30
   worker_tools: [shell, filesystem]
   enable_streaming: true
   max_preload_file_chars: 30000
@@ -334,6 +341,7 @@ These defaults apply to each agent that leaves the same field unset:
 | `compaction` | enabled; see [Agent Compaction Settings](https://docs.mindroom.chat/configuration/history/#agent-compaction-settings) |
 | `room_activity` | off, `window_minutes: 120`, `max_threads: 5`; see [Activity in Other Threads](https://docs.mindroom.chat/configuration/threads/#activity-in-other-threads) |
 | `max_tool_calls_per_turn` | `1000` |
+| `max_model_calls_per_turn` | `null` (no model-call cap) |
 | `show_tool_calls` | `true` |
 | `show_reasoning` | `true` |
 | `worker_tools` | `null` (the deployment's execution mode decides) |

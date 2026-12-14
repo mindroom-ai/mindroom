@@ -14,18 +14,18 @@ from uuid import uuid4
 import psycopg
 import pytest
 
-from mindroom.event_journal import (
-    DeliveryStage,
+from mindroom.event_journal import turn_rows, upgrades
+from mindroom.event_journal.models import (
     EventClass,
-    EventJournalStore,
     EventKind,
     IngestionBatchAdmission,
     IngestionRecordAdmission,
     IngestionRecordDisposition,
-    turn_rows,
-    upgrades,
 )
-from tests.conftest import postgres_journal_schema_url
+from mindroom.event_journal.schema import schema_statements
+from mindroom.event_journal.store import EventJournalStore
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from tests.support.postgres import postgres_journal_schema_url
 from tests.test_event_journal_store import admit, message
 
 if TYPE_CHECKING:
@@ -249,7 +249,7 @@ async def test_clean_released_journal_needs_no_manual_adoption(legacy_database: 
 async def test_interrupted_upgrade_rolls_back_and_retries(legacy_database: _LegacyDatabase) -> None:
     """Failed DDL cannot publish the new marker while abandoning only part of old work."""
     legacy_database.execute(_OLD_EVENT)
-    original = upgrades.schema_statements
+    original = schema_statements
     with (
         patch.object(
             upgrades,
@@ -449,8 +449,8 @@ async def test_outbox_response_intent_upgrade(legacy_database: _LegacyDatabase) 
 
 
 @pytest.mark.asyncio
-async def test_thread_markers_from_before_walk_versions_are_walked_again(legacy_database: _LegacyDatabase) -> None:
-    """A thread marker without a walk version no longer stands, and a room marker still does."""
+async def test_unversioned_hydration_markers_no_longer_stand(legacy_database: _LegacyDatabase) -> None:
+    """Neither room nor thread markers without a walk version can certify current coverage."""
     room_id = "!room:example.org"
     store = legacy_database.open()
     try:
@@ -473,6 +473,6 @@ async def test_thread_markers_from_before_walk_versions_are_walked_again(legacy_
         try:
             principal = store.principal("agent@alice")
             assert not await principal.conversation_is_hydrated(room_id=room_id, thread_id="$thread")
-            assert await principal.conversation_is_hydrated(room_id=room_id, thread_id=None)
+            assert not await principal.conversation_is_hydrated(room_id=room_id, thread_id=None)
         finally:
             await store.close()

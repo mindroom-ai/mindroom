@@ -13,13 +13,13 @@ import aiohttp
 import nio
 import pytest
 import tiktoken
+from structlog.testing import capture_logs
 
 from mindroom import background_tasks, requester_identity
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.automations import automation
 from mindroom.automations import runner as runner_module
 from mindroom.automations.builtins import resolve_automation_definition
-from mindroom.automations.registry import AutomationDefinition, compile_automations
+from mindroom.automations.registry import AutomationDefinition, automation, compile_automations
 from mindroom.automations.runner import AutomationRunner
 from mindroom.automations.steps import Ask, AutomationContext, Done
 from mindroom.automations.threads import automation_threads, automations_tracking_root
@@ -34,7 +34,6 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    SCHEDULED_MODEL_KEY,
     SKIP_MENTIONS_KEY,
     primary_records_dir,
     resolve_runtime_paths,
@@ -43,17 +42,19 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.hooks.sender import build_hook_message_sender
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import SCHEDULED_MODEL_KEY
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.thread_tags import ThreadTagsError
 from mindroom.token_counting import families
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.access_schema_support import joined_members_response
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, delivered_matrix_side_effect
 from tests.fakes.token_counter import fake_token_counter
 from tests.identity_helpers import persist_entity_accounts
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.delivery import delivered_matrix_side_effect
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from datetime import tzinfo
     from pathlib import Path
 
@@ -285,9 +286,9 @@ async def test_the_finished_response_triggers_verify_and_a_notice_in_the_prompt_
     await _tick(runner, NOON)
     await _tick(runner, DAY_LATER)
 
-    runner.response_finished(["$unrelated", "$event1"])
+    runner.response_finished(["$unrelated", "$event1"], succeeded=True)
     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
-    runner.response_finished(["$event1"])
+    runner.response_finished(["$event1"], succeeded=True)
     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
 
     assert bot.sent[1:] == [
@@ -312,9 +313,9 @@ async def test_a_run_outside_the_bounds_gets_one_recheck_the_agent_answers(tmp_p
         root = resolve_agent_runtime("mind", config, paths, None).workspace.file_memory_path
         assert root is not None
         (root / "MEMORY.md").write_text("# Memory\n", encoding="utf-8")
-        runner.response_finished(["$event1"])
+        runner.response_finished(["$event1"], succeeded=True)
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
-    runner.response_finished(["$event2"])
+    runner.response_finished(["$event2"], succeeded=True)
     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
 
     assert len(bot.sent) == 2
@@ -339,7 +340,7 @@ async def _finish_run(runner: AutomationRunner, config: Config, paths: RuntimePa
         moved = MEMORY.split("## Topic 7\n")[1]
         (root / "memory" / "topics.md").write_text(moved, encoding="utf-8")
         (root / "MEMORY.md").write_text(memory, encoding="utf-8")
-    runner.response_finished(["$event1"])
+    runner.response_finished(["$event1"], succeeded=True)
     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
 
 
@@ -395,7 +396,7 @@ async def test_a_configured_model_runs_the_prompt_and_its_recheck(tmp_path: Path
     root = resolve_agent_runtime("mind", config, paths, None).workspace.file_memory_path
     assert root is not None
     (root / "MEMORY.md").write_text("# Memory\n", encoding="utf-8")
-    runner.response_finished(["$event1"])
+    runner.response_finished(["$event1"], succeeded=True)
     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
 
     assert [message["extra_content"] for message in bot.sent] == [
@@ -455,7 +456,7 @@ async def test_no_new_prompt_while_the_last_one_awaits_verify(tmp_path: Path) ->
     await _tick(runner, NOON + timedelta(minutes=2))
     assert len(bot.sent) == 1
 
-    runner.response_finished(["$event1"])
+    runner.response_finished(["$event1"], succeeded=True)
     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
     await _tick(runner, NOON + timedelta(minutes=3))
 
@@ -470,7 +471,7 @@ async def test_the_automation_is_free_once_its_chain_ends(tmp_path: Path) -> Non
     await _tick(runner, DAY_LATER)
     assert ("mind", None) in runner._active
 
-    runner.response_finished(["$event1"])
+    runner.response_finished(["$event1"], succeeded=True)
     assert ("mind", None) in runner._active
     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
 
@@ -599,7 +600,7 @@ async def test_a_step_that_fails_posts_a_notice_in_its_thread_and_ends_the_chain
     _use_check(runner, lambda _ctx: Ask("Do the work", new_thread=True, then=broken_step))
     await _tick(runner, NOON)
     await _tick(runner, DAY_LATER)
-    runner.response_finished(["$event1"])
+    runner.response_finished(["$event1"], succeeded=True)
     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
 
     assert [(message["body"], message["thread_id"]) for message in bot.sent] == [
@@ -622,9 +623,9 @@ async def test_a_new_thread_step_starts_its_own_thread_and_done_resolves_every_l
     with patch.object(runner_module, "set_thread_tag", new=AsyncMock()) as set_tag:
         await _tick(runner, NOON)
         await _tick(runner, DAY_LATER)
-        runner.response_finished(["$event1"])
+        runner.response_finished(["$event1"], succeeded=True)
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
-        runner.response_finished(["$event2"])
+        runner.response_finished(["$event2"], succeeded=True)
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
 
     assert [(message["body"], message["thread_id"]) for message in bot.sent] == [
@@ -722,10 +723,10 @@ async def test_dreaming_runs_its_dream_and_review_through_the_runner(tmp_path: P
         (run_dir,) = (root / ".mindroom/dreaming/runs").iterdir()
         (run_dir / "staging/memory/people.md").write_text("- Sam lives in Utrecht.\n", encoding="utf-8")
         (run_dir / "report.md").write_text("Moved Sam.\nDREAM: DONE\n", encoding="utf-8")
-        runner.response_finished(["$event1"])
+        runner.response_finished(["$event1"], succeeded=True)
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
         (run_dir / "verdict.md").write_text("Checked.\nVERDICT: APPROVE\n", encoding="utf-8")
-        runner.response_finished(["$event2"])
+        runner.response_finished(["$event2"], succeeded=True)
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
 
     dream, review, notice = bot.sent
@@ -766,7 +767,7 @@ async def test_one_agents_automations_never_overlap(tmp_path: Path) -> None:
     (run_dir,) = (root / ".mindroom/dreaming/runs").iterdir()
     (run_dir / "report.md").write_text("Nothing to change.\nDREAM: DONE\n", encoding="utf-8")
     with patch.object(runner_module, "set_thread_tag", new=AsyncMock()):
-        runner.response_finished(["$event1"])
+        runner.response_finished(["$event1"], succeeded=True)
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
     await _tick(runner, DAY_LATER + timedelta(minutes=1))
 
@@ -808,7 +809,7 @@ async def test_a_plugin_automation_runs_its_chain_through_the_runner(tmp_path: P
     with patch.object(runner_module, "set_thread_tag", new=AsyncMock()) as set_tag:
         await _tick(runner, NOON)
         await _tick(runner, DAY_LATER)
-        runner.response_finished(["$event1"])
+        runner.response_finished(["$event1"], succeeded=True)
         assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
 
     assert seen == [({"target": "digest.md"}, {"api": "x"})]
@@ -863,7 +864,7 @@ async def test_a_reload_between_steps_keeps_the_running_chain(tmp_path: Path) ->
 
     runner.definition_provider = _provider(_Plugin("digest", automation("weekly_digest")(lambda _ctx: new)))
     await _tick(runner, DAY_LATER + timedelta(minutes=1))
-    runner.response_finished(["$event1"])
+    runner.response_finished(["$event1"], succeeded=True)
     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
     await _tick(runner, DAY_LATER + timedelta(days=1))
 
@@ -1051,7 +1052,7 @@ async def test_a_generated_automation_chain_stops_if_its_owner_leaves(tmp_path: 
     assert [m["room_id"] for m in bot.sent] == [ALICE_ROOM]
 
     bot.client.joined_members.return_value = joined_members_response(ALICE_ROOM, bot.client.user_id)
-    runner.response_finished(["$event1"])
+    runner.response_finished(["$event1"], succeeded=True)
     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
 
     follow_up.assert_not_called()
@@ -1135,7 +1136,7 @@ async def test_a_private_agent_maintains_each_requesters_own_files_in_their_pers
     await _tick(runner, NOON)
     await _tick(runner, DAY_LATER)
     (roots[ALICE] / "MEMORY.md").write_text("# Memory\n", encoding="utf-8")
-    runner.response_finished(["$event1"])
+    runner.response_finished(["$event1"], succeeded=True)
     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
 
     prompt, recheck = bot.sent
@@ -1147,7 +1148,7 @@ async def test_a_private_agent_maintains_each_requesters_own_files_in_their_pers
     assert (recheck["room_id"], recheck["thread_id"]) == (ALICE_ROOM, "$event1")
     assert recheck["body"].startswith("@mind ⚠️ Prompt maintenance needs a re-check: MEMORY.md shrank 100%")
     assert recheck["extra_content"] == {ORIGINAL_SENDER_KEY: ALICE, PER_FIRE_THREAD_ROOT_KEY: True}
-    runner.response_finished(["$event2"])
+    runner.response_finished(["$event2"], succeeded=True)
     assert await wait_for_background_tasks(SETTLE_TIMEOUT_SECONDS)
     assert ("mind", ALICE) not in runner._active
 
@@ -1285,13 +1286,49 @@ async def test_a_requester_whose_personal_room_record_is_unreadable_gets_no_prom
 
 
 @pytest.mark.asyncio
+async def test_a_private_automation_stays_due_when_requester_routing_is_unreadable(tmp_path: Path) -> None:
+    """A transient listing failure at the deadline must not reschedule today's run to tomorrow."""
+    _config, _paths, runner, bot, _roots = _private_setup(tmp_path, {ALICE: MEMORY})
+    await _tick(runner, NOON)
+    key = f"mind:prompt_curation:{ALICE}"
+    schedule, due = runner._next_due[key]
+    with (
+        patch.object(
+            requester_identity,
+            "is_private_instance_requester_id",
+            side_effect=PermissionError("cannot read Matrix state"),
+        ),
+        pytest.raises(PermissionError, match="cannot read Matrix state"),
+    ):
+        await _tick(runner, due)
+    assert runner._next_due[key] == (schedule, due)
+
+    await _tick(runner, due + timedelta(minutes=1))
+    assert [m["room_id"] for m in bot.sent] == [ALICE_ROOM]
+
+
+@pytest.mark.asyncio
 async def test_private_instances_that_cannot_be_listed_skip_only_that_pass(tmp_path: Path) -> None:
     """A listing error leaves the schedule loop running, and the next pass schedules the instances again."""
-    _config, _paths, runner, bot, _roots = _private_setup(tmp_path, {ALICE: MEMORY})
+    _config, paths, runner, bot, _roots = _private_setup(tmp_path, {ALICE: MEMORY})
+    namespace = paths.storage_root / "private_instances"
+    original_iterdir = type(namespace).iterdir
+
+    def denied(path: Path) -> Iterator[Path]:
+        if path == namespace:
+            msg = "private directory cannot be listed"
+            raise PermissionError(msg)
+        return original_iterdir(path)
 
     await _tick(runner, NOON)
-    with patch.object(requester_identity, "private_instances_for_agent", side_effect=PermissionError("denied")):
+    with patch.object(type(namespace), "iterdir", denied), capture_logs() as logs:
         await _tick(runner, NOON + timedelta(minutes=1))
+    assert any(
+        log["log_level"] == "warning"
+        and log.get("agent") == "mind"
+        and log.get("error") == "private directory cannot be listed"
+        for log in logs
+    )
     await _tick(runner, NOON + timedelta(minutes=2))
     await _tick(runner, DAY_LATER)
 

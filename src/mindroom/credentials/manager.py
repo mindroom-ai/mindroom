@@ -30,10 +30,10 @@ from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.credentials.environment import declared_credentials
 from mindroom.credentials.legacy_env_credentials import remove_environment_copies
 from mindroom.credentials.policy import CredentialPlacement, CredentialServicePolicy, credential_service_policy
-from mindroom.credentials.service_names import SERVICE_NAME_CHARACTERS, SERVICE_NAME_PATTERN, validate_service_name
+from mindroom.credentials.service_names import SERVICE_NAME_PATTERN, validate_service_name
 from mindroom.durable_write import create_directory_durable
 from mindroom.logging_config import get_logger
-from mindroom.path_confinement import open_directory_within_root, open_regular_file_within_root
+from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, open_directory_within_root, open_regular_file_within_root
 from mindroom.tool_system.worker_routing import (
     WORKER_CREDENTIALS_DIRNAME,
     WORKER_SHARED_CREDENTIALS_DIRNAME,
@@ -78,25 +78,24 @@ _AES_GCM_NONCE_SIZE = 12
 logger = get_logger(__name__)
 
 __all__ = [
-    "SERVICE_NAME_CHARACTERS",
-    "SERVICE_NAME_PATTERN",
     "CredentialLayers",
     "CredentialsManager",
     "CredentialsUnreadableError",
     "StoredCredentialsUpdate",
-    "WorkerCredentialPathError",
     "credential_layers",
     "delete_scoped_credentials",
     "get_runtime_credentials_manager",
     "get_runtime_shared_credentials_manager",
     "load_scoped_credentials",
+    "primary_runtime_credential_document_path",
+    "read_primary_runtime_requester_credentials",
     "remove_worker_service_credentials",
     "runtime_credentials_manager_key",
     "save_scoped_credentials",
     "scoped_credentials_path",
     "sync_shared_credentials_to_worker",
     "update_stored_service_credentials",
-    "validate_service_name",
+    "verifiable_primary_runtime_agent_scopes",
 ]
 
 
@@ -115,7 +114,7 @@ _credentials_managers: dict[_CredentialsManagerKey, CredentialsManager] = {}
 _credentials_manager_lock = threading.Lock()
 
 
-class WorkerCredentialPathError(RuntimeError):
+class _WorkerCredentialPathError(RuntimeError):
     """Raised when a worker credential directory is not a real directory."""
 
 
@@ -147,6 +146,23 @@ def _credentials_aad(service: str) -> bytes:
     return service.encode("utf-8")
 
 
+def _unique_desktop_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    document = dict(pairs)
+    if len(document) != len(pairs):
+        msg = "Desktop credential JSON contains duplicate object keys"
+        raise ValueError(msg)
+    return document
+
+
+def _decode_credentials_json(payload: bytes, service: str) -> dict[str, Any]:
+    object_hook = _unique_desktop_json_object if service == "desktop" else None
+    data = json.loads(payload.decode("utf-8"), object_pairs_hook=object_hook)
+    if not isinstance(data, dict):
+        msg = "Credential payload must contain a JSON object"
+        raise TypeError(msg)
+    return data
+
+
 def _encrypted_credentials_payload(
     credentials: dict[str, Any],
     *,
@@ -168,11 +184,13 @@ def _decrypt_credentials_payload(payload: bytes, *, service: str, key: bytes) ->
     nonce = encrypted_payload[:_AES_GCM_NONCE_SIZE]
     ciphertext = encrypted_payload[_AES_GCM_NONCE_SIZE:]
     plaintext = AESGCM(key).decrypt(nonce, ciphertext, _credentials_aad(service))
-    data = json.loads(plaintext.decode("utf-8"))
-    if not isinstance(data, dict):
-        msg = "Encrypted credential payload must contain a JSON object"
-        raise TypeError(msg)
-    return data
+    return _decode_credentials_json(plaintext, service)
+
+
+def _decode_credentials_payload(payload: bytes, *, service: str, key: bytes | None) -> dict[str, Any]:
+    if key is not None:
+        return _decrypt_credentials_payload(payload, service=service, key=key)
+    return _decode_credentials_json(payload, service)
 
 
 def _ensure_private_directory(path: Path, *, harden_existing: bool = False) -> None:
@@ -333,7 +351,7 @@ def _validate_worker_credential_directories(worker_root: Path, credential_paths:
     root_mode = _lstat_mode(worker_root)
     if root_mode is not None and not stat.S_ISDIR(root_mode):
         msg = f"Worker root '{worker_root}' is not a directory"
-        raise WorkerCredentialPathError(msg)
+        raise _WorkerCredentialPathError(msg)
     for path in credential_paths:
         _drop_planted_entry(path)
 
@@ -345,7 +363,7 @@ def _lstat_mode(path: Path) -> int | None:
         return None
     except OSError as exc:
         msg = f"Cannot inspect worker credential path '{path}'"
-        raise WorkerCredentialPathError(msg) from exc
+        raise _WorkerCredentialPathError(msg) from exc
 
 
 def _drop_planted_entry(path: Path) -> None:
@@ -361,7 +379,7 @@ def _drop_planted_entry(path: Path) -> None:
         return
     except OSError as exc:
         msg = f"Cannot remove the entry at worker credential path '{path}'"
-        raise WorkerCredentialPathError(msg) from exc
+        raise _WorkerCredentialPathError(msg) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,7 +399,7 @@ def _worker_credential_paths(storage_root: Path) -> _WorkerCredentialPaths:
     existing: list[Path] = []
     uninspectable: list[Path] = []
     for worker_root in workers_root.iterdir():
-        if worker_root.is_symlink() or not worker_root.is_dir():
+        if worker_root.name in OS_NOISE_ENTRY_NAMES or worker_root.is_symlink() or not worker_root.is_dir():
             continue
         for directory_name in (WORKER_CREDENTIALS_DIRNAME, WORKER_SHARED_CREDENTIALS_DIRNAME):
             credential_path = worker_root / directory_name
@@ -460,6 +478,7 @@ class CredentialsManager:
             declared: Credentials the environment declares, read for a service with no saved document.
 
         """
+        self.unreadable_env_copy_count = 0
         self.base_path = Path(base_path)
         self.shared_base_path = self.base_path if shared_base_path is None else Path(shared_base_path)
         self.current_worker_key = current_worker_key
@@ -508,26 +527,15 @@ class CredentialsManager:
 
     def for_primary_runtime_scope(self, requester_id: str, agent_name: str | None) -> CredentialsManager:
         """Return a primary-runtime-only scoped credentials manager."""
-        requester_dir = _scoped_credentials_dir_part(requester_id)
-        # Config reserves "_shared" as an entity name, so no agent's store collides with the requester-wide one.
-        agent_dir = _scoped_credentials_dir_part(agent_name or "_shared")
-        scoped_path = self.storage_root / _PRIMARY_RUNTIME_SCOPED_CREDENTIALS_DIRNAME / requester_dir / agent_dir
         return CredentialsManager(
-            base_path=scoped_path,
+            base_path=_primary_runtime_requester_credentials_dir(self.storage_root, requester_id, agent_name),
             encryption_key=self._encryption_key_config,
         )
 
     def for_primary_runtime_agent_scope(self, agent_name: str) -> CredentialsManager:
         """Return a primary-runtime-only agent-scoped credentials manager."""
-        agent_dir = _scoped_credentials_dir_part(agent_name)
-        scoped_path = (
-            self.storage_root
-            / _PRIMARY_RUNTIME_SCOPED_CREDENTIALS_DIRNAME
-            / _PRIMARY_RUNTIME_AGENT_SCOPED_DIRNAME
-            / agent_dir
-        )
         return CredentialsManager(
-            base_path=scoped_path,
+            base_path=_primary_runtime_agent_credentials_dir(self.storage_root, agent_name),
             encryption_key=self._encryption_key_config,
         )
 
@@ -557,7 +565,7 @@ class CredentialsManager:
         return self._credentials_file(normalized_service)
 
     def _credentials_file(self, normalized_service: str) -> Path:
-        return self.base_path / f"{normalized_service}_credentials.json"
+        return _credential_document_path(self.base_path, normalized_service)
 
     def encode_credentials(self, service: str, credentials: dict[str, Any]) -> bytes:
         """Serialize credentials with the same policy used by the file store."""
@@ -572,24 +580,14 @@ class CredentialsManager:
 
     def decode_credentials(self, service: str, payload: bytes) -> dict[str, Any]:
         """Deserialize credentials with the same policy used by the file store."""
-        normalized_service = validate_service_name(service)
-        if self._encryption_key is not None:
-            return _decrypt_credentials_payload(
-                payload,
-                service=normalized_service,
-                key=self._encryption_key,
-            )
-        data = json.loads(payload.decode("utf-8"))
-        if not isinstance(data, dict):
-            msg = "Credential payload must contain a JSON object"
-            raise TypeError(msg)
-        return data
+        return _decode_credentials_payload(payload, service=validate_service_name(service), key=self._encryption_key)
 
-    def load_credentials(self, service: str) -> dict[str, Any] | None:
+    def load_credentials(self, service: str, *, fail_on_unreadable: bool = False) -> dict[str, Any] | None:
         """Load credentials for a service.
 
         Args:
             service: Name of the service
+            fail_on_unreadable: Raise CredentialsUnreadableError instead of ignoring an unreadable saved document.
 
         Returns:
             Credentials dictionary or None if not found
@@ -597,7 +595,7 @@ class CredentialsManager:
         """
         normalized_service = validate_service_name(service)
         credentials_path = self._credentials_file(normalized_service)
-        return self._load_credentials_file(normalized_service, credentials_path)
+        return self._load_credentials_file(normalized_service, credentials_path, fail_on_unreadable=fail_on_unreadable)
 
     def read_saved_credentials(self, service: str) -> dict[str, Any] | None:
         """Return the document saved for ``service``, None when none is, never a declared one.
@@ -616,10 +614,19 @@ class CredentialsManager:
         payload = _read_credentials_payload(credentials_path)
         return None if payload is None else self.decode_credentials(normalized_service, payload)
 
-    def _load_credentials_file(self, normalized_service: str, credentials_path: Path) -> dict[str, Any] | None:
+    def _load_credentials_file(
+        self,
+        normalized_service: str,
+        credentials_path: Path,
+        *,
+        fail_on_unreadable: bool = False,
+    ) -> dict[str, Any] | None:
         try:
             saved = self._read_saved(normalized_service, credentials_path)
         except _UNREADABLE_CREDENTIALS_ERRORS as exc:
+            if fail_on_unreadable:
+                msg = f"Stored credentials for {normalized_service} could not be loaded"
+                raise CredentialsUnreadableError(msg) from exc
             logger.warning(
                 "Failed to load encrypted credentials"
                 if self._encryption_key is not None
@@ -763,6 +770,53 @@ def _credentials_base_path(storage_root: Path) -> Path:
     return Path(storage_root).expanduser().resolve() / "credentials"
 
 
+def _primary_runtime_agent_credentials_root(storage_root: Path) -> Path:
+    return storage_root / _PRIMARY_RUNTIME_SCOPED_CREDENTIALS_DIRNAME / _PRIMARY_RUNTIME_AGENT_SCOPED_DIRNAME
+
+
+def _primary_runtime_agent_credentials_dir(storage_root: Path, agent_name: str) -> Path:
+    return _primary_runtime_agent_credentials_root(storage_root) / _scoped_credentials_dir_part(agent_name)
+
+
+def _primary_runtime_requester_credentials_dir(storage_root: Path, requester_id: str, agent_name: str | None) -> Path:
+    requester_dir = _scoped_credentials_dir_part(requester_id)
+    # Config reserves "_shared" as an entity name, so no agent's store collides with the requester-wide one.
+    agent_dir = _scoped_credentials_dir_part(agent_name or "_shared")
+    return storage_root / _PRIMARY_RUNTIME_SCOPED_CREDENTIALS_DIRNAME / requester_dir / agent_dir
+
+
+def verifiable_primary_runtime_agent_scopes(storage_root: Path) -> list[str]:
+    """List stored agent scopes whose exact name can be verified without configuration."""
+    root = _primary_runtime_agent_credentials_root(storage_root)
+    if not root.is_dir(follow_symlinks=False) or root.resolve() != root:
+        return []
+    names = []
+    for directory in sorted(root.iterdir()):
+        candidate, _, _ = directory.name.rpartition("-")
+        # The prefix can be normalized or truncated. Only the full digest can confirm the binding.
+        if (
+            directory.is_dir(follow_symlinks=False)
+            and candidate
+            and directory.name == _scoped_credentials_dir_part(candidate)
+        ):
+            names.append(candidate)
+    return names
+
+
+def _credential_document_path(directory: Path, normalized_service: str) -> Path:
+    return directory / f"{normalized_service}{_CREDENTIALS_FILE_SUFFIX}"
+
+
+def primary_runtime_credential_document_path(storage_root: Path, service: str, *, agent_name: str | None) -> Path:
+    """Locate the primary's unscoped or agent-shared credential document without opening or creating a store."""
+    directory = (
+        _credentials_base_path(storage_root)
+        if agent_name is None
+        else _primary_runtime_agent_credentials_dir(storage_root, agent_name)
+    )
+    return _credential_document_path(directory, validate_service_name(service))
+
+
 def _runtime_shared_credentials_base_path(runtime_paths: RuntimePaths, base_path: Path) -> Path:
     shared_storage_path = runtime_paths.env_value(_runtime_env_policy.SHARED_CREDENTIALS_PATH_ENV)
     if shared_storage_path is None:
@@ -797,6 +851,32 @@ def runtime_credentials_manager_key(runtime_paths: RuntimePaths) -> _Credentials
     )
 
 
+def read_primary_runtime_requester_credentials(
+    runtime_paths: RuntimePaths,
+    service: str,
+    *,
+    requester_id: str,
+    agent_name: str | None,
+) -> dict[str, Any] | None:
+    """Read a saved requester-scoped document without creating or hardening any credential store."""
+    service = validate_service_name(service)
+    runtime_key = runtime_credentials_manager_key(runtime_paths)
+    directory = _primary_runtime_requester_credentials_dir(runtime_key.base_path.parent, requester_id, agent_name)
+    try:
+        payload = _read_credentials_payload(_credential_document_path(directory, service))
+        if payload is None:
+            return None
+        key = (
+            None
+            if runtime_key.encryption_key is None
+            else _decode_credentials_encryption_key(runtime_key.encryption_key)
+        )
+        return _decode_credentials_payload(payload, service=service, key=key)
+    except _UNREADABLE_CREDENTIALS_ERRORS as exc:
+        msg = f"Stored credentials for {service} could not be loaded"
+        raise CredentialsUnreadableError(msg) from exc
+
+
 def get_runtime_credentials_manager(runtime_paths: RuntimePaths) -> CredentialsManager:
     """Return the cached credentials manager for one explicit runtime context.
 
@@ -819,7 +899,7 @@ def get_runtime_credentials_manager(runtime_paths: RuntimePaths) -> CredentialsM
                 declared=declared,
             )
             if key.declaring_env_digest is not None:
-                remove_environment_copies(manager, declared_services=declared)
+                manager.unreadable_env_copy_count = remove_environment_copies(manager, declared_services=declared)
             _credentials_managers[key] = manager
         return manager
 
@@ -857,7 +937,7 @@ def update_stored_service_credentials(
     rewritten = 0
     unreadable = 0
     for directory in (manager.base_path, *_worker_credential_paths(manager.storage_root).existing):
-        credentials_path = directory / f"{normalized_service}{_CREDENTIALS_FILE_SUFFIX}"
+        credentials_path = _credential_document_path(directory, normalized_service)
         try:
             credentials = manager._read_saved(normalized_service, credentials_path)
         except _UNREADABLE_CREDENTIALS_ERRORS as exc:
@@ -1048,13 +1128,23 @@ class CredentialLayers:
     # Why saves and deletes are refused when there is no store.
     refusal: str
 
-    def load(self, service: str) -> dict[str, Any] | None:
+    def load(
+        self,
+        service: str,
+        *,
+        fail_on_unreadable: bool = False,
+    ) -> dict[str, Any] | None:
         """Return the service's document: the store's fields over the shared layer's."""
-        shared = self.shared.load_credentials(service) if self.shared is not None else None
+
+        def read(manager: CredentialsManager | None) -> dict[str, Any] | None:
+            if manager is None:
+                return None
+            return manager.load_credentials(service, **({"fail_on_unreadable": True} if fail_on_unreadable else {}))
+
+        shared = read(self.shared)
         if self.granted_only:
             shared = _grantable_document(shared)
-        own = self.store.load_credentials(service) if self.store is not None else None
-        return _merge_credential_layers(shared, own)
+        return _merge_credential_layers(shared, read(self.store))
 
     def writable_store(self) -> CredentialsManager:
         """Return the store saves and deletes go to, refusing a target that has none."""

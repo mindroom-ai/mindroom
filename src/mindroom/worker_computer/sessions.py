@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 
 from mindroom.workers.models import WorkerHandle, WorkerSpec
 
+__all__ = ["ComputerError", "ComputerSession", "ComputerSessionStore", "ComputerTarget"]
+
 
 class ComputerError(Exception):
     """A bounded public error with a deliberate HTTP status."""

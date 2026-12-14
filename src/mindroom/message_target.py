@@ -11,6 +11,8 @@ from mindroom.session_ids import create_session_id
 if TYPE_CHECKING:
     from mindroom.scheduling.tasks import ScheduledWorkflow
 
+__all__ = ["MessageTarget", "ResponseLifecycleKey"]
+
 
 class _MessageTargetMetadata(TypedDict):
     """JSON-safe persisted conversation-target identity."""

@@ -13,9 +13,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.event_journal import CallKey, EventJournalStore, approval_signals
+from mindroom.event_journal import approval_signals
+from mindroom.event_journal.approval_calls import CallKey
 from mindroom.event_journal.approval_signals import DecidedCard, PausedReply, ShownCard
 from mindroom.event_journal.sqlite_backend import SqliteBackend
+from mindroom.event_journal.store import EventJournalStore
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

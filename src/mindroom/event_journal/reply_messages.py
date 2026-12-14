@@ -26,6 +26,37 @@ if TYPE_CHECKING:
 
     from .backend import Row, Transaction
 
+__all__ = [
+    "DeletionEnding",
+    "active_generation",
+    "depart_room",
+    "drop_unbindable_stops",
+    "event_ids_of_spans",
+    "for_event",
+    "for_sources",
+    "forget_pending_stops",
+    "forget_reply",
+    "forgettable_replies",
+    "has_open_delivery",
+    "has_unresolved_create",
+    "held_by",
+    "in_states",
+    "load",
+    "lock",
+    "naming_redaction_source",
+    "open_event_id",
+    "open_replies",
+    "persist",
+    "record_deletion_ending",
+    "record_pending_stop",
+    "spans_in_room",
+    "take_deletion_endings",
+    "take_pending_stop",
+    "waiting_to_replay",
+    "with_pending_work",
+    "write_generation",
+]
+
 # The approval that holds a ``reply_messages`` row: a continuation that names one of the
 # reply's spans. The continuation row is the only record of the hold; the reply reads
 # it, so the two cannot disagree.
@@ -67,6 +98,8 @@ def _owed_json(owed: OwedWrite | None) -> str | None:
     payload: dict[str, Any] = {"span_id": owed.span_id, "note": owed.note, "text": owed.text}
     if owed.error_info is not None:
         payload["error_info"] = dict(owed.error_info)
+    if owed.silent_schedule is not None:
+        payload["silent_schedule"] = dict(owed.silent_schedule)
     return json.dumps(
         payload,
         separators=(",", ":"),
@@ -84,11 +117,13 @@ def _owed(stored: object) -> OwedWrite | None:
     data = cast("dict[str, object]", raw)
     text = data.get("text")
     raw_error_info = data.get("error_info")
+    raw_schedule = data.get("silent_schedule")
     return OwedWrite(
         span_id=str(data["span_id"]),
         note=NoteKind(str(data["note"])),
         text=text if isinstance(text, str) else None,
         error_info=dict(raw_error_info) if isinstance(raw_error_info, dict) else None,
+        silent_schedule=dict(raw_schedule) if isinstance(raw_schedule, dict) else None,
     )
 
 
@@ -300,6 +335,7 @@ def take_deletion_endings(transaction: Transaction, principal_id: str) -> tuple[
 
 
 # Whether the finished reply `reply` is forgettable; the one parameter is ``before_ns``.
+# Keep the state predicate identical to the reply_messages_finished_updated partial index.
 _FORGETTABLE = """
     reply.state IN ('completed', 'cancelled', 'failed', 'gone')
       AND reply.updated_at_ns < ?

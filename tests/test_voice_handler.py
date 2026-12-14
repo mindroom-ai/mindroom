@@ -13,8 +13,8 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.ai_policy import AIPolicyError, reset_reported_blocks
-from mindroom.authorization import classify_responder_candidates_from_cached_room, ensure_room_membership_synced
+from mindroom.ai_policy import AIPolicyError, _reset_reported_blocks
+from mindroom.authorization import classify_responder_candidates_from_cached_room
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig, _VoiceLLMConfig
@@ -27,6 +27,7 @@ from mindroom.constants import (
 )
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import Audio
+from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.voice import handler as voice_handler
@@ -36,9 +37,10 @@ from tests.access_schema_support import (
     with_responder_access,
 )
 from tests.authorization_helpers import isolated_membership_index
-from tests.conftest import bind_runtime_paths, install_model_providers, runtime_paths_for, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_actual_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -552,7 +554,7 @@ class TestVoiceHandler:
         raw_transcript = "@private raw transcript" if pending_grant else "raw transcript"
         stt_client, requests = _recording_stt_client(raw_transcript)
         normalizer = ScriptedModel([answer("Normalized transcript.")])
-        reset_reported_blocks()
+        _reset_reported_blocks()
         with (
             patch("mindroom.voice.handler.httpx.AsyncClient", side_effect=stt_client),
             patch("mindroom.providers.registry._build_adapter", return_value=normalizer),

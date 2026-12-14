@@ -29,9 +29,11 @@ from mindroom.terminal.session import TerminalError
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from mindroom.plugin_http import AgentWorkspace
+    from mindroom.room_agent_access import AgentWorkspace
     from mindroom.terminal.client import TerminalStream, WorkerTerminals
     from mindroom.terminal.session import TerminalInfo
+
+__all__ = ["close_terminal", "list_terminals", "open_terminal", "router", "terminal_stream"]
 
 router = APIRouter(prefix="/api/rooms/{room_id}", tags=["terminals"])
 

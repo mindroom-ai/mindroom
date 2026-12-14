@@ -19,13 +19,10 @@ from uuid import uuid4
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from mindroom.llm.events import TextDelta, ToolCompleted, ToolStarted
-from mindroom.tool_system.events import (
-    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
-    FailedReply,
-    format_tool_completed_event,
-    format_tool_started_event,
-)
+from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS
+from mindroom.llm.events import ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
+from mindroom.tool_system.events import FailedReply, format_tool_completed_event, format_tool_started_event
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -34,7 +31,21 @@ if TYPE_CHECKING:
     from starlette.types import Receive, Scope, Send
 
     from mindroom.ai import AIStreamChunk
-    from mindroom.tool_system.events import ToolTracePreviewLimits
+    from mindroom.constants import ToolTracePreviewLimits
+
+__all__ = [
+    "SSE_DONE",
+    "CompletionStreamState",
+    "OpenAIJSONResponse",
+    "OpenAIStreamingResponse",
+    "ToolStreamState",
+    "error_response",
+    "extract_stream_text",
+    "finalize_pending_tools",
+    "format_stream_tool_event",
+    "new_completion_id",
+    "sse_chunk",
+]
 
 SSE_DONE = "data: [DONE]\n\n"
 
@@ -172,7 +183,7 @@ class ToolStreamState:
     """Track per-stream IDs so tool started/completed updates can be reconciled client-side."""
 
     next_tool_id: int = 1
-    tool_ids_by_call_id: dict[str, str] = field(default_factory=dict)
+    tool_ids_by_call_id: dict[tuple[str | None, str], str] = field(default_factory=dict)
     preview_limits: ToolTracePreviewLimits = DEFAULT_TOOL_TRACE_PREVIEW_LIMITS
 
 
@@ -226,26 +237,32 @@ def sse_chunk(
 # ---------------------------------------------------------------------------
 
 
-def format_stream_tool_event(event: ToolStarted | ToolCompleted, tool_state: ToolStreamState) -> str:
+def format_stream_tool_event(
+    event: ToolStarted | ToolCompleted,
+    tool_state: ToolStreamState,
+    *,
+    run_scope: str | None = None,
+) -> str:
     """Format one tool event as an inline tool block whose id the call's start and completion share."""
-    tool_call_id = event.call.tool_call_id
+    call_key = (run_scope, event.call.tool_call_id)
     started = isinstance(event, ToolStarted)
     ids = tool_state.tool_ids_by_call_id
-    tool_id = ids.get(tool_call_id) if started else ids.pop(tool_call_id, None)
+    tool_id = ids.get(call_key) if started else ids.pop(call_key, None)
     if tool_id is None:
         # A completion that was never announced still gets a fresh id.
         tool_id = str(tool_state.next_tool_id)
         tool_state.next_tool_id += 1
         if started:
-            ids[tool_call_id] = tool_id
+            ids[call_key] = tool_id
     trace = (
         format_tool_started_event(event.call, preview_limits=tool_state.preview_limits)[1]
         if started
         else format_tool_completed_event(event.call, preview_limits=tool_state.preview_limits)
     )
-    message = f"{escape(trace.tool_name, quote=True)}({escape(trace.args_preview or '', quote=True)})"
+    args, result = trace.public_previews()
+    message = f"{escape(trace.tool_name, quote=True)}({escape(args or '', quote=True)})"
     if not started:
-        message += f"\n{escape(trace.result_preview or '', quote=True)}"
+        message += f"\n{escape(result or '', quote=True)}"
     return f'<tool id="{tool_id}" state="{"start" if started else "done"}">{message}</tool>'
 
 

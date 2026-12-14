@@ -21,32 +21,27 @@ from mindroom.contacts.policy import (
 )
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide
 from mindroom.entity_resolution import current_entity_id
-from mindroom.hooks import (
-    EVENT_CONTACT_BEFORE_SEND,
-    EVENT_JUDGMENT_COMPLETED,
-    ContactBeforeSendContext,
-    HookBindings,
-    HookRegistry,
-    JudgmentCompletedContext,
-    build_hook_message_sender,
-    hook,
-)
+from mindroom.hooks.context import ContactBeforeSendContext, HookBindings, JudgmentCompletedContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.sender import build_hook_message_sender
+from mindroom.hooks.types import EVENT_CONTACT_BEFORE_SEND, EVENT_JUDGMENT_COMPLETED
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.message_target import MessageTarget
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    install_model_providers,
-    make_conversation_reader_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
-    make_visible_message,
-    serve_conversation_reader,
-    test_runtime_paths,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.judgment_helpers import install_judgment_post
+from tests.runtime_fixture_helpers import (
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    test_runtime_paths,
+)
+from tests.support.delivery import serve_conversation_reader
+from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.test_tool_hooks import _plugin
 
 if TYPE_CHECKING:

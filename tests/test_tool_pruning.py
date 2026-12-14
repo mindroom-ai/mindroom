@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Never
 from unittest.mock import AsyncMock
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agent_cli.json_io import canonical_json
 from mindroom.config.models import CompactionConfig
@@ -17,23 +19,19 @@ from mindroom.history.replay import prompt_visible_history, scope_visible_runs
 from mindroom.history.request_size import RequestSizer
 from mindroom.history.runtime import finalize_history_preparation, prepare_scope_history
 from mindroom.history.session_context import ScopeSessionContext
-from mindroom.history.storage import (
-    read_scope_state,
-    set_force_compaction,
-    update_pruned_tool_outputs,
-    with_pruned_tool_outputs,
-)
+from mindroom.history.storage import read_scope_state, set_force_compaction, update_pruned_tool_outputs
 from mindroom.history.summary_fork import build_scope_fork, holds_fold_basis, prepare_fork_request
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
+    _render_pruned_tool_output,
     apply_pruned_tool_outputs,
     is_inline_prunable_tool_output,
     is_prunable_tool_output,
-    render_pruned_tool_output,
     select_cold_turn_prune_ids,
     select_mid_turn_tier1_prune_ids,
     select_pre_reply_tier1_prune_ids,
 )
+from mindroom.history.types import with_pruned_tool_outputs
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.prompt_cache import PromptCacheStatus
@@ -48,7 +46,6 @@ from mindroom.tool_system.output_files import (
     ToolOutputFileRequest,
     finalize_tool_output_file,
 )
-from tests.conftest import install_model_providers, request_frame, seed_session
 from tests.fakes.scripted_model import ScriptedModel, answer, scripted_body, tool_call
 from tests.history_helpers import (
     TEST_AGENT_SCOPE,
@@ -60,6 +57,9 @@ from tests.history_helpers import (
     stamp_request_identity,
     summary_tool_work,
 )
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_preparation import request_frame
 from tests.test_agent_cli_media import _run as run_cli_tool
 
 if TYPE_CHECKING:
@@ -152,7 +152,7 @@ def test_unknown_projection_version_is_inert() -> None:
     future_version = _VERSION + 1
     assert apply_pruned_tool_outputs([raw], {raw.id: future_version})[0] is raw
     with pytest.raises(ValueError, match="Unsupported tool output pruning version"):
-        render_pruned_tool_output(raw, version=future_version)
+        _render_pruned_tool_output(raw, version=future_version)
 
 
 @pytest.mark.parametrize("serialize", [json.dumps, str], ids=["json", "invocation-repr"])
@@ -532,6 +532,32 @@ async def test_pre_reply_tier1_commits_only_if_automatic_compaction_is_avoided(
         [fork_request] = scope.model.requests
         assert any(m.id == "a" and m.content == "A" * (2200 if small else 20_000) for m in fork_request.messages)
         assert not read_scope_state(saved).pruned_tool_outputs
+
+
+@pytest.mark.asyncio
+async def test_pre_reply_tier1_pruning_storage_failure_is_non_fatal_and_falls_back_to_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A storage failure persisting pre-reply tier-1 marks declines pruning non-fatally and falls back to compaction."""
+    scope = _scope(tmp_path, size=20_000, trigger=3000)
+    scope.model.turns.append(answer("Fallback summary"))
+    install_model_providers(monkeypatch, {"default": scope.model})
+
+    def fail(*_args: object, **_kwargs: object) -> Never:
+        msg = "Cannot write pruning marks"
+        raise sqlite3.OperationalError(msg)
+
+    monkeypatch.setattr("mindroom.history.runtime.update_pruned_tool_outputs", fail)
+    with capture_logs() as logs:
+        prepared = await scope.prepare()
+
+    saved = scope.reload()
+    assert prepared.compaction_reply_outcome == "success"
+    assert saved.summary is not None
+    assert saved.summary.text == "Fallback summary"
+    assert not read_scope_state(saved).pruned_tool_outputs
+    assert any(log["event"] == "Could not persist pre-reply tool output pruning" for log in logs)
 
 
 @pytest.mark.asyncio

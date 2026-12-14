@@ -16,6 +16,7 @@ from mindroom.dispatch_source import (
 from mindroom.history.types import HistoryScope
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload, serialize_tool_execution_identity
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_restrictions import (
@@ -26,7 +27,6 @@ from mindroom.turn_restrictions import (
 )
 
 from . import approval_calls, approval_signals, membership_state, outbox, reply_messages, reply_spans
-from .models import DeliveryStage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -36,6 +36,33 @@ if TYPE_CHECKING:
 
     from .approval_calls import ApprovalCall
     from .backend import Row, Transaction
+
+__all__ = [
+    "HELD_SOURCES",
+    "ApprovalAdvance",
+    "ApprovalContinuation",
+    "ApprovalContinuationState",
+    "ApprovalFailure",
+    "ApprovalMemoryTurn",
+    "activate",
+    "all_owners",
+    "checkpoint_memory_exposures",
+    "claim",
+    "create",
+    "delete",
+    "enqueue_unavailable_notice",
+    "failure_of_row",
+    "fence",
+    "for_source",
+    "get",
+    "get_locked",
+    "holds_source_in_room",
+    "may_discard_unavailable",
+    "may_finish",
+    "may_release",
+    "request_failure",
+    "unavailable_notice",
+]
 
 # ``claimed`` is never stored: a ready continuation is claimed by the span its
 # ``claim_span_id`` names, which the span's records own.
@@ -79,6 +106,7 @@ def holds_source_in_room(alias: str) -> str:
 _FAILURE_REASONS = {
     ApprovalFailureKind.ERROR: "Tool approval continuation failed safely.",
     ApprovalFailureKind.USER_STOP: "Tool approval request ended because the reply was stopped.",
+    ApprovalFailureKind.SUPERSEDED_BY_EDIT: "Tool approval request ended because the message was edited.",
     ApprovalFailureKind.RESTART: "Tool approval request ended because MindRoom restarted.",
     ApprovalFailureKind.INTERRUPTED: "Tool approval request ended because the reply was interrupted.",
     ApprovalFailureKind.SHUTDOWN: "Tool approval continuation was interrupted before final delivery and denied safely.",
@@ -186,6 +214,7 @@ def _origin_to_dict(origin: TurnOrigin) -> dict[str, object]:
         "trust": origin.trust.value,
         "acts_for_requester": origin.acts_for_requester,
         "automation_origin": origin.automation_origin,
+        "silent": origin.silent,
         "restrictions": origin.restrictions.to_dict(),
     }
 
@@ -231,6 +260,7 @@ def _origin_from_dict(stored: Mapping[str, object], *, legacy_hook_source: objec
         #   continuation paused before contact turns let another sender's message run for an agent's owner.
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_origin_without_the_acts_for_requester_flag_loads_with_it_unset.
         acts_for_requester=stored.get("acts_for_requester") is True,
+        silent=stored.get("silent") is True,  # TurnOrigin also restores the legacy silent-schedule default.
         automation_origin=automation_origin,
         restrictions=restrictions,
     )
@@ -270,6 +300,11 @@ class ApprovalContinuation:
     team_mode: str | None = None
     request_body: str = ""
     attachment_ids: tuple[str, ...] = ()
+    # Files registered by tools this turn, not incoming attachments or Matrix reply metadata.
+    runtime_attachment_ids: tuple[str, ...] = ()
+    memory_exposures: tuple[tuple[str, str], ...] = ()
+    # None until FINAL is checkpointed; "none" explicitly forbids a conversation write.
+    memory_destination: str | None = None
     mentioned_agents: tuple[str, ...] = ()
     hook_source: str | None = None
     message_received_depth: int = 0
@@ -282,6 +317,8 @@ class ApprovalContinuation:
     turn_id: str = field(kw_only=True)
     history_scope: HistoryScope | None = None
     scheduled_history_budget: ScheduledHistoryBudget | None = None
+    silent_schedule: dict[str, str] | None = None
+    participation_turn: bool = False
     # Who sent and who requested the paused turn, restored for the resumed hooks.
     origin: TurnOrigin = field(kw_only=True)
     memory_prompt: str | None = None
@@ -338,6 +375,13 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         "team_mode": continuation.team_mode,
         "request_body": continuation.request_body,
         "attachment_ids": list(continuation.attachment_ids),
+        "runtime_attachment_ids": list(continuation.runtime_attachment_ids),
+        **({"memory_exposures": continuation.memory_exposures} if continuation.memory_exposures else {}),
+        **(
+            {"memory_destination": continuation.memory_destination}
+            if continuation.memory_destination is not None
+            else {}
+        ),
         "mentioned_agents": list(continuation.mentioned_agents),
         "hook_source": continuation.hook_source,
         "message_received_depth": continuation.message_received_depth,
@@ -349,6 +393,8 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         "scheduled_history_budget": (
             asdict(continuation.scheduled_history_budget) if continuation.scheduled_history_budget is not None else None
         ),
+        "silent_schedule": continuation.silent_schedule,
+        **({"participation_turn": True} if continuation.participation_turn else {}),
         "origin": _origin_to_dict(continuation.origin),
         "memory_prompt": continuation.memory_prompt,
         "memory_thread_history": [
@@ -478,6 +524,20 @@ def _from_rows(
         team_mode=cast("str | None", stored["team_mode"]),
         request_body=cast("str", stored["request_body"]),
         attachment_ids=tuple(cast("list[str]", stored["attachment_ids"])),
+        # LEGACY_COMPAT: Approval continuation contexts without runtime attachment IDs.
+        # Legacy format: stored continuations have attachment_ids but no runtime_attachment_ids key.
+        # Last legacy release: v2026.12.142, the newest when written; the first release with this change writes both.
+        # Handling: absence reads as empty, never inferring access from the paused call's arguments.
+        # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_continuation_has_no_runtime_attachments.
+        runtime_attachment_ids=tuple(cast("list[str]", stored.get("runtime_attachment_ids", []))),
+        # LEGACY_COMPAT: Approval continuations without a memory checkpoint.
+        # Legacy format: context_json has no memory_exposures or memory_destination key.
+        # Last legacy release: v2026.12.390, newest when written; the first release with this change stores
+        #   ordered selector/token pairs and the intended conversation destination before FINAL.
+        # Handling: missing references read as empty; an uncheckpointed FINAL retains live destination selection.
+        # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_continuation_has_no_memory_exposures.
+        memory_exposures=tuple((str(backend), str(token)) for backend, token in stored.get("memory_exposures", ())),
+        memory_destination=cast("str | None", stored.get("memory_destination")),
         mentioned_agents=tuple(cast("list[str]", stored["mentioned_agents"])),
         hook_source=cast("str | None", stored["hook_source"]),
         message_received_depth=int(stored["message_received_depth"]),
@@ -509,6 +569,8 @@ def _from_rows(
         turn_id=cast("str | None", stored.get("turn_id")) or str(row["approval_id"]),
         history_scope=HistoryScope.from_metadata(stored["history_scope"]),
         scheduled_history_budget=budget,
+        silent_schedule=cast("dict[str, str] | None", stored.get("silent_schedule")),
+        participation_turn=stored.get("participation_turn") is True,
         origin=origin,
         memory_prompt=cast("str | None", stored["memory_prompt"]),
         memory_thread_history=tuple(
@@ -675,6 +737,34 @@ def claim(transaction: Transaction, principal_id: str, *, approval_id: str, span
     return claimed is not None
 
 
+def checkpoint_memory_exposures(
+    transaction: Transaction,
+    principal_id: str,
+    continuation: ApprovalContinuation,
+    exposures: tuple[tuple[str, str], ...],
+    destination: str,
+) -> bool:
+    """Save the last reads and intended write destination together before FINAL."""
+    row = transaction.fetchone(
+        "SELECT context_json FROM approval_continuations WHERE principal_id = ? AND approval_id = ?",
+        (principal_id, continuation.approval_id),
+    )
+    if row is None:
+        return False
+    context = json.loads(str(row["context_json"]))
+    context["memory_exposures"] = exposures
+    context["memory_destination"] = destination
+    updated = transaction.fetchone(
+        """
+        UPDATE approval_continuations SET context_json = ?
+        WHERE principal_id = ? AND approval_id = ? AND state = 'ready' AND generation = ? AND claim_span_id = ?
+        RETURNING approval_id
+        """,
+        (_json(context), principal_id, continuation.approval_id, continuation.generation, continuation.claim_span_id),
+    )
+    return updated is not None
+
+
 @dataclass(frozen=True, slots=True)
 class ApprovalAdvance:
     """One claimed generation's next exact pause."""
@@ -688,6 +778,8 @@ class ApprovalAdvance:
     delegation_storage_bindings: dict[str, dict[str, object]] | None = None
     cli_call: dict[str, object] | None = None
     continuation_count: int | None = None
+    runtime_attachment_ids: tuple[str, ...] = ()
+    memory_exposures: tuple[tuple[str, str], ...] = ()
 
     def apply(self, transaction: Transaction, principal_id: str) -> ApprovalContinuation | None:
         """Replace the claimed generation with this next exact pause."""
@@ -700,6 +792,7 @@ class ApprovalAdvance:
         # not become executable in the persist-before-ack crash window.
         state: ApprovalContinuationState = "waiting"
         publication_owner = current.runtime_generation
+        runtime_attachment_ids = tuple(dict.fromkeys((*current.runtime_attachment_ids, *self.runtime_attachment_ids)))
         advanced = replace(
             current,
             run_id=self.run_id,
@@ -719,6 +812,10 @@ class ApprovalAdvance:
             failure=None,
             generation=next_generation,
             cli_call=self.cli_call,
+            runtime_attachment_ids=runtime_attachment_ids,
+            # The resumed tool context already includes every earlier contribution, including repeats.
+            memory_exposures=self.memory_exposures,
+            memory_destination=None,
         )
         updated = transaction.fetchone(
             """

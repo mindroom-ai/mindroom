@@ -11,10 +11,14 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
     from mcp import ClientSession
+    from mcp.client._transport import WriteStream
+    from mcp.shared.message import SessionMessage
 
     from mindroom.mcp.config import MCPServerConfig
     from mindroom.mcp.errors import MCPError
     from mindroom.tool_system.worker_routing import ResolvedWorkerKeyScope
+
+__all__ = ["MCPDiscoveredTool", "MCPOAuthCredentialScope", "MCPOAuthLeaseVersion", "MCPServerCatalog", "MCPServerState"]
 
 
 class _AsyncReadWriteLock:
@@ -72,6 +76,10 @@ class MCPDiscoveredTool:
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None
     title: str | None = None
+    read_only_hint: bool | None = None
+    destructive_hint: bool | None = None
+    idempotent_hint: bool | None = None
+    open_world_hint: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -117,8 +125,9 @@ class MCPServerState:
     call_lock: _AsyncReadWriteLock = field(default_factory=_AsyncReadWriteLock)
     catalog: MCPServerCatalog | None = None
     session: ClientSession | None = None
+    session_write_stream: WriteStream[SessionMessage] | None = None
     session_owner_task: asyncio.Task[None] | None = None
-    session_close_event: asyncio.Event | None = None
+    session_close_request: asyncio.Future[float] | None = None
     semaphore: asyncio.Semaphore = field(init=False)
     connected: bool = False
     stale: bool = False

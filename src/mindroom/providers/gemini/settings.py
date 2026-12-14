@@ -103,15 +103,17 @@ class GeminiSettings:
         return self.client_options["http_options"].get("extra_body") or {}
 
 
+def merge_gemini_headers(*maps: Mapping[str, Any] | None) -> dict[str, str]:
+    """Overlay headers with one spelling per name, as the SDK merges the client and request maps by exact key."""
+    return {_SDK_HEADER_CASING.get(key.lower(), key.lower()): item for key, item in merge_headers(*maps).items()}
+
+
 def _normalized_http_options(value: Mapping[str, Any] | Iterable[tuple[str, Any]] | None) -> dict[str, Any]:
     # SDK HttpOptions is iterable over raw field values, so this also preserves custom SDK transports by identity.
     pairs = value.items() if isinstance(value, Mapping) else value or ()
     options = dict(cast("Iterable[tuple[str, Any]]", pairs))
     if isinstance(headers := options.get("headers"), Mapping):
-        # Use the same spelling for both layers: the SDK patches client defaults with a case-sensitive dict merge.
-        options["headers"] = {
-            _SDK_HEADER_CASING.get(key.lower(), key.lower()): item for key, item in merge_headers(headers).items()
-        }
+        options["headers"] = merge_gemini_headers(headers)
     for name, alias in (
         ("api_version", "apiVersion"),
         ("base_url", "baseUrl"),
@@ -129,4 +131,4 @@ def _normalized_http_options(value: Mapping[str, Any] | Iterable[tuple[str, Any]
     return options
 
 
-__all__ = ["GeminiSettings"]
+__all__ = ["GeminiSettings", "merge_gemini_headers"]

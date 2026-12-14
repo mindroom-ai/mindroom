@@ -7,8 +7,11 @@ import os
 import subprocess
 import sys
 import textwrap
+from importlib import util
 from types import ModuleType
 from typing import TYPE_CHECKING
+
+import pytest
 
 from mindroom.tool_system import plugin_imports
 from mindroom.tool_system.registry import PLUGIN_MODULE_PREFIX
@@ -16,7 +19,17 @@ from mindroom.tool_system.registry import PLUGIN_MODULE_PREFIX
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import pytest
+
+@pytest.mark.parametrize(
+    ("module", "reason"),
+    [(123, "memory_module must be a string"), ("absent.py", "memory module not found")],
+)
+def test_memory_module_uses_manifest_path_validation(tmp_path: Path, module: object, reason: str) -> None:
+    """Reject malformed memory declarations before any imports."""
+    manifest = {"name": "notes", "memory_module": module}
+    (tmp_path / "mindroom.plugin.json").write_text(json.dumps(manifest))
+    with pytest.raises(plugin_imports.PluginValidationError, match=reason):
+        plugin_imports.load_plugin_base(tmp_path)
 
 
 _PLUGIN_PROCESS_SCRIPT = textwrap.dedent(
@@ -32,8 +45,8 @@ _PLUGIN_PROCESS_SCRIPT = textwrap.dedent(
     from mindroom.tool_jobs.authorization import authority_snapshot, locally_allowed, toolkit_authority
     from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_jobs.provenance import function_provenance
-    from mindroom.event_journal import EventJournalStore
-    from mindroom.event_journal.opening import event_journal_sqlite_path
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.event_journal.opening import _event_journal_sqlite_path
     from mindroom.tool_jobs.runtime import BackgroundOutcome, ToolJobRuntime
     from mindroom.tool_system.toolkits import toolkit_function
     from mindroom.tool_system.metadata import get_tool_by_name
@@ -115,7 +128,7 @@ _PLUGIN_PROCESS_SCRIPT = textwrap.dedent(
             return None
 
         statuses = {}
-        journal = EventJournalStore.open_sqlite(event_journal_sqlite_path(storage_root))
+        journal = EventJournalStore.open_sqlite(_event_journal_sqlite_path(storage_root))
         store = journal.tool_jobs(action)
         await store.take_ownership()
         if action == "create":
@@ -258,7 +271,7 @@ def test_prepare_module_installs_package_chain(tmp_path: Path) -> None:
     module_path = package_dir / "tools.py"
     module_path.write_text("VALUE = 42\n", encoding="utf-8")
 
-    module_name = plugin_imports._module_name("demo", plugin_root, module_path)
+    module_name = plugin_imports.module_name("demo", plugin_root, module_path)
     package_names = [
         package_name
         for package_name, _ in plugin_imports._package_chain_names(
@@ -270,7 +283,7 @@ def test_prepare_module_installs_package_chain(tmp_path: Path) -> None:
     ]
 
     try:
-        module, _ = plugin_imports._prepare_module(
+        module, _ = plugin_imports.prepare_module(
             "demo",
             plugin_root,
             module_path,
@@ -313,14 +326,14 @@ def test_prepare_module_restores_package_chain_on_spec_failure(
     ]
     existing_package = ModuleType(package_names[0])
     sys.modules[package_names[0]] = existing_package
-    monkeypatch.setattr(plugin_imports.util, "spec_from_file_location", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(util, "spec_from_file_location", lambda *_args, **_kwargs: None)
 
     try:
-        module_execution = plugin_imports._prepare_module(
+        module_execution = plugin_imports.prepare_module(
             "demo",
             plugin_root,
             module_path,
-            plugin_imports._module_name("demo", plugin_root, module_path),
+            plugin_imports.module_name("demo", plugin_root, module_path),
             PLUGIN_MODULE_PREFIX,
         )
 

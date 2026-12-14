@@ -11,14 +11,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import nio
 import pytest
 
-from mindroom import interactive
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.inbound import maybe_handle_tool_approval_reply
-from mindroom.approval.tool_approval import (
-    ApprovalActionResult,
-    MatrixApprovalAction,
-    shutdown_approval_runtime,
-)
+from mindroom.approval.manager import ApprovalActionResult
+from mindroom.approval.tool_approval import MatrixApprovalAction, shutdown_approval_runtime
 from mindroom.coalescing.batch import PendingEvent, PreparedTurn, requester_coalescing_key
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -28,27 +24,25 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND
-from mindroom.event_journal import (
+from mindroom.event_journal.models import (
     AdmissionResult,
-    DeliveryStage,
     DepartureSource,
     EventClass,
     EventKind,
     InboundEvent,
     MatrixDelivery,
-    ProjectedEvent,
     SemanticConsumer,
 )
+from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.final_delivery import AwaitingApproval
-from mindroom.hooks import (
-    EVENT_REACTION_RECEIVED,
-    HookRegistry,
-    ReactionReceivedContext,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_REACTION_RECEIVED
 from mindroom.ingress_validation import IngressValidator
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_runner import ResponseRunner
 from mindroom.response_sources import Owned, ResponseSources
@@ -68,34 +62,34 @@ from tests.bot_helpers import (
 from tests.bot_helpers import (
     dispatch_reaction_durably as _dispatch_reaction,
 )
-from tests.conftest import (
-    activate_interactive_prompt,
-    approval_transport_for_test,
-    handle_card_response_for_test,
-    initialize_approval_store_for_test,
-    install_relation_lookup,
-    make_ingress_facts,
-    make_matrix_client_mock,
-    record_turn_answered,
-    replace_interactive_selection_handlers,
-    replace_reaction_dispatcher_deps,
-    replace_turn_deps,
-    request_envelope,
-    runtime_paths_for,
-    unwrap_extracted_collaborator,
-)
 from tests.delegation_helpers import ReportTools, ScriptedAgents, registered_report_tool, respond
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.journal_helpers import admit_dispatch_event
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
 from tests.room_settings_helpers import set_room_thread_mode_override
+from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
+from tests.support.approvals import (
+    approval_transport_for_test,
+    handle_card_response_for_test,
+    initialize_approval_store_for_test,
+)
+from tests.support.delivery import install_relation_lookup
+from tests.support.turn_deps import (
+    replace_interactive_selection_handlers,
+    replace_reaction_dispatcher_deps,
+    replace_turn_deps,
+    unwrap_extracted_collaborator,
+)
+from tests.support.turn_inputs import activate_interactive_prompt, make_ingress_facts, request_envelope
+from tests.support.turn_mocks import record_turn_answered
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.hooks.context import ReactionReceivedContext
     from mindroom.matrix.users import AgentMatrixUser
     from mindroom.response_sources import SourceFate
 
@@ -196,9 +190,9 @@ def _claimed_test_selection(
     bot: AgentBot,
     *,
     room_id: str = "!test:localhost",
-) -> tuple[interactive.InteractiveSelection, MessageTarget]:
+) -> tuple[InteractiveSelection, MessageTarget]:
     """Create one interactive selection and its canonical target."""
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question",
         question_text="Choose one",
         selection_key="👍",
@@ -242,7 +236,7 @@ async def _start_selection_response(
 
 def _mock_interactive_claim(
     bot: AgentBot,
-    selection: interactive.InteractiveSelection | None,
+    selection: InteractiveSelection | None,
 ) -> AbstractContextManager[AsyncMock]:
     """Replace one bot's journal-owned interactive claim boundary."""
     return patch.object(
@@ -577,7 +571,7 @@ class TestAgentBot(AgentBotTestBase):
         room.canonical_alias = None
         event = self._make_handler_event("reaction", sender="@user:localhost", event_id="$reaction")
         replace_interactive_selection_handlers(bot, handle=AsyncMock(return_value=False))
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="1",
@@ -589,6 +583,7 @@ class TestAgentBot(AgentBotTestBase):
         with _mock_interactive_claim(bot, selection):
             await _dispatch_reaction(bot, room, event)
 
+        await bot._coalescing_gate.drain_all()
         await bot._response_runner.inbox.drain_inbox_responses()
         assert seen == []
         assert event.event_id not in bot._journal_dispatcher._deferred_reaction_ids
@@ -758,10 +753,12 @@ class TestAgentBot(AgentBotTestBase):
         execute = AsyncMock(side_effect=(OSError("pending write failed"), None))
         with patch.object(bot._interactive_selections, "_execute_admitted_interactive_selection", new=execute):
             await _dispatch_reaction(bot, room, event)
+            await bot._coalescing_gate.drain_all()
             await bot._response_runner.inbox.drain_inbox_responses()
             assert event.event_id in await bot._journal_dispatcher.unsettled_event_ids()
 
             await bot._journal_dispatcher.drain_once()
+            await bot._coalescing_gate.drain_all()
             await bot._response_runner.inbox.drain_inbox_responses()
             bot._journal_dispatcher.start()
             try:
@@ -815,6 +812,7 @@ class TestAgentBot(AgentBotTestBase):
             new=AsyncMock(side_effect=OSError("pending write failed")),
         ):
             await _dispatch_reaction(bot, room, event)
+            await bot._coalescing_gate.drain_all()
             await bot._response_runner.inbox.drain_inbox_responses()
 
         await admit_room_membership(bot.journal_principal(), room.room_id, "leave", source=DepartureSource.LOCAL)
@@ -843,7 +841,7 @@ class TestAgentBot(AgentBotTestBase):
         room.room_id = "!test:localhost"
         room.canonical_alias = None
         event = self._make_handler_event("reaction", sender="@user:localhost", event_id="$reaction")
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="1",
@@ -878,7 +876,7 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
         room = MagicMock(room_id="!test:localhost", canonical_alias=None)
         event = self._make_handler_event("reaction", sender="@user:localhost", event_id="$reaction")
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="👍",
@@ -923,7 +921,7 @@ class TestAgentBot(AgentBotTestBase):
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="👍",
@@ -987,7 +985,7 @@ class TestAgentBot(AgentBotTestBase):
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
         reaction = _reaction_event("👍", "$interactive-reaction")
         message = _message_event("$other-thread-root")
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="👍",
@@ -1054,7 +1052,7 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
         reaction = _reaction_event("👍", "$interactive-reaction")
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="👍",
@@ -1135,7 +1133,9 @@ class TestAgentBot(AgentBotTestBase):
         await asyncio.wait_for(preparation_started.wait(), timeout=1.0)
         assert bot._response_runner.lifecycle_coordinator.has_active_response_for_target(target)
 
-        assert await bot._response_runner.inbox.drain_inbox_responses(cancel_after_seconds=0.01) is False
+        # This checks reservation release, not millisecond shutdown latency.
+        # Allow cancellation and the SQLite recovery proof to finish.
+        assert await bot._response_runner.inbox.drain_inbox_responses(cancel_after_seconds=1.0) is False
         assert not bot._response_runner.lifecycle_coordinator.has_active_response_for_target(target)
 
     @pytest.mark.asyncio
@@ -1828,7 +1828,7 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
         reaction = _reaction_event("👍", "$interactive-reaction")
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="👍",
@@ -1933,7 +1933,7 @@ class TestAgentBot(AgentBotTestBase):
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         bot.client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
         reaction = _reaction_event("👍", "$interactive-reaction")
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="👍",
@@ -1994,7 +1994,7 @@ class TestAgentBot(AgentBotTestBase):
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         bot.client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
         reaction = _reaction_event("👍", "$alias-interactive-reaction", sender=bridge_id)
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="👍",
@@ -2051,7 +2051,7 @@ class TestAgentBot(AgentBotTestBase):
         room.canonical_alias = None
         event = self._make_handler_event("reaction", sender="@user:localhost", event_id="$reaction")
         event.key = "✅"
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Approve?",
             selection_key="✅",
@@ -2488,7 +2488,7 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = make_matrix_client_mock()
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
         event = _reaction_event("👍", "$interactive-reaction", timestamp=2_000)
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$response",
             question_text="Choose",
             selection_key="👍",
@@ -2533,6 +2533,7 @@ class TestAgentBot(AgentBotTestBase):
         unexpected_hooks = _install_reaction_recorder(restarted)
         replace_interactive_selection_handlers(restarted, handle=AsyncMock(return_value=False))
         await restarted._journal_dispatcher.drain_once()
+        await restarted._coalescing_gate.drain_all()
         await restarted._response_runner.inbox.drain_inbox_responses()
 
         assert unexpected_hooks == []

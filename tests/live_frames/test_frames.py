@@ -9,7 +9,10 @@ from pathlib import Path
 import pytest
 
 from mindroom.live_frames import frames
-from mindroom.live_frames.frames import LiveDocs, fitted_tools, live_delta, live_frame, new_publisher_id
+from mindroom.live_frames.frames import LiveDocs, ToolFitCache, fitted_tools, live_delta, live_frame, new_publisher_id
+from mindroom.redaction import REDACTION_FAILED
+from mindroom.tool_jobs.runtime import BackgroundJob, format_job_handle
+from tests.tool_job_helpers import job_owner
 
 _FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "live-frames-v1.json").read_text(encoding="utf-8"))
 
@@ -156,6 +159,51 @@ def test_a_job_handle_result_keeps_its_handle_in_frames() -> None:
     assert json.loads(short_bare["result_preview"]) == minimal
 
 
+@pytest.mark.parametrize("custom_note", [False, True], ids=["generated", "tool-authored"])
+def test_running_job_handle_keeps_progress_when_only_wait_guidance_needs_cutting(custom_note: bool) -> None:
+    """A cut entry drops only generated guidance; a bare entry drops progress too."""
+    job = BackgroundJob(
+        "0123456789abcdef",
+        job_owner(),
+        "run_shell_command",
+        depth=0,
+        progress="Downloading package 2 of 3",
+    )
+    handle = json.loads(format_job_handle(job, wait_guidance=True))
+    if custom_note:
+        handle["note"] += " The package manager verifies checksums next."
+    raw = json.dumps(handle)
+    assert len(raw) > 200
+    tools = ({"type": "tool_call_completed", "tool_name": job.tool_name, "result_preview": raw},)
+    minimal = {"job_id": job.job_id, "tool": job.tool_name, "status": "running"}
+
+    cache = ToolFitCache()
+    (cut,) = fitted_tools(tools, bare=0, cache=cache)
+    (bare,) = fitted_tools(tools, bare=1, cache=cache)
+
+    preview = cut["result_preview"]
+    assert isinstance(preview, str)
+    assert len(preview) <= 200
+    assert json.loads(preview) == (minimal if custom_note else json.loads(format_job_handle(job)))
+    assert cut["clipped"] is True
+    assert json.loads(bare["result_preview"]) == minimal
+
+
+@pytest.mark.parametrize("service", [True, False, "true"])
+def test_compact_job_handles_keep_only_true_service_flags(service: object) -> None:
+    """Both frame fitting and recovery from a truncated result preserve the optional service marker."""
+    minimal = {"job_id": "j1", "tool": "run_shell_command", "status": "running"}
+    raw = json.dumps({**minimal, "service": service, "note": "n" * 300})
+    entry = {"type": "tool_call_completed", "tool_name": "run_shell_command", "result_preview": raw}
+    expected = {**minimal, "service": True} if service is True else minimal
+
+    bare, cut = fitted_tools((entry, entry), bare=1)
+
+    assert json.loads(bare["result_preview"]) == expected
+    assert json.loads(cut["result_preview"]) == expected
+    assert frames.recover_job_handle(raw[:199] + "…", raw) == json.dumps(expected)
+
+
 def test_recover_job_handle_does_not_cache_results(monkeypatch: pytest.MonkeyPatch) -> None:
     """Recovery never retains unredacted tool results in the frame cache."""
     frames._parse_job_handle.cache_clear()
@@ -166,7 +214,7 @@ def test_recover_job_handle_does_not_cache_results(monkeypatch: pytest.MonkeyPat
         minimal = {"job_id": "j1", "tool": "réindex", "status": "running"}
         raw = json.dumps({"summary": "job details", **minimal}).replace('"job_id"', r'"job_\u0069d"')
         assert frames.recover_job_handle(saved, raw) == json.dumps(minimal, ensure_ascii=False)
-        failed = {**minimal, "status": frames.REDACTION_FAILED}
+        failed = {**minimal, "status": REDACTION_FAILED}
         monkeypatch.setattr(frames, "redact_sensitive_data", lambda _: failed)
         assert frames.recover_job_handle(saved, raw) is None
         assert frames._parse_job_handle.cache_info().currsize == currsize

@@ -14,6 +14,8 @@ from mindroom.tool_system.declarations import ConfigField, SetupType, ToolCatego
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tools.native_helpers import error_json, format_http_error
 
+__all__ = ["zoom_tools"]
+
 _ZOOM_OAUTH_URL = "https://zoom.us/oauth/token"
 _ZOOM_API_BASE = "https://api.zoom.us/v2"
 _ZoomReadAction = Literal["get_meeting", "list_meetings", "get_upcoming_meetings", "get_meeting_recordings"]

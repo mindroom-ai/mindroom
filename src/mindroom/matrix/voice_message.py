@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+__all__ = ["PreparedVoiceAudio", "can_prepare_voice_audio", "prepare_voice_audio_bytes"]
+
 _MEDIA_COMMAND_TIMEOUT_SECONDS = 30
 # MSC3246 asks senders for 30 to 120 waveform entries; the unstable
 # org.matrix.msc1767.audio block that clients read uses levels from 0 to 1024.

@@ -32,7 +32,7 @@ from mindroom.tool_system.tool_schema import tool_parameters
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from mindroom.event_journal import ScheduledCall, ScheduledCallRefusal
+    from mindroom.event_journal.scheduled_approvals import ScheduledCall, ScheduledCallRefusal
     from mindroom.tool_system.invocation import ToolCall, ToolCallContext, ToolMiddleware, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
@@ -162,6 +162,8 @@ def unschedulable_reason(
         return f"`{tool_name}` needs live input or conversation control, so it cannot run as a scheduled call"
     if function.require_explicit_approval:
         return f"`{tool_name}` requires explicit in-turn approval, so it cannot run as a scheduled call"
+    if function.reviews_in_job:
+        return f"`{tool_name}` requires a live managed conversation job, so it cannot run as a scheduled call"
     return None
 
 
@@ -235,8 +237,9 @@ async def run_scheduled_call(  # noqa: PLR0911 - one refusal per broken conditio
     # The approval is spent; a call interrupted from here leaves its outcome unknown and is never retried.
     # The run's tool-call policy owns every synchronous body the call starts until it finishes. The reply shows only
     # this runner's call, never the stored call or its arguments, so its hooks read it as hidden.
+    # The reply reports the stored call's result; it cannot replace the approved action.
     async with owned_sync_tool_completion():
-        with tool_runtime_context(replace(context, tool_calls_shown=False)):
+        with tool_runtime_context(replace(context, tool_calls_shown=False, _matrix_reply_available=False)):
             result = await run_tool_call(
                 function,
                 json.loads(arguments_text),

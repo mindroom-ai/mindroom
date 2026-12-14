@@ -15,6 +15,12 @@ vi.mock("@/components/ui/use-toast", () => ({
   useToast: () => ({ toast: mockToast }),
 }));
 
+// ModelAccounts owns its own request tests; this suite uses ordered raw-editor fetch mocks.
+vi.mock("@/connections/ModelAccounts", () => ({
+  ModelAccounts: ({ shared }: { shared: boolean }) =>
+    shared ? <div data-testid="shared-model-connections" /> : null,
+}));
+
 // The egress panel has its own tests and fetches on mount, which would consume
 // the ordered fetch mocks below. Only the tests of the whole page ask for the real one.
 const realPanel = vi.hoisted(() => ({ wanted: false }));
@@ -251,11 +257,17 @@ describe("Credentials", () => {
 
     const error = await screen.findByText("Failed to load");
     const panel = screen.getByTestId("egress-broker");
+    const connections = screen.getByTestId("shared-model-connections");
     const raw = screen.getByRole("heading", {
       name: "Raw credential payloads (advanced)",
     });
     expect(
-      panel.compareDocumentPosition(raw) & Node.DOCUMENT_POSITION_FOLLOWING,
+      panel.compareDocumentPosition(connections) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      connections.compareDocumentPosition(raw) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     expect(
       raw.compareDocumentPosition(error) & Node.DOCUMENT_POSITION_FOLLOWING,

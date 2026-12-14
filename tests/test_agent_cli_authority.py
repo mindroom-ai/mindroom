@@ -26,8 +26,9 @@ from mindroom.agent_cli.session import (
     cli_turn_owner,
 )
 from mindroom.agent_loop.spec import RunContext
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, RoomConfig
 from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import RuntimePaths
@@ -46,18 +47,18 @@ from tests.access_schema_support import (
     with_responder_access,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    bind_runtime_paths,
-    gc_paused,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    runtime_paths_for,
-)
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
     agent_cli_api,
     settled_receipt,
 )
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+)
+from tests.support.common import gc_paused
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -66,7 +67,7 @@ if TYPE_CHECKING:
     from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.agent_cli.turn import LiveTurnTools
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
-    from mindroom.tool_system.toolkits import AdaptedToolkit
+    from mindroom.tool_system.tool_function import AdaptedToolkit
 
 
 def _runtime_context(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = None) -> ToolRuntimeContext:
@@ -92,7 +93,7 @@ def _runtime_context(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = 
         make_test_tool_runtime_context(
             agent_name="helper",
             target=MessageTarget(
-                room_id="!room:example.test",
+                room_id="!room-a:example.test",
                 source_thread_id="$thread:example.test",
                 resolved_thread_id="$thread:example.test",
                 reply_to_event_id="$reply:example.test",
@@ -118,7 +119,7 @@ def _turn_context() -> ResponseTurnContext:
         run_id="generation-1",
         correlation_id="correlation-1",
         reply_to_event_id="$reply:example.test",
-        room_id="!room:example.test",
+        room_id="!room-a:example.test",
         thread_id="$thread:example.test",
         requester_id="@alice:example.test",
         matrix_run_metadata=None,
@@ -585,14 +586,11 @@ async def test_toolkit_typo_suggestions_follow_live_membership(tmp_path: Path) -
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-async def test_unrelated_approval_reload_allows_prepared_singleton_shorthand_but_refuses_deferred(
+async def test_unrelated_approval_reload_allows_prepared_descriptions_but_refuses_deferred(
     tmp_path: Path,
 ) -> None:
     runtime = _runtime_context(tmp_path)
-    current = runtime.config.model_copy(deep=True)
-    current.tool_approval.rules = [
-        ApprovalRuleConfig(match="google_drive_*", agents="other_agent", action="require_approval"),
-    ]
+    current = runtime.config
     runtime = replace(
         runtime,
         orchestrator=ready_runtime(runtime.config, runtime.runtime_paths),
@@ -603,7 +601,21 @@ async def test_unrelated_approval_reload_allows_prepared_singleton_shorthand_but
     def attachment() -> str:
         return "ok"
 
-    await catalog.prepare([adapt_toolkit(Toolkit(name="attachments", tools=[attachment]), key="attachments")])
+    def google_drive_read() -> str:
+        return "contents"
+
+    def google_drive_list() -> str:
+        return "items"
+
+    await catalog.prepare(
+        [
+            adapt_toolkit(Toolkit(name="attachments", tools=[attachment]), key="attachments"),
+            adapt_toolkit(
+                Toolkit(name="google_drive", tools=[google_drive_read, google_drive_list]),
+                key="google_drive",
+            ),
+        ],
+    )
 
     factory_calls = 0
 
@@ -616,6 +628,10 @@ async def test_unrelated_approval_reload_allows_prepared_singleton_shorthand_but
     async with response_cli_lifetime() as lifetime:
         owner = _bound_owner(catalog, lifetime, tmp_path, reload_ends_run=True)
         async with owner._window("bash") as window:
+            current = runtime.config.model_copy(deep=True)
+            current.tool_approval.rules = [
+                ApprovalRuleConfig(match="google_drive_*", agents="other_agent", action="require_approval"),
+            ]
             explicit = await owner.operation(
                 window=window,
                 operation=ToolDescribeOperation(
@@ -630,6 +646,15 @@ async def test_unrelated_approval_reload_allows_prepared_singleton_shorthand_but
             )
             assert (explicit["toolkit"], explicit["function"]) == ("attachments", "attachment")
             assert (shorthand["toolkit"], shorthand["function"]) == ("attachments", "attachment")
+
+            grouped = await owner.operation(
+                window=window,
+                operation=ToolDescribeOperation(operation="tools.describe", toolkit="google_drive"),
+            )
+            assert grouped["toolkit"] == "google_drive"
+            functions = grouped["functions"]
+            assert isinstance(functions, list)
+            assert [function["function"] for function in functions] == ["google_drive_list", "google_drive_read"]
             assert owner.control_calls == []
 
             with pytest.raises(CliCatalogReloadedError, match="configuration was reloaded"):
@@ -640,3 +665,51 @@ async def test_unrelated_approval_reload_allows_prepared_singleton_shorthand_but
 
     assert factory_calls == 0
     assert [call.tool_name for call in owner.control_calls] == [CONFIG_RELOAD_CALL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
+@pytest.mark.parametrize("edit", ["presentation", "unrelated_room", "delegated_unrelated_room"])
+async def test_minimal_turn_cli_call_survives_non_catalog_reloads(tmp_path: Path, edit: str) -> None:
+    """An active minimal turn keeps its prepared tools after edits unrelated to its authority."""
+    runtime = _runtime_context(tmp_path)
+    runtime.config.agents["helper"].rooms = [runtime.room_id, "!room-b:example.test"]
+    current = with_responder_access(runtime.config, "helper", users=[runtime.requester_id])
+    runtime = replace(
+        runtime,
+        orchestrator=ready_runtime(runtime.config, runtime.runtime_paths),
+        config_provider=lambda: current,
+        parent_turn_id="parent-turn" if edit == "delegated_unrelated_room" else None,
+    )
+    reloaded = current.model_copy(deep=True)
+    if edit == "presentation":
+        reloaded.timezone = "America/Los_Angeles"
+        reloaded.judgments["fast"] = LLMJudgmentConfig(provider="llm", model="default")
+        reloaded.rooms["lobby"] = RoomConfig(display_name="Lobby")
+        reloaded.defaults.markdown = False
+        reloaded.defaults.num_history_messages = 20
+    else:
+        reloaded.agents["helper"].rooms.remove("!room-b:example.test")
+    catalog = _catalog(runtime)
+
+    def calculate() -> str:
+        return "42"
+
+    await catalog.prepare([adapt_toolkit(Toolkit(name="calculator", tools=[calculate]), key="calculator")])
+    async with response_cli_lifetime() as lifetime:
+        owner = _bound_owner(catalog, lifetime, tmp_path, reload_ends_run=True)
+        async with owner._window("bash") as window:
+            for config in (runtime.config, reloaded):
+                current = config
+                receipt = await owner.operation(
+                    window=window,
+                    operation=ToolCallOperation(
+                        operation="tools.call",
+                        call_id=uuid4(),
+                        toolkit="calculator",
+                        function="calculate",
+                    ),
+                )
+                receipt = await settled_receipt(owner, receipt["call_id"])
+                assert (receipt["status"], receipt["outcome"]) == ("completed", "42")
+                assert owner.control_calls == []

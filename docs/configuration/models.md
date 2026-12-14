@@ -14,7 +14,7 @@ The same model can have different IDs on different providers; check the [OpenAI]
 - `bedrock_claude` - Anthropic Claude models on Amazon Bedrock
 - `azure` - OpenAI models through Azure OpenAI deployments
 - `openai` - GPT models and OpenAI-compatible endpoints
-- `codex` or `openai_codex` - OpenAI models available through a local Codex CLI ChatGPT login
+- `codex` or `openai_codex` - OpenAI models available through a ChatGPT sign-in for Codex
 - `kimi` or `kimi_code` - Kimi models available through a local Kimi Code CLI login
 - `claude_code` - Claude models on your own Claude subscription, through a local Claude Code sign-in
 - `github_copilot` or `copilot` - models available to a GitHub Copilot account
@@ -31,10 +31,14 @@ The same model can have different IDs on different providers; check the [OpenAI]
 
 Letter case, surrounding spaces, and `-` versus `_` do not matter, so `Llama-CPP` means `llama_cpp`.
 A `provider` value that does not match one of these fails config load with an error that names the model and lists these values, even when no agent uses that model.
-Config load and `mindroom config validate` also fail, naming each reference, when an agent, a team, or the router (including the implicit `default` an entity without a `model` uses), a `room_models` or `room_thread_summary_models` entry, `defaults.thread_summary_model`, or `voice.intelligence.model` while voice is enabled names a model that `models` does not define.
+Config load and `mindroom config validate` also fail, naming each reference, when an agent, a team, or the router (including the implicit `default` an entity without a `model` uses), a `room_models` or `room_thread_summary_models` entry, `defaults.thread_summary_model`, `defaults.composer_edit_model`, or `voice.intelligence.model` while voice is enabled names a model that `models` does not define.
 
 To generate a starter config for one provider, use `mindroom config init --provider <preset>` (see [Getting Started](../getting-started.md)).
 The [macOS app's local model setup](../installation/macos-app.md#local-ai-models) downloads and runs models with one click, with hardware recommendations including Qwen3.8 27B when memory permits.
+
+For MindRoom Chat's composer edits, set `defaults.composer_edit_model` to a model name or `name@level` to choose which model receives the draft text, surrounding draft context, and any rewrite instruction.
+The setting is optional and defaults to `null`, which uses `default` if configured; composer edits follow the `chat` [AI policy](../ai-policy.md).
+Composer edits count toward the signed-in user's [budget](../budgets.md); at the cap they use the configured budget fallback.
 
 ## Model Config Fields
 
@@ -49,8 +53,8 @@ The [macOS app's local model setup](../installation/macos-app.md#local-ai-models
 | `host` | No | `null` | Host URL for self-hosted models (e.g., Ollama) |
 | `api_key` | No | `null` | Model-specific API key used instead of the provider's shared key; equivalent to `extra_kwargs.api_key` |
 | `extra_kwargs` | No | `null` | Additional provider-specific parameters (see [Extra Kwargs](#extra-kwargs)) |
-| `context_window` | No | `null` | Provider context window in tokens, at least 1; budgets history replay and compaction (see [Context Window](history.md#context-window)); a `compaction.model` or `compaction.fallback_model` needs its own value |
-| `pricing` | No | `null` | Prices in USD per million tokens for [Budgets](../budgets.md) and [reply costs](../usage.md#reply-cost): `input` and `output` (both required), plus `cache_read` and `cache_write`, which default to the `input` price; set `cache_write` for Claude models, whose cache writes cost more than input |
+| `context_window` | No | `null` | Provider context window in tokens, at least 1; budgets history replay and compaction (see [Context Window](history.md#context-window)); a `compaction.model` needs its own value |
+| `pricing` | No | `null` | Prices in USD per million tokens for [Budgets](../budgets.md) and [reply costs](../usage.md#reply-cost): `input` and `output` (both required), plus `cache_read` and `cache_write`, which default to the `input` price; set `cache_write` for Claude models, whose cache writes cost more than input; optional [`tiers`](#long-context-pricing) set long-context rates |
 | `stream_idle_timeout_seconds` | No | `null` | Seconds a streamed request may go without a provider event before it counts as stalled, at least 0; `0` disables the limit (see [Stalled Streams](#stalled-streams)) |
 | `reasoning` | No | `null` | Reasoning levels the model offers: `levels` (non-empty, no repeats) and `default` (one of `levels`), each one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (see [Reasoning Levels](#reasoning-levels)) |
 | `fallbacks` | No | `[]` | Other model names under `models:`, in order, to answer with when this model's provider cannot serve a request; no repeats, no self-reference, no cycles (see [Fallback Models](#fallback-models)) |
@@ -63,7 +67,7 @@ It may contain only letters, digits, `:`, `_`, and `-`, so a key such as `gpt-6.
 models:
   default:
     provider: openai
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
     display_name: Quick helper
     icon: icons/helper.png
 ```
@@ -72,6 +76,28 @@ A local `icon` must be a PNG, JPEG, WebP, or GIF image of at most 1 MiB inside t
 A missing, unreadable, unsupported, or out-of-directory image falls back to the client's provider icon and does not prevent startup.
 External image URLs are not fetched.
 Blank `display_name` or `icon` values count as unset.
+
+### Long-context pricing
+
+Set `pricing.tiers` if the provider changes prices above a prompt length. For example:
+
+```yaml
+pricing:
+  input: 2
+  output: 8
+  cache_read: 0.2
+  cache_write: 2.5
+  tiers:
+    - above_input_tokens: 100000
+      input: 4
+      output: 12
+      cache_read: 0.4
+      cache_write: 5
+```
+
+Thresholds must be unique positive integers and may be listed in any order. Prompt tokens include cache reads and writes. At exactly `100000` tokens the request still uses base rates; at `100001` it uses the tier rates for the **whole request**, including output. With multiple tiers, the highest threshold exceeded wins.
+Each tier sets `input` and `output` and must explicitly set any cache rate that the base prices specify. Other omitted cache rates default to that tier's input price.
+The model choices shown by `run_subagent` and `workflow_write` include these thresholds and rates.
 
 ## Configuration Examples
 
@@ -91,7 +117,7 @@ models:
   # OpenAI
   gpt:
     provider: openai
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
     context_window: 1050000
 
   # Google Gemini (both 'google' and 'gemini' work as provider names)
@@ -161,6 +187,9 @@ models:
 MindRoom's own model clients, except `google`, `ollama`, and `synthetic`, verify an HTTPS endpoint's certificate against the operating system's trust store, as do downloads of media that tools return as URLs, OpenAI embeddings, avatar generation, and the OpenAI speech requests of voice calls and outgoing voice messages, so a private CA installed in that store is trusted.
 Setting `SSL_CERT_FILE` or `SSL_CERT_DIR` in the process environment replaces that store, so the file or directory must hold the public CAs too, for example the system CA bundle with the private CA appended.
 An `SSL_CERT_DIR` must be a hashed directory, as `c_rehash` or `openssl rehash` creates.
+
+If the primary runtime uses an outbound proxy for media downloads, configure that proxy to refuse private and other non-public addresses.
+MindRoom checks each destination before passing its hostname to the proxy, but the proxy resolves it again when connecting.
 
 Azure, Bedrock, Codex, and Kimi examples are in their own sections below.
 Claude Fable 5.2 uses `claude-fable-5-2` on Anthropic and Vertex AI and `anthropic/claude-fable-5.2` on `provider: openrouter`.
@@ -275,14 +304,14 @@ The endpoint must support the selected API.
 models:
   astra:
     provider: openai
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
     api: responses
     extra_kwargs:
       base_url: http://localhost:4000/v1
       reasoning_effort: high
 ```
 
-[GPT-6.2 Astra, GPT-6.2 Sol, and GPT-6.1 Terra require Responses for function calling](https://developers.openai.com/api/docs/guides/latest-model), and GPT-6 Luna supports function calling in Chat Completions only with `reasoning_effort: none`.
+[GPT-6.3 Astra, GPT-6.2 Sol, and GPT-6.1 Terra require Responses for function calling](https://developers.openai.com/api/docs/guides/deployment-checklist#choose-a-model-for-the-workload), and GPT-6 Luna supports function calling in Chat Completions only with `reasoning_effort: none`.
 Through a proxy or custom alias, set `api: responses` for GPT-6 models, or tool calls on Astra, Sol, Terra, and Luna fail at their default reasoning effort.
 Set `extra_kwargs.reasoning_effort` or `extra_kwargs.reasoning` only when you want to customize reasoning.
 A reply shows the model's reasoning while it thinks only when the model requests a reasoning summary, with `extra_kwargs.reasoning_summary: auto` or `extra_kwargs.reasoning: {summary: auto}`.
@@ -313,19 +342,24 @@ To keep the key out of YAML, omit `extra_kwargs.api_key` and save the key in thi
 
 ## Codex Models with ChatGPT Login
 
-Use `provider: codex` to call models through an authenticated local Codex CLI session instead of the billed OpenAI API.
-Run `codex login` first so `~/.codex/auth.json` contains ChatGPT OAuth tokens; MindRoom refreshes the access token as needed.
+Use `provider: codex` to call models through a ChatGPT sign-in instead of the billed OpenAI API.
+`extra_kwargs.auth_scope` is `shared` by default: requests from users and agents using shared models consume the connected ChatGPT account's Codex plan limits.
+Set it to `user` for [personal sign-ins in Connections](../connections-portal.md#model-accounts), which never fall back to shared credentials.
+For shared models, MindRoom uses an explicit `extra_kwargs.codex_home` first, then an administrator's shared dashboard connection, then the server's Codex CLI login (`CODEX_HOME` or `~/.codex`).
+Set `CODEX_HOME` in the process environment or the `.env` beside `config.yaml` to change the host fallback; `~` prefixes are expanded.
+In the Admin Dashboard, open **Credentials → Shared Model Connections** and choose **Connect Codex** or **Reconnect**, then enter the displayed code on OpenAI's sign-in page.
+A saved dashboard login blocks host fallback even if it needs to be reconnected; **Disconnect** removes only that dashboard login and restores the host fallback if one exists.
+Models pointing at a custom Codex endpoint never use the dashboard login.
 Model access and usage limits depend on the logged-in ChatGPT account, so check the [current Codex model catalog](https://developers.openai.com/codex/models).
 
 | Model | Model ID | Best fit |
 |-------|----------|----------|
 | GPT-6.2 Sol | `gpt-6.2-sol` | Near-Astra reasoning for long-running work; the starter default |
-| GPT-6.2 Astra | `gpt-6.2-astra` | The hardest end-to-end reasoning and agentic work |
+| GPT-6.3 Astra | `gpt-6.3-astra` | The hardest end-to-end reasoning and agentic work |
 | GPT-6.1 Terra | `gpt-6.1-terra` | Fast everyday coding, writing, screenshots, and computer use |
 | GPT-6 Luna | `gpt-6-luna` | Efficient, high-volume work such as summaries and routing |
 
 Older or preview slugs work when the account exposes them, the form `openai-codex/gpt-6.2-sol` is accepted, and the legacy `gpt-5.6` alias maps to `gpt-5.6-sol`.
-If Codex state lives outside `~/.codex`, set `CODEX_HOME` in the `.env` beside `config.yaml` or the process environment, or `extra_kwargs.codex_home`; `~` prefixes are expanded.
 `mindroom config init --provider codex` generates this config (see [CLI](../cli.md)):
 
 ```yaml
@@ -339,7 +373,7 @@ models:
       reasoning_effort: medium
   astra:
     provider: codex
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
     display_name: Astra
     context_window: 258000
     extra_kwargs:
@@ -360,7 +394,7 @@ defaults:
 ```
 
 Use `258000` as the context window: it fits the Codex window of every model above, which is smaller than the OpenAI API window.
-Set reasoning effort with `extra_kwargs.reasoning_effort`; GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Terra, and GPT-6 Luna accept `low`, `medium`, `high`, `xhigh`, and `max`.
+Set reasoning effort with `extra_kwargs.reasoning_effort`; GPT-6.2 Sol, GPT-6.3 Astra, GPT-6.1 Terra, and GPT-6 Luna accept `low`, `medium`, `high`, `xhigh`, and `max`.
 Codex models ask for a reasoning summary (`auto`, as the Codex CLI does) unless `extra_kwargs.reasoning_summary` or `extra_kwargs.reasoning.summary` sets another, so a reply shows the model's reasoning while it thinks.
 Codex clients also offer Ultra for Sol, Astra, and Terra, but Ultra's Codex-managed subagents are not available through MindRoom.
 The provider supports text and image input with text output; transcription, text-to-speech, and realtime speech are not supported.
@@ -451,7 +485,7 @@ The provider supports text and image input; the model is told when an audio, vid
 Use [reasoning levels](#reasoning-levels) to select effort with a model reference like `opus@high`.
 These conversations do not appear in Claude Code's own session history.
 MindRoom runs at most 8 Claude Code processes at a time; while all 8 are answering, another reply is retried and fails if none finishes meanwhile.
-[`mindroom doctor`](../cli.md#doctor) starts Claude Code without sending it a prompt to check the installation and sign-in.
+[`mindroom doctor`](../cli.md#doctor) checks the Claude Code installation and sign-in without sending a prompt, and installs the Claude Agent SDK if it's missing and auto-install is enabled.
 
 A reply fails with a message that names the fix in these cases:
 
@@ -486,7 +520,7 @@ The route sends text and images. Tools and approvals stay with MindRoom; Copilot
 `extra_kwargs.reasoning_effort` defaults to the selected model's setting. You can set `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` when the model supports it.
 Leave `extra_kwargs.reasoning_effort` unset with `id: auto`.
 [`mindroom config init --provider github_copilot`](../cli.md#config-init) (alias `copilot`) generates a starter config with `id: auto` for Copilot Free and paid plans.
-[`mindroom doctor`](../cli.md#doctor) checks authentication, model access, and the configured reasoning effort without sending a prompt or installing the SDK.
+[`mindroom doctor`](../cli.md#doctor) checks authentication, model access, and the configured reasoning effort without sending a prompt, and installs the Copilot SDK if it's missing and auto-install is enabled.
 
 ## OpenRouter Provider Routing
 
@@ -586,7 +620,7 @@ Changing `seed` changes the response length, split point, and tool-call choice, 
 ## Claude Through OpenRouter
 
 Use `provider: anthropic` with OpenRouter's Messages endpoint and set `context_window` to enable planning for Claude [native compaction](history.md#native-compaction).
-Use Anthropic's ID (`claude-opus-5-5`), not OpenRouter's slug (`anthropic/claude-opus-5.5`), so MindRoom selects the correct Claude capabilities.
+MindRoom detects the same Claude capabilities from Anthropic's ID (`claude-opus-5-5`) and OpenRouter's slug (`anthropic/claude-opus-5.5`).
 Set `base_url` to `https://openrouter.ai/api` without `/v1` because the Anthropic SDK appends it.
 Always set a model-specific OpenRouter `api_key`; without it, MindRoom can send your shared Anthropic key to OpenRouter.
 Any `ANTHROPIC_CUSTOM_HEADERS` are also sent to OpenRouter, even with a model-specific key.
@@ -610,7 +644,7 @@ models:
 
 Use `provider: openrouter` with `api: responses` to send requests to OpenRouter's Responses endpoint (`https://openrouter.ai/api/v1`).
 MindRoom uses the shared OpenRouter credential, including `OPENROUTER_API_KEY` or `OPENROUTER_API_KEY_FILE`, unless you set a model-specific `api_key`.
-Use an `openai/` GPT model ID (GPT-5.3 Codex, GPT-5.4, or GPT-6) and set `context_window` to enable planning for [native compaction](history.md#native-compaction).
+Use an `openai/` GPT model ID (GPT-5.3 Codex, GPT-5.4, or GPT-6 and later) and set `context_window` to enable planning for [native compaction](history.md#native-compaction).
 Omit `api` or set `api: chat_completions` to keep using Chat Completions and text compaction.
 
 Existing configs with `provider: openai`, `api: responses`, and `extra_kwargs.base_url: https://openrouter.ai/api/v1` still work.
@@ -659,8 +693,9 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 
 | Provider | Accepted keys |
 |----------|---------------|
-| `zai`, `llama_cpp` (standard Chat Completions keys) | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_completion_tokens`, `max_tokens`, `metadata`, `organization`, `presence_penalty`, `reasoning_effort`, `request_params`, `seed`, `service_tier`, `stop`, `store`, `strict_output`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user`, `verbosity` |
-| `openai` with Chat Completions | The Chat Completions keys, plus `prompt_cache_options`, `prompt_cache_retention` |
+| `zai` (standard Chat Completions keys) | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_completion_tokens`, `max_tokens`, `metadata`, `organization`, `presence_penalty`, `reasoning_effort`, `request_params`, `seed`, `service_tier`, `stop`, `store`, `strict_output`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user`, `verbosity` |
+| `llama_cpp` | The Chat Completions keys, plus `replay_reasoning_content` |
+| `openai` with Chat Completions | The Chat Completions keys, plus `prompt_cache_options`, `prompt_cache_retention`, `replay_reasoning_content` |
 | `azure` | The Chat Completions keys, plus `api_version`, `azure_endpoint`, `azure_deployment`, and `azure_ad_token` |
 | `openrouter` with Chat Completions | The Chat Completions keys, plus `models` and `extended_cache_time` |
 | `deepseek` | The Chat Completions keys, plus `use_thinking` |
@@ -668,7 +703,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `groq` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_tokens`, `presence_penalty`, `request_params`, `seed`, `stop`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user` |
 | `cerebras` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `max_completion_tokens`, `parallel_tool_calls`, `repetition_penalty`, `request_params`, `strict_output`, `temperature`, `timeout`, `top_k`, `top_p` |
 | `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
-| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `codex_home`, `default_instructions`, `prompt_cache_key`, and `session_id` |
+| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `default_instructions`, `prompt_cache_key`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
 | `claude_code` | `api_key`, `cli_path`, `effort` |
 | `github_copilot` | `api_key`, `cli_path`, `reasoning_effort` |
@@ -678,6 +713,8 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `ollama` | `api_key`, `client_params`, `format`, `keep_alive`, `options`, `request_params`, `think`, `timeout` |
 | `synthetic` | `chars_per_second`, `chunk_chars`, `max_response_chars`, `min_response_chars`, `seed`, `tool_call_probability` (see [Built-In Synthetic Model](#built-in-synthetic-model)) |
 
+The `replay_reasoning_content` boolean sends stored assistant `reasoning_content` in Chat Completions message history, including tool-call turns.
+It defaults to `true` on `llama_cpp` and `false` on `openai` Chat Completions; omit it or set it to `null` to use the route's default.
 On `deepseek`, `use_thinking`, a boolean that defaults to `true`, runs requests in DeepSeek's thinking mode, where the model reasons before it answers; set it to `false` to answer without thinking.
 An `ollama` model's `think` turns a thinking model's reasoning on (`true`) or off (`false`), or sets its effort (`low`, `medium`, or `high`) on models that take a level; unset leaves the choice to Ollama.
 A `google` or `gemini` model's `search: true` grounds its answers with Google Search, and search with tools needs a Gemini 3 or later model name on the Gemini API, such as `gemini-4-hydrogen`: there the agent keeps its tools beside search, while other models, aliases such as `gemini-flash-latest`, and every Vertex AI model use search alone, in place of the agent's tools.
@@ -690,8 +727,8 @@ Some models reject sampling controls:
 
 - Claude API version `2026-10-21`, which MindRoom sends on Anthropic, Bedrock, and Vertex requests, rejects `temperature`, `top_p`, and `top_k` on every model, so MindRoom omits them there, from `request_params` too, and logs a warning once per model that sets them; a Claude model's `extra_kwargs` still accepts them, and they have no effect.
   Bedrock serves `2026-10-21` only for Claude 4.7 and later, so a `bedrock_claude` model older than 4.7, such as `anthropic.claude-haiku-4-5`, keeps API version `2023-06-01` and its sampling controls.
-- MindRoom also omits those controls for direct Gemini 4 Neon, Carbon, Argon, and Hydrogen, Gemini 3.8 Flash, Gemini 3.6 Flash, and Gemini 3.5 Flash-Lite requests.
-- [GPT-6.2 Astra and GPT-6.2 Sol do not support `temperature`, `top_p`, or `top_logprobs`](https://developers.openai.com/api/docs/guides/latest-model#update-api-and-model-parameters), and GPT-6.1 Terra and GPT-6 Luna reject them unless reasoning effort is `none`; leave them out of these models' `extra_kwargs`.
+- MindRoom also omits those controls for direct Gemini 3.6 and later, plus Gemini 3.5 Flash-Lite.
+- [GPT-6.3 Astra and GPT-6.2 Sol do not support `temperature`, `top_p`, or `top_logprobs`](https://developers.openai.com/api/docs/guides/deployment-checklist#choose-a-model-for-the-workload), and GPT-6.1 Terra and GPT-6 Luna reject them unless reasoning effort is `none`; leave them out of these models' `extra_kwargs`.
 
 ## Prompt Caching
 
@@ -778,7 +815,11 @@ Before each retry it waits as long as the provider's `Retry-After` or Azure's `r
 SDK retry settings in `client_params`, such as `max_retries` or Gemini's `http_options.retry_options`, have no effect; the Gemini SDK still resends on its own after a dropped connection and during a file upload's transfer.
 A request that still fails ends the turn, if no eligible fallback answers, with "⏱️ Rate limit reached — <model> hit <provider>'s rate limit. Try again shortly." for a rate limit, "⏰ Network error or timeout — The model request failed with a network error or timeout. If this keeps happening, check the MindRoom host's internet connection." when a network error or timeout interrupts the request (a timeout, DNS failure, or refused or dropped connection), or "⚠️ <provider> unavailable — <model> could not complete the reply. Try again shortly." (with the HTTP 5xx status code when known) otherwise.
 A request larger than the account's tokens-per-minute limit, which OpenAI rejects as "Request too large", is not retried, since only a smaller request can pass; if no eligible fallback answers, it ends the turn with "⚠️ Request too large for rate limit — This request exceeded the account's tokens-per-minute limit. Compact the thread or start a new one."
-A request that OpenAI, Anthropic, Gemini, or Moonshot refuses because the account has no credit left or reached its monthly spend or usage limit, that Z.ai refuses because the account has no balance or its plan or package expired, that OpenRouter refuses because the key reached its credit limit, or that any provider answers with HTTP `402 Payment Required` is not retried either, and if no eligible fallback answers the turn ends with "💳 Account quota reached — <provider> rejected this request because the account's quota or credits are exhausted. Add credit, renew the plan, or raise the spending limit, then try again." The provider's own message is in the `agent_error` log line, which carries `error_code` `quota_exhausted`.
+A request that OpenAI, Anthropic, Gemini, or Moonshot refuses because the account has no credit left or reached its monthly spend or usage limit, that Z.ai refuses because the account has no balance or its plan or package expired, or that OpenRouter refuses because the key reached its credit limit is not retried either.
+Neither a proxy's HTTP `400` budget refusal nor an HTTP `402 Payment Required` response is retried.
+If no eligible fallback answers, the turn ends with "💳 Account quota reached — <provider> rejected this request because the account's quota or credits are exhausted. Add credit, renew the plan, or raise the spending limit, then try again."
+The reply may also include redacted provider details, such as which spending budget was exhausted.
+The `agent_error` log line records the redacted error `repr` and carries `error_code` `quota_exhausted`.
 
 ## Stalled Streams
 
@@ -806,7 +847,7 @@ models:
     stream_idle_timeout_seconds: 1800  # longest wait for a queued request plus model load
   deep_thinker:
     provider: openrouter
-    id: openai/gpt-6.2-astra
+    id: openai/gpt-6.3-astra
     stream_idle_timeout_seconds: 0  # never cut off long silent reasoning
 ```
 
@@ -828,11 +869,15 @@ models:
     id: anthropic.claude-opus-5-5
 ```
 
-A request moves to the next model when its provider reports a reached quota, credit, or usage limit (such as a Claude subscription or Codex plan limit), stays rate limited or unavailable after its automatic retries, or has no working sign-in or key.
-It never moves on an invalid request, a conversation larger than the context window, a safeguard refusal, or a reply the user stopped, since another model would fail the same way.
-A request switches models only before it has streamed any text or tool call, so nothing is written or run twice; a failure after that ends the reply as it would without fallbacks.
+A request moves to the next model when its provider reports a reached quota, credit, or usage limit (such as a Claude subscription or Codex plan limit), stays rate limited or unavailable after its automatic retries, has no working sign-in or key, or refuses under the model's safeguards.
+It never moves on an invalid request, context-window overflow, an enterprise data loss prevention block, or a reply the user stopped.
+A request never switches models after visible answer text or side-effecting provider tool work. A safeguard refusal can still switch after the model proposes a local tool call: local tools only run when the turn completes.
+Thinking can stream live before a switch; the unfinished thinking is cleared, and earlier tool steps are kept.
+A safeguard refusal does not trigger a retry on the same model within that request and never puts the model on global cooldown.
+On later steps of the same turn, MindRoom tries models that haven't refused first and keeps the refusing models as a last resort, with models on cooldown still tried last.
 A fallback that has `fallbacks` of its own tries them right after itself, and when every model fails the reply reports the last model's error.
 When a provider says when its limit resets, as Codex and Claude subscriptions do, MindRoom tries that model last until then; an uncommitted unavailability failure without a reset time also moves that model last for 2 minutes.
+If MindRoom stops a stream because the model is repeating itself, the current request can still switch models before any output has been committed, but the next request can try the same model immediately.
 A reply at `name@level` runs each fallback at that level when the fallback lists it, and at the fallback's default level otherwise.
 A fallback whose `context_window` is too small for the conversation is skipped, so give fallbacks at least the first model's window.
 A finished reply answered by a fallback shows the answering model, names the model it stood in for as `fallback_from` in its run metadata, and counts usage and cost under the model that billed them.

@@ -6,6 +6,8 @@ import html
 import re
 from xml.sax.saxutils import quoteattr as xml_quoteattr
 
+__all__ = ["parse_msg_tags", "render_msg_tag"]
+
 _CDATA_END = "]]>"
 _CDATA_END_ESCAPED = "]]]]><![CDATA[>"
 _MSG_TAG = re.compile(r"<msg\b([^>]*)><!\[CDATA\[(.*?)\]\]></msg>", re.DOTALL)

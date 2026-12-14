@@ -6,12 +6,11 @@ import ast
 import tomllib
 from pathlib import Path
 
-import mindroom.tool_system.catalog as catalog_module
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = REPO_ROOT / "src" / "mindroom"
 TACH_CONFIG = REPO_ROOT / "tach.toml"
 FORBIDDEN_FACADE_MODULES = {
+    "mindroom.tool_system.catalog",
     "mindroom.tool_system.extensions",
     "mindroom.tool_system.runtime",
 }
@@ -21,36 +20,12 @@ PRIVATE_REGISTRY_INTERFACE_VISIBILITY = {
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.registration",
 }
-FORBIDDEN_BUILTIN_TOOL_DEPENDENCIES = {
-    "mindroom.tool_system.catalog",
+FORBIDDEN_BUILTIN_TOOL_DEPENDENCIES = FORBIDDEN_FACADE_MODULES | {
     "mindroom.tool_system.metadata",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.registry",
     "mindroom.tool_system.settings",
 }
-EXPECTED_PUBLIC_CATALOG_SYMBOLS = [
-    "ConfigField",
-    "SetupType",
-    "ToolAuthoredOverrideValidator",
-    "ToolCategory",
-    "ToolConfigOverrideError",
-    "ToolFileAccess",
-    "ToolInitOverrideError",
-    "ToolManagedInitArg",
-    "ToolMetadata",
-    "ToolMetadataValidationError",
-    "ToolStatus",
-    "ToolValidationInfo",
-    "builtin_tool_registry",
-    "deserialize_tool_validation_snapshot",
-    "export_tools_metadata",
-    "get_tool_by_name",
-    "load_toolkit_class",
-    "safe_tool_init_override_fields",
-    "sanitize_tool_init_overrides",
-    "serialize_tool_validation_snapshot",
-    "validate_authored_tool_entry_overrides",
-]
 
 
 def _load_tach_config() -> dict[str, object]:
@@ -142,26 +117,6 @@ def _facade_importers() -> dict[str, set[str]]:
     return importers
 
 
-def _catalog_private_importers() -> dict[str, set[str]]:
-    forbidden_catalog_exports = _private_registry_exports()
-    importers: dict[str, set[str]] = {}
-    for py_path in SOURCE_ROOT.rglob("*.py"):
-        importer_module = f"mindroom.{py_path.relative_to(SOURCE_ROOT).with_suffix('').as_posix().replace('/', '.')}"
-        tree = ast.parse(py_path.read_text())
-        imported_symbols: set[str] = set()
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.ImportFrom)
-                and _resolve_import_from_module(importer_module, node) == "mindroom.tool_system.catalog"
-            ):
-                for alias in node.names:
-                    if alias.name in forbidden_catalog_exports:
-                        imported_symbols.add(alias.name)
-        if imported_symbols:
-            importers[importer_module] = imported_symbols
-    return importers
-
-
 def _private_registry_importers_outside_tool_system() -> set[tuple[str, str]]:
     private_registry_exports = _private_registry_exports()
     importers: set[tuple[str, str]] = set()
@@ -232,13 +187,13 @@ def _builtin_registration_modules() -> list[str]:
     )
 
 
-def test_tool_system_runtime_and_extensions_modules_are_removed() -> None:
-    """The runtime and extensions facade modules should no longer exist."""
-    assert not (SOURCE_ROOT / "tool_system" / "runtime.py").exists()
-    assert not (SOURCE_ROOT / "tool_system" / "extensions.py").exists()
+def test_tool_system_facade_modules_are_removed() -> None:
+    """The internal umbrella facade modules should no longer exist."""
+    for module in FORBIDDEN_FACADE_MODULES:
+        assert not (REPO_ROOT / "src" / (module.replace(".", "/") + ".py")).exists()
 
 
-def test_tool_system_runtime_and_extensions_have_no_importers() -> None:
+def test_tool_system_facades_have_no_importers() -> None:
     """Production modules should import narrow tool-system modules directly."""
     assert not _facade_importers()
 
@@ -259,35 +214,13 @@ def test_tach_does_not_expose_removed_tool_system_facades() -> None:
     assert FORBIDDEN_FACADE_MODULES.isdisjoint(visible_modules)
 
 
-def test_catalog_does_not_export_private_registry_helpers() -> None:
-    """The public catalog seam should not expose mutable registry internals."""
-    forbidden_catalog_exports = _private_registry_exports()
-    assert forbidden_catalog_exports.isdisjoint(catalog_module.__all__)
-
-
-def test_catalog_module_namespace_does_not_leak_private_registry_helpers() -> None:
-    """The public catalog module should not expose private registry helpers as attributes."""
-    for forbidden in _private_registry_exports():
-        assert not hasattr(catalog_module, forbidden), f"{forbidden} leaked into catalog module namespace"
-
-
-def test_catalog_exports_expected_public_surface() -> None:
-    """The public catalog seam should export exactly the approved surface."""
-    assert catalog_module.__all__ == EXPECTED_PUBLIC_CATALOG_SYMBOLS
-
-
-def test_catalog_private_registry_helpers_have_no_importers() -> None:
-    """Production modules should not import private registry helpers through catalog."""
-    assert not _catalog_private_importers()
-
-
 def test_builtin_tools_depend_only_on_declaration_and_registration_leaves() -> None:
-    """Built-in tool modules must never import the runtime catalog or its private state."""
+    """Built-in tool modules must never import the tool-system runtime or its private state."""
     assert not _builtin_tool_forbidden_importers()
 
 
 def test_builtin_tool_manifest_imports_every_registration_module_once() -> None:
-    """The package imports each registration module once, itself or through its factory, and exports no list of names."""
+    """Import every registration module once, directly or through its factory, and declare an empty export list once."""
     tree = ast.parse((SOURCE_ROOT / "tools" / "__init__.py").read_text())
     manifest = [
         f"mindroom.tools.{alias.name}" if node.module == "mindroom.tools" else node.module
@@ -296,20 +229,22 @@ def test_builtin_tool_manifest_imports_every_registration_module_once() -> None:
         for alias in node.names
     ]
     assert sorted(manifest) == _builtin_registration_modules()
-    assert "__all__" not in {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
 
+    export_targets = []
+    for statement in tree.body:
+        match statement:
+            case ast.Assign(targets=[ast.Name(id="__all__") as target], value=ast.List(elts=[])):
+                export_targets.append(target)
+    assert len(export_targets) == 1, "Expected one top-level `__all__ = []` assignment"
 
-def test_tach_does_not_expose_catalog_private_registry_helpers() -> None:
-    """Tach should not publish catalog private registry helpers as public interfaces."""
-    forbidden_catalog_exports = _private_registry_exports()
-    catalog_interface_exposes = set(_tach_interface_exposes(from_modules=("mindroom.tool_system.catalog",)))
-    assert forbidden_catalog_exports.isdisjoint(catalog_interface_exposes)
-    for module in ("mindroom.tool_system.metadata", "mindroom.tool_system.settings"):
-        visible_to_catalog = _tach_interface_exposes(
-            from_modules=(module,),
-            visibility={"mindroom.tool_system.catalog"},
-        )
-        assert forbidden_catalog_exports.isdisjoint(visible_to_catalog)
+    export_references = []
+    for node in ast.walk(tree):
+        match node:
+            case ast.Name(id="__all__") | ast.Attribute(attr="__all__") | ast.Constant(value="__all__"):
+                export_references.append(node)
+            case ast.alias(name="__all__") | ast.alias(asname="__all__"):
+                export_references.append(node)
+    assert export_references == export_targets, "The export list must not be referenced or changed elsewhere"
 
 
 def test_private_registry_helpers_have_no_importers_outside_tool_system() -> None:
@@ -317,17 +252,10 @@ def test_private_registry_helpers_have_no_importers_outside_tool_system() -> Non
     assert _private_registry_importers_outside_tool_system() == set()
 
 
-def test_tach_catalog_interface_matches_catalog_public_surface() -> None:
-    """The public tach interface should stay in lockstep with catalog.__all__."""
-    catalog_interface_exposes = _tach_interface_exposes(from_modules=("mindroom.tool_system.catalog",))
-    assert catalog_interface_exposes == catalog_module.__all__
-
-
 def test_tach_breaks_metadata_plugins_cycle_with_private_split_modules() -> None:
     """Tach should model the split private ownership modules instead of a metadata/plugins cycle."""
     metadata_deps = _tach_module_depends_on("mindroom.tool_system.metadata")
     plugins_deps = _tach_module_depends_on("mindroom.tool_system.plugins")
-    catalog_deps = _tach_module_depends_on("mindroom.tool_system.catalog")
     declarations_deps = _tach_module_depends_on("mindroom.tool_system.declarations")
     registration_deps = _tach_module_depends_on("mindroom.tool_system.registration")
     registry_deps = _tach_module_depends_on("mindroom.tool_system.registry")
@@ -338,12 +266,6 @@ def test_tach_breaks_metadata_plugins_cycle_with_private_split_modules() -> None
     assert "mindroom.tool_system.registry" in metadata_deps
     assert "mindroom.tool_system.registry" in plugins_deps
     assert "mindroom.tool_system.plugin_imports" in plugins_deps
-    assert catalog_deps == {
-        "mindroom.tool_system.declarations",
-        "mindroom.tool_system.metadata",
-        "mindroom.tool_system.registry",
-        "mindroom.tool_system.settings",
-    }
     assert "mindroom.tool_system.metadata" not in _tach_module_depends_on("mindroom.tool_system.agent_tools")
     assert "mindroom.tool_system.agent_tools" not in _tach_module_depends_on("mindroom.tool_system.settings")
     assert declarations_deps == set()
@@ -362,4 +284,6 @@ def test_selected_modules_do_not_hide_tool_system_imports_inside_functions() -> 
     assert "mindroom.tool_system.plugin_identity" not in _function_local_imports(
         SOURCE_ROOT / "hooks" / "context.py",
     )
-    assert "mindroom.tool_system.catalog" not in _function_local_imports(SOURCE_ROOT / "mcp" / "manager.py")
+    assert {"mindroom.tool_system.metadata", "mindroom.tool_system.settings"}.isdisjoint(
+        _function_local_imports(SOURCE_ROOT / "mcp" / "manager.py"),
+    )

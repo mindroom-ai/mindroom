@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from mindroom.llm.errors import incomplete_stream_error
+from mindroom.llm.errors import ModelSafeguardRefusal, incomplete_stream_error
 from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE, PromptCachePolicy
 from mindroom.llm.usage import add_usage
 
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.messages import Message
-    from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics
+    from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 
 type MediaKind = Literal["audio", "image", "file", "video"]
 type PromptCacheTtl = Literal["5m", "1h"]
@@ -143,7 +143,7 @@ def structured_output_tools(
     )
 
 
-type TransientRetries = Literal["pipeline", "caller", "fallback"]
+type TransientRetries = Literal["pipeline", "caller"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -153,23 +153,25 @@ class RequestOverrides:
     ``transient_retries`` selects who handles transient retryable failures (the SDK clients' configurable retries stay
     off): ``"pipeline"`` (default) lets the pipeline's retry stage reissue the request and advances the fallback chain
     once exhausted; ``"caller"`` bypasses the pipeline retry stage and defers retryable errors to the caller's own
-    retry loop while still failing over immediately on non-retryable availability errors (quota, credentials);
-    ``"fallback"`` bypasses the pipeline retry stage and advances the fallback chain immediately on retryable errors
-    too (such as compaction's final attempt). ``warm_cache_only`` lets the pipeline send only on the selected model
-    and with the route's expected cache policy. ``prompt_cache=False`` turns the route's configured prompt caching off
+    retry loop. ``allow_fallbacks=False`` pins the request to its selected route, skipping the fallback chain and
+    cooldown ordering. ``warm_cache_only`` lets the pipeline send only on the
+    selected model and with the route's expected cache policy. ``prompt_cache=False`` turns configured prompt caching off
     for the request. ``prompt_cache_ttl`` overrides only automatic Claude cache markers; None inherits the route TTL.
     ``omit_thinking_setting`` sends a Claude request no thinking setting, neither the authored one nor
     the default ``drop_block`` binding, so a model that thinks by default, such as every Claude 5 model, still thinks;
-    every other route keeps its authored setting.
+    every other route keeps its authored setting. ``plain_text`` suppresses Gemini's automatic JSON mode on
+    requests that disable tool selection, and removes structured output settings for Ollama and OpenAI-family routes.
     """
 
     temperature: float | None = None
     transient_retries: TransientRetries = "pipeline"
+    allow_fallbacks: bool = True
     prompt_cache: bool = True
     prompt_cache_ttl: PromptCacheTtl | None = None
     omit_thinking_setting: bool = False
     wait_for_connectivity: bool = False
     warm_cache_only: bool = False
+    plain_text: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -224,15 +226,20 @@ class ModelRequest:
     """One provider request.
 
     ``output_schema`` asks for an answer matching the pydantic class, in the wire format the adapter renders for it.
+    ``tool_free_text`` distinguishes a tool-free reply or summary from a JSON decision that disables tool selection.
     ``deferred_tools`` are the tools kept out of the rendered prompt and how tool search reaches them.
     ``portable_replay`` replays history explicitly instead of continuing provider-stored state, and
     ``native_compaction`` turns on provider-side compaction for routes that support it.
     ``strip_encrypted_replay`` replays the history without provider-encrypted state, which the pipeline sets on the
     resend after a sticky-upstream failure (``Capabilities.sticky_replay_recovery``), with the ``retry_budget``
     the retry stage has left for a request it already sent that way.
+    ``optional_tail_id`` marks the last input message as omittable when a fallback route cannot fit it, unless
+    ``requires_optional_tail`` says the request was made solely to answer that input.
     The adapter awaits ``on_send`` with the body it hands its SDK just before sending it, without request options such
     as headers, query parameters, or timeouts; the request log composes it with its dispatch hook. An optional
     ``provider_call_sink`` receives content-free attempt telemetry and does not affect the rendered request.
+    ``refused_routes`` carries non-rendered cooldown keys for routes that refused in the current model loop;
+    independent requests leave it unset.
     ``prompt_hold`` is the file that holds the system prompt of the request's conversation, which the pipeline sends
     in place of the request's own while the conversation's prompt cache is warm (``providers/pipeline/prompt_hold.py``);
     None sends the request's own. A request with a ``prompt_hold_pin``, the list every request of a fork or a resumed
@@ -242,6 +249,7 @@ class ModelRequest:
     messages: Sequence[Message]
     tools: Sequence[ToolSpec] = ()
     tool_choice: ToolChoice | None = None
+    tool_free_text: bool = False
     output_schema: type[BaseModel] | None = None
     overrides: RequestOverrides = RequestOverrides()
     deferred_tools: DeferredTools = DeferredTools()
@@ -256,8 +264,40 @@ class ModelRequest:
     on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
     entrypoint_snapshot: EntrypointSnapshot | None = None
+    refused_routes: set[str] | None = field(default=None, compare=False, repr=False)
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
+    optional_tail_id: str | None = None
+    requires_optional_tail: bool = False
+
+    def __post_init__(self) -> None:
+        """Guard against ephemeral input added after history planning by resumes or mid-turn notices."""
+        if (self.native_compaction is not None or self.compact_on_demand) and self.has_ephemeral_messages:
+            object.__setattr__(self, "native_compaction", None)
+            object.__setattr__(self, "compact_on_demand", False)
+
+    @property
+    def has_ephemeral_messages(self) -> bool:
+        """Whether a checkpoint of this request would persist turn-local input."""
+        return any(message.ephemeral for message in self.messages)
+
+    def without_optional_tail(self) -> ModelRequest:
+        """Drop the optional input, even if another stage has rewritten the surrounding messages."""
+        if self.optional_tail_id is None:
+            return self
+        messages = tuple(message for message in self.messages if message.id != self.optional_tail_id)
+        return replace(self, messages=messages, optional_tail_id=None)
+
+    def without_tools(self) -> ModelRequest:
+        """Suppress local, deferred and provider-native tools without touching held prompts."""
+        return replace(
+            self,
+            tools=(),
+            deferred_tools=DeferredTools(),
+            tool_choice="none",
+            tool_free_text=True,
+            prompt_hold=None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +319,11 @@ class ReasoningDelta:
 
 
 @dataclass(frozen=True, slots=True)
+class ReasoningReset:
+    """Discard the open reasoning segment of an attempt abandoned before it committed output."""
+
+
+@dataclass(frozen=True, slots=True)
 class ToolCallReady:
     """A complete tool call in the stored shape ``{"id", "type": "function", "function": {"name", "arguments"}}``."""
 
@@ -293,11 +338,16 @@ class UsageReported:
     the output is delivered still settles what the provider billed; each partial report replaces the one before.
     ``sums_attempts`` marks a report a retrying stage forwarded from an attempt reissued after earlier attempts
     reported usage: from that report on, the request's reports add up more than one attempt.
+    An adapter that reports cumulative usage for a dispatch with multiple billable requests sets ``request_tokens``
+    to the individual request counters it knows. The difference from ``usage.tokens`` has no known boundaries.
     """
 
     usage: MessageMetrics
     final: bool = True
     sums_attempts: bool = False
+    # Live-only evidence; the settled call goes to the sink, not through this field.
+    in_flight_call: ProviderCall | None = field(default=None, compare=False, repr=False)
+    request_tokens: tuple[TokenCounts, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,10 +358,15 @@ class StreamProgress:
     ``commits`` marks the start of a hosted tool whose rerun would repeat work or cost (``hosted_tool_started``):
     once an attempt yields it, a retry could run the tool twice, so any later failure of the attempt is final.
     ``produced_work`` marks model output still buffered by the adapter; it can incur spend but does not block retries.
+    ``hosted_tool`` marks any hosted tool start, even if it does not block retries.
+    ``tool_args`` carries only the new argument text, keyed by the provider's call ID or index when available.
     """
 
     commits: bool = False
     produced_work: bool = False
+    hosted_tool: bool = False
+    tool_args: str = ""
+    tool_call_key: int | str | None = None
 
 
 # Hosted tools whose rerun repeats no work: a tool search only looks up deferred tool definitions, and a compaction
@@ -326,7 +381,7 @@ def hosted_tool_started(name: str) -> StreamProgress:
     One rule decides for every route: a tool that only reads keeps the attempt retryable, and any other, such as web
     search, code execution, file search, image generation, or Gemini's search grounding, commits it.
     """
-    return StreamProgress(commits=not name.startswith(_READ_ONLY_HOSTED_TOOL_PREFIXES))
+    return StreamProgress(commits=not name.startswith(_READ_ONLY_HOSTED_TOOL_PREFIXES), hosted_tool=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,6 +391,8 @@ class ModelSelected:
     identity: ModelIdentity
     model_name: str
     capabilities: Capabilities
+    # The provider that required sign-in, when this attempt is its fallback.
+    login_required_provider: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -350,11 +407,33 @@ class TurnCompleted:
     message: Message
     stop_reason: StopReason | None = None
     raw_stop_reason: str | None = None
+    omitted_optional_tail: bool = False
+
+    @property
+    def context_window_exceeded(self) -> bool:
+        """Whether the provider signaled context exhaustion as a terminal event."""
+        return self.stop_reason == "output_limit" and self.raw_stop_reason == "model_context_window_exceeded"
 
 
 type StreamEvent = (
-    TextDelta | ReasoningDelta | ToolCallReady | UsageReported | StreamProgress | ModelSelected | TurnCompleted
+    TextDelta
+    | ReasoningDelta
+    | ReasoningReset
+    | ToolCallReady
+    | UsageReported
+    | StreamProgress
+    | ModelSelected
+    | TurnCompleted
 )
+
+
+def commits_attempt(event: StreamEvent) -> bool:
+    """Return whether abandoning an in-flight attempt could discard output or repeat work."""
+    if isinstance(event, TextDelta | ReasoningDelta):
+        return bool(event.text)
+    if isinstance(event, StreamProgress):
+        return event.commits
+    return isinstance(event, ToolCallReady)
 
 
 @dataclass(slots=True)
@@ -408,6 +487,7 @@ class StreamTracker:
     model_name: str | None = None
     capabilities: Capabilities | None = None
     answered: bool = False
+    login_fallback: ModelSelected | None = None
     reported: ReportedUsage = field(default_factory=ReportedUsage)
     prior_usage: list[tuple[ModelIdentity, MessageMetrics]] = field(default_factory=list)
 
@@ -421,6 +501,7 @@ class StreamTracker:
             self.model_name = event.model_name
             self.capabilities = event.capabilities
             self.answered = False
+            self.login_fallback = event if event.login_required_provider is not None else None
         elif isinstance(event, UsageReported):
             self.reported.observe(event)
         elif isinstance(event, TextDelta | ReasoningDelta | ToolCallReady | TurnCompleted):
@@ -534,18 +615,32 @@ class ModelProvider(Protocol):
         ...
 
 
-async def complete(provider: ModelProvider, request: ModelRequest) -> ModelTurn:
+async def complete(
+    provider: ModelProvider,
+    request: ModelRequest,
+    *,
+    tracker: StreamTracker | None = None,
+) -> ModelTurn:
     """Drain one request's stream and return its finished turn.
 
     The request pipeline already turns a stream that ends without its turn into ``incomplete_stream_error``; a bare
-    adapter's stream raises it here.
+    adapter's stream raises it here. Callers can supply a tracker to read usage even if the stream fails.
     """
     completed: TurnCompleted | None = None
-    tracker = StreamTracker(provider.identity)
-    async for event in provider.stream(request):
-        tracker.observe(event)
-        if isinstance(event, TurnCompleted):
-            completed = event
+    if tracker is None:
+        tracker = StreamTracker(provider.identity)
+    try:
+        async for event in provider.stream(request):
+            tracker.observe(event)
+            if isinstance(event, TurnCompleted):
+                completed = event
+    except ModelSafeguardRefusal as error:
+        error.prior_usage = (*tracker.prior_usage, *error.prior_usage)
+        if error.model_id is None and tracker.model_name is not None:
+            error.model_id = tracker.identity.id
+        if not error.usage.reported and (received := tracker.reported.received) is not None:
+            error.usage = received
+        raise
     if completed is None:
         raise incomplete_stream_error(provider=tracker.identity.provider)
     return ModelTurn(
@@ -559,7 +654,7 @@ async def complete(provider: ModelProvider, request: ModelRequest) -> ModelTurn:
 
 def answering_identity(message: Message, default: ModelIdentity) -> ModelIdentity:
     """Return the model the provider stamped on ``message`` as having answered it, else ``default``."""
-    from mindroom.llm.messages import ModelProvenance  # noqa: PLC0415 - keep llm.provider slim at import time
+    from mindroom.llm.message_meta import ModelProvenance  # noqa: PLC0415 - keep llm.provider slim at import time
 
     if not isinstance(answered := message.meta.model, ModelProvenance):
         return default
@@ -591,6 +686,7 @@ __all__ = [
     "PromptCacheTtl",
     "ProviderCallSink",
     "ReasoningDelta",
+    "ReasoningReset",
     "ReportedUsage",
     "RequestOverrides",
     "StopReason",
@@ -607,6 +703,7 @@ __all__ = [
     "TurnCompleted",
     "UsageReported",
     "answering_identity",
+    "commits_attempt",
     "complete",
     "count_turn_usage",
     "hosted_tool_started",

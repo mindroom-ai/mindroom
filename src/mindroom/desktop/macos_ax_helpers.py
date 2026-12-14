@@ -215,11 +215,13 @@ def collect_focus_ancestor_chain(
     *,
     max_depth: int,
 ) -> tuple[object, list[object]] | None:
-    """Trace ``AXFocusedUIElement`` upward to the nearest included ancestor inside ``root``."""
+    """Return the included anchor and missing path to ``AXFocusedUIElement`` inside ``root``."""
     focused_attr = getattr(services, "kAXFocusedUIElementAttribute", "AXFocusedUIElement")
     ok, focused = _copy_single_attribute(services, app_element, focused_attr)
-    if not ok or focused is None or focused in included_refs:
+    if not ok or focused is None:
         return None
+    if focused in included_refs:
+        return focused, []
     parent_attr = getattr(services, "kAXParentAttribute", "AXParent")
     missing_from_leaf: list[object] = [focused]
     seen: set[object] = {focused}

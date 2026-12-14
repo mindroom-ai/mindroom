@@ -19,12 +19,9 @@ from mindroom.config.approval import ToolApprovalConfig
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.mcp_gateway import tools as gateway
 from mindroom.teams.members import resolve_exact_team_members
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import tool_markers_out_of_text
-from mindroom.tool_system.runtime_context import (
-    current_execution_identity,
-    get_tool_runtime_context,
-    member_tool_scope,
-)
+from mindroom.tool_system.runtime_context import current_execution_identity, member_tool_scope
 from mindroom.tool_system.tool_function import ToolGate
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
 from tests.identity_helpers import persist_entity_accounts
@@ -858,7 +855,7 @@ async def test_a_team_runs_its_members_toolkit_as_that_member(
     The team's turn answers through another account; without the member's own name the call would be refused.
     """
     with owner_turn(config, paths, agent_name="team"), homeserver.serving_the_toolkit():
-        members = resolve_exact_team_members(
+        members = await resolve_exact_team_members(
             [AGENT],
             config=config,
             runtime_paths=paths,

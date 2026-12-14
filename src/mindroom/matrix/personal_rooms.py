@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 
 import nio
 
-from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
+from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import create_background_task, run_blocking_until_complete
 from mindroom.constants import (
     HOOK_SOURCE_KEY,
@@ -27,6 +29,7 @@ from mindroom.managed_room_notice import join_names
 from mindroom.matrix.avatar import set_room_avatar_from_file
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.client_room_admin import (
+    add_room_to_space,
     admin_join_room_user_failure,
     create_room,
     ensure_managed_room_power_levels,
@@ -34,6 +37,7 @@ from mindroom.matrix.client_room_admin import (
     get_room_members,
     invite_to_room,
 )
+from mindroom.matrix.client_session import single_attempt_transport
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.personal_room_store import (
     PersonalRoomRecord,
@@ -45,8 +49,9 @@ from mindroom.matrix.personal_room_store import (
 )
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.room_power import privileged_creators, user_power_level
-from mindroom.matrix.state import resolve_room_aliases
+from mindroom.matrix.state import matrix_state_for_runtime, resolve_room_aliases
 from mindroom.matrix.state_failures import StateFailure, state_failure
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.matrix_identifiers import managed_room_alias
 from mindroom.requester_identity import (
     is_human_requester_id,
@@ -62,6 +67,15 @@ if TYPE_CHECKING:
     from mindroom.config.personal_rooms import PersonalRoomsConfig
     from mindroom.constants import RuntimePaths
     from mindroom.runtime_protocols import SupportsClientConfigMemberships
+
+__all__ = [
+    "PersonalRoomLinkError",
+    "PersonalRoomMembershipPendingError",
+    "PersonalRoomRosterMismatchError",
+    "PersonalRoomService",
+    "PersonalRoomValidationError",
+    "is_onboarding_room_member",
+]
 
 logger = get_logger(__name__)
 
@@ -109,6 +123,19 @@ class _PolicyChangedError(Exception):
     """Current policy no longer authorizes this provisioning attempt."""
 
 
+class PersonalRoomMembershipPendingError(ReplyMembershipPendingError):
+    """A personal-room authorization check is waiting for authoritative membership."""
+
+    def __init__(self, room_id: str, resolved: Callable[[], bool]) -> None:
+        super().__init__()
+        self.room_id = room_id
+        self.resolved = resolved
+
+
+class PersonalRoomLinkError(RuntimeError):
+    """The room needs another Space linking attempt, but onboarding is complete."""
+
+
 class PersonalRoomValidationError(RuntimeError):
     """A personal room fails an ownership check that no retry passes until someone repairs the room or its alias."""
 
@@ -142,13 +169,7 @@ class PersonalRoomService:
 
     def _settings(self) -> PersonalRoomsConfig | None:
         """Return the settings this agent serves, directly or as one user's agent from the named template."""
-        config = self.runtime.config
-        settings = config.personal_rooms
-        if settings is None:
-            return None
-        instance = config.personal_agent_instance(self.agent_name)
-        served = self.agent_name if instance is None else instance.template
-        return settings if settings.agent == served else None
+        return self.runtime.config.personal_room_settings_for(self.agent_name)
 
     def _client(self) -> nio.AsyncClient:
         client = self.runtime.client
@@ -157,7 +178,24 @@ class PersonalRoomService:
             raise RuntimeError(msg)
         return client
 
-    def _allowed(self, user_id: str, room_id: str) -> bool:
+    def _allowed(self, user_id: str, room_id: str, source_client: nio.AsyncClient | None = None) -> bool:
+        try:
+            return self._reply_allowed(user_id, room_id, source_client)
+        except ReplyMembershipPendingError:
+            resolved = partial(self._reply_membership_resolved, user_id, room_id, source_client)
+            raise PersonalRoomMembershipPendingError(room_id, resolved) from None
+
+    def _reply_membership_resolved(self, user_id: str, room_id: str, source_client: nio.AsyncClient | None) -> bool:
+        """Wake whether the grant now allows or denies; let the retry handle any other error."""
+        try:
+            self._reply_allowed(user_id, room_id, source_client)
+        except ReplyMembershipPendingError:
+            return False
+        except Exception:
+            return True  # Let ordinary reconciliation report the error.
+        return True
+
+    def _reply_allowed(self, user_id: str, room_id: str, source_client: nio.AsyncClient | None) -> bool:
         config = self.runtime.config
         return is_human_requester_id(user_id, config, self.runtime_paths) and is_sender_allowed_for_agent_reply_in_room(
             user_id,
@@ -167,9 +205,15 @@ class PersonalRoomService:
             self.runtime_paths,
             self.runtime.agent_reply_memberships,
             require_resolved_membership=True,
+            observed_room=None if source_client is None else source_client.rooms.get(room_id),
         )
 
-    def _current_settings(self, user_id: str, source_room_id: str) -> PersonalRoomsConfig | None:
+    def _current_settings(
+        self,
+        user_id: str,
+        source_room_id: str,
+        source_client: nio.AsyncClient | None = None,
+    ) -> PersonalRoomsConfig | None:
         """Read current onboarding and access policy at an authority boundary; a user's own agent serves only them."""
         settings = self._settings()
         config = self.runtime.config
@@ -181,7 +225,7 @@ class PersonalRoomService:
                 and resolve_human_requester_alias(user_id, config, self.runtime_paths) != instance.user_id
             )
             or source_room_id not in resolve_room_aliases(settings.onboarding_rooms, self.runtime_paths)
-            or not self._allowed(user_id, source_room_id)
+            or not self._allowed(user_id, source_room_id, source_client)
         ):
             return None
         return settings
@@ -219,7 +263,8 @@ class PersonalRoomService:
         source_room_id: str,
         source_client: nio.AsyncClient,
     ) -> PersonalRoomsConfig | None:
-        if self._current_settings(user_id, source_room_id) is None:
+        # The source's sync can defer denial while the grant observer catches up, but never grants access.
+        if self._current_settings(user_id, source_room_id, source_client) is None:
             return None
         if not await is_onboarding_room_member(source_client, user_id, source_room_id):
             return None
@@ -237,13 +282,13 @@ class PersonalRoomService:
     ) -> str | None:
         """Reconcile a currently eligible human from a room its steward observed through ``source_client``.
 
-        ``poster`` gives the account that sends the confirmation, and ``admin`` the one for the optional admin join;
-        the observing account does both where neither is given.
+        ``poster`` sends the confirmation, and ``admin`` handles the optional admin join and root Space link.
+        The observing account can confirm or admin-join, but only the owner account can link the room.
         """
         if await self._eligible_settings(user_id, source_room_id, source_client) is None:
             return None
         path = personal_room_record_path(self.runtime_paths, self.agent_name, user_id)
-        try:
+        with suppress(_PolicyChangedError):
             async with async_exclusive_file_lock(path.with_suffix(".lock")):
                 settings = await self._eligible_settings(user_id, source_room_id, source_client)
                 if settings is None:
@@ -280,13 +325,58 @@ class PersonalRoomService:
                 await ensure_managed_room_power_levels(self._client(), record.room_id)
                 if human_joined is None:
                     return record.room_id
-                await self._finish(record, path, source_room_id, human_joined=human_joined)
-                settings = self._require_current_settings(user_id, source_room_id)
-                if source_room_id == record.source_room_id:
-                    await self._confirm(record, path, settings, poster or (lambda _sender: source_client))
+                try:
+                    await self._finish(record, path, source_room_id, human_joined=human_joined)
+                    settings = self._require_current_settings(user_id, source_room_id)
+                    if source_room_id == record.source_room_id:
+                        await self._confirm(record, path, settings, poster or (lambda _sender: source_client))
+                except Exception:
+                    # A notice error must not block publication or be replaced by a link error.
+                    with suppress(Exception):
+                        await self._link_root_space(record, source_room_id, admin)
+                    raise
+                if not await self._link_root_space(record, source_room_id, admin):
+                    msg = "Personal-room root Space link failed"
+                    raise PersonalRoomLinkError(msg)
                 return record.room_id
-        except _PolicyChangedError:
-            return None
+        return None
+
+    async def _link_root_space(
+        self,
+        record: PersonalRoomRecord,
+        source_room_id: str,
+        admin: nio.AsyncClient | None,
+    ) -> bool:
+        def write_allowed() -> bool:
+            config = self.runtime.config
+            space = config.matrix_space
+            return (
+                space.enabled
+                and space.include_personal_rooms
+                and self._current_settings(record.user_id, source_room_id) is not None
+                and record.room_id not in resolve_room_aliases(list(config.managed_room_keys()), self.runtime_paths)
+            )
+
+        if admin is None:
+            return True
+        assert record.room_id is not None
+        space_id = None
+        try:
+            if not write_allowed() or not (space_id := matrix_state_for_runtime(self.runtime_paths).space_room_id):
+                return True
+            with single_attempt_transport():
+                if await add_room_to_space(
+                    admin,
+                    space_id,
+                    record.room_id,
+                    runtime_matrix_domain(self.runtime_paths),
+                    personal_room=True,
+                    write_allowed=write_allowed,
+                ):
+                    return True
+        except Exception:
+            logger.warning("Failed to link personal room under root Space", room_id=record.room_id, exc_info=True)
+        return space_id is None or not write_allowed()
 
     async def _reconcile_membership(
         self,
@@ -454,7 +544,18 @@ class PersonalRoomService:
 
     async def _validate_room(self, record: PersonalRoomRecord) -> dict[str, str]:
         assert record.room_id is not None
-        response = await self._client().room_get_state(record.room_id)
+        response = await read_filtered_room_state(
+            self._client(),
+            record.room_id,
+            (
+                "m.room.create",
+                _OWNERSHIP_EVENT,
+                "m.room.member",
+                "m.room.power_levels",
+                "m.room.join_rules",
+                "m.room.history_visibility",
+            ),
+        )
         if not isinstance(response, nio.RoomGetStateResponse):
             # A room this agent cannot read, such as one another account bound
             # to the alias, stays unreadable; other failures are transient.

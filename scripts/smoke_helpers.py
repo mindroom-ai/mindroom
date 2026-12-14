@@ -40,12 +40,14 @@ def run_command(
     *,
     check: bool = True,
     capture_output: bool = False,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a subprocess in the repository root."""
     return subprocess.run(
         command,
         check=check,
         capture_output=capture_output,
+        timeout=timeout,
         text=True,
         cwd=ROOT_DIR,
     )

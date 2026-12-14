@@ -28,7 +28,7 @@ from mindroom.call_transcripts.service import (
 )
 from mindroom.call_transcripts.store import CallTranscriptStore
 from mindroom.config.main import Config
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection

@@ -24,7 +24,7 @@ from mindroom.matrix.media import (
     upload_content_uri,
     upload_media_bytes,
 )
-from tests.conftest import make_matrix_client_mock
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 
 
 def _download_response(body: bytes) -> nio.DownloadResponse:

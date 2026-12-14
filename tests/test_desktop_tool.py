@@ -23,16 +23,15 @@ from mindroom.credentials.manager import (
 )
 from mindroom.custom_tools.desktop import DesktopTools, _AppArguments, _LocalArguments, desktop_configuration_for_scope
 from mindroom.delegation.state import SubagentPersona
-from mindroom.desktop.client import DesktopRequestError, DeviceCapabilitiesCache
+from mindroom.desktop import DESKTOP_REQUESTER_REPAIR_GUIDANCE
+from mindroom.desktop.client import DesktopRequestError, _DeviceCapabilitiesCache
 from mindroom.desktop.configuration import DesktopConfigurationStatus, desktop_configuration_state
 from mindroom.desktop.credentials import (
-    delete_desktop_credentials,
     has_ready_self_service_desktop,
-    save_desktop_credentials,
 )
 from mindroom.desktop.media import DesktopMediaError
 from mindroom.desktop.protocol import DesktopResponse, EncryptedDesktopMedia
-from mindroom.event_journal import ApprovalCall
+from mindroom.event_journal.approval_calls import ApprovalCall
 from mindroom.tool_jobs.authorization import locally_allowed
 from mindroom.tool_system import agent_tools as agent_tools_module
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -40,7 +39,9 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity, WorkerScope
 from tests.agent_tool_helpers import toolkit_offers
-from tests.conftest import persist_entity_accounts, test_runtime_paths
+from tests.desktop_roster_helpers import disconnect_test_computer, seed_desktop_document
+from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -104,7 +105,7 @@ def test_desktop_tool_is_registered_as_room_scoped_primary_tool() -> None:
     assert metadata.requires_room_context
     assert metadata.default_execution_target.value == "primary"
     assert metadata.function_names == ("desktop_read", "desktop_control", "run_desktop_shell")
-    assert metadata.action_scoped_grants == ("desktop_read", "desktop_control")
+    assert metadata.action_scoped_grants == ()
     assert [field.name for field in metadata.config_fields or ()] == ["timeout_seconds"]
 
 
@@ -165,7 +166,10 @@ async def test_unconfigured_normal_desktop_tool_advertises_chat_pairing(tmp_path
 
     payload = json.loads(result.content)
     assert payload["status"] == "setup_required"
-    assert "/desktop setup" in payload["message"]
+    message = payload["message"]
+    assert "Ask the requester to pair. To pair, click Give Mac Access (screen-share icon)" in message
+    assert "MindRoom Chat for macOS" in message
+    assert message.index("send a bare `/desktop`") < message.index("Otherwise, send `/desktop setup`")
 
 
 @pytest.mark.asyncio
@@ -230,7 +234,7 @@ async def test_live_requester_and_tool_owner_select_desktop_identity(monkeypatch
 
 
 def test_desktop_configuration_distinguishes_partial_and_invalid_state() -> None:
-    """Partial and malformed scoped records fail closed with actionable state."""
+    """An incomplete legacy pin needs setup, whereas a malformed complete pin is invalid."""
     partial = desktop_configuration_state({"device_user_id": "@desktop:example.org"})
     invalid = desktop_configuration_state(
         {
@@ -241,12 +245,13 @@ def test_desktop_configuration_distinguishes_partial_and_invalid_state() -> None
     )
 
     assert partial.status is DesktopConfigurationStatus.SETUP_REQUIRED
-    assert partial.missing_fields == ("device_ed25519", "device_id")
+    assert partial.devices == ()
     assert invalid.status is DesktopConfigurationStatus.INVALID
     assert "@user:server" in (invalid.error or "")
 
 
-def test_unconfigured_desktop_preserves_authored_timeout_for_scoped_reload(
+@pytest.mark.asyncio
+async def test_unconfigured_desktop_preserves_authored_timeout_for_scoped_reload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Requester credentials inherit authored timeout even before identity exists."""
@@ -264,10 +269,18 @@ def test_unconfigured_desktop_preserves_authored_timeout_for_scoped_reload(
         worker_target=_desktop_target(),
     )
 
-    assert tool._current_configuration().timeout_seconds == 90
+    request = AsyncMock(return_value=DesktopResponse("req", "session", True, result={}))
+    monkeypatch.setattr("mindroom.custom_tools.desktop.desktop_response_router", lambda _: _fake_router(request))
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.get_tool_runtime_context",
+        lambda: SimpleNamespace(requester_id="@alice:example.org", agent_name="computer", client=object()),
+    )
+    await tool.desktop_read("status")
+    assert request.await_args.kwargs["timeout_seconds"] == 90
 
 
-def test_scoped_desktop_preserves_invalid_authored_timeout(
+@pytest.mark.asyncio
+async def test_scoped_desktop_preserves_invalid_authored_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Pairing cannot silently replace an invalid operator timeout."""
@@ -285,10 +298,13 @@ def test_scoped_desktop_preserves_invalid_authored_timeout(
         worker_target=_desktop_target(),
     )
 
-    state = tool._current_configuration()
-
-    assert state.status is DesktopConfigurationStatus.INVALID
-    assert "between 1 and 120" in (state.error or "")
+    monkeypatch.setattr(
+        "mindroom.custom_tools.desktop.get_tool_runtime_context",
+        lambda: SimpleNamespace(requester_id="@alice:example.org", agent_name="computer", client=object()),
+    )
+    payload = json.loads((await tool.desktop_read("status")).content)
+    assert payload["status"] == "error"
+    assert "between 1 and 120" in payload["message"]
 
 
 @pytest.mark.asyncio
@@ -367,7 +383,11 @@ async def test_screenshot_response_becomes_model_visible_image(monkeypatch: pyte
 
 
 @pytest.mark.asyncio
-async def test_screenshot_can_return_turn_scoped_sendable_attachment(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("state_omitted", [False, True])
+async def test_screenshot_can_return_turn_scoped_sendable_attachment(
+    monkeypatch: pytest.MonkeyPatch,
+    state_omitted: bool,
+) -> None:
     """Opt-in screenshots reuse encrypted MXC media without creating a plaintext file."""
     context = SimpleNamespace(
         session_id="session-1",
@@ -378,11 +398,17 @@ async def test_screenshot_can_return_turn_scoped_sendable_attachment(monkeypatch
         runtime_attachment_ids=[],
         runtime_media_attachments={},
     )
+    observation = "both" if state_omitted else None
+    body: dict[str, object] = {"action": "screenshot", "observation": {"mode": observation or "screenshot"}}
+    if state_omitted:
+        body["warning"] = "Desktop state exceeded the inline reply size limit and was omitted."
+    else:
+        body.update(state={"state_id": "state-1"}, capture={"width": 800, "height": 600})
     response = DesktopResponse(
         request_id="request-1",
         session_id="session-1",
         ok=True,
-        result={"capture": {"width": 800, "height": 600}},
+        result=body,
         screenshot=MEDIA,
     )
     monkeypatch.setattr("mindroom.custom_tools.desktop.get_tool_runtime_context", lambda: context)
@@ -398,10 +424,15 @@ async def test_screenshot_can_return_turn_scoped_sendable_attachment(monkeypatch
     result = await _configured_tool(monkeypatch).desktop_read(
         "screenshot",
         app="com.example.Editor",
+        observation=observation,
         return_attachment=True,
     )
 
     payload = json.loads(result.content)
+    assert payload["status"] == ("partial" if state_omitted else "ok")
+    assert payload.get("message") == body.get("warning")
+    assert payload["result"] == body
+    assert len(result.images) == 1
     attachment_id = payload["attachment_id"]
     assert attachment_id.startswith("att_")
     assert payload["attachment_lifetime"] == "current_turn"
@@ -806,12 +837,12 @@ async def test_timeout_returns_identity_for_request_status_recovery(monkeypatch:
 
 def _fake_router(request: AsyncMock) -> SimpleNamespace:
     """Wrap a mocked request callable with a DeviceCapabilitiesCache matching DesktopResponseRouter."""
-    capabilities = DeviceCapabilitiesCache()
+    capabilities = _DeviceCapabilitiesCache()
 
     async def _request(target: object, command: object, *, timeout_seconds: float) -> DesktopResponse:
         response: DesktopResponse = await request(target, command, timeout_seconds=timeout_seconds)
         if getattr(command, "action", None) == "status" and response.ok:
-            capabilities.update_from_status(target, response.result)  # type: ignore[arg-type]
+            capabilities._update_from_status(target, response.result)  # type: ignore[arg-type]
         return response
 
     return SimpleNamespace(request=_request, capabilities=capabilities)
@@ -868,7 +899,7 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert (control_fn.offer_background_after, control_fn.offer_output_path) == (False, False)
     assert read_fn.parameters["required"] == ["action"]
     assert control_fn.parameters["required"] == ["action", "app"]
-    assert (len(properties), len(control_properties)) == (18, 27)
+    assert (len(properties), len(control_properties)) == (19, 28)
     assert "wait_for" in properties["action"]["enum"]
     assert (
         properties["text"]["type"],
@@ -945,7 +976,7 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     shell_fn = toolkit_offers(DesktopTools(), "run_desktop_shell")
     shell_schema = shell_fn.parameters
     assert shell_schema["additionalProperties"] is False
-    assert set(shell_schema["properties"]) == {"args", "tail", "kill_after", "cwd"}
+    assert set(shell_schema["properties"]) == {"args", "tail", "kill_after", "cwd", "computer"}
     assert shell_schema["required"] == ["args"]
     shell_desc = shell_fn.description or ""
     for phrase in (
@@ -1188,7 +1219,7 @@ def _build_assistant(
     )
     persist_entity_accounts(config, runtime_paths)
     if pair:
-        save_desktop_credentials(
+        seed_desktop_document(
             get_runtime_credentials_manager(runtime_paths),
             {"device_user_id": "@mac:example.org", "device_id": "MAC1", "device_ed25519": "mac-key"},
             requester_id=requester_id,
@@ -1437,7 +1468,7 @@ async def test_tool_owners_and_locally_allowed_enforce_self_service_ready_creden
         )
 
     # Once the requester disconnects (credentials deleted), both refuse immediately.
-    delete_desktop_credentials(
+    disconnect_test_computer(
         get_runtime_credentials_manager(runtime_paths),
         requester_id="@alice:example.org",
         agent_name="assistant",
@@ -1508,6 +1539,49 @@ async def test_request_status_decrypts_recorded_screenshot_and_strips_media_keys
     assert result.images[0].content == b"\xff\xd8\xffrecovered"
     assert result.images[0].mime_type == "image/jpeg"
     download.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "observation"),
+    [("get_app_state", "both"), ("wait_for", "both"), ("click", "both"), ("screenshot", "both"), ("screenshot", None)],
+)
+async def test_omitted_app_state_with_screenshot_is_partial(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    observation: str | None,
+) -> None:
+    """Rendered pixels do not make an omitted state or wait result complete, even in a recovered receipt."""
+    warning = "Desktop state exceeded the inline reply size limit and was omitted."
+    body: dict[str, object] = {
+        "action": action,
+        "observation": {"mode": observation or "screenshot"},
+        "warning": warning,
+    }
+    if action == "click":
+        body["action_completed"] = True
+    recorded = DesktopResponse("original", "s", True, result=body, screenshot=MEDIA)
+    _route_desktop_requests(
+        monkeypatch,
+        recorded,
+        DesktopResponse("query", "s", True, result={"state": "completed", "response": recorded.to_content()}),
+    )
+    monkeypatch.setattr("mindroom.custom_tools.desktop.download_encrypted_screenshot", AsyncMock(return_value=b"jpeg"))
+    tool = _configured_tool(monkeypatch)
+    if action == "click":
+        direct = await tool.desktop_control(action, app="com.example.Editor", state_id="s1", x=10, y=10)
+    else:
+        args = {"text": "Save"} if action == "wait_for" else {}
+        direct = await tool.desktop_read(action, app="com.example.Editor", observation=observation, **args)
+    recovered = await tool.desktop_read("request_status", request_id="original")
+
+    for reply in (direct, recovered):
+        payload = json.loads(reply.content)
+        assert (payload["status"], payload.get("message")) == ("partial", warning)
+        assert len(reply.images) == 1
+        assert reply.images[0].content == b"jpeg"
+    assert json.loads(direct.content)["result"] == body
+    assert json.loads(recovered.content)["result"]["response"]["result"] == body
 
 
 @pytest.mark.asyncio
@@ -1624,7 +1698,6 @@ async def test_unreadable_scoped_desktop_credentials_fail_closed(
     state = desktop_configuration_for_scope(
         credentials_manager,
         ("@alice:example.org", "computer"),
-        default_timeout_seconds=30.0,
     )
     assert state.status is DesktopConfigurationStatus.INVALID
     assert "could not be read" in (state.error or "")
@@ -1655,6 +1728,7 @@ async def test_unreadable_scoped_desktop_credentials_fail_closed(
     assert payload["status"] == "setup_required"
     assert "Desktop configuration is invalid" in payload["message"]
     assert "could not be read" in payload["message"]
+    assert DESKTOP_REQUESTER_REPAIR_GUIDANCE in payload["message"]
     request.assert_not_awaited()
 
 
@@ -2522,6 +2596,29 @@ async def test_batch_and_element_targeted_keypress_validation_and_wire_payload(
 
 
 @pytest.mark.asyncio
+async def test_blocking_sheet_refusal_is_structured_in_tool_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dry refusal reaches the model with both the reason and the delivery outcome."""
+    _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse(
+            "r1",
+            "s",
+            False,
+            error="A blocking sheet prevented input.",
+            result={"refusal_reason": "blocking_sheet", "action_outcome": "not_sent"},
+        ),
+    )
+    tool = _configured_tool(monkeypatch)
+    result = await tool.desktop_control("click_element", app="com.example.Editor", state_id="s1", element_index=0)
+    payload = json.loads(result.content)
+    assert (payload["status"], payload["refusal_reason"], payload["action_outcome"]) == (
+        "error",
+        "blocking_sheet",
+        "not_sent",
+    )
+
+
+@pytest.mark.asyncio
 async def test_batch_partial_outcome_maps_screenshot_and_state_to_partial_tool_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2590,6 +2687,50 @@ async def test_batch_partial_outcome_maps_screenshot_and_state_to_partial_tool_v
     assert (payload3["status"], bool(dec_fail.images)) == ("partial", False)
     assert "1 of 2 steps" in payload3["message"]
     assert "The desktop action completed," not in payload3["message"]
+
+
+@pytest.mark.asyncio
+async def test_unknown_click_with_screenshot_keeps_partial_tool_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fresh screenshot is evidence for inspection, not a completed-action receipt."""
+    result = {
+        "action": "double_click",
+        "action_outcome": "unknown",
+        "warning": "Background click effect is unverified.",
+        "state": {"state_id": "fresh-2", "elements": []},
+    }
+    _route_desktop_requests(monkeypatch, DesktopResponse("r1", "s", True, result=result, screenshot=MEDIA))
+    monkeypatch.setattr("mindroom.custom_tools.desktop.download_encrypted_screenshot", AsyncMock(return_value=b"jpeg"))
+    tool = _configured_tool(monkeypatch)
+
+    receipt = await tool.desktop_control("double_click", app="com.example.Editor", state_id="s1", x=10, y=10)
+
+    payload = json.loads(receipt.content)
+    assert payload["status"] == "partial"
+    assert payload["result"] == result
+    assert receipt.images[0].content == b"jpeg"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_screenshot", [True, False])
+async def test_malformed_click_outcome_is_treated_as_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    with_screenshot: bool,
+) -> None:
+    """A non-string wire outcome must not obstruct rendering the rest of the receipt."""
+    result = {"action": "double_click", "action_outcome": {"bad": "value"}}
+    _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=result, screenshot=MEDIA if with_screenshot else None),
+    )
+    monkeypatch.setattr("mindroom.custom_tools.desktop.download_encrypted_screenshot", AsyncMock(return_value=b"jpeg"))
+    tool = _configured_tool(monkeypatch)
+
+    receipt = await tool.desktop_control("double_click", app="com.example.Editor", state_id="s1", x=10, y=10)
+
+    payload = json.loads(receipt.content)
+    assert payload["status"] == ("ok" if with_screenshot else "error")
+    assert bool(receipt.images) is with_screenshot
 
 
 @pytest.mark.asyncio
@@ -3318,3 +3459,108 @@ async def test_desktop_control_surfaces_user_escape_interruption_flags(monkeypat
     assert payload["requires_requery"] is True
     assert payload["action_outcome"] == "partial"
     assert "pressing Esc" in payload["message"]
+
+
+@pytest.mark.asyncio
+async def test_desktop_control_accepts_all_published_schema_defaults_on_non_scroll_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Schema-driven callers sending all advertised desktop_control defaults succeed on non-scroll actions."""
+    properties = toolkit_offers(DesktopTools(), "desktop_control").parameters["properties"]
+    schema_defaults = {name: prop["default"] for name, prop in properties.items() if "default" in prop}
+    assert schema_defaults["pages"] == 1
+    assert {"button", "click_count", "duration_ms", "format", "pages"} <= set(schema_defaults)
+
+    req = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result={"state": {"state_id": "state-2"}}, screenshot=MEDIA),
+        DesktopResponse("r2", "s", True, result={"state": {"state_id": "state-3"}}, screenshot=MEDIA),
+        DesktopResponse("r3", "s", True, result={"state": {"state_id": "state-4"}}, screenshot=MEDIA),
+    )
+    monkeypatch.setattr("mindroom.custom_tools.desktop.download_encrypted_screenshot", AsyncMock(return_value=b"jpeg"))
+    desktop_tool = _configured_tool(monkeypatch)
+
+    click_payload = json.loads(
+        (
+            await desktop_tool.desktop_control(
+                "click",
+                app="com.example.Editor",
+                state_id="state-1",
+                x=10,
+                y=20,
+                **schema_defaults,
+            )
+        ).content,
+    )
+    assert click_payload["status"] == "ok"
+    assert req.await_args_list[0].args[1].parameters == {
+        "app": "com.example.Editor",
+        "state_id": "state-1",
+        "x": 10,
+        "y": 20,
+        "button": "left",
+    }
+
+    click_element_payload = json.loads(
+        (
+            await desktop_tool.desktop_control(
+                "click_element",
+                app="com.example.Editor",
+                state_id="state-2",
+                element_index=0,
+                **schema_defaults,
+            )
+        ).content,
+    )
+    assert click_element_payload["status"] == "ok"
+    assert req.await_args_list[1].args[1].parameters == {
+        "app": "com.example.Editor",
+        "state_id": "state-2",
+        "element_index": 0,
+    }
+
+    scroll_element_payload = json.loads(
+        (
+            await desktop_tool.desktop_control(
+                "scroll_element",
+                app="com.example.Editor",
+                state_id="state-3",
+                element_index=0,
+                direction="down",
+                **schema_defaults,
+            )
+        ).content,
+    )
+    assert scroll_element_payload["status"] == "ok"
+    assert req.await_args_list[2].args[1].parameters == {
+        "app": "com.example.Editor",
+        "state_id": "state-3",
+        "element_index": 0,
+        "direction": "down",
+        "pages": 1,
+    }
+
+    for kwargs, expected_error in (
+        ({"action": "click", "x": 10, "y": 20, "pages": 2}, "Unexpected desktop parameters: pages."),
+        ({"action": "click", "x": 10, "y": 20, "pages": True}, "Unexpected desktop parameters: pages."),
+        (
+            {"action": "batch", "steps": [{"action": "click", "x": 10, "y": 20, "pages": 1}]},
+            "Unexpected parameters in batch step 0 (click): pages.",
+        ),
+        (
+            {"action": "scroll", "element_ref": "ref-0", "pages": 1},
+            "Desktop action scroll pages requires direction.",
+        ),
+    ):
+        payload = json.loads(
+            (
+                await desktop_tool.desktop_control(
+                    app="com.example.Editor",
+                    state_id="state-1",
+                    **kwargs,
+                )
+            ).content,
+        )
+        assert payload["status"] == "error"
+        assert expected_error in payload["message"]
+    assert req.await_count == 3

@@ -21,26 +21,22 @@ import structlog
 from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.cli import main as cli_main
 from mindroom.config.main import Config
-from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_replay_guard import has_newer_unresponded_in_thread, has_newer_unresponded_journal_thread_event
-from mindroom.event_journal import (
-    DeliveryStage,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-    journal,
-    turn_rows,
-)
+from mindroom.event_journal import journal, turn_rows
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher
-from mindroom.llm.runs import RunStatus
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.message_builder import build_matrix_edit_content
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.turn_record import RevisionReplay, TurnRecord
 from scripts.testing import fuzz_live_matrix as live_fuzz
-from tests.conftest import make_ingress_facts
 from tests.journal_helpers import admit_room_event
+from tests.support.turn_inputs import make_ingress_facts
 from tests.test_live_matrix_fuzz import _write_ledger
 from tests.test_turn_store import _redact
 
@@ -48,8 +44,8 @@ if TYPE_CHECKING:
     from collections.abc import Collection
     from pathlib import Path
 
-    from mindroom.event_journal import PrincipalStore
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.store import PrincipalStore
 
 
 _TURN_TABLES = ("turn_revisions", "turn_aliases", "turn_sources", "turns")
@@ -145,6 +141,7 @@ async def _observe_guard_decision(
             classify=lambda sender, _source: make_ingress_facts(sender),
             is_handled=is_handled,
             for_another_participant=AsyncMock(return_value=False),
+            has_command_claim=AsyncMock(return_value=False),
             logger=logger,
         )
     else:
@@ -158,6 +155,7 @@ async def _observe_guard_decision(
             classify=lambda sender, _source: make_ingress_facts(sender),
             is_handled=is_handled,
             for_another_participant=AsyncMock(return_value=False),
+            has_command_claim=AsyncMock(return_value=False),
             logger=logger,
         )
     assert skipped
@@ -250,7 +248,7 @@ async def _supersession_case(
             "content": {
                 "msgtype": "m.text",
                 "body": f"LIVE-FUZZ call={call} END call={call}"
-                + ("\n\n" + live_fuzz.RESTART_INTERRUPTED_RESPONSE_NOTE if status == "error" else ""),
+                + ("\n\n" + _RESTART_INTERRUPTED_RESPONSE_NOTE if status == "error" else ""),
                 live_fuzz.STREAM_STATUS_KEY: status,
                 "m.relates_to": {"rel_type": "m.thread", "event_id": "$root", "m.in_reply_to": {"event_id": source}},
             },
@@ -551,15 +549,11 @@ def _blocking_supersession_final(case: _SupersessionCase) -> dict[str, Any]:
         "msgtype": "m.text",
         "body": "LIVE-FUZZ call=2 END call=2",
         **build_ai_run_metadata_content(
-            prices={},
+            record=RunRecord(run_id="run-new", model=live_fuzz.MODEL_ID, model_provider="openai"),
             config=Config(models={}),
             model_name="default",
-            run_id="run-new",
             session_id="!room:example_$root",
             status=RunStatus.completed,
-            model=live_fuzz.MODEL_ID,
-            model_provider="openai",
-            tool_count=0,
         ),
     }
     final = {
@@ -903,7 +897,7 @@ async def test_supersession_accepts_bundled_blocking_final(tmp_path: Path, live_
 async def test_supersession_of_interrupted_placeholder_does_not_claim_generation(tmp_path: Path) -> None:
     """Cleanup before any visible model output needs no invented old model call."""
     case = await _supersession_case(tmp_path, visible_old=True)
-    case.events["$old-reply"]["content"]["body"] = "Thinking...\n\n" + live_fuzz.RESTART_INTERRUPTED_RESPONSE_NOTE
+    case.events["$old-reply"]["content"]["body"] = "Thinking...\n\n" + _RESTART_INTERRUPTED_RESPONSE_NOTE
     try:
         metrics = await case.auditor.audit(room_ids=("!room:example",), sent_records=(), redacted_targets={})
         assert metrics["ledger_superseded_sources"] == 1
@@ -1398,6 +1392,7 @@ async def test_supersession_forward_chain_requires_every_exact_link(tmp_path: Pa
         classify=lambda sender, _source: make_ingress_facts(sender),
         is_handled=AsyncMock(return_value=frozenset()),
         for_another_participant=AsyncMock(return_value=False),
+        has_command_claim=AsyncMock(return_value=False),
         logger=cast("structlog.stdlib.BoundLogger", logger),
     )
     await JournalDispatcher(
@@ -1419,7 +1414,7 @@ async def test_supersession_forward_chain_requires_every_exact_link(tmp_path: Pa
             "m.relates_to": {"rel_type": "m.thread", "event_id": "$root", "m.in_reply_to": {"event_id": "$last"}},
         },
     }
-    case.events["$new-reply"]["content"]["body"] += "\n\n" + live_fuzz.RESTART_INTERRUPTED_RESPONSE_NOTE
+    case.events["$new-reply"]["content"]["body"] += "\n\n" + _RESTART_INTERRUPTED_RESPONSE_NOTE
     case.events["$new-reply"]["content"][live_fuzz.STREAM_STATUS_KEY] = "error"
     case.oracle.expect("op:3", "$last")
     for event in case.events.values():

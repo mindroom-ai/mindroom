@@ -16,6 +16,8 @@ from mindroom.api import sandbox_exec
 from mindroom.api import sandbox_runner as sandbox_runner_module
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
 from mindroom.constants import resolve_primary_runtime_paths, write_startup_manifest
+from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.plugins import refresh_plugins
 from mindroom.tool_system.sandbox_proxy import _format_named_worker_result, _sandbox_agent_workspace_output_path
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
@@ -286,7 +288,7 @@ def test_readonly_mount_dir_keeps_home_writable_skips_hook_and_autosave(
     (mounted_dir / "input.txt").write_text("hello", encoding="utf-8")
 
     observed_shared_services: list[object] = []
-    real_get_tool = sandbox_runner_module.get_tool_by_name
+    real_get_tool = get_tool_by_name
 
     def _spy_get_tool(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         observed_shared_services.append(kwargs.get("allowed_shared_services"))
@@ -379,7 +381,7 @@ def test_resolve_entrypoint_sandbox_forces_empty_allowed_shared_services(
     """_resolve_entrypoint passes allowed_shared_services=frozenset() whenever sandbox=True."""
     _client, _storage_root = sandbox_runner_env
     observed: list[object] = []
-    real_get_tool = sandbox_runner_module.get_tool_by_name
+    real_get_tool = get_tool_by_name
 
     def _spy_get_tool(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         observed.append(kwargs.get("allowed_shared_services"))
@@ -388,7 +390,7 @@ def test_resolve_entrypoint_sandbox_forces_empty_allowed_shared_services(
     monkeypatch.setattr(sandbox_runner_module, "get_tool_by_name", _spy_get_tool)
     runtime_paths = sandbox_runner_module.app_runtime_paths(sandbox_runner_app)
     config = sandbox_runner_module.app_runtime_config(sandbox_runner_app)
-    tools = sandbox_runner_module.refresh_plugins(config, runtime_paths).tools
+    tools = refresh_plugins(config, runtime_paths).tools
     sandbox_runner_module._resolve_entrypoint(
         runtime_paths=runtime_paths,
         config=config,

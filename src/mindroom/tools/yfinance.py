@@ -19,6 +19,8 @@ from mindroom.tools.native_helpers import (
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["yfinance_tools"]
+
 _YFinanceAction = Literal[
     "stock_price",
     "company_info",

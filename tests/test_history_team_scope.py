@@ -17,6 +17,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.execution_preparation import prepare_bound_team_run_context, render_prepared_messages_text
+from mindroom.history.runtime import prepare_scope_history
 from mindroom.history.session_context import (
     ScopeSessionContext,
     load_bound_scope_session,
@@ -29,7 +30,7 @@ from mindroom.llm.media import File, Image
 from mindroom.llm.messages import Message
 from mindroom.media_inputs import MediaInputs
 from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval
-from mindroom.teams.envelope import prepare_materialized_team_execution
+from mindroom.teams.envelope import _prepare_materialized_team_execution
 from mindroom.teams.members import (
     BuiltTeam,
     build_team_spec,
@@ -40,15 +41,11 @@ from mindroom.teams.spec import TeamMode
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import (
-    bind_runtime_paths,
-    install_model_providers,
-    make_turn_context,
-    seed_session,
-    unstored_team_scope_context,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.history_helpers import RecordingCompactionLifecycle, _completed_team_run, _runtime_paths, _team_session
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.sessions import seed_session, unstored_team_scope_context
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.team_turn_helpers import (
     PROBE_TOOL,
     SESSION_ID,
@@ -91,7 +88,7 @@ def _pair_config(tmp_path: Path, *, teams: dict[str, TeamConfig] | None = None) 
     return config, runtime_paths
 
 
-def _build_pair(
+async def _build_pair(
     config: Config,
     runtime_paths: object,
     monkeypatch: pytest.MonkeyPatch,
@@ -102,7 +99,7 @@ def _build_pair(
 ) -> BuiltTeam:
     """Build the alpha+zeta team on scripted providers, as a reply builds it; ``leader`` scripts the leader's turns."""
     install_model_providers(monkeypatch, {"default": leader or ScriptedModel([])})
-    members = resolve_exact_team_members(
+    members = await resolve_exact_team_members(
         ["zeta", "alpha"],
         config=config,
         runtime_paths=runtime_paths,
@@ -136,7 +133,7 @@ async def test_a_team_turn_prepares_its_scope_once_on_the_leader_model(
     A scheduled turn's history budget rules out native compaction.
     """
     config, runtime_paths = _pair_config(tmp_path)
-    built = _build_pair(config, runtime_paths, monkeypatch, configured_team_name=None)
+    built = await _build_pair(config, runtime_paths, monkeypatch, configured_team_name=None)
     scope_context = unstored_team_scope_context(config, ["zeta", "alpha"], team_name=None)
     prepare = AsyncMock(return_value=MagicMock())
     monkeypatch.setattr(execution_preparation, "prepare_scope_history", prepare)
@@ -191,9 +188,9 @@ async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_ever
     """Preparation frames the leader's prompt and the tools its requests offer, the delegation tool among them."""
     config, runtime_paths = _pair_config(tmp_path, teams={"pair": _PAIR})
     leader = ScriptedModel([answer("ok")])
-    built = _build_pair(config, runtime_paths, monkeypatch, configured_team_name="pair", leader=leader)
+    built = await _build_pair(config, runtime_paths, monkeypatch, configured_team_name="pair", leader=leader)
     sized: dict[str, Any] = {}
-    real_prepare = execution_preparation.prepare_scope_history
+    real_prepare = prepare_scope_history
 
     async def capture_prepare(**kwargs: Any) -> Any:  # noqa: ANN401
         sized["frame"] = kwargs["frame"]
@@ -212,7 +209,7 @@ async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_ever
     handoffs = tuple(Message(role="user", content=text, is_turn_context=True) for text in ("Ended job", "A blocker"))
     start_notes = AsyncMock(return_value=handoffs)
     monkeypatch.setattr("mindroom.teams.envelope.turn_start_job_context_messages", start_notes)
-    prepared = await prepare_materialized_team_execution(
+    prepared = await _prepare_materialized_team_execution(
         make_turn_context("pair", session_id="session-1"),
         scope_context=scope_context,
         built=built,
@@ -243,7 +240,8 @@ async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_ever
     assert set(offered) > {function.name for kit in built.spec.leader.toolkits for function in kit.functions}
 
 
-def test_the_team_build_takes_the_configured_team_s_call_limit_and_members(
+@pytest.mark.asyncio
+async def test_the_team_build_takes_the_configured_team_s_call_limit_and_members(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -257,14 +255,14 @@ def test_the_team_build_takes_the_configured_team_s_call_limit_and_members(
         execution_identity=None,
         team_name="pair",
     )
-    configured = _build_pair(
+    configured = await _build_pair(
         config,
         runtime_paths,
         monkeypatch,
         configured_team_name="pair",
         scope_context=scope_context,
     )
-    ad_hoc = _build_pair(config, runtime_paths, monkeypatch, configured_team_name=None)
+    ad_hoc = await _build_pair(config, runtime_paths, monkeypatch, configured_team_name=None)
 
     assert (configured.spec.leader.id, configured.spec.leader.max_tool_calls_per_turn) == ("pair", 3)
     assert [(member.id, member.name) for member in configured.spec.members] == [
@@ -274,14 +272,15 @@ def test_the_team_build_takes_the_configured_team_s_call_limit_and_members(
     assert ad_hoc.spec.leader.max_tool_calls_per_turn == config.defaults.max_tool_calls_per_turn
 
 
-def test_the_team_build_names_its_leader_by_the_members_label_and_identifies_it_by_its_scope(
+@pytest.mark.asyncio
+async def test_the_team_build_names_its_leader_by_the_members_label_and_identifies_it_by_its_scope(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The leader carries the team's label as its name and the team's history scope as its id."""
     config, runtime_paths = _pair_config(tmp_path)
 
-    ad_hoc = _build_pair(config, runtime_paths, monkeypatch, configured_team_name=None)
+    ad_hoc = await _build_pair(config, runtime_paths, monkeypatch, configured_team_name=None)
 
     assert (ad_hoc.spec.leader.id, ad_hoc.spec.leader.name) == ("team_alpha+zeta", "Team (Zeta, Alpha)")
 

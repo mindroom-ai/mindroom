@@ -11,7 +11,7 @@ from uuid import uuid4
 from mindroom.constants import ROUTER_AGENT_NAME, primary_records_dir, safe_replace
 from mindroom.logging_config import get_logger
 from mindroom.requester_identity import resolve_human_requester_alias
-from mindroom.tool_system.worker_routing import agent_state_root_path
+from mindroom.tool_system.worker_routing import agent_scope_root_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -20,6 +20,21 @@ if TYPE_CHECKING:
     from mindroom.config.access import InviteAcceptancePolicy
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+
+__all__ = [
+    "forget_invited_room",
+    "invited_room_entity_names",
+    "invited_rooms_path",
+    "is_inviter_allowed",
+    "load_invited_rooms",
+    "load_pending_room_invites",
+    "pending_room_invites_path",
+    "read_invited_rooms",
+    "remember_invited_room",
+    "should_accept_invites",
+    "should_persist_invited_rooms",
+    "update_pending_room_invites",
+]
 
 logger = get_logger(__name__)
 
@@ -47,8 +62,8 @@ def pending_room_invites_path(runtime_paths: RuntimePaths, agent_name: str) -> P
 def _records_dir(runtime_paths: RuntimePaths, agent_name: str) -> Path:
     key = (runtime_paths.storage_root, agent_name)
     if (directory := _RECORDS_DIRECTORIES.get(key)) is None:
-        state_root = agent_state_root_path(runtime_paths.storage_root, agent_name)
-        directory = _RECORDS_DIRECTORIES[key] = primary_records_dir(state_root, runtime_paths)
+        scope_root = agent_scope_root_path(runtime_paths.storage_root, agent_name)
+        directory = _RECORDS_DIRECTORIES[key] = primary_records_dir(scope_root, runtime_paths)
     return directory
 
 

@@ -12,7 +12,6 @@ import pytest
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.conversation_state_writer import (
     ConversationStateWriter,
     ConversationStateWriterDeps,
@@ -21,26 +20,29 @@ from mindroom.conversation_state_writer import (
 )
 from mindroom.history.session_context import create_scope_session_storage, load_bound_scope_session
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_SESSION_STARTED, HookBindings, HookRegistry, SessionHookContext, hook
+from mindroom.hooks.context import HookBindings, SessionHookContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_SESSION_STARTED
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import HelperUsage, RunMetrics
 from mindroom.message_target import MessageTarget
+from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.history_helpers import _plugin
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
     runtime_paths_for,
-    seed_session,
-    seed_session_row,
     test_runtime_paths,
 )
-from tests.history_helpers import _plugin
+from tests.support.sessions import seed_session, seed_session_row
 
 if TYPE_CHECKING:
     from collections.abc import Callable

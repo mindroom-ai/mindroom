@@ -23,6 +23,8 @@ from mindroom.tool_system.tool_function import ToolValue
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+__all__ = ["ElevenLabsTools"]
+
 logger = get_logger(__name__)
 
 _ElevenLabsAudioOutputFormat = Literal[

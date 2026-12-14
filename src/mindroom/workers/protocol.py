@@ -22,6 +22,28 @@ from pydantic import (
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, WorkerScope
 
+__all__ = [
+    "WORKER_PROTOCOL_VERSION",
+    "CallEnvironment",
+    "CancelRequest",
+    "CancelResponse",
+    "ExecuteRequest",
+    "ExecuteResponse",
+    "FailureKind",
+    "KillShellScopeRequest",
+    "KillShellScopeResponse",
+    "LeaseRequest",
+    "LeaseResponse",
+    "SaveAttachmentRequest",
+    "SaveAttachmentResponse",
+    "StdinRequest",
+    "StdinResponse",
+    "ViewFileRequest",
+    "ViewFileResponse",
+    "WorkerFailure",
+    "WorkerRoute",
+]
+
 # 2: workers mount only agent workspaces and never write private-instance identity records.
 # 3: /execute streams progress and keep-alive lines before its result line, and job calls have no time limit.
 # 4: a shell call's set and removed variables apply over the worker's own environment and workspace script.
@@ -39,9 +61,11 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, WorkerSco
 # 14: sandbox requests confine runner-side filesystem tools to file_access="workspace" with no shared directory roots.
 # 15: shell execution requests use `kill_after` instead of `timeout` in tool kwargs.
 # 16: ExecuteRequest config_snapshot may carry ai_policy for worker-side AI-service tool enforcement.
+# 17: agent CLI tools list accepts toolkit filtering and tools describe supports multi-function toolkits.
+# 18: /execute progress lines carry intact unclipped reports within the redaction budget, never a raw tail.
 # A wire model change bumps this, except an opt-in field declared with ``exclude_if``;
 # `tests/test_worker_protocol_schema.py` pins each version's schema.
-WORKER_PROTOCOL_VERSION = 16
+WORKER_PROTOCOL_VERSION = 18
 
 FailureKind = Literal["tool", "worker"]
 

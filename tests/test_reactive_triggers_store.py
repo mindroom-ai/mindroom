@@ -33,16 +33,14 @@ from mindroom.dispatch_source import (
     source_kind_bypasses_coalescing,
     source_kind_from_content,
 )
-from mindroom.reactive_triggers import (
+from mindroom.reactive_triggers import store as trigger_store_module
+from mindroom.reactive_triggers.models import (
+    TRIGGER_ID_PATTERN,
     ExternalEventSourceSpec,
     FiringRecord,
     GitHubPRCheckpoint,
     GitHubPRSourceSpec,
-    ReactiveTriggerDuplicateError,
-    ReactiveTriggerLimitError,
     ReactiveTriggerRecord,
-    ReactiveTriggerStore,
-    ReactiveTriggerStoreError,
     RoomCursor,
     RoomMessageSourceSpec,
     ScriptCheckCheckpoint,
@@ -51,15 +49,22 @@ from mindroom.reactive_triggers import (
     ThreadTagSourceSpec,
     TriageSpec,
     TriggerEvent,
+    TriggerSourceSpec,
     TriggerTargetSpec,
     generate_trigger_id,
 )
-from mindroom.reactive_triggers import store as trigger_store_module
-from mindroom.reactive_triggers.models import TRIGGER_ID_PATTERN, TriggerSourceSpec
+from mindroom.reactive_triggers.store import (
+    ReactiveTriggerDuplicateError,
+    ReactiveTriggerLimitError,
+    ReactiveTriggerStore,
+    ReactiveTriggerStoreError,
+)
 from mindroom.sqlite_utils import ensure_delete_journal
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.reactive_triggers.models import DisabledReason
 
 _OWNER = "@alice:example.org"
 _OTHER_OWNER = "@bob:example.org"
@@ -90,6 +95,7 @@ def _make_record(
     triage: TriageSpec | None = None,
     target: TriggerTargetSpec | None = None,
     enabled: bool = True,
+    disabled_reason: DisabledReason | None = None,
     once: bool = False,
     max_fires_per_hour: int = 10,
     cooldown_seconds: int = 0,
@@ -105,6 +111,7 @@ def _make_record(
         triage=triage,
         target=target or TriggerTargetSpec(agent="watcher", room_id=_ROOM_A, prompt="Check this event"),
         enabled=enabled,
+        disabled_reason=disabled_reason,
         once=once,
         max_fires_per_hour=max_fires_per_hour,
         cooldown_seconds=cooldown_seconds,
@@ -190,6 +197,7 @@ def test_github_and_ed25519_event_source_configs_and_yaml_roundtrip() -> None:
         "issue_comment",
         "check_run",
         "check_suite",
+        "workflow_run",
         "release",
         "issues",
         "push",
@@ -389,7 +397,7 @@ def test_target_and_record_origin_validations() -> None:
 
 
 def test_store_requires_control_state_and_initializes_delete_schema(tmp_path: Path) -> None:
-    """The store requires control state and initializes a DELETE-mode database at schema version 6."""
+    """The store requires control state and initializes a DELETE-mode database at schema version 9."""
     paths = _runtime_paths(tmp_path)
     no_control = replace(paths, control_state_root=None)
     with pytest.raises(ReactiveTriggerStoreError):
@@ -406,7 +414,7 @@ def test_store_requires_control_state_and_initializes_delete_schema(tmp_path: Pa
         journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         assert journal_mode == "delete"
         version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
-        assert version == 6
+        assert version == 9
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"github_pr_checkpoints", "script_check_checkpoints", "applied_migrations"} <= tables
 
@@ -420,7 +428,7 @@ def test_store_migrates_uncheckpointed_wal(tmp_path: Path, monkeypatch: pytest.M
         assert legacy.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
         legacy.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         legacy.execute("BEGIN")
-        assert legacy.execute("SELECT version FROM schema_version").fetchone() == (6,)
+        assert legacy.execute("SELECT version FROM schema_version").fetchone() == (9,)
         database_before_write = store.db_path.read_bytes()
         record = store.create_trigger(_make_record(trigger_id="uncheckpointed"))
         assert store.db_path.read_bytes() == database_before_write
@@ -442,6 +450,58 @@ def test_store_migrates_uncheckpointed_wal(tmp_path: Path, monkeypatch: pytest.M
     assert not list(store.db_path.parent.glob("reactive_triggers.db-*"))
     with closing(sqlite3.connect(store.db_path)) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+
+
+def test_v6_receipt_migration_preserves_data_and_indexes_exact_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A populated v6 ledger upgrades even with unrelated malformed legacy JSON."""
+    paths = _runtime_paths(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    rule = store.create_trigger(
+        _make_record(source=ExternalEventSourceSpec(source_id="acme", kind="ping", source_origin="registered")),
+    )
+    event = _make_event(source_type="external_event", source_id="acme", kind="ping", event_id="original")
+    assert store.enqueue_firing(rule.trigger_id, "key", event)
+    assert store.enqueue_firing(rule.trigger_id, "corrupt", event)
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("DROP INDEX idx_reactive_triggers_source_owner")
+        conn.execute("DROP INDEX idx_trigger_firings_receipt_event")
+        conn.execute("UPDATE schema_version SET version = 6")
+        conn.execute("UPDATE trigger_firings SET event_json = 'not json' WHERE dedupe_key = 'corrupt'")
+
+    upgraded = ReactiveTriggerStore(paths)
+    with closing(sqlite3.connect(upgraded.db_path)) as conn:
+        assert conn.execute("SELECT version FROM schema_version").fetchone() == (9,)
+        assert conn.execute("SELECT COUNT(*) FROM trigger_firings").fetchone() == (2,)
+
+    statements: list[str] = []
+    connect = trigger_store_module._connect
+
+    def trace_connect(path: Path) -> sqlite3.Connection:
+        conn = connect(path)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(trigger_store_module, "_connect", trace_connect)
+    for filters, indexed_term in (
+        ({"event_id": "original"}, "idx_trigger_firings_receipt_event (trigger_id=? AND <expr>=?)"),
+        ({"dedupe_key": "key"}, "(trigger_id=? AND dedupe_key=?)"),
+    ):
+        receipts = upgraded.delivery_receipts(
+            source_id="acme",
+            owner_user_ids=[_OWNER, _OTHER_OWNER],
+            runtime_paths=paths,
+            **filters,
+        )
+        assert [(receipt.event_id, receipt.dedupe_key) for receipt in receipts] == [("original", "key")]
+        query = next(sql for sql in statements if sql.lstrip().startswith("SELECT"))
+        statements.clear()
+        with closing(sqlite3.connect(upgraded.db_path)) as conn:
+            plan = [row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
+        assert any("SEARCH f " in step and indexed_term in step for step in plan), plan
+        assert any("SEARCH rt USING INDEX idx_reactive_triggers_source_owner" in step for step in plan), plan
 
 
 def test_store_reopens_current_schema_without_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -779,6 +839,222 @@ def test_thread_key_bindings_and_ttl(tmp_path: Path) -> None:
     assert store.get_thread_key_binding("tk_rule", "pr-4198", ttl_seconds=600.0, now=2100.0) == "$root2"
 
 
+@pytest.mark.parametrize("reason", ["manual", "once_consumed", "pr_closed", pytest.param(None, id="expired")])
+def test_inactive_triggers_do_not_consume_owner_quota(tmp_path: Path, reason: DisabledReason | None) -> None:
+    """An inactive rule neither uses a slot nor needs one to be created."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    expiry = 1100.0 if reason is None else None
+    inactive = _make_record(enabled=reason is None, disabled_reason=reason, expires_at=expiry)
+    store.create_trigger(inactive, max_per_owner=1)
+    active = _make_record(created_at=1100.0)
+    assert store.create_trigger(active, max_per_owner=1) == active
+    new_inactive = _make_record(enabled=reason is None, disabled_reason=reason, expires_at=expiry, created_at=1100.0)
+    assert store.create_trigger(new_inactive, max_per_owner=1) == new_inactive
+    assert store.get_trigger(new_inactive.trigger_id) == new_inactive
+
+
+@pytest.mark.parametrize("reason", ["manual", "once_consumed", "pr_closed", pytest.param(None, id="expired")])
+def test_reactivating_trigger_checks_active_owner_quota(tmp_path: Path, reason: DisabledReason | None) -> None:
+    """Re-enabling or extending expiry cannot add an active rule over the cap."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    expiry = 1100.0 if reason is None else None
+    inactive = _make_record(enabled=reason is None, disabled_reason=reason, expires_at=expiry)
+    store.create_trigger(inactive)
+    store.create_trigger(_make_record())
+
+    if reason is not None:
+        with pytest.raises(ReactiveTriggerLimitError, match="reactive trigger limit"):
+            store.set_enabled(inactive.trigger_id, True, max_per_owner=1)
+    renewed = inactive.model_copy(
+        update={"enabled": True, "disabled_reason": None, "expires_at": None, "updated_at": 1100.0},
+    )
+    with pytest.raises(ReactiveTriggerLimitError, match="reactive trigger limit"):
+        store.update_trigger(renewed, update_enabled=reason is not None, max_per_owner=1)
+    assert store.get_trigger(inactive.trigger_id) == inactive
+
+
+def test_editing_active_triggers_over_lowered_owner_quota(tmp_path: Path) -> None:
+    """Edits and idempotent enabling do not take another slot."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    active = store.create_trigger(_make_record(), max_per_owner=2)
+    store.create_trigger(_make_record(), max_per_owner=2)
+    edit = active.model_copy(update={"description": "Edited watch"})
+    assert store.update_trigger(edit, max_per_owner=1) == edit
+    enabled = store.set_enabled(active.trigger_id, True, max_per_owner=1)
+    assert enabled is not None
+    assert enabled.enabled
+
+
+@pytest.mark.parametrize("operation", ["set_enabled", "update_trigger"])
+def test_reenable_rolls_back_if_checkpoint_refresh_fails(tmp_path: Path, operation: str) -> None:
+    """Failing to save the refreshed checkpoint also rolls back activation."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    checkpoint = ThreadCheckpoint(tag_present=False, state_event_id="$old", updated_at=1000.0)
+    paused = _make_record(
+        source=ThreadTagSourceSpec(room_id=_ROOM_A, thread_id="$thread"),
+        enabled=False,
+        disabled_reason="manual",
+    )
+    store.create_trigger(paused, initial_checkpoint=checkpoint)
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute(
+            "CREATE TRIGGER reject_checkpoint BEFORE INSERT ON thread_checkpoints "
+            "BEGIN SELECT RAISE(ABORT, 'checkpoint write rejected'); END",
+        )
+
+    if operation == "set_enabled":
+        with pytest.raises(sqlite3.IntegrityError, match="checkpoint write rejected"):
+            store.set_enabled(paused.trigger_id, True, refresh_state_on_reenable=True, refreshed_tag_present=True)
+    else:
+        active = paused.model_copy(update={"enabled": True, "disabled_reason": None})
+        with pytest.raises(sqlite3.IntegrityError, match="checkpoint write rejected"):
+            store.update_trigger(
+                active,
+                update_enabled=True,
+                refresh_state_on_reenable=True,
+                refreshed_tag_present=True,
+            )
+    assert store.get_trigger(paused.trigger_id) == paused
+    assert store.get_thread_checkpoint(paused.trigger_id) == checkpoint
+
+
+def test_prune_old_firings_removes_only_old_safe_retired_triggers(tmp_path: Path) -> None:
+    """TTL pruning preserves manual and active rules, recent retirements, and in-flight firings."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    for trigger_id, reason, updated_at in (
+        ("spent", "once_consumed", 1100.0),
+        ("closed", "pr_closed", 1200.0),
+        ("manual", "manual", 1100.0),
+        ("recent", "once_consumed", 1600.0),
+    ):
+        record = _make_record(trigger_id=trigger_id, enabled=False, disabled_reason=reason, updated_at=updated_at)
+        store.create_trigger(record)
+    store.create_trigger(_make_record(trigger_id="expired", expires_at=1300.0, updated_at=1700.0))
+    store.create_trigger(_make_record(trigger_id="expiry_boundary", expires_at=1500.0))
+    store.create_trigger(_make_record(trigger_id="active"))
+    store.create_trigger(_make_record(trigger_id="pending", expires_at=1200.0))
+    store.create_trigger(_make_record(trigger_id="claimed", once=True))
+    for trigger_id in ("pending", "claimed"):
+        assert store.enqueue_firing(trigger_id, "$event", _make_event())
+    (claimed,) = store.list_firings(trigger_id="claimed")
+    assert store.claim_firing(claimed.id, now=1100.0) == "claimed"
+
+    assert store.prune_old_firings(retention_seconds=500.0, now=2000.0) == 0
+    remaining = {r.trigger_id for r in store.list_triggers()}
+    assert remaining == {"active", "claimed", "expiry_boundary", "manual", "pending", "recent"}
+
+
+@pytest.fixture
+def store_with_retained_history(tmp_path: Path) -> ReactiveTriggerStore:
+    """Retire a one-shot at claim time, then finish delivery later."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    store.create_trigger(_make_record(trigger_id="spent", once=True))
+    assert store.enqueue_firing("spent", "$event", _make_event())
+    (firing,) = store.list_firings(trigger_id="spent")
+    assert store.claim_firing(firing.id, now=1100.0) == "claimed"
+    assert store.mark_delivered(firing.id, "$delivered", now=1600.0)
+    return store
+
+
+def test_creating_trigger_preserves_retired_rules_and_firing_history(
+    store_with_retained_history: ReactiveTriggerStore,
+) -> None:
+    """The active cap does not limit the number of persisted retired rules."""
+    store = store_with_retained_history
+    store.create_trigger(_make_record(trigger_id="expired_older", expires_at=1200.0))
+    store.create_trigger(_make_record(trigger_id="expired_newer", expires_at=1300.0))
+    store.create_trigger(_make_record(trigger_id="new", created_at=1700.0), max_per_owner=1)
+
+    assert {r.trigger_id for r in store.list_triggers()} == {"spent", "expired_older", "expired_newer", "new"}
+    assert [f.matrix_event_id for f in store.list_firings(trigger_id="spent")] == ["$delivered"]
+
+
+def test_prune_old_firings_waits_for_retained_history(store_with_retained_history: ReactiveTriggerStore) -> None:
+    """Keep the old trigger until its newer firing ages out, then prune both."""
+    store = store_with_retained_history
+    assert store.prune_old_firings(retention_seconds=500.0, now=2000.0) == 0
+    assert store.get_trigger("spent") is not None
+    assert [f.matrix_event_id for f in store.list_firings(trigger_id="spent")] == ["$delivered"]
+
+    assert store.prune_old_firings(retention_seconds=500.0, now=2200.0) == 1
+    assert store.get_trigger("spent") is None
+    assert store.list_firings(trigger_id="spent") == []
+
+
+@pytest.mark.parametrize("notice_state", ["unsent_failure", "unsent_recovery", "dormant"])
+def test_prune_old_firings_only_protects_outstanding_notices(tmp_path: Path, notice_state: str) -> None:
+    """Keep old retired rules with undelivered notices, not acknowledged ones awaiting recovery."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    source = GitHubPRSourceSpec(repo="org/repo", number=1)
+    watch = store.create_trigger(_make_record(trigger_id="notice", source=source, once=True))
+    cp = GitHubPRCheckpoint(updated_at=1100.0)
+    assert store.record_github_pr_error(
+        watch.trigger_id,
+        cp,
+        error_code="unavailable",
+        error_message=None,
+        expected_rule_uid=watch.rule_uid,
+    )
+    (notice,) = store.list_due_health_notices(now=1100.0)
+    if notice_state != "unsent_failure":
+        assert store.mark_health_notice_failure_sent(notice.id, now=1100.0)
+    if notice_state == "unsent_recovery":
+        store.update_github_pr_checkpoint_and_enqueue(watch.trigger_id, cp)
+
+    event = _make_event(source_type="github_pr", source_id="org/repo", kind="github_pr.opened")
+    assert store.enqueue_firing(watch.trigger_id, event.event_id, event)
+    (firing,) = store.list_firings(trigger_id=watch.trigger_id)
+    assert store.claim_firing(firing.id, now=1200.0) == "claimed"
+    assert store.mark_delivered(firing.id, "$delivered", now=1200.0)
+
+    assert store.prune_old_firings(retention_seconds=500.0, now=2000.0) == 1
+    if notice_state == "dormant":
+        assert store.get_trigger(watch.trigger_id) is None
+    else:
+        assert store.get_trigger(watch.trigger_id) is not None
+        (outstanding,) = store.list_due_health_notices(now=2000.0)
+        assert outstanding.id == notice.id
+
+
+def test_prune_old_firings_discards_expired_notices_but_keeps_closed_pr_notices(tmp_path: Path) -> None:
+    """Outstanding notices only protect old retired rules that have not expired."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    source = GitHubPRSourceSpec(repo="org/repo", number=1)
+    cp = GitHubPRCheckpoint(updated_at=1100.0)
+    for trigger_id, expiry in (("expired", 1200.0), ("closed", None)):
+        watch = store.create_trigger(_make_record(trigger_id=trigger_id, source=source, expires_at=expiry))
+        assert store.record_github_pr_error(
+            trigger_id,
+            cp,
+            error_code="unavailable",
+            error_message=None,
+            expected_rule_uid=watch.rule_uid,
+        )
+    store.update_github_pr_checkpoint_and_enqueue(
+        "closed",
+        cp.model_copy(update={"pr_state": "closed"}),
+        disable_reason="pr_closed",
+    )
+    expired_notice, closed_notice = store.list_due_health_notices(now=2000.0)
+    assert expired_notice.trigger_id == "expired"
+    assert expired_notice.failure_sent_at is None
+    assert closed_notice.trigger_id == "closed"
+    assert closed_notice.recovered_at == 1100.0
+
+    assert store.prune_old_firings(retention_seconds=500.0, now=2000.0) == 0
+    assert store.get_trigger("expired") is None
+    assert store.get_trigger("closed") is not None
+    assert store.list_due_health_notices(now=2000.0) == [closed_notice]
+
+
+def test_prune_old_firings_does_not_retire_future_expiry_with_negative_retention(tmp_path: Path) -> None:
+    """A cutoff after now does not make a future expiry eligible for retirement."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    rule = store.create_trigger(_make_record(expires_at=1100.0))
+    store.prune_old_firings(retention_seconds=-200.0, now=1000.0)
+    assert store.get_trigger(rule.trigger_id) == rule
+
+
 def test_prune_old_firings_only_deletes_old_finished_rows(tmp_path: Path) -> None:
     """Pruning removes old finished rows while keeping recent finished and active rows."""
     store = ReactiveTriggerStore(_runtime_paths(tmp_path))
@@ -838,7 +1114,7 @@ def test_firing_state_transition_guards(tmp_path: Path) -> None:
     with pytest.raises(ReactiveTriggerStoreError, match="expected 'claimed'"):
         store.mark_delivery_retry(pending.id, "should fail", now=1000.0)
 
-    still_pending = store.get_firing(pending.id)
+    still_pending = store._get_firing(pending.id)
     assert still_pending is not None
     assert still_pending.status == "pending"
     assert still_pending.attempt_count == 0
@@ -852,7 +1128,7 @@ def test_firing_state_transition_guards(tmp_path: Path) -> None:
     # Claimed firing: mark_triaged_no returns False and leaves row claimed
     assert store.claim_firing(pending.id, now=1000.0) == "claimed"
     assert store.mark_triaged_no(pending.id, reason="too late") is False
-    claimed = store.get_firing(pending.id)
+    claimed = store._get_firing(pending.id)
     assert claimed is not None
     assert claimed.status == "claimed"
     assert claimed.triage_reason is None
@@ -865,7 +1141,7 @@ def test_firing_state_transition_guards(tmp_path: Path) -> None:
     with pytest.raises(ReactiveTriggerStoreError, match="expected 'claimed'"):
         store.mark_delivery_retry(pending.id, "after delivery", now=1004.0)
 
-    delivered = store.get_firing(pending.id)
+    delivered = store._get_firing(pending.id)
     assert delivered is not None
     assert delivered.status == "delivered"
     assert delivered.matrix_event_id == "$sent_ok"
@@ -886,14 +1162,14 @@ def test_mark_skipped_transition_guards(tmp_path: Path) -> None:
 
     assert store.claim_firing(f_claimed.id, now=2000.0) == "claimed"
     assert store.mark_skipped(f_claimed.id, "owner left room") is True
-    skipped_claimed = store.get_firing(f_claimed.id)
+    skipped_claimed = store._get_firing(f_claimed.id)
     assert skipped_claimed is not None
     assert skipped_claimed.status == "skipped"
     assert skipped_claimed.error_message == "owner left room"
 
     assert store.mark_triaged_no(f_triaged.id, reason="noise") is True
     assert store.mark_skipped(f_triaged.id, "should not overwrite") is False
-    triaged = store.get_firing(f_triaged.id)
+    triaged = store._get_firing(f_triaged.id)
     assert triaged is not None
     assert triaged.status == "triaged_no"
 
@@ -1151,6 +1427,49 @@ def test_update_trigger_preserves_live_enabled_and_disabled_reason_by_default(tm
     assert (reenabled.enabled, reenabled.disabled_reason) == (True, None)
 
 
+@pytest.mark.parametrize(
+    ("live_reason", "requested_reason", "expected"),
+    [
+        ("once_consumed", "once_consumed", "manual"),
+        ("once_consumed", "manual", "manual"),
+        ("pr_closed", "manual", "pr_closed"),
+    ],
+)
+def test_update_explicit_disable_uses_live_reason_and_clears_manual_health(
+    tmp_path: Path,
+    live_reason: DisabledReason,
+    requested_reason: DisabledReason,
+    expected: DisabledReason,
+) -> None:
+    """Explicit updates stage consumed watches, without overwriting a terminal PR close or its notice."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    rule = store.create_trigger(
+        _make_record(source=GitHubPRSourceSpec(repo="org/repo", number=1), once=live_reason == "once_consumed"),
+    )
+    cp = GitHubPRCheckpoint(updated_at=1000.0)
+    assert store.record_github_pr_error(
+        rule.trigger_id,
+        cp,
+        error_code="unavailable",
+        error_message=None,
+        expected_rule_uid=rule.rule_uid,
+    )
+    if live_reason == "pr_closed":
+        store.update_github_pr_checkpoint_and_enqueue(rule.trigger_id, cp, disable_reason="pr_closed")
+    else:
+        event = _make_event(source_type="github_pr", source_id="org/repo", kind="github_pr.update")
+        assert store.enqueue_firing(rule.trigger_id, event.event_id, event)
+        (firing,) = store.list_firings(trigger_id=rule.trigger_id)
+        assert store.claim_firing(firing.id, now=1000.0) == "claimed"
+
+    (notice,) = store.list_due_health_notices()
+    update = rule.model_copy(update={"enabled": False, "once": False, "disabled_reason": requested_reason})
+    staged = store.update_trigger(update, update_enabled=True)
+    assert staged is not None
+    assert staged.disabled_reason == expected
+    assert store.list_due_health_notices() == ([] if expected == "manual" else [notice])
+
+
 def test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version(tmp_path: Path) -> None:
     """Opening a schema v1 DB upgrades it cleanly to v2 without losing existing triggers or firings."""
     paths = _runtime_paths(tmp_path)
@@ -1250,7 +1569,7 @@ def test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version(tm
 
     store = ReactiveTriggerStore(paths)
     with closing(sqlite3.connect(db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 6
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 9
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"github_pr_checkpoints", "script_check_checkpoints", "applied_migrations"} <= tables
 
@@ -1334,7 +1653,7 @@ def test_github_pr_checkpoint_terminal_claim_and_owner_quota(tmp_path: Path) -> 
     assert [r.trigger_id for r in store.list_triggers(source_type="github_pr", source_id="mindroom-ai/mindroom")] == [
         "gh_pr_42",
     ]
-    assert store.get_github_pr_checkpoint("gh_pr_42") == cp
+    assert store._get_github_pr_checkpoint("gh_pr_42") == cp
 
     second = rec.model_copy(update={"trigger_id": "gh_pr_43", "source": GitHubPRSourceSpec(repo="org/repo", number=43)})
     with pytest.raises(ReactiveTriggerLimitError, match="GitHub PR watch limit"):
@@ -1383,7 +1702,7 @@ def test_github_pr_checkpoint_terminal_claim_and_owner_quota(tmp_path: Path) -> 
         expected_rule_uid=wh_rec.rule_uid,
         poll_started_at=1500.0,
     )
-    preserved = store.get_github_pr_checkpoint("gh_pr_wh")
+    preserved = store._get_github_pr_checkpoint("gh_pr_wh")
     assert preserved is not None
     assert preserved.next_poll_at == 1505.0
 
@@ -1446,3 +1765,78 @@ def test_pr_closed_and_expired_watches_do_not_consume_owner_quotas(tmp_path: Pat
     store.create_trigger(expired_pr, max_github_pr_per_owner=1)
     fresh_pr = _pr_rec("gh_pr_fresh", 4, created_at=1200.0)
     store.create_trigger(fresh_pr, max_github_pr_per_owner=1)
+
+
+def test_event_source_notices_are_isolated_by_plugin_owner(tmp_path: Path) -> None:
+    """A reused source ID does not share reservations or receipts with its previous owner."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    key = ("foo_bar", _OWNER, _ROOM_A, "enrolled")
+    owners = (_OWNER,)
+    scopes = (("foo", "foo"), ("foo_bar", "foo_bar"), (None, "builtin"))
+    for plugin, label in scopes:
+        _, reserved = store.reserve_event_source_notice(
+            key,
+            owners,
+            plugin,
+            payload_digest=label,
+            sender_user_id="@poster:example.org",
+            device_id="device",
+            transaction_id="same-transaction",
+            frozen_content_json="{}",
+        )
+        assert reserved
+
+    for plugin, label in scopes:
+        row = store.get_event_source_notice(key, owners, plugin)
+        assert row is not None
+        assert (row["status"], row["payload_digest"]) == ("pending", label)
+        store.mark_event_source_notice_delivered(key, plugin, "same-transaction", f"${label}")
+
+    for plugin, label in scopes:
+        receipt = store.get_event_source_notice(key, owners, plugin, receipt_only=True)
+        assert receipt is not None
+        assert (receipt["status"], receipt["matrix_event_id"]) == ("delivered", f"${label}")
+
+
+def test_event_source_notice_alias_reservation_and_pruning(tmp_path: Path) -> None:
+    """The winning intent is immutable and pending rows outlive delivered receipts."""
+    store = ReactiveTriggerStore(_runtime_paths(tmp_path))
+    key = ("acme", _OWNER, _ROOM_A, "enrolled")
+    alias = ("acme", "@bridge:example.org", _ROOM_A, key[3])
+    owners = (key[1], alias[1])
+    prepared = {
+        "payload_digest": "digest",
+        "sender_user_id": "@poster:example.org",
+        "device_id": "device",
+        "frozen_content_json": "{}",
+    }
+    first, reserved = store.reserve_event_source_notice(alias, owners, "acme", transaction_id="first", **prepared)
+    assert reserved
+    existing, reserved = store.reserve_event_source_notice(key, owners, "acme", transaction_id="second", **prepared)
+    assert not reserved
+    assert existing == first
+    assert store.get_event_source_notice(key, owners, "other") is None
+
+    # A formerly separate owner can become an alias after each has a ledger row. Never pick one arbitrarily.
+    store.reserve_event_source_notice(key, (key[1],), "acme", transaction_id="second", **prepared)
+    with pytest.raises(ReactiveTriggerStoreError, match="Ambiguous"):
+        store.get_event_source_notice(key, owners, "acme", receipt_only=True)
+    with pytest.raises(ReactiveTriggerStoreError, match="Ambiguous"):
+        store.reserve_event_source_notice(key, owners, "acme", transaction_id="third", **prepared)
+
+    with pytest.raises(ReactiveTriggerStoreError, match="reserved delivery"):
+        store.mark_event_source_notice_delivered(alias, "acme", "wrong", "$notice")
+    store.mark_event_source_notice_delivered(alias, "acme", "first", "$notice")
+    delivered = store.get_event_source_notice(alias, (alias[1],), "acme")
+    assert delivered is not None
+    assert delivered["frozen_content_json"] is None
+    with pytest.raises(sqlite3.IntegrityError), closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("UPDATE event_source_notices SET frozen_content_json = NULL WHERE status = 'pending'")
+
+    expiry = delivered["updated_at"] + trigger_store_module.FIRING_RETENTION_SECONDS
+    assert store.prune_old_firings(now=expiry) == 0
+    assert store.get_event_source_notice(alias, (alias[1],), "acme") == delivered
+    assert store.prune_old_firings(now=expiry + 1) == 0
+    pending = store.get_event_source_notice(key, owners, "acme")
+    assert pending is not None
+    assert (pending["status"], pending["transaction_id"]) == ("pending", "second")

@@ -18,12 +18,12 @@ from mindroom.file_locks import touch_file_version
 from mindroom.history import idle_keep_warm
 from mindroom.judgment.cold_cache import idle_seconds_before_turn
 from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,
-    clear_prompt_cache_refreshes,
     effective_activity_window,
     record_prompt_cache_refresh,
     session_warm_touch,
@@ -39,13 +39,12 @@ from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import test_runtime_paths
 from tests.providers.anthropic_family_support import claude_message, route_provider, sse_reply
 from tests.providers.golden_support import Wire, hide_provider_environment, pipeline_provider
 from tests.providers.openai_family_support import provider_runtime
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -53,11 +52,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import PromptCacheTtl
 
 
-@pytest.fixture(autouse=True)
-def _clean_refresh_ledger() -> Iterator[None]:
-    clear_prompt_cache_refreshes()
-    yield
-    clear_prompt_cache_refreshes()
+pytestmark = pytest.mark.usefixtures("isolated_prompt_cache_refreshes")
 
 
 def test_inherited_limits_and_cost_cap() -> None:
@@ -86,22 +81,25 @@ def test_inherited_limits_and_cost_cap() -> None:
         id="claude-sonnet-5-5",
         pricing={"input": 5, "output": 25, "cache_write": 8, "cache_read": 1},
     )
-    assert idle_keep_warm._keep_warm_ping_cap(team, model) == 1
-    assert idle_keep_warm._keep_warm_ping_cap(resolve_prompt_cache_keep_warm(config, "agent"), model) == 3
-    assert idle_keep_warm._keep_warm_ping_cap(PromptCacheKeepWarmConfig(), None) == 3
+    settings = idle_keep_warm._IdleWorkSettings(None, EXTENDED_PROMPT_CACHE, team.min_tokens, team.max_pings)
+    answer = Message(role="assistant")
+    assert settings.ping_cap(answer, model) == 1
+    assert settings._replace(max_pings=5).ping_cap(answer, model) == 3
+    assert settings._replace(max_pings=3).ping_cap(answer, None) == 3
     assert not idle_keep_warm._keep_warm_policy_eligible(FIXED_5M_PROMPT_CACHE)
     assert not idle_keep_warm._keep_warm_policy_eligible(ELASTIC_PROMPT_CACHE)
 
 
-@pytest.mark.parametrize("write", [1, 2])
-def test_keep_warm_with_no_write_savings_has_zero_cap(write: int) -> None:
+@pytest.mark.parametrize(("read", "write"), [(2, 1), (2, 2), (0, 0)])
+def test_keep_warm_with_no_write_savings_has_zero_cap(read: int, write: int) -> None:
     """A read must save money against a write for a priced route to ping."""
     model = ModelConfig(
         provider="anthropic",
         id="claude-sonnet-5-5",
-        pricing={"input": 5, "output": 25, "cache_read": 2, "cache_write": write},
+        pricing={"input": 5, "output": 25, "cache_read": read, "cache_write": write},
     )
-    assert idle_keep_warm._keep_warm_ping_cap(PromptCacheKeepWarmConfig(), model) == 0
+    settings = idle_keep_warm._IdleWorkSettings(None, EXTENDED_PROMPT_CACHE, min_tokens=100, max_pings=3)
+    assert settings.ping_cap(Message(role="assistant"), model) == 0
 
 
 def _session_key(paths: RuntimePaths, session: str = "thread") -> SessionWarmKey:

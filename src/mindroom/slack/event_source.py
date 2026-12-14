@@ -23,12 +23,12 @@ from mindroom.event_sources import (
 from mindroom.logging_config import get_logger
 from mindroom.oauth.credential_lifecycle import (
     OAuthCredentialContext,
-    OAuthCredentialUnreadableError,
     load_oauth_credentials_snapshot,
     oauth_credentials_usable,
     oauth_verified_claim,
     resolve_oauth_credential_context,
 )
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.service import OAUTH_ACCESS_REJECTED_REASON, OAUTH_RESET_REQUIRED_REASON, oauth_connection_required
 from mindroom.reactive_triggers.models import ExternalEventSourceSpec, ReactiveTriggerRecord, TriggerEvent
 from mindroom.requester_identity import equivalent_requester_ids, is_access_checked_requester_id
@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     from mindroom.reactive_triggers.store import ReactiveTriggerStore
     from mindroom.slack.turns import DeliveryResult, SlackAttempt
 
+__all__ = ["SLACK_EVENT_SOURCE_ID", "SlackEventSource", "emit_slack_watch_event", "usable_slack_credentials"]
+
 logger = get_logger(__name__)
 
 SLACK_EVENT_SOURCE_ID = "slack"
@@ -71,6 +73,7 @@ def _watch_room_problem_from_state(
     """Return why a room may not receive or display its owner's private Slack messages, or None when allowed."""
     if room_state is None:
         return "room members could not be checked"
+    room_state.require_fetched("m.room.member", "m.room.history_visibility")
     owner_ids = equivalent_requester_ids(owner_id, config, runtime_paths)
     if not any(room_state.events.get(("m.room.member", uid), {}).get("membership") == "join" for uid in owner_ids):
         return "you are not in this room"

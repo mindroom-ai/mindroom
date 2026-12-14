@@ -23,6 +23,7 @@ from mindroom.config.main import (
     Config,
     ConfigRuntimeValidationError,
 )
+from mindroom.event_journal.opening import pending_event_journal_restart
 from mindroom.knowledge.status import reconcile_knowledge_mode_transition_states
 from mindroom.logging_config import get_logger
 from mindroom.startup_pinned_settings import has_pending_restart
@@ -36,11 +37,40 @@ if TYPE_CHECKING:
     from mindroom import constants
     from mindroom.oauth.providers import OAuthProvider
 
+__all__ = [
+    "CONFIG_GENERATION_HEADER",
+    "CONFIG_JOURNAL_PENDING_RESTART_HEADER",
+    "CONFIG_PENDING_RESTART_HEADER",
+    "CONFIG_USES_INCLUDES_HEADER",
+    "ApiSnapshot",
+    "ApiState",
+    "api_runtime_paths",
+    "bind_current_request_snapshot",
+    "commit_config",
+    "commit_dashboard_config",
+    "committed_generation",
+    "config_journal_pending_restart",
+    "config_pending_restart",
+    "config_uses_includes",
+    "embedded_room_api_app",
+    "last_good_runtime_config",
+    "load_config_into_app",
+    "publish_runtime_paths",
+    "read_app_committed_runtime_config",
+    "read_committed_runtime_config",
+    "read_raw_config_source",
+    "rebind_current_request_snapshot",
+    "register_api_app",
+    "require_api_state",
+    "snapshot_oauth_providers",
+]
+
 logger = get_logger(__name__)
 _REQUEST_SNAPSHOT_SCOPE_KEY = "api_snapshot"
 CONFIG_GENERATION_HEADER = "x-mindroom-config-generation"
 CONFIG_USES_INCLUDES_HEADER = "x-mindroom-config-uses-includes"
 CONFIG_PENDING_RESTART_HEADER = "x-mindroom-config-pending-restart"
+CONFIG_JOURNAL_PENDING_RESTART_HEADER = "x-mindroom-config-journal-pending-restart"
 _REGISTERED_API_APPS: weakref.WeakSet[FastAPI] = weakref.WeakSet()
 _REGISTERED_API_APPS_LOCK = threading.Lock()
 
@@ -97,6 +127,27 @@ def register_api_app(api_app: FastAPI) -> None:
     """Register one live API app so external config writers can advance its snapshot."""
     with _REGISTERED_API_APPS_LOCK:
         _REGISTERED_API_APPS.add(api_app)
+
+
+def embedded_room_api_app(runtime_paths: constants.RuntimePaths) -> FastAPI | None:
+    """Return the unique registered embedded app serving room reads for this runtime, if any."""
+    with _REGISTERED_API_APPS_LOCK:
+        matches: list[FastAPI] = []
+        for api_app in list(_REGISTERED_API_APPS):
+            try:
+                state = app_state(api_app)
+            except TypeError:
+                continue
+            api_state = state.api_state
+            # Only _commit and publish_runtime_paths write runtime_paths, and both hold _REGISTERED_API_APPS_LOCK.
+            if (
+                state.embedded is not None
+                and state.room_members is not None
+                and api_state is not None
+                and api_state.snapshot.runtime_paths == runtime_paths
+            ):
+                matches.append(api_app)
+        return matches[0] if len(matches) == 1 else None
 
 
 def _registered_api_states() -> list[ApiState]:
@@ -185,7 +236,8 @@ def _published_snapshot(
 
 def publish_runtime_paths(state: ApiState, runtime_paths: constants.RuntimePaths) -> bool:
     """Publish the snapshot again for ``runtime_paths``, dropping what was loaded for other paths; return whether they changed."""
-    with state.config_lock:
+    # Serialize runtime moves with app discovery, in the same registry-before-state order as _commit.
+    with _REGISTERED_API_APPS_LOCK, state.config_lock:
         current = state.snapshot
         changed = current.runtime_paths != runtime_paths
         state.snapshot = (
@@ -405,6 +457,15 @@ def config_pending_restart(request: Request) -> bool:
     if snapshot.runtime_config is None:
         return False
     return has_pending_restart(snapshot.runtime_config, snapshot.runtime_paths)
+
+
+def config_journal_pending_restart(request: Request) -> bool:
+    """Report whether the saved config points to a different event journal."""
+    snapshot = _request_or_current_snapshot(request)
+    return snapshot.runtime_config is not None and pending_event_journal_restart(
+        snapshot.runtime_config,
+        snapshot.runtime_paths,
+    )
 
 
 def config_uses_includes(request: Request) -> bool:

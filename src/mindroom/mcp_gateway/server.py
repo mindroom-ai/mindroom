@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 
     from starlette.types import Message, Receive, Scope, Send
 
+__all__ = ["GatewayServer", "read_gateway_body", "replay_gateway_body"]
+
 _MAX_REQUEST_BYTES = 131072
 _MAX_RESPONSE_BYTES = 131072
 _MAX_REQUEST_ID_BYTES = 128

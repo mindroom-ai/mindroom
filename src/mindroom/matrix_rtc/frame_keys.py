@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from mindroom.matrix_rtc.events import CallMember, ReceivedFrameKey
 
+__all__ = ["USE_KEY_DELAY_MS", "FrameKeyManager"]
+
 #: Wait this long after distributing a rotated key before encrypting with it,
 #: so slower participants receive it before frames arrive.
 USE_KEY_DELAY_MS = 1000

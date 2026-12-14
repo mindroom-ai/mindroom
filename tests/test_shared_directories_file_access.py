@@ -14,7 +14,6 @@ from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
-from mindroom.shared_directories import paths as shared_paths
 from mindroom.shared_directories.paths import shared_directory_roots
 from mindroom.shared_directories.store import add_shared_directory_member, create_shared_directory
 from mindroom.shared_directories.tool_roots import SharedDirectoryRoot
@@ -22,7 +21,7 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.toolkits import toolkit_functions
 from mindroom.tool_system.worker_routing import resolve_worker_target, worker_dir_name
-from tests.conftest import bind_runtime_paths, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -93,6 +92,27 @@ def test_file_tool_resolves_relative_paths_that_lead_into_a_share(tmp_path: Path
     tool = _file_tool(workspace, _root(share, writable=False))
 
     assert tool.read_file("../shared_directories/alice/report/summary.md") == _SUMMARY
+
+
+def test_workspace_mode_does_not_expand_tilde_into_shared_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workspace-mode tools keep ~ literal instead of routing ~/... into a shared directory under HOME."""
+    workspace, share, _other = _layout(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    tool = _file_tool(workspace, _root(share, writable=True))
+
+    assert tool.read_file(str(share / "summary.md")) == _SUMMARY
+    assert tool.write_file(str(share / "abs.md"), "abs").startswith("Wrote")
+    assert (share / "abs.md").read_text(encoding="utf-8") == "abs"
+
+    assert tool.read_file("~/shared_directories/alice/report/summary.md").startswith("Error:")
+    tool.write_file("~/shared_directories/alice/report/from_tilde.md", "confined")
+    assert not (share / "from_tilde.md").exists()
+    assert (workspace / "~" / "shared_directories" / "alice" / "report" / "from_tilde.md").read_text(
+        encoding="utf-8",
+    ) == "confined"
 
 
 def test_file_tool_refuses_links_out_of_a_share(tmp_path: Path) -> None:
@@ -418,7 +438,7 @@ def test_worker_roots_mounted_read_only_refuse_writes(tmp_path: Path, monkeypatc
         fields[8] |= os.ST_RDONLY
         return os.statvfs_result(fields)
 
-    monkeypatch.setattr(shared_paths.os, "statvfs", statvfs)
+    monkeypatch.setattr(os, "statvfs", statvfs)
     runtime_paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "dedicated",

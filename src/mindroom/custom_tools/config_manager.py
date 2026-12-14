@@ -29,16 +29,16 @@ from mindroom.config.schema_hints import redaction_marker_location
 from mindroom.config.tool_aliases import canonical_tool_name, canonical_tool_names
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
-from mindroom.oauth import oauth_connect_url_requires_host_browser
 from mindroom.oauth.credential_lifecycle import oauth_credentials_worker_target
+from mindroom.oauth.providers import oauth_connect_url_requires_host_browser
 from mindroom.oauth.service import oauth_connect_url
 from mindroom.redaction import REDACTED, redact_sensitive_text
 from mindroom.requester_identity import is_platform_administrator
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.catalog import ToolCategory, ToolStatus
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.declarations import ToolCategory, ToolStatus
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.yaml_io import safe_dump
 
 if TYPE_CHECKING:
@@ -46,7 +46,16 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.catalog import ToolMetadata
+    from mindroom.tool_system.declarations import ToolMetadata
+
+__all__ = [
+    "ConfigManagerTools",
+    "commit_authored_config",
+    "platform_administrator_error",
+    "preserve_tool_overrides",
+    "redaction_marker_error",
+    "validate_knowledge_bases",
+]
 
 logger = get_logger(__name__)
 _CONFIG_CHANGE_REJECTED_MESSAGE = "Changes were NOT applied."
@@ -475,7 +484,7 @@ def _personal_agent_template(config: Config, tokens: list[str]) -> tuple[str, st
         f"/personal_agents/{instance.template}{field}",
         f"Agent '{tokens[1]}' has no `agents` entry: it is generated from the template "
         f"`personal_agents.{instance.template}` for {instance.user_id}. Its configuration is that template, "
-        'plus the template\'s `users` overrides for its owner and any edits its owner made with agent_manager_write(action="update", ...).',
+        'plus the template\'s `users` overrides for its owner and any edits its owner made with agent_manager_write(action="update", ...), using `add_tools` or `remove_tools` in `changes` for tool deltas.',
     )
 
 

@@ -16,20 +16,10 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.attachments.storage import register_thread_history_media_attachments
-from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
-    STREAM_STATUS_APPROVAL_PENDING,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_INTERRUPTED,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    TURN_RESTRICTIONS_KEY,
-    UNREADABLE_EDIT_NOTICE,
-)
-from mindroom.event_journal import EventClass, EventKind, HistoryRecoveryState, HydrationPolicy, ProjectedEvent, reads
+from mindroom.constants import ACTING_REQUESTER_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.event_journal import reads
+from mindroom.event_journal.history_recovery import HistoryRecoveryState
+from mindroom.event_journal.models import EventClass, EventKind, HydrationPolicy
 from mindroom.execution_preparation import _get_unseen_messages_for_sender
 from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
 from mindroom.matrix.client_delivery import build_edit_event_content
@@ -51,8 +41,19 @@ from mindroom.matrix.conversation_reads import (
 )
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
-from tests.conftest import TEST_ACCESS_TOKEN, FakeMediaResponse, serve_media_download
+from mindroom.matrix_content_keys import (
+    STREAM_STATUS_APPROVAL_PENDING,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_INTERRUPTED,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    UNREADABLE_EDIT_NOTICE,
+)
 from tests.journal_helpers import record_room_history_recovery
+from tests.runtime_fixture_helpers import TEST_ACCESS_TOKEN, FakeMediaResponse, serve_media_download
 from tests.tool_position_helpers import _SENT_CASES, _sent, _wire, reply_with_calls
 
 if TYPE_CHECKING:
@@ -61,7 +62,9 @@ if TYPE_CHECKING:
 
     from nio.api import RelationshipType
 
-    from mindroom.event_journal import EventJournalStore, PrincipalStore, RefreshRequest
+    from mindroom.event_journal.models import RefreshRequest
+    from mindroom.event_journal.projection import ProjectedEvent
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 
 pytestmark = pytest.mark.asyncio
 
@@ -2275,15 +2278,15 @@ class TestMarkersFromAnOlderWalk:
         assert await bodies(alice, "$root") == ["the question", "the whole answer", "a newer question"]
         assert await alice.conversation_is_complete(room_id=ROOM, thread_id="$root")
 
-    async def test_the_previous_walk_versions_markers_walk_threads_again_and_keep_rooms(
+    async def test_stale_thread_marker_rewalks_only_that_conversation(
         self,
         alice: PrincipalStore,
         journal_store: EventJournalStore,
     ) -> None:
         """A thread the previous walk marked gets back an ordinary edit, and the room it marked is not walked again.
 
-        Only the thread walk changed. The previous one trusted a recursive walk
-        to deliver ordinary edits, which older Tuwunel paging dropped.
+        The stale thread walk trusted a recursive walk to deliver ordinary
+        edits, which older Tuwunel paging dropped. The room marker is current.
         """
         epoch = await alice.membership_epoch(ROOM)
         reply = raw("$reply", "first wording", sender=BOB, ts=2_000, thread_id="$root")
@@ -2304,9 +2307,8 @@ class TestMarkersFromAnOlderWalk:
             attempted_policy_rank=HydrationPolicy.PROMPT,
             expected_membership_epoch=epoch,
         )
-        await journal_store.backend.write(
-            lambda transaction: transaction.execute("UPDATE conversation_hydration SET walk_version = 1"),
-        )
+        downgrade_thread = "UPDATE conversation_hydration SET walk_version = 1 WHERE thread_id = '$root'"
+        await journal_store.backend.write(lambda transaction: transaction.execute(downgrade_thread))
         client = FakeClient(
             events={"$root": raw("$root", "the question")},
             relations={"$root": [reply, edit], "$reply": [edit]},
@@ -3555,11 +3557,17 @@ class TestRepliesWithToolCalls:
             {**read_as, "body": f"{read_as['body']}\n\n{UNREADABLE_EDIT_NOTICE}"},
         ]
 
-    async def test_a_hydrated_thread_holds_each_reply_of_an_agent_as_it_was_built(self, alice: PrincipalStore) -> None:
+    @pytest.mark.parametrize("sender", [AGENT, "@helper:example.org"], ids=["prefixed", "custom"])
+    async def test_a_hydrated_thread_holds_each_reply_of_an_agent_as_it_was_built(
+        self,
+        alice: PrincipalStore,
+        sender: str,
+    ) -> None:
         """History, summaries, exports, judges and the read tool read these rows with main's code, unchanged."""
         thread = {"m.relates_to": {"rel_type": "m.thread", "event_id": "$root"}}
+        on_wire = _wire if sender == AGENT else _sent
         replies = [
-            {**raw(f"$reply{ts}", "", sender=AGENT, ts=ts), "content": {**_wire(case), **thread}}
+            {**raw(f"$reply{ts}", "", sender=sender, ts=ts), "content": {**on_wire(case), **thread}}
             for ts, case in enumerate(_SENT_CASES, start=2)
         ]
         client = FakeClient(events={"$root": raw("$root", "root")}, relations={"$root": replies})

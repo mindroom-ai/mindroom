@@ -13,7 +13,7 @@ import pytest
 from fastapi import FastAPI
 
 import mindroom.orchestration.config_lifecycle as lifecycle_module
-from mindroom.ai_policy import current_ai_policy_scope, narrow_ai_policy_scope
+from mindroom.ai_policy import _narrow_ai_policy_scope, current_ai_policy_scope
 from mindroom.api import config_lifecycle as api_config_lifecycle
 from mindroom.api.main import initialize_api_app
 from mindroom.config.agent import AgentConfig
@@ -25,13 +25,9 @@ from mindroom.orchestration.config_lifecycle import _ReplacementDrainState
 from mindroom.orchestration.runtime import create_logged_task
 from mindroom.response_admission import ResponseAdmissionGate
 from tests.api.conftest import request_for, save_config
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    bind_runtime_paths,
-    make_config_reload_lifecycle,
-    published_config_load,
-    test_runtime_paths,
-)
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.config_reload import make_config_reload_lifecycle, published_config_load
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -43,6 +39,27 @@ if TYPE_CHECKING:
 def _config_that_starts_the_owner() -> Config:
     """Return a config whose reload from the default one starts the owner account, so it waits for replies."""
     return Config(server_emoji={"enabled": True})
+
+
+@pytest.mark.parametrize(("plugin_flag", "approval_flag"), [(1, True), (True, 1)])
+def test_effective_reload_state_distinguishes_typed_values(plugin_flag: bool | int, approval_flag: bool | int) -> None:
+    """Reload equality must retain types that compare equal in a plain config dump."""
+
+    def config(plugin_value: bool | int, approved_value: bool | int) -> Config:
+        return Config.model_validate(
+            {
+                "plugins": [{"path": "plugins/demo", "settings": {"flag": plugin_value}}],
+                "tool_approval": {
+                    "rules": [{"match": "demo", "action": "require_approval", "arguments": {"flag": approved_value}}],
+                },
+            },
+        )
+
+    original = config(True, True)
+    changed = config(plugin_flag, approval_flag)
+    assert original.effective_reload_state() == config(True, True).effective_reload_state()
+    assert original.runtime_model_dump() == changed.runtime_model_dump()
+    assert original.effective_reload_state() != changed.effective_reload_state()
 
 
 def test_replacement_drain_state_tracks_wait_warning_and_force() -> None:
@@ -238,7 +255,7 @@ async def test_requested_reload_does_not_inherit_the_callers_ai_scope(
 
     mock_update = AsyncMock(side_effect=update)
     lifecycle._update_config = mock_update
-    with narrow_ai_policy_scope(["local"], label="agents.caller"):
+    with _narrow_ai_policy_scope(["local"], label="agents.caller"):
         lifecycle.request_reload()
         task = lifecycle._reload_task
         assert task is not None
@@ -1211,7 +1228,7 @@ async def test_update_config_waits_for_shared_lock_before_plugin_aware_loading(
         to_thread_started.set()
         return await real_to_thread(*args, **kwargs)
 
-    monkeypatch.setattr(lifecycle_module.asyncio, "to_thread", observed_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", observed_to_thread)
     load_config_mock = MagicMock(return_value=published_config_load(new_config))
     lifecycle = make_config_reload_lifecycle(
         test_runtime_paths(tmp_path),
@@ -1261,7 +1278,7 @@ async def test_reload_that_loses_to_a_dashboard_save_adopts_nothing_and_stays_pe
         "models": {"default": {"provider": "openai", "id": "test-model"}},
         "agents": {"agent1": {"display_name": "Saved From Dashboard"}},
     }
-    real_load_attempt = api_config_lifecycle.load_config_attempt
+    real_load_attempt = load_config_attempt
 
     def load_then_lose_to_dashboard_save(paths: object) -> object:
         attempt = real_load_attempt(paths)
@@ -1299,7 +1316,7 @@ async def test_one_edit_is_loaded_once_and_the_dashboard_holds_the_config_the_ru
     current_config = load_config(runtime_paths)
     api_app = FastAPI()
     initialize_api_app(api_app, runtime_paths)
-    real_load_attempt = api_config_lifecycle.load_config_attempt
+    real_load_attempt = load_config_attempt
     load_attempts: list[object] = []
 
     def counted_load_attempt(paths: object) -> object:

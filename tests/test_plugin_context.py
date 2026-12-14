@@ -15,20 +15,17 @@ from mindroom.config.main import Config
 from mindroom.message_target import MessageTarget
 from mindroom.plugin_api import current_plugin_context
 from mindroom.plugin_http import plugin_context
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.plugins import PluginInactiveError
-from mindroom.tool_system.runtime_context import (
-    DetachedRequesterContext,
-    detached_requester_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, tool_runtime_context
 from tests.authorization_helpers import isolated_membership_index, make_test_tool_runtime_context
-from tests.conftest import (
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    publish_test_plugins,
     test_runtime_paths,
 )
+from tests.support.plugins import publish_test_plugins
 from tests.test_plugin_routes import _app, _write_plugin
 
 if TYPE_CHECKING:
@@ -235,9 +232,10 @@ def test_plugin_context_outside_a_plugin_route_names_its_misuse() -> None:
         plugin_context(request)
 
 
-def test_a_plugin_tool_reads_its_plugins_context_until_a_reload_disables_it(tmp_path: Path) -> None:
-    """Inside a tool call a plugin reads its context by name, and it fails closed once the current config drops it."""
-    _write_plugin(tmp_path, None, name="demo")
+@pytest.mark.parametrize("reload_kind", ["config", "source"])
+def test_matrix_tool_plugin_context_keeps_captured_settings_until_revoked(tmp_path: Path, reload_kind: str) -> None:
+    """A Matrix tool reads its captured generation, but either kind of reload can revoke access."""
+    plugin_root = _write_plugin(tmp_path, None, name="demo")
     runtime_paths = test_runtime_paths(tmp_path)
     config = _bound(runtime_paths, {"name": "demo", "settings": {"key": "value"}})
     publish_test_plugins(config, runtime_paths)
@@ -254,10 +252,12 @@ def test_a_plugin_tool_reads_its_plugins_context_until_a_reload_disables_it(tmp_
         config_provider=lambda: current[0],
     )
 
+    if reload_kind == "config":
+        current[0] = _bound(runtime_paths, {"name": "demo", "settings": {"key": "new"}})
+        publish_test_plugins(current[0], runtime_paths)
+
     with tool_runtime_context(runtime):
         ctx = current_plugin_context("demo")
-        with pytest.raises(PluginInactiveError, match="Plugin 'nope' is not active"):
-            current_plugin_context("nope")
 
     assert (ctx.plugin_name, dict(ctx.settings), ctx.config, ctx.is_active()) == (
         "demo",
@@ -265,22 +265,36 @@ def test_a_plugin_tool_reads_its_plugins_context_until_a_reload_disables_it(tmp_
         config,
         True,
     )
-    current[0] = _bound(runtime_paths, {"name": "demo", "enabled": False})
+    if reload_kind == "source":
+        # A source reload changes what is loaded without changing the live config object.
+        (plugin_root / "mindroom.plugin.json").write_text('{"name": "replacement"}', encoding="utf-8")
+        publish_test_plugins(config, runtime_paths)
+        with (
+            tool_runtime_context(runtime),
+            pytest.raises(PluginInactiveError, match="Plugin 'replacement' is not active"),
+        ):
+            current_plugin_context("replacement")
+    else:
+        current[0] = _bound(runtime_paths, {"name": "demo", "enabled": False})
     assert not ctx.is_active()
     for member in ("settings", "config", "state_root"):
         with pytest.raises(PluginInactiveError, match="Plugin 'demo' is not active"):
             getattr(ctx, member)
     assert not (runtime_paths.storage_root / "plugins" / "demo").exists()
-    with pytest.raises(RuntimeError, match="needs a tool call in a Matrix conversation or an OpenAI-compatible API"):
+
+
+def test_current_plugin_context_error_names_supported_tool_calls() -> None:
+    """The diagnostic lists the supported invocation paths and qualifies the API path."""
+    with pytest.raises(RuntimeError, match=r"Matrix conversation.*mapped /v1 request.*headless run"):
         current_plugin_context("demo")
 
 
-def test_a_plugin_tool_reads_its_plugins_context_in_an_openai_compatible_request(tmp_path: Path) -> None:
-    """A tool call without a Matrix conversation, as for an OpenAI-compatible API request, reads its plugin's context."""
+def test_detached_plugin_tool_context_stays_pinned(tmp_path: Path) -> None:
+    """A detached invocation such as Headless is not revoked by unrelated plugin publications."""
     _write_plugin(tmp_path, None, name="demo")
     runtime_paths = test_runtime_paths(tmp_path)
     config = _bound(runtime_paths, {"name": "demo", "settings": {"key": "value"}})
-    publish_test_plugins(config, runtime_paths)
+    plugins = publish_test_plugins(config, runtime_paths)
     current: list[Config | None] = [config]
     authority = DetachedRequesterContext(
         requester_id="@alice:example.org",
@@ -289,9 +303,11 @@ def test_a_plugin_tool_reads_its_plugins_context_in_an_openai_compatible_request
         agent_reply_memberships=isolated_membership_index(),
         config_provider=lambda: current[0],
         budget_monitor=None,
+        plugins=plugins,
     )
 
     with detached_requester_context(authority):
+        publish_test_plugins(_bound(runtime_paths), runtime_paths)
         ctx = current_plugin_context("demo")
 
     assert (dict(ctx.settings), ctx.config, ctx.is_active()) == ({"key": "value"}, config, True)

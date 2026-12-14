@@ -13,7 +13,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.custom_tools.invite_router import InviteRouterTools
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:

@@ -157,8 +157,8 @@ class GitHubCopilotProvider:
         return True
 
     def _superseded(self, request: ModelRequest, session: LiveSession | None) -> LiveSession | None:
-        # A tool-free decision must not retire the conversation's sessions.
-        if disables_tools(request.tool_choice):
+        # A one-off decision or summary must not retire the conversation's sessions.
+        if disables_tools(request.tool_choice) or request.overrides.prompt_cache is False:
             return session
         held = {call["id"] for message in request.messages for call in message.tool_calls or ()}
         stale = SESSIONS.superseded(self._conversation, held)
@@ -171,7 +171,7 @@ class GitHubCopilotProvider:
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Continue the matching conversation, or start fresh with a checkpoint of MindRoom's history."""
         self._check_credentials()
-        timer = TurnTimer()
+        timer = TurnTimer(text_decode_only=True)
         prefixes = await asyncio.to_thread(request_prefixes, self, request, count_queued_notices=True)
         conversation = self._conversation
         answered = max((i for i, message in enumerate(request.messages) if message.role == "assistant"), default=None)
@@ -185,7 +185,9 @@ class GitHubCopilotProvider:
         ):
             session = SESSIONS.claim((conversation, prefix, tuple(call["id"] for call in tail[0].tool_calls or ())))
         rests = False
+        closed_early = False
         no_tools = disables_tools(request.tool_choice)
+        keep_idle = self.scope is not None and not no_tools and request.overrides.prompt_cache is not False
         try:
             if session is None or not await self._continue(request, tail, session):
                 system, prompt, attachments = await asyncio.to_thread(
@@ -223,7 +225,7 @@ class GitHubCopilotProvider:
                 if (
                     isinstance(event, TurnCompleted)
                     and answer is not None
-                    and (answer.call_ids or (self.scope is not None and not no_tools))
+                    and (answer.call_ids or keep_idle)
                     and (prefix := prefixes[-1]) is not None
                 ):
                     # Callers may stop reading at completion. Park before handing it over.
@@ -240,9 +242,15 @@ class GitHubCopilotProvider:
                 status_code=error.code if 400 <= error.code <= 599 else None,
                 code=str(error.code),
             ) from None
+        except GeneratorExit:
+            closed_early = True
+            raise
         finally:
             if session is not None and not rests:
-                SESSIONS.retire(session)
+                retirement = SESSIONS.retire(session)
+                if closed_early:
+                    # A guard retry can start as soon as aclose() returns.
+                    await retirement
 
     async def preflight(self) -> None:
         """Verify account and model availability without sending a prompt."""

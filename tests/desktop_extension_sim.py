@@ -17,28 +17,29 @@ import pytest
 
 from mindroom.browser.page_snapshot import give_chromium_a_short_tmpdir
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
-from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
-from mindroom.desktop.local_browser_runtime import resolve_local_chromium_executable
+from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
+from mindroom.desktop.local_browser_runtime import _resolve_local_chromium_executable
 from mindroom.desktop.native_messaging_framing import (
-    CHUNK_THRESHOLD_BYTES,
+    _CHUNK_THRESHOLD_BYTES,
     ChunkReassembler,
     encode_chunked_frames,
 )
-from tests.test_desktop_local_browser import _stop_cdp_chromium, _wait_for_cdp_port
+from tests.test_desktop_local_browser import _chromium_keychain_args, _stop_cdp_chromium, _wait_for_cdp_port
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from mindroom.desktop.filesystem import DesktopFilesystem
 
 
-def _find_chromium_binary() -> str | None:
+def find_chromium_binary() -> str | None:
+    """Find the Chromium binary used by the extension relay harness."""
     if (explicit := os.environ.get("MINDROOM_TEST_BROWSER_EXECUTABLE")) and Path(explicit).is_file():
         return explicit
     for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
         if found := shutil.which(name):
             return found
-    resolved = resolve_local_chromium_executable(None)
+    resolved = _resolve_local_chromium_executable(None)
     return str(resolved) if resolved is not None else None
 
 
@@ -56,9 +57,10 @@ async def launch_headless_chromium(
     tmp_path: Path,
     *,
     initial_url: str = "about:blank",
+    extra_args: tuple[str, ...] = (),
 ) -> tuple[asyncio.subprocess.Process, int]:
     """Launch a real headless Chromium process with CDP enabled on an ephemeral loopback port."""
-    chromium = _find_chromium_binary()
+    chromium = find_chromium_binary()
     if chromium is None:
         pytest.skip("Chromium binary required for real extension CDP relay E2E tests")
     profile = tmp_path / "chromium-profile"
@@ -80,6 +82,8 @@ async def launch_headless_chromium(
             "--disable-extensions",
             "--disable-sync",
             "--disable-dev-shm-usage",
+            *_chromium_keychain_args(),
+            *extra_args,
             f"--user-data-dir={profile}",
             initial_url,
             stdout=asyncio.subprocess.DEVNULL,
@@ -99,9 +103,11 @@ class SimulatedChromeExtension:
         *,
         browser_name: str = "Chrome",
         instance_id: str = "sim-ext-1",
+        extension_version: str = "1.3.1",
     ) -> None:
         self._cdp_port, self._socket_path = cdp_port, socket_path
         self._browser_name, self._instance_id = browser_name, instance_id
+        self._extension_version = extension_version
         self._http: aiohttp.ClientSession | None = None
         self._cdp_ws: aiohttp.ClientWebSocketResponse | None = None
         self._uds_reader: asyncio.StreamReader | None = None
@@ -230,7 +236,7 @@ class SimulatedChromeExtension:
                 "t": "hello",
                 "browserName": self._browser_name,
                 "userAgent": self._user_agent,
-                "extensionVersion": "1.1.0",
+                "extensionVersion": self._extension_version,
                 "instanceId": self._instance_id,
                 "paused": False,
             },
@@ -375,7 +381,7 @@ class SimulatedChromeExtension:
             async with self._uds_write_lock:
                 if self._uds_writer is writer and not writer.is_closing():
                     for frame in frames:
-                        assert len(frame) <= CHUNK_THRESHOLD_BYTES
+                        assert len(frame) <= _CHUNK_THRESHOLD_BYTES
                         writer.write(struct.pack("<I", len(frame)) + frame)
                     await writer.drain()
 
@@ -416,7 +422,28 @@ class SimulatedChromeExtension:
             payload["agentCreated"] = tab_id in self._agent_created_tabs
         await self._uds_send({"t": "event", "method": "extension.userAttachTab", "params": [payload]})
 
-    async def attach_agent_popup(self, opener_tab_id: int, url: str) -> None:
+    async def trigger_user_detach_tab(self, tab_id: int) -> None:
+        """Release a debugger attachment without closing the tab or the relay."""
+        await self._rpc_detach_tab(tab_id)
+        await self._uds_send(
+            {"t": "event", "method": "chrome.debugger.onDetach", "params": [{"tabId": tab_id}, "canceled_by_user"]},
+        )
+
+    async def pause(self) -> None:
+        """Simulate Pause, which detaches debuggers without giving up ownership."""
+        for tab_id in self.attached_tab_ids:
+            await self.trigger_user_detach_tab(tab_id)
+        await self._uds_send(
+            {"t": "event", "method": "extension.stateChanged", "params": [{"paused": True, "attachedTabIds": []}]},
+        )
+
+    async def attach_agent_popup(
+        self,
+        opener_tab_id: int,
+        url: str,
+        *,
+        before_announce: Callable[[], Awaitable[None]] | None = None,
+    ) -> int:
         """Report a real popup using the extension's v1.2 ownership metadata."""
         assert opener_tab_id in self._agent_created_tabs
         opener_id = self._tab_to_target[opener_tab_id]
@@ -437,7 +464,10 @@ class SimulatedChromeExtension:
             "targetInfo": await self._attach_tab_cdp(tab_id),
             "agentCreated": True,
         }
+        if before_announce is not None:
+            await before_announce()
         await self._uds_send({"t": "event", "method": "chrome.tabs.onPopupAttached", "params": [payload]})
+        return tab_id
 
     async def navigate_as_user(self, tab_id: int, url: str) -> None:
         """Navigate directly in Chromium without announcing the tab to the relay."""
@@ -463,6 +493,7 @@ class SimulatedChromeExtension:
 
     async def _handle_send_command_rpc(self, req_id: str, params: dict[str, Any]) -> None:
         child_sid = params.get("sessionId")
+        target_sid: str | None
         if isinstance(child_sid, str) and child_sid:
             self.child_commands_routed += 1
             target_sid = child_sid
@@ -486,7 +517,7 @@ class SimulatedChromeExtension:
     async def _rpc_tabs_list(self, _params: dict[str, Any]) -> list[dict[str, Any]]:
         self.list_tabs_calls += 1
         targets = (await self._cdp_send("Target.getTargets", {})).get("targetInfos", [])
-        out = []
+        out: list[dict[str, Any]] = []
         for info in targets:
             if (tab_id := self._record_target(info)) is None:
                 continue
@@ -529,7 +560,12 @@ class SimulatedChromeExtension:
         self._agent_created_tabs.add(tab_id)
         self._user_kept_tabs.discard(tab_id)
         self._group_agent_tab(tab_id, window_id=1)
-        return {"tabId": tab_id, "windowId": 1, "targetInfo": await self._attach_tab_cdp(tab_id)}
+        return {
+            "tabId": tab_id,
+            "windowId": 1,
+            "targetInfo": await self._attach_tab_cdp(tab_id),
+            "agentCreated": tab_id in self._agent_created_tabs,
+        }
 
     async def _rpc_detach_tab(self, tab_id: int) -> None:
         if (cdp_sid := self._tab_to_cdp_sid.pop(tab_id, None)) is not None:
@@ -543,14 +579,18 @@ class SimulatedChromeExtension:
         self.detach_all_close_flags.append(close_agent_tabs)
         for tab_id in list(self._tab_to_cdp_sid):
             await self._rpc_detach_tab(tab_id)
+        removed_tab_ids = []
         if close_agent_tabs:
-            for tab_id in [tid for tid in list(self._agent_created_tabs) if tid not in self._user_kept_tabs]:
+            for tab_id in self._agent_created_tabs.copy() - self._user_kept_tabs:
+                try:
+                    await self._dispatch_tab_rpc("tabs.remove", tab_id)
+                except RuntimeError as exc:
+                    if str(exc) != f"No tab with id: {tab_id}.":
+                        continue
                 self._agent_created_tabs.discard(tab_id)
                 self._chrome_tabs_ungroup(tab_id)
-                if (target_id := self._tab_to_target.get(tab_id)) is not None:
-                    with suppress(Exception):
-                        await self._cdp_send("Target.closeTarget", {"targetId": target_id})
-        return {}
+                removed_tab_ids.append(tab_id)
+        return {"removedTabIds": removed_tab_ids}
 
     async def _dispatch_rpc(self, method: str, params: dict[str, Any]) -> Any:  # noqa: ANN401
         if method == "tabs.list":
@@ -559,11 +599,22 @@ class SimulatedChromeExtension:
             return await self._rpc_tabs_create(params)
         if method == "tabs.detachAll":
             return await self._rpc_detach_all(params)
-        return await self._dispatch_tab_rpc(method, int(params["tabId"]))
+        tab_id = int(params["tabId"])
+        result = await self._dispatch_tab_rpc(method, tab_id)
+        if method == "tabs.detach" and params.get("closeAgentTab") is True and tab_id in self._agent_created_tabs:
+            await self._dispatch_tab_rpc("tabs.remove", tab_id)
+            self._agent_created_tabs.discard(tab_id)
+            self._chrome_tabs_ungroup(tab_id)
+            return {"removedTabIds": [tab_id]}
+        return result
 
     async def _dispatch_tab_rpc(self, method: str, tab_id: int) -> dict[str, Any]:
         if method == "tabs.attach":
-            return {"tabId": tab_id, "targetInfo": await self._attach_tab_cdp(tab_id)}
+            return {
+                "tabId": tab_id,
+                "targetInfo": await self._attach_tab_cdp(tab_id),
+                "agentCreated": tab_id in self._agent_created_tabs,
+            }
         if method == "tabs.detach":
             await self._rpc_detach_tab(tab_id)
             return {}
@@ -571,10 +622,17 @@ class SimulatedChromeExtension:
             self._keep_tab(tab_id)
             return {}
         target_id = self._tab_to_target.get(tab_id)
-        if method in {"tabs.remove", "tabs.activate"}:
-            if target_id is not None:
-                cdp_method = "Target.closeTarget" if method == "tabs.remove" else "Target.activateTarget"
-                await self._cdp_send(cdp_method, {"targetId": target_id})
+        if method == "tabs.remove":
+            if target_id is None:
+                msg = f"No tab with id: {tab_id}."
+                raise RuntimeError(msg)
+            result = await self._cdp_send("Target.closeTarget", {"targetId": target_id})
+            if result.get("success") is not True:
+                msg = "Chromium refused to close the tab."
+                raise RuntimeError(msg)
+            return {}
+        if method == "tabs.activate" and target_id is not None:
+            await self._cdp_send("Target.activateTarget", {"targetId": target_id})
             return {}
         if method == "tabs.getWindow" and target_id is not None:
             return await self._cdp_send("Browser.getWindowForTarget", {"targetId": target_id})
@@ -604,19 +662,24 @@ async def extension_e2e_harness(
     initial_url: str = "about:blank",
     allow_private_networks: bool = True,
     filesystem: DesktopFilesystem | None = None,
-) -> AsyncIterator[tuple[BrowserExtensionHub, SimulatedChromeExtension, LocalPlaywrightDesktopBrowser]]:
+    scoped_cleanup: bool = False,
+    extra_chromium_args: tuple[str, ...] = (),
+    extension_version: str = "1.3.1",
+) -> AsyncIterator[tuple[BrowserExtensionHub, SimulatedChromeExtension, _LocalPlaywrightDesktopBrowser]]:
     """Run real headless Chromium + SimulatedChromeExtension + BrowserExtensionHub + LocalPlaywrightDesktopBrowser."""
-    proc, cdp_port = await launch_headless_chromium(tmp_path, initial_url=initial_url)
+    proc, cdp_port = await launch_headless_chromium(tmp_path, initial_url=initial_url, extra_args=extra_chromium_args)
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="mr-ext-") as sock_dir:
         sock_path = Path(sock_dir) / "relay.sock"
         hub = BrowserExtensionHub(socket_path=sock_path)
-        sim = SimulatedChromeExtension(cdp_port, sock_path)
-        provider = LocalPlaywrightDesktopBrowser(
+        sim = SimulatedChromeExtension(cdp_port, sock_path, extension_version=extension_version)
+        provider = _LocalPlaywrightDesktopBrowser(
             mode="extension",
             output_dir=tmp_path / "out",
             allow_private_networks=allow_private_networks,
+            allow_loopback=allow_private_networks,
             filesystem=filesystem,
             extension_hub=hub,
+            scoped_extension_cleanup=scoped_cleanup,
         )
         try:
             await hub.start()

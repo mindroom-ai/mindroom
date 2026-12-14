@@ -18,6 +18,8 @@ from pydantic import ValidationError
 
 from mindroom.config.models import ToolConfigEntry
 
+__all__ = ["worker_config_data"]
+
 _DEFAULTS_FIELDS = (
     "file_access",
     "worker_scope",
@@ -31,6 +33,7 @@ _AGENT_FIELDS = (
     "knowledge_bases",
     "worker_scope",
     "file_access",
+    # Tool availability needs targets; model aliases stay primary.
     "delegate_to",
 )
 _PRIVATE_FIELDS = ("per", "root", "template_dir")

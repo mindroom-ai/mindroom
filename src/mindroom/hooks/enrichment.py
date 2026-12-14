@@ -5,12 +5,23 @@ from __future__ import annotations
 import html
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 
 from .types import EnrichmentItem
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+__all__ = [
+    "continuation_notice_message",
+    "is_transient_context",
+    "render_enrichment_block",
+    "render_system_enrichment_block",
+    "render_transient_context",
+    "runtime_enrichment_message",
+    "strip_enrichment_blocks",
+]
 
 _TRANSIENT_CONTEXT_OPEN = "<mindroom_transient_context>"
 _TRANSIENT_CONTEXT_CLOSE = "</mindroom_transient_context>"

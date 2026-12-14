@@ -6,6 +6,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mindroom.config.schema_hints import dashboard_hint
 
+__all__ = ["PersonalRoomsConfig"]
+
 
 class PersonalRoomsConfig(BaseModel):
     """One private room per eligible human, managed by a selected agent."""

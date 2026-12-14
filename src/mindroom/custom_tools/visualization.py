@@ -16,6 +16,8 @@ from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.tool_system.authoring import Toolkit
 
+__all__ = ["VisualizationTools"]
+
 logger = get_logger(__name__)
 
 _ChartType = Literal["bar", "line", "pie", "scatter", "histogram"]

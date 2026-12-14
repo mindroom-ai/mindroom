@@ -6,7 +6,8 @@ import sqlite3
 from contextlib import closing, contextmanager
 from typing import TYPE_CHECKING, cast
 
-from mindroom.event_journal import EventClass, EventKind, InboundEvent, RoomMembershipPosition, journal
+from mindroom.event_journal import journal
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, RoomMembershipPosition
 from mindroom.event_journal.schema import SQLITE_DIALECT, render, schema_statements
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 
@@ -16,8 +17,9 @@ if TYPE_CHECKING:
 
     import nio
 
-    from mindroom.event_journal import PrincipalStore, RoomHistoryRecovery
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.history_recovery import RoomHistoryRecovery
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.journal_dispatch import JournalDispatcher
 
 

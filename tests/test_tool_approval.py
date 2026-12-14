@@ -17,12 +17,14 @@ import yaml
 from pydantic import ValidationError
 
 from mindroom import redaction
-from mindroom.agents import _generated_function_visible, apply_tool_approval_capability
+from mindroom.agents import _apply_tool_approval_capability, _generated_function_visible
 from mindroom.approval import manager as approval_manager
 from mindroom.approval import transport as approval_transport
 from mindroom.approval.events import card_approvable
 from mindroom.approval.manager import (
+    ApprovalActionResult,
     ApprovalManager,
+    ToolApprovalTransportError,
     _ApprovalStartupSweep,
     _build_event_arguments,
     approval_card_store,
@@ -31,10 +33,8 @@ from mindroom.approval.manager import (
 )
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.approval.tool_approval import (
-    ApprovalActionResult,
     MatrixApprovalAction,
     ToolApprovalScriptError,
-    ToolApprovalTransportError,
     _rules_may_ask,
     evaluate_tool_approval,
     handle_matrix_approval_action,
@@ -50,26 +50,22 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.models import ModelConfig
-from mindroom.entity_resolution import entity_identity_registry, mindroom_user_id
-from mindroom.event_journal import (
-    TIMEOUT_REASON,
-    ApprovalCall,
-    ApprovalCardReservation,
-    ApprovalContinuation,
-    ApprovalFailure,
+from mindroom.entity_resolution import entity_identity_registry
+from mindroom.event_journal.approval_calls import ApprovalCall
+from mindroom.event_journal.approval_cards import TIMEOUT_REASON, ApprovalCardReservation, terminal_content
+from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
+from mindroom.event_journal.identity import delivery_transaction_id
+from mindroom.event_journal.matrix_delivery import RecoveryOutcome, StuckDelivery
+from mindroom.event_journal.models import (
     DeliveryAcknowledgement,
-    DeliveryStage,
     DepartureSource,
     EventClass,
-    EventJournalStore,
     EventKind,
     InboundEvent,
     MatrixDelivery,
     UnreadableMatrixDelivery,
-    delivery_transaction_id,
 )
-from mindroom.event_journal.approval_cards import terminal_content
-from mindroom.event_journal.matrix_delivery import RecoveryOutcome
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
     _calculate_delivery_event_size,
@@ -77,23 +73,24 @@ from mindroom.matrix.large_messages import (
 )
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.requester_identity import mindroom_user_id
 from mindroom.response_sources import ResponseSources
 from mindroom.tools import approved_egress as _approved_egress  # noqa: F401 - registers the approval exemption
 from mindroom.tools import config_manager as _config_manager  # noqa: F401 - registers the approval exemptions
 from tests.approval_card_helpers import card_is_terminal, card_view
 from tests.approval_continuation_helpers import approval_continuation
-from tests.conftest import (
-    FakeApprovalTransport,
-    approval_manager_for_test,
-    approval_transport_for_test,
-    bind_runtime_paths,
-    handle_card_response_for_test,
-    initialize_approval_store_for_test,
-    test_runtime_paths,
-)
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.approvals import (
+    FakeApprovalTransport,
+    approval_manager_for_test,
+    approval_transport_for_test,
+    handle_card_response_for_test,
+    initialize_approval_store_for_test,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -277,7 +274,7 @@ async def test_deadline_sweep_starts_once_and_live_actions_do_not_wake_it(tmp_pa
     interval = approval_manager._DEADLINE_SWEEP_SECONDS
     try:
         with (
-            patch.object(approval_manager.asyncio, "sleep", gated_sleep),
+            patch.object(asyncio, "sleep", gated_sleep),
             patch.object(manager, "recover_cards_on_startup", new_callable=AsyncMock) as recover,
             patch.object(manager, "_worker", return_value=worker),
         ):
@@ -429,7 +426,7 @@ async def test_changed_device_recovery_finds_the_exact_terminal_approval_edit() 
         attempted=True,
         sending_device_id="OLDDEVICE",
     )
-    physical_content = approval_transport.build_matrix_edit_content(
+    physical_content = build_matrix_edit_content(
         "$approval-card",
         dict(claimed.payload),
     )
@@ -562,7 +559,7 @@ async def test_action_delivery_resolver_retries_an_unreadable_exact_card() -> No
     )
     transport = approval_transport_for_test(lambda name: router if name == "router" else None)
 
-    with pytest.raises(approval_transport.ToolApprovalTransportError, match="could not verify"):
+    with pytest.raises(ToolApprovalTransportError, match="could not verify"):
         await transport.resolve_approval_action_delivery("!room:localhost", "$approval")
 
 
@@ -866,7 +863,7 @@ async def test_startup_counts_an_unsettled_card_once(tmp_path: Path, outbox_owed
     cards.approvals.pending_approval_cards = AsyncMock(return_value=(card,))
     cards.approvals.retire_approval_card = AsyncMock(return_value=False)
     worker = MagicMock(
-        recover=AsyncMock(return_value=RecoveryOutcome(recovered=0, failed=0)),
+        recover=AsyncMock(return_value=RecoveryOutcome(recovered=0)),
         flush=AsyncMock(return_value="$terminal-edit", side_effect=ValueError(row.error) if outbox_owed else None),
     )
     manager = approval_manager_for_test(test_runtime_paths(tmp_path), cards=cards)
@@ -925,7 +922,7 @@ async def test_startup_recovery_drops_a_transport_failure_settled_by_the_same_pa
     cards.approvals.pending_approval_cards = AsyncMock(
         return_value=(card_view(delivery_id=delivery_id, decided=True),),
     )
-    outcome = RecoveryOutcome(recovered=0, failed=1, failed_deliveries=frozenset({(delivery_id, DeliveryStage.FINAL)}))
+    outcome = RecoveryOutcome(recovered=0, unsent=(StuckDelivery("retry_required", delivery_id, DeliveryStage.FINAL),))
     worker = MagicMock(recover=AsyncMock(return_value=outcome))
     manager = approval_manager_for_test(
         test_runtime_paths(tmp_path),
@@ -2649,7 +2646,7 @@ async def test_static_approval_checks_scope_agents_arguments_timeouts_and_approv
 
     toolkit = _DemoTools()
     adapted = adapt_toolkit(toolkit, key="demo")
-    guarded = apply_tool_approval_capability(
+    guarded = _apply_tool_approval_capability(
         adapted,
         toolkit,
         config,
@@ -2659,7 +2656,7 @@ async def test_static_approval_checks_scope_agents_arguments_timeouts_and_approv
         approvals_as_jobs=False,
         agent_name="guarded",
     )
-    free = apply_tool_approval_capability(
+    free = _apply_tool_approval_capability(
         adapted,
         toolkit,
         config,

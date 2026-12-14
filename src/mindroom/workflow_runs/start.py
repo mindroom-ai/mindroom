@@ -12,21 +12,24 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.approval.tool_approval import ToolApprovalScriptError, evaluate_tool_approval
 from mindroom.background_tasks import run_blocking_or_compensate
+from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.config.resolution import authored_tool_entries
-from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_run
 from mindroom.delegation.personas import persona_allows
+from mindroom.delegation.workers import resource_profiles_available
+from mindroom.failure_text import failure_text
 from mindroom.script_runs.manager import workflow_placement
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, toolkit_is_background_excluded
 from mindroom.tool_system.agent_tools import room_turn_offers
-from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
-from mindroom.turn_restrictions import TurnRestrictions
-from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, validate_max_cost_usd
+from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
+from mindroom.workflow_runs.limits import WorkflowLimits, ceiling, workflow_cost_limit
 from mindroom.workflow_runs.models import WorkflowRun, new_workflow_run_id
 from mindroom.workflow_runs.nodes import resolve_source
+from mindroom.workflow_runs.saved import source_description
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 
 if TYPE_CHECKING:
@@ -34,8 +37,21 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.workflow_runs.engine import WorkflowEngine
+
+__all__ = [
+    "authorize_direct_start",
+    "masked_failure_error",
+    "preflight_source",
+    "require_workflow_placement",
+    "reserve_workflow",
+    "start_workflow_hooks",
+    "validate_max_concurrent",
+    "workflow_jobs_enabled",
+    "workflow_limits",
+    "workflow_resource_profiles_available",
+]
 
 
 def workflow_jobs_enabled(config: Config, paths: RuntimePaths) -> bool:
@@ -48,6 +64,8 @@ async def authorize_direct_start(
     arguments: dict[str, Any],
 ) -> Callable[..., Awaitable[str | None]]:
     """Apply the tool boundary for a direct start and return its terminal observer."""
+    if context.turn_restrictions.no_tools:
+        raise WorkflowRunStoreError(NO_TOOLS_DENIAL_MESSAGE)
     config, paths, agent = context.current_config, context.runtime_paths, context.agent_name
     ceiling(context)  # A run cannot retain a turn's function filter.
     kept = context.persona.tools if context.persona is not None else None
@@ -69,16 +87,28 @@ async def authorize_direct_start(
     return await start_workflow_hooks(context, call, hidden=True)
 
 
+def masked_failure_error(error: BaseException, mask: Callable[[str], str]) -> tuple[str, BaseException]:
+    """Redact a failure for display without replacing an exception whose text is already safe."""
+    raw = failure_text(error)
+    text = mask(raw)
+    return text, error if text == raw else WorkflowRunStoreError(text)
+
+
 async def start_workflow_hooks(
-    context: ToolRuntimeContext,
+    context: ToolExecutionContext,
     arguments: dict[str, Any],
     *,
     hidden: bool = False,
+    mask_failure: Callable[[str], str] | None = None,
 ) -> Callable[..., Awaitable[str | None]]:
     """Return the after hook, or close the hook pair before rejecting the call."""
 
     async def hooks(**kwargs: Any) -> str | None:  # noqa: ANN401 - forward the phase's hook arguments
-        with tool_runtime_context(replace(context, tool_calls_shown=False)) if hidden else nullcontext():
+        with (
+            tool_runtime_context(replace(context, tool_calls_shown=False))
+            if hidden and isinstance(context, ToolRuntimeContext)
+            else nullcontext()
+        ):
             return await dispatch_external_tool_hooks(
                 execution_identity=context.execution_identity,
                 config=context.current_config if hidden else context.config,
@@ -93,9 +123,12 @@ async def start_workflow_hooks(
         declined = await hooks(before=True, registered_toolkit="workflow")
     except (Exception, asyncio.CancelledError) as error:
         with suppress(Exception, asyncio.CancelledError):
-            await after(error=error)
+            report = error if mask_failure is None else masked_failure_error(error, mask_failure)[1]
+            await after(error=report)
         raise
     if declined is not None:
+        if mask_failure is not None:
+            declined = mask_failure(declined)
         await after(result=declined, blocked=True)
         raise WorkflowRunStoreError(declined)
     return after
@@ -107,7 +140,12 @@ def require_workflow_placement(config: Config, paths: RuntimePaths) -> None:
         raise WorkflowRunStoreError(placement)
 
 
-async def reserve_workflow(
+def workflow_resource_profiles_available(config: Config, paths: RuntimePaths) -> bool:
+    """Return whether workflows run on a worker that can enforce resource profiles."""
+    return workflow_placement(config, paths) == "worker" and resource_profiles_available(paths)
+
+
+async def reserve_workflow(  # noqa: C901 - reserve and bind under the same caller
     limits: WorkflowLimits,
     engine: WorkflowEngine,
     context: ToolExecutionContext,
@@ -116,25 +154,49 @@ async def reserve_workflow(
     job_id: str | None = None,
     outer: tuple[str, str, int] | None = None,
     source: bytes | None = None,
+    *,
+    standalone: bool = False,
 ) -> WorkflowRun:
     """Reserve a checked start, or return the intent already saved for this origin.
 
     Nested starts carry their outer call and its resolved source. Inline starts have no job ID.
+    A replay recovers its budget at launch, where the owner can wait and retry.
     """
     title = arguments.get("title")
     raw_max_concurrent = arguments.get("max_concurrent")
     max_concurrent = validate_max_concurrent(16 if raw_max_concurrent is None else raw_max_concurrent)
-    max_cost = validate_max_cost_usd(arguments.get("max_cost_usd"))
+    max_cost = workflow_cost_limit(arguments.get("max_cost_usd"))
     # The operator's ceiling is the most a start may ask for.
     max_concurrent = min(max_concurrent, limits.max_concurrent_agents or max_concurrent)
     if max_concurrent.bit_length() > 63:  # SQLite stores signed 64-bit integers.
         msg = "max_concurrent is too large for the workflow store."
         raise WorkflowRunStoreError(msg)
     require_workflow_placement(context.config, context.runtime_paths)
+    if arguments.get("resource_profile") is not None and not workflow_resource_profiles_available(
+        context.config,
+        context.runtime_paths,
+    ):
+        msg = "resource_profile requires a workflow worker backend with enforceable resource profiles."
+        raise WorkflowRunStoreError(msg)
+    if standalone:
+        # The host ledger governs this root directly; its spend and headroom aren't durable workflow usage.
+        budget = current_run_cost_budget()
+    else:
+        budget, remaining, scope_key = budget_for_child_admission(
+            context.config,
+            parent_workflow_id=outer[0] if outer is not None else None,
+        )
+        if budget is not None:
+            if remaining <= 0:
+                raise WorkflowRunStoreError(budget.child_refusal(scope_key))
+            if outer is None:
+                max_cost = remaining if max_cost is None else min(max_cost, remaining)
     raw = await resolve_source(engine, context, arguments) if source is None else source
     text = preflight_source(raw)
+    raw_desc = arguments.get("description")
+    description = (str(raw_desc).strip() if raw_desc is not None else "") or source_description(text)
     hours = limits.max_runtime_hours
-    parent = engine.store.get_run(outer[0]) if outer else None
+    parent = await asyncio.to_thread(engine.store.get_run, outer[0]) if outer else None
     restrictions = TurnRestrictions.combine((context.turn_restrictions, parent.turn_restrictions if parent else None))
     intent = WorkflowRun(
         run_id=new_workflow_run_id(),
@@ -146,8 +208,9 @@ async def reserve_workflow(
         # The tools a narrowed agent was left with are the run's, whatever its agent has, and a run inside a
         # run has no more than that run.
         persona=ceiling(context, parent.persona if parent else None),
-        # Kept whole: a frame that shows it shortens it.
+        # Kept whole: a frame that shows them shortens them.
         title=str(title) if title else None,
+        description=description,
         source=text,
         source_digest=hashlib.sha256(text.encode()).hexdigest(),
         args=arguments.get("args"),
@@ -175,8 +238,10 @@ async def reserve_workflow(
     # wrote; the engine keeps an inline caller's cancellation away from here and ends the run itself.
     reserve = partial(store.reserve_run, intent, max_active=limits.max_concurrent_runs)
     run, created = await run_blocking_or_compensate(reserve, take_back)
-    if outer is not None and created:
-        await engine.nest(run)
+    if created:
+        if outer is not None:
+            await engine.nest(run)
+        engine.bind_run_budget(run, budget, standalone=standalone)
     return run
 
 
@@ -231,7 +296,7 @@ def workflow_limits(context: ToolExecutionContext, agent_name: str) -> WorkflowL
     settings = resolve_tool_settings(
         "workflow",
         context.runtime_paths,
-        tools=config_plugins(context.config, context.runtime_paths).tools,
+        tools=context.plugins.tools,
         worker_target=target,
         allowed_shared_services=allowed,
         tool_config_overrides=overrides,

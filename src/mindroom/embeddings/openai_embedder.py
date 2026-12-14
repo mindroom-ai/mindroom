@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from mindroom.embeddings.base import EmbeddingPurpose
     from mindroom.embeddings.health_state import EmbedderHealthRecorder
 
+__all__ = ["OpenAIEmbedder"]
 
 #: The most texts one request carries; longer lists go in further requests.
 _MAX_TEXTS_PER_REQUEST = 100

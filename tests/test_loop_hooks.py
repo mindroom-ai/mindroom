@@ -4,39 +4,76 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from mindroom import loop_hooks
 from mindroom.agent_loop.build import AgentBuild, AgentSurface
-from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, PassText, StopText
+from mindroom.agent_loop.model_loop import ContinueText, LoopEnded, LoopHooks, ModelCallBudget, PassText, StopText
 from mindroom.agent_loop.prompt import PromptSpec
 from mindroom.agent_loop.spec import AgentSpec
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_runtime import (
     queued_message_signal_context,
     queued_notice_on_text_continuation,
     reply_ended_for_follow_up,
 )
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
+from mindroom.config.participation import ParticipationConfig
+from mindroom.final_delivery import Suppressed, Suppression
+from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
+from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
+from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.types import HistoryScope
+from mindroom.hooks.context import (
+    HookBindings,
+    ToolAfterCallContext,
+    ToolBeforeBatchContext,
+    ToolBeforeCallContext,
+    ToolResultTransformContext,
+)
+from mindroom.hooks.decorators import hook
 from mindroom.hooks.enrichment import continuation_notice_message
+from mindroom.hooks.types import (
+    EVENT_TOOL_AFTER_CALL,
+    EVENT_TOOL_BEFORE_BATCH,
+    EVENT_TOOL_BEFORE_CALL,
+    EVENT_TOOL_RESULT_TRANSFORM,
+)
+from mindroom.llm.errors import AuthenticationFailed
+from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message, is_continuation_notice, is_queued_notice_message
 from mindroom.llm.provider import DeferredTools, ModelRequest
-from mindroom.llm.runs import RunRecord
+from mindroom.llm.runs import FailingTool, RunRecord
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
-from mindroom.participation import ParticipationGate
+from mindroom.participation import ParticipationDecision, ParticipationGate
+from mindroom.providers import registry as provider_registry
+from mindroom.reply_turn.locked_turn import participation_silence
+from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
+from mindroom.response_runner import _participation_for_request
+from mindroom.response_sources import ResponseSources
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.types import ConversationSession
-from mindroom.skill_learning.capture import SkillReviewCapture
 from mindroom.teams.members import BuiltTeam
 from mindroom.tool_jobs.execution import JobActor
-from tests.agent_loop.helpers import run_loop, spec
-from tests.conftest import bind_runtime_paths, test_runtime_paths
-from tests.fakes.scripted_model import ScriptedModel, answer
+from mindroom.tool_system.context_scope import detached_requester_context
+from mindroom.tool_system.invocation import JobAdmission
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope, live_config_context
+from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.agent_loop.helpers import add, boom, echo, gated, run_loop, run_record, spec, toolkit
+from tests.authorization_helpers import isolated_membership_index
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
+from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
+from tests.support.plugins import publish_hook_plugin
+from tests.support.turn_inputs import request_envelope
 from tests.teams.squad import team_spec
 
 if TYPE_CHECKING:
@@ -44,6 +81,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, TextContinuation
+    from mindroom.config.models import ModelConfig
+    from mindroom.constants import RuntimePaths
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.llm.provider import TurnCompleted
     from mindroom.tool_system.invocation import ToolCall, ToolNext
@@ -91,8 +130,19 @@ def _built_team(model: ScriptedModel) -> BuiltTeam:
     )
 
 
+def _hook_turn(config: Config, paths: RuntimePaths, *, storage: RunStorage | None = None) -> HookTurn:
+    return HookTurn(
+        config=config,
+        runtime_paths=paths,
+        model_name="default",
+        storage=storage,
+        replay_plan=None,
+        prompt_id=None,
+    )
+
+
 def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> None:
-    """Both runs share one policy; the leader has no gate, job definitions, tool search, or skill capture.
+    """Both runs share one policy; the leader has no gate, job definitions, or tool search.
 
     The job definitions project first, so the participation decision and mid-turn compaction see the definitions the
     request sends. The approval receipt and any parent steering join the request before mid-turn compaction sizes it.
@@ -105,20 +155,12 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     )
     model = ScriptedModel([])
     build = _agent_build(model)
-    turn = HookTurn(
-        config=config,
-        runtime_paths=runtime_paths,
-        model_name="default",
-        storage=None,
-        replay_plan=None,
-        prompt_id=None,
-    )
+    turn = _hook_turn(config, runtime_paths)
 
     agent = agent_loop_hooks(
         build,
         turn,
         participation=ParticipationGate(),
-        skill_review_capture=SkillReviewCapture(),
     )
     leader = leader_loop_hooks(_built_team(model), turn)
 
@@ -143,18 +185,125 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     assert agent.rewrite_tool_calls is resolve_call_tool_calls
     assert leader.rewrite_tool_calls is None
     # The agent's calls run through its tool-call policy behind the admission of its tool jobs.
-    assert _stages(agent.tool_middleware) == ["with_job_admission", "_middleware"]
+    assert isinstance(agent.tool_middleware[0], JobAdmission)
     assert agent.tool_middleware[1:] == leader.tool_middleware == (_middleware,)
     for hooks in (agent, leader):
+        assert hooks.on_run_start is carry_live_compaction_request
         assert _stages(hooks.after_turn) == ["native_compaction_after_turn_hook"]
         assert _stages(hooks.after_tool_batch) == ["queued_notice_after_tool_batch", "job_notice_hook"]
         assert _stages(hooks.on_resume_entry) == ["queued_notice_on_resume_entry"]
-    assert agent.on_loop_end is not None
-    assert leader.on_loop_end is None
+        assert hooks.on_loop_end is settle_compaction_at_loop_end
 
 
-def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An agent's run compacts as the agent, and a leader's as its team."""
+@pytest.mark.asyncio
+async def test_headless_leader_batch_policy_runs_before_per_call_hooks(tmp_path: Path) -> None:
+    """The shared planner sees admitted siblings and can decline them without per-call middleware or a pause."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(), paths)
+    seen: list[tuple[str, str]] = []
+    agent_name = "squad"
+    requester = "@alice:example.org"
+    session = "session-1"
+
+    @hook(EVENT_TOOL_BEFORE_BATCH, agents=(agent_name,))
+    async def plan(ctx: ToolBeforeBatchContext) -> None:
+        assert [(call.index, call.tool_name, call.paused) for call in ctx.calls] == [
+            (1, "echo", False),
+            (2, "boom", False),
+            (3, "add", True),
+        ]
+        assert (ctx.agent_name, ctx.requester_id, ctx.session_id) == (agent_name, requester, session)
+        assert (ctx.room_id, ctx.thread_id, ctx.shown) == (None, None, False)
+        for call in ctx.calls:
+            if call.tool_name != "echo":
+                call.decline("Run echo by itself.")
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        seen.append(("before", ctx.tool_name))
+
+    @hook(EVENT_TOOL_AFTER_CALL)
+    async def after(ctx: ToolAfterCallContext) -> None:
+        seen.append(("after", ctx.tool_name))
+
+    @hook(EVENT_TOOL_RESULT_TRANSFORM)
+    async def transform(ctx: ToolResultTransformContext) -> str:
+        seen.append(("transform", ctx.tool_name))
+        return ctx.result + " (checked)"
+
+    plugins = publish_hook_plugin(config, paths, "batch-policy", [plan, before, after, transform])
+    bindings = HookBindings(registry=plugins.hooks)
+    middleware = (build_tool_hook_middleware(bindings, config, paths),)
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("missing", "missing"),
+                tool_call("echo", "echo", text="done"),
+                tool_call("boom", "declined", reason="never ran"),
+                tool_call("add", "declined-gate", a=1, b=2),
+            ),
+            answer("finished"),
+        ],
+    )
+    turn = _hook_turn(config, paths)
+    record = run_record()
+    record.failing_tools = {"boom": FailingTool(failures=2), "add": FailingTool(failures=3)}
+    messages = [Message(role="user", content="Work on this.")]
+    agent = spec(model, toolkit(echo, boom), gated(add), max_tool_calls_per_turn=3)
+    built = replace(_built_team(model), leader_middleware=middleware, tool_hook_registry=plugins.hooks)
+    hooks = leader_loop_hooks(built, turn)
+    detached = DetachedRequesterContext(
+        requester_id=requester,
+        config=config,
+        runtime_paths=paths,
+        agent_reply_memberships=isolated_membership_index(),
+        config_provider=lambda: config,
+        budget_monitor=None,
+        plugins=plugins,
+    )
+    identity = ToolExecutionIdentity(
+        channel="headless",
+        agent_name=agent_name,
+        requester_id=requester,
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
+        session_id=session,
+    )
+    with detached_requester_context(detached), detached_tool_scope(identity):
+        events, _ = await run_loop(agent, messages, hooks=hooks, record=record)
+
+    assert events[-1] == LoopEnded(paused=False)
+    announced = [
+        (type(event), event.call.tool_call_id) for event in events if isinstance(event, ToolStarted | ToolCompleted)
+    ]
+    assert announced == [
+        *((ToolStarted, call_id) for call_id in ("missing", "echo", "declined", "declined-gate")),
+        *((ToolCompleted, call_id) for call_id in ("missing", "declined", "declined-gate", "echo")),
+    ]
+    assert {phase for phase, name in seen if name == "echo"} == {"before", "after", "transform"}
+    assert len(seen) == 3
+    assert record.counted_tool_calls == 3
+    assert not record.requirements
+    assert record.failing_tools == {"boom": FailingTool(failures=2), "add": FailingTool(failures=3)}
+    results = [message for message in model.requests[1].messages if message.role == "tool"]
+    assert [m.tool_call_id for m in results] == ["missing", "echo", "declined", "declined-gate"]
+    assert [m.get_content_string() for m in results[1:]] == [
+        "done (checked)",
+        "Run echo by itself.",
+        "Run echo by itself.",
+    ]
+    assert [m.tool_call_error for m in results] == [True, False, True, True]
+
+
+@pytest.mark.parametrize("minimal", [False, True], ids=["standard", "minimal"])
+def test_each_run_compacts_as_its_history_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    minimal: bool,
+) -> None:
+    """An agent compacts as itself, a leader as its team, and only minimal mode hides the tool cap."""
     runtime_paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(
         Config.model_validate({"agents": {"general": {"display_name": "General"}}}),
@@ -162,13 +311,15 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
     )
     model = ScriptedModel([])
     scopes: list[HistoryScope] = []
+    show_tool_limits: list[bool] = []
     native_scopes: list[HistoryScope] = []
     native_session_runs: list[list[Any]] = []
-    real_compaction_hook = loop_hooks.mid_turn_compaction_hook
-    real_native_hook = loop_hooks.native_compaction_after_turn_hook
+    real_compaction_hook = mid_turn_compaction_hook
+    real_native_hook = native_compaction_after_turn_hook
 
     def capture_compaction_hook(**kwargs: Any) -> BeforeRequestHook:  # noqa: ANN401
         scopes.append(kwargs["scope"])
+        show_tool_limits.append(kwargs.get("show_tool_limit", True))
         return real_compaction_hook(**kwargs)
 
     def capture_native_hook(**kwargs: Any) -> Any:  # noqa: ANN401
@@ -185,17 +336,13 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
         session=ConversationSession(session_id="s1", kind="agent", owner_id="general", runs=[stored_run]),
         scope=HistoryScope(kind="agent", scope_id="general"),
     )
-    turn = HookTurn(
-        config=config,
-        runtime_paths=runtime_paths,
-        model_name="default",
-        storage=storage,
-        replay_plan=None,
-        prompt_id=None,
-    )
+    turn = _hook_turn(config, runtime_paths, storage=storage)
     team = _built_team(model)
 
-    agent_loop_hooks(_agent_build(model), turn)
+    agent = _agent_build(model)
+    if minimal:
+        agent = replace(agent, surface=replace(agent.surface, mode="minimal"))
+    agent_loop_hooks(agent, turn)
     leader_loop_hooks(team, replace(turn, storage=None))
 
     expected = [
@@ -203,8 +350,199 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
         HistoryScope(kind="team", scope_id=team.spec.leader.id),
     ]
     assert scopes == expected
+    assert show_tool_limits == [not minimal, True]
     assert native_scopes == expected
     assert native_session_runs == [[stored_run], []]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("has_judge", "content", "reload_before_hooks"),
+    [
+        pytest.param(False, "Need a hand", False, id="no-judge"),
+        pytest.param(True, "Need a hand", False, id="configured-judge"),
+        pytest.param(
+            True,
+            "Please check [Inline file attachment omitted] audit.csv",
+            False,
+            id="unreadable-reference",
+        ),
+        pytest.param(
+            True,
+            "Please check [Inline file attachment omitted] audit.csv",
+            True,
+            id="reload-before-hooks",
+        ),
+    ],
+)
+async def test_reloading_disabled_participation_ends_an_admitted_turn(
+    tmp_path: Path,
+    *,
+    has_judge: bool,
+    content: str,
+    reload_before_hooks: bool,
+) -> None:
+    """Opting out stops a pending adaptive turn before either the dedicated or fallback judge runs."""
+    config = Config.model_validate({"agents": {"general": {"display_name": "General", "participation": {}}}})
+    model = ScriptedModel([answer('{"action":"respond","reason":"Can help"}'), answer("Unsolicited reply")])
+    build = _agent_build(model)
+    current = config
+    paths = test_runtime_paths(tmp_path)
+    envelope = request_envelope(agent_name="general", prompt=content)
+    request = ResponseRequest(
+        thread_history=[],
+        prompt=content,
+        response_envelope=envelope,
+        sources=ResponseSources((envelope.source_event_id,), (envelope.source_event_id,)),
+        participation=ParticipationConfig(decline_reaction="👍"),
+    )
+    gate = _participation_for_request(request, config, paths, config_provider=lambda: current)
+    assert gate is not None
+    judge = AsyncMock(return_value=ParticipationDecision(action="respond", reason="Can help"))
+    gate.decider = judge if has_judge else None
+    reloaded = config.model_copy(deep=True)
+    reloaded.agents["general"].participation = ParticipationConfig(enabled=False)
+    if reload_before_hooks:
+        current = reloaded
+    hooks = agent_loop_hooks(build, _hook_turn(current, paths), participation=gate)
+    current = reloaded
+
+    with live_config_context(lambda: current):
+        events, _ = await run_loop(build.spec, [Message(role="user", content=content)], hooks=hooks)
+
+    assert events == [LoopEnded(paused=False)]
+    assert gate.decision == ParticipationDecision(action="error", reason="participation_disabled")
+    assert gate.is_silent
+    assert not gate.is_declined
+    assert participation_silence(gate).ending == Suppressed(Suppression.PARTICIPATION_FAILED)
+    judge.assert_not_awaited()
+    assert not model.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restriction", ["instance", "principal"])
+async def test_reloading_judgment_denial_blocks_both_participation_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restriction: str,
+) -> None:
+    """An admitted reply cannot use its chat permission when a live policy denies its dedicated judge."""
+    config = Config.model_validate(
+        {
+            "agents": {"general": {"display_name": "General", "participation": {}}},
+            "models": {
+                "default": {"provider": "synthetic", "id": "cloud-reply", "tags": ["cloud"]},
+                "judge": {"provider": "synthetic", "id": "local-judge", "tags": ["local"]},
+            },
+            "judgments": {"default": {"provider": "llm", "model": "judge"}},
+        },
+    )
+    paths = test_runtime_paths(tmp_path)
+    persist_entity_accounts(config, paths)
+    prompt = "Need a hand"
+    envelope = request_envelope(agent_name="general", prompt=prompt)
+    request = ResponseRequest(
+        thread_history=(),
+        prompt=prompt,
+        response_envelope=envelope,
+        sources=ResponseSources((envelope.source_event_id,), (envelope.source_event_id,)),
+        participation=config.agents["general"].participation,
+    )
+    judge = ScriptedModel([answer('{"decision": true}')])
+    reply = ScriptedModel([answer('{"action":"respond","reason":"Can help"}'), answer("Unsolicited reply")])
+    adapters = {"cloud-reply": reply, "local-judge": judge}
+    monkeypatch.setattr(provider_registry, "_build_adapter", lambda model, *_args, **_kwargs: adapters[model.id])
+    build = _agent_build(reply)
+    current = config
+    with agent_ai_policy_scope(config, "general"), live_config_context(lambda: current):
+        gate = _participation_for_request(request, config, paths, config_provider=lambda: current)
+        assert gate is not None
+        assert gate.decider is not None
+        hooks = agent_loop_hooks(build, _hook_turn(config, paths), participation=gate)
+        current = config.model_copy(deep=True)
+        if restriction == "instance":
+            current.ai_policy = AIPolicyConfig(default="any", purposes={"judgment": []})
+        else:
+            current.agents["general"].allow_ai_tags = []
+        events, _ = await run_loop(build.spec, [Message(role="user", content=prompt)], hooks=hooks)
+
+    assert not judge.requests
+    assert not reply.requests
+    assert events == [LoopEnded(paused=False)]
+    assert gate.decision == ParticipationDecision(action="error", reason="policy_blocked")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "model_name"),
+    [("matching", "default"), ("matching", "default@high"), ("repointed", "default"), ("removed", "default")],
+)
+async def test_participation_checks_live_tags_on_pinned_judgment_routes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    model_name: str,
+) -> None:
+    """A live tag attests only to the same destination; allowed routes keep the turn's fallback order."""
+    config = Config.model_validate(
+        {
+            "models": {
+                "default": {
+                    "provider": "ollama",
+                    "id": "primary",
+                    "tags": ["local"],
+                    "fallbacks": ["cloud", "backup"],
+                    "reasoning": {"levels": ["low", "high"], "default": "low"},
+                },
+                "cloud": {"provider": "synthetic", "id": "cloud", "tags": ["local"]},
+                "backup": {"provider": "synthetic", "id": "backup", "tags": ["local"]},
+            },
+        },
+    )
+    live = config.model_copy(deep=True)
+    live.ai_policy = AIPolicyConfig(default="any", purposes={"judgment": ["local"]})
+    live.models["default"].fallbacks.clear()
+    live.models["cloud"].tags.clear()
+    if change == "repointed":
+        live.models["default"].id = "new-primary"
+    elif change == "removed":
+        del live.models["default"]
+
+    async def primary_rejected() -> None:
+        msg = "Test primary credentials expired"
+        raise AuthenticationFailed(msg, provider="ollama")
+
+    primary = ScriptedModel([[Await(primary_rejected)], answer("Pinned reply")])
+    backup = ScriptedModel([answer('{"action":"respond","reason":"Can help"}')])
+    adapters = {"primary": primary, "backup": backup}
+    built: list[str] = []
+
+    def adapter(model: ModelConfig, *_args: object, **_kwargs: object) -> ScriptedModel:
+        if model.id == "primary":
+            assert model.reasoning is not None
+            assert model.reasoning.default == ("high" if model_name.endswith("@high") else "low")
+        built.append(model.id)
+        return adapters[model.id]
+
+    monkeypatch.setattr(provider_registry, "_build_adapter", adapter)
+    gate = ParticipationGate()
+    build = _agent_build(primary)
+    turn = replace(_hook_turn(config, test_runtime_paths(tmp_path)), model_name=model_name)
+    hooks = agent_loop_hooks(build, turn, participation=gate)
+    with live_config_context(lambda: live):
+        _, record = await run_loop(build.spec, [Message(role="user", content="Need a hand")], hooks=hooks)
+
+    if change == "matching":
+        assert gate.decision == ParticipationDecision(action="respond", reason="Can help")
+        assert record.content == "Pinned reply"
+        assert built == ["primary", "backup"]
+        assert len(primary.requests) == 2
+        assert primary.requests[0].tool_choice == "none"
+        assert len(backup.requests) == 1
+    else:
+        assert gate.decision == ParticipationDecision(action="error", reason="policy_blocked")
+        assert not built
+        assert not primary.requests
 
 
 def _batch(call_id: str, *, answered: bool) -> list[Message]:
@@ -230,14 +568,7 @@ async def test_delegated_child_keeps_owner_steer_for_parent_batch(tmp_path: Path
         runtime_paths,
     )
     model = ScriptedModel([])
-    turn = HookTurn(
-        config=config,
-        runtime_paths=runtime_paths,
-        model_name="default",
-        storage=None,
-        replay_plan=None,
-        prompt_id=None,
-    )
+    turn = _hook_turn(config, runtime_paths)
     build = _agent_build(model)
     child_build = replace(build, tool_jobs=JobActor(name="general", team=False, depth=1, tools={}))
     parent = agent_loop_hooks(build, turn, steering=True)
@@ -291,14 +622,7 @@ async def test_a_childs_pause_notice_leaves_the_owner_its_cannot_wait(tmp_path: 
         runtime_paths,
     )
     model = ScriptedModel([])
-    turn = HookTurn(
-        config=config,
-        runtime_paths=runtime_paths,
-        model_name="default",
-        storage=None,
-        replay_plan=None,
-        prompt_id=None,
-    )
+    turn = _hook_turn(config, runtime_paths)
     build = _agent_build(model)
     parent = agent_loop_hooks(build, turn, steering=True)
     child = agent_loop_hooks(replace(build, tool_jobs=JobActor(name="general", team=False, depth=1, tools={})), turn)
@@ -379,11 +703,16 @@ async def test_waiting_messages_intercept_only_proposed_prose_continuations(
             return StopText()
         return ContinueText(continuation_notice_message("Keep working"))
 
-    hooks = LoopHooks(continue_after_text=(queued_notice_on_text_continuation(propose, "Wrap up now", steering=True),))
+    # A wrap-up must finish cleanly even when it spends the last allowed request.
+    hooks = LoopHooks(
+        continue_after_text=(queued_notice_on_text_continuation(propose, "Wrap up now", steering=True),),
+        model_call_budget=ModelCallBudget(limit=2),
+    )
     messages = [Message(role="user", content="Work on the draft")]
     with queued_message_signal_context(queue, mid_turn_gate=gate):
-        await run_loop(spec(model), messages, hooks=hooks)
+        events, _ = await run_loop(spec(model), messages, hooks=hooks)
         assert reply_ended_for_follow_up() is ended
+    assert events[-1] == LoopEnded(paused=False)
     assert len(judged) == (1 if scenario in {"end", "pause"} else 0)
     assert [message.event_id for message in queue.pending_message_snapshot()] == ["$follow-up"]
     assert len(model.requests) == (2 if scenario in {"queue", "pause"} else 1)

@@ -22,6 +22,8 @@ from mindroom.providers.openai.settings import ChatSettings, ResponsesSettings
 if TYPE_CHECKING:
     from mindroom.config.models import ModelConfig
 
+__all__ = ["configured_prompt_cache_policy"]
+
 _CLAUDE_ROUTES = frozenset({"anthropic", "bedrock_claude", "vertexai_claude"})
 _DURATION_PART = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(ns|[uµμ]s|ms|s|m|h)")
 _SECONDS_PER_UNIT = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "μs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600}
@@ -53,7 +55,13 @@ def _openai_prompt_cache(settings: ChatSettings | ResponsesSettings, *, auto_api
     retention = settings.effective_body_field("prompt_cache_retention", settings.prompt_cache_retention)
     options = settings.effective_prompt_cache_options()
     if options is None:
-        return FIXED_24H_PROMPT_CACHE if retention == "24h" else ELASTIC_PROMPT_CACHE
+        if retention != "24h":
+            return ELASTIC_PROMPT_CACHE
+        # The retention ceiling only changes when the cache can be assumed cold.
+        return PromptCachePolicy(
+            warm_ttl_seconds=ELASTIC_PROMPT_CACHE.warm_ttl_seconds,
+            cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds,
+        )
     if options.get("mode") == "explicit":
         # Chat has no authored breakpoints; Responses marks only the first system block, not the conversation.
         return None

@@ -1,5 +1,7 @@
 """Layer authored tool overrides and handle the inherit sentinel."""
 
+__all__ = ["AUTHORED_OVERRIDE_INHERIT", "apply_authored_overrides"]
+
 AUTHORED_OVERRIDE_INHERIT = "__MINDROOM_INHERIT__"
 
 

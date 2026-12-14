@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,34 +12,29 @@ import nio
 import pytest
 
 import mindroom.tools  # noqa: F401
+from mindroom.agent_descriptions import describe_agent
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.agents import create_agent, describe_agent
+from mindroom.agents import create_agent
 from mindroom.ai import TurnResult
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import MAX_DELEGATION_DEPTH, resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
-from mindroom.delegation.lifecycle import MAX_DELEGATION_DEPTH
 from mindroom.delegation.state import DELEGATE_TOOLKIT_FUNCTIONS, DELEGATION_FUNCTIONS
 from mindroom.knowledge.utils import _KnowledgeResolution
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.thread_models import set_thread_model_override
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.access_schema_support import refresh_memberships, with_responder_access
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
-)
-from tests.conftest import (
-    bind_runtime_paths,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    runtime_paths_for,
 )
 from tests.delegation_helpers import (
     _delegate_runtime_context,
@@ -48,6 +44,12 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.knowledge import RecordingRefreshScheduler, published_index_lookup
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+)
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -72,9 +74,13 @@ def _bind_runtime_paths(config: Config, storage_path: Path) -> Config:
 
 def _assert_unretained_result_with_receipt(result: object, expected_content: str) -> None:
     # These mock child responses return text without a terminal run record.
-    text = direct_failure_text(result)
-    assert text.startswith(f"{expected_content}\n\nDelegation ")
-    assert " record: " in text
+    delivery = json.loads(direct_failure_text(result))
+    reason = "Delegated run ended without a retained terminal outcome."
+    partial = f"\n\nPartial text (not a final answer):\n{expected_content}" if expected_content else ""
+    assert delivery["result"] == f"{reason}{partial}"
+    assert delivery["runtime"]["status"] == "failed"
+    assert delivery["receipt"].startswith("Delegation ")
+    assert " record: " in delivery["receipt"]
 
 
 class TestDelegateTools:
@@ -213,14 +219,13 @@ class TestDelegateTools:
 
     def test_model_facing_tool_description_lists_allowed_targets(self, tools: DelegateTools) -> None:
         """Test that the model-visible function description includes delegation targets."""
-        description = toolkit_offers(tools, "run_subagent").description
-
-        assert description is not None
-        assert "Allowed subagents for this caller: code, research.\n" in description
-        assert "Use only these agent names." in description
-        assert "fresh subagent and wait for its result" in description
-        assert "Selecting your own name starts a fresh copy" in description
-        assert "does not inherit this conversation" in description
+        function = toolkit_offers(tools, "run_subagent")
+        assert function.description is not None
+        assert "Fresh child; allowed: code, research." in function.description
+        assert "tools/workspace/memory, not this conversation" in function.description
+        assert "Waits inline; no new Matrix thread." in function.description
+        assert "model/mode/prompt persist" in function.description
+        assert "omit/null for yourself if allowed" in function.parameters["properties"]["agent_name"]["description"]
 
     @pytest.mark.asyncio
     async def test_delegate_to_unknown_agent(self, tools: DelegateTools) -> None:
@@ -414,15 +419,15 @@ class TestDelegateTools:
         mock_ai_response.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_delegation_with_no_content(self, tools: DelegateTools) -> None:
-        """Test that delegation with None content returns a fallback message."""
+    async def test_unretained_delegation_with_no_content_does_not_report_a_partial(self, tools: DelegateTools) -> None:
+        """Return a failed envelope with just the cause when neither a terminal record nor partial text was retained."""
         with patch(
             "mindroom.ai.ai_response",
             new_callable=AsyncMock,
             return_value=TurnResult(""),
         ):
             result = await tools.run_subagent(agent_name="code", task="Do something")
-            assert "returned no content" in direct_failure_text(result)
+            _assert_unretained_result_with_receipt(result, "")
 
     @pytest.mark.asyncio
     async def test_delegation_error_handling(self, tools: DelegateTools) -> None:

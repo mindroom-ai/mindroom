@@ -10,10 +10,12 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_system.context_scope import current_tool_call
 
 if TYPE_CHECKING:
     from collections.abc import Collection
+
+__all__ = ["ReasoningTools"]
 
 logger = get_logger(__name__)
 

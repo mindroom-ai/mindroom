@@ -12,6 +12,15 @@ from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import CredentialServiceName  # noqa: TC001
 from mindroom.path_globs import validate_safe_relative_pattern
 
+__all__ = [
+    "KnowledgeBaseConfig",
+    "KnowledgeBaseMode",
+    "KnowledgeGitConfig",
+    "KnowledgeRerankerConfig",
+    "ProbabilityRerankerConfig",
+    "RerankerConfig",
+]
+
 KnowledgeBaseMode = Literal["semantic", "files"]
 
 

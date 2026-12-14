@@ -15,10 +15,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import (
-    TERMINAL_STATUSES,
     BackgroundJob,
     BackgroundOutcome,
     JobClaim,

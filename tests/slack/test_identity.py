@@ -13,8 +13,8 @@ from mindroom.config.slack import SlackConfig
 from mindroom.slack import identity
 from mindroom.slack.api import SlackApiError
 from mindroom.slack.identity import SlackAuthor, project_channel_refusal, slack_author, slack_channel
-from tests.conftest import test_runtime_paths
 from tests.matrix_state_helpers import persist_owner_account
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

@@ -7,12 +7,12 @@ from dataclasses import dataclass, field, replace
 from itertools import chain, takewhile
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
+from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS
 from mindroom.history.storage import run_folded_tool_call_ids
 from mindroom.history.summary_message import is_compaction_summary, mark_summary_follows, summary_follows
+from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import (
     Message,
-    MessageMeta,
     is_consumable_runtime_event,
     is_media_follow_up,
     is_own_model_message,
@@ -23,20 +23,29 @@ from mindroom.llm.messages import (
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.redaction import redact_sensitive_text
-from mindroom.tool_system.events import (
-    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
-    ToolTraceEntry,
-    format_tool_completed_event,
-    format_tool_started_event,
-)
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
+from mindroom.tool_system.events import ToolTraceEntry, format_tool_completed_event, format_tool_started_event
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
 
+    from mindroom.constants import ToolTracePreviewLimits
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
-    from mindroom.tool_system.events import ToolTracePreviewLimits
+
+__all__ = [
+    "NO_TURN_INPUT",
+    "InterruptedReplaySnapshot",
+    "TurnInput",
+    "build_interrupted_replay_snapshot",
+    "is_interrupted_replay_run",
+    "persist_interrupted_replay_snapshot",
+    "render_stopped_attempt",
+    "split_interrupted_tool_trace",
+    "stored_prompt_index",
+    "stored_turn_input",
+]
 
 _INTERRUPTED_REPLAY_STATE_KEY = "mindroom_replay_state"
 _ORIGINAL_STATUS_KEY = "mindroom_original_status"
@@ -71,6 +80,18 @@ class TurnInput:
 
 
 NO_TURN_INPUT = TurnInput()
+
+
+def stored_prompt_index(messages: Sequence[Message]) -> int:
+    """Locate the prompt in a paused input, or the start of the input if the prompt was folded."""
+    first = next((i for i, m in enumerate(messages) if m.role != "system" and not m.from_history), len(messages))
+    prompt = first
+    for index, message in enumerate(messages[first:], first):
+        if not _is_turn_input(message) or message.role == "tool":
+            break
+        if message.role == "user" and not is_compaction_summary(message) and not is_standing_turn_context(message):
+            prompt = index
+    return prompt
 
 
 def stored_turn_input(messages: Sequence[Message]) -> TurnInput:

@@ -19,18 +19,27 @@ from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle, github_requests
 from mindroom.api.app_state import ensure_app_state
+from mindroom.api.client_api import create_client_api_app
 from mindroom.api.client_sessions import client_session_store
 from mindroom.api.main import _RuntimeDashboardCorsMiddleware
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials import manager as credentials_manager
-from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials.manager import credential_layers, get_runtime_credentials_manager
 from mindroom.http_validation import validation_error_response
-from mindroom.oauth.credential_lifecycle import load_oauth_credentials_snapshot_sync, resolve_oauth_credential_context
+from mindroom.matrix import http_receiver
+from mindroom.oauth.credential_lifecycle import (
+    load_oauth_credentials_snapshot_sync,
+    oauth_credentials_usable,
+    resolve_oauth_credential_context,
+)
 from mindroom.oauth.github import github_oauth_provider
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
+from tests.matrix.http_receiver_support import EPOCH, NOW, make_bot
+from tests.matrix.http_wire_fixtures import POST_REQUEST
 from tests.oauth_test_utils import corrupt_oauth_credential_payload, publish_oauth_credentials, serve_token_endpoint
+from tests.support.matrix_http import matrix_http_client, matrix_identity
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -57,6 +66,7 @@ class GitHubPeer:
 
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
+        self.clients: list[httpx.AsyncClient] = []
         self.handler: Handler = lambda _request: httpx.Response(200, json={"ok": True})
 
     def handle(self, request: httpx.Request) -> httpx.Response | Awaitable[httpx.Response]:
@@ -72,6 +82,7 @@ def paths(tmp_path: Path) -> RuntimePaths:
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "mindroom_data",
         process_env={
+            "MATRIX_HOMESERVER": "https://example.org",
             "MINDROOM_PUBLIC_URL": "https://mindroom.example.org",
             "MINDROOM_COMPUTER_ALLOWED_ORIGINS": f'["{CLIENT_ORIGIN}"]',
             "GITHUB_ACCESS_TOKEN": SHARED_TOKEN,
@@ -92,11 +103,13 @@ def github(monkeypatch: pytest.MonkeyPatch) -> GitHubPeer:
     real = github_requests._github_client()
 
     def client() -> httpx.AsyncClient:
-        return httpx.AsyncClient(
+        mocked = httpx.AsyncClient(
             timeout=real.timeout,
             follow_redirects=real.follow_redirects,
             transport=httpx.MockTransport(peer.handle),
         )
+        peer.clients.append(mocked)
+        return mocked
 
     monkeypatch.setattr(github_requests, "_github_client", client)
     return peer
@@ -198,12 +211,77 @@ def ask(
     return client.post("/api/github/request", json={"method": "GET", "path": path, **fields}, headers=auth)
 
 
+@pytest.mark.usefixtures("default_httpx_ca")
+def test_github_pool_lives_for_one_app_lifespan(app: FastAPI, paths: RuntimePaths, github: GitHubPeer) -> None:
+    """Proxy requests and token checks share one client, closed before the test server's loop ends."""
+    connect(paths, ALICE)
+    auth = session(app, ALICE)
+    github.handler = lambda _: httpx.Response(200, json={"login": "alice-gh"})
+    for count in (1, 2):
+        with TestClient(app) as client:
+            assert len(github.clients) == count - 1
+            assert ask(client, auth).status_code == 200
+            assert client.put("/api/github/token", headers=auth, json={"token": ALICE_PAT}).status_code == 200
+            assert len(github.clients) == count
+            assert not github.clients[-1].is_closed
+        assert github.clients[-1].is_closed
+
+
 def test_both_routes_need_a_client_session(client: TestClient, github: GitHubPeer) -> None:
     """Without a live client session both routes answer 401 and nothing reaches GitHub."""
     assert client.get("/api/github/status").status_code == 401
     assert ask(client, {}).status_code == 401
     assert ask(client, {"Authorization": "Bearer nope"}).status_code == 401
     assert github.requests == []
+
+
+def test_github_proxy_accepts_matrix_identity(app: FastAPI, paths: RuntimePaths, github: GitHubPeer) -> None:
+    """The Matrix app uses the authenticated user's stored connection without a bearer session or its own pool."""
+    connect(paths, ALICE)
+    client_app = create_client_api_app(app)
+    alice = matrix_http_client(client_app, matrix_identity(ALICE))
+    status = alice.get("/api/github/status")
+    assert status.status_code == 200
+    assert status.json() == {"connected": True, "via": "app", "login": "alice-gh"}
+    assert status.headers["cache-control"] == "no-store"
+    assert github.requests == []
+
+    response = ask(alice, {})
+    assert response.status_code == 200
+    assert response.json() == {"status": 200, "body": {"ok": True}, "headers": {}}
+    assert response.headers["cache-control"] == "no-store"
+    (upstream,) = github.requests
+    assert upstream.headers["Authorization"] == f"Bearer {ALICE_TOKEN}"
+    assert github.clients[0].is_closed
+
+    bob = matrix_http_client(client_app, matrix_identity(BOB))
+    assert bob.get("/api/github/status").json() == {"connected": False}
+    assert ask(bob, {}).status_code == 409
+    assert ask(TestClient(client_app), {}).status_code == 401
+    malformed = ask(alice, {}, rejected_key="not echoed")
+    assert malformed.status_code == 422
+    assert malformed.json() == {"error": "github_request_invalid"}
+    assert github.requests == [upstream]
+
+
+@pytest.mark.asyncio
+async def test_matrix_carrier_dispatches_github_post(
+    app: FastAPI,
+    paths: RuntimePaths,
+    github: GitHubPeer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Matrix HTTP POST receives the proxy response for the authenticated user's connection."""
+    connect(paths, ALICE)
+    monkeypatch.setattr(http_receiver, "now_ms", lambda: NOW)
+    bot = make_bot(http_receiver.MatrixHttpTarget(create_client_api_app(app), EPOCH), paths, user=ALICE)
+    body = json.dumps({"method": "GET", "path": "/repos/octo/hello/pulls"}).encode()
+    await bot.receive({**POST_REQUEST, "path": "/api/github/request", "body_b64": base64.b64encode(body).decode()})
+    reply = bot.reply()
+    assert reply["status"] == 200
+    assert json.loads(base64.b64decode(reply["body_b64"])) == {"status": 200, "body": {"ok": True}, "headers": {}}
+    (upstream,) = github.requests
+    assert upstream.url.path == "/repos/octo/hello/pulls"
 
 
 def test_status_reports_the_users_own_connection_and_login(
@@ -310,7 +388,7 @@ def test_credential_files_are_read_off_the_event_loop(
 ) -> None:
     """Checking a connection reads the GitHub App's client file, which must not block the API's event loop."""
     connect(paths, ALICE)
-    real = github_requests.oauth_credentials_usable
+    real = oauth_credentials_usable
     on_loop: list[bool] = []
 
     def usable(*args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
@@ -1777,7 +1855,7 @@ def test_a_token_store_its_path_guards_refuse_is_unreadable(
 ) -> None:
     """A store that refuses with `ValueError` reads as an unreadable token, so nothing falls back to the App."""
     connect(paths, ALICE)
-    real = github_requests.credential_layers
+    real = credential_layers
 
     def guarded(service: str, **kwargs: Any) -> credentials_manager.CredentialLayers:  # noqa: ANN401
         if service == "github_user_token":

@@ -14,7 +14,7 @@ from mindroom.history.compaction import (
     projected_messages_transcript,
 )
 from mindroom.history.request_size import RequestSizer, request_sizer
-from mindroom.hooks import EVENT_COMPACTION_AFTER
+from mindroom.hooks.types import EVENT_COMPACTION_AFTER
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import context_input_tokens_from_counts, message_context_tokens
 from mindroom.native_compaction import after_checkpoint_items, extract_native_checkpoint, native_replay
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import AfterTurnHook, LoopState
     from mindroom.config.main import Config
     from mindroom.history.types import HistoryScope
-    from mindroom.hooks import TranscriptLine
+    from mindroom.hooks.context import TranscriptLine
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord
@@ -142,7 +142,7 @@ def native_transcript(
     replayed = replay.messages
     if 0 <= replay.boundary < len(sent_request.messages):
         anchor = sent_request.messages[replay.boundary]
-        if after_checkpoint_items(anchor, route):
+        if after_checkpoint_items(anchor, replay.route):
             # The wire uses this message as the checkpoint carrier, not as a repeat of the original answer.
             replayed = [message for message in replayed if message is not anchor]
     history = [msg for msg in replayed if msg.from_history]

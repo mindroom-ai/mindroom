@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Never, Protocol
 from uuid import uuid4
 
 from mindroom.config.triggers import EVENT_SOURCE_ID_PATTERN
 from mindroom.logging_config import get_logger
+from mindroom.matrix.reserved_content import validate_plugin_content_keys
+from mindroom.matrix_identifiers import is_concrete_matrix_user_id, storable_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection
 
     import nio
 
@@ -21,6 +25,33 @@ if TYPE_CHECKING:
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
     from mindroom.reactive_triggers.models import ReactiveTriggerRecord, TriggerEvent
+
+__all__ = [
+    "EventSource",
+    "EventSourceAccessDenial",
+    "EventSourceContext",
+    "EventSourceDeliveryReceipt",
+    "EventSourceDeliveryReceipts",
+    "EventSourceDeliveryState",
+    "EventSourceDescriptor",
+    "EventSourceEmitter",
+    "EventSourceFiringStatus",
+    "EventSourceInactiveError",
+    "EventSourceNoticeError",
+    "EventSourceNoticeErrorReason",
+    "EventSourceNoticeReceipt",
+    "EventSourceNoticeState",
+    "EventSourceReceiptReadError",
+    "EventSourceRegistry",
+    "ExternalBindingValue",
+    "ExternalMatchValue",
+    "ValidatedSubscription",
+    "delivery_pause_reason",
+    "event_source_hook_source",
+    "github_pr_hook_source",
+    "normalize_receipt_filters",
+    "safe_describe_event_source",
+]
 
 logger = get_logger(__name__)
 
@@ -31,6 +62,21 @@ _GITHUB_PR_WATCH_HOOK_PREFIX = "github_pr:"
 
 type ExternalMatchValue = str | bool | int | list[str]
 type ExternalBindingValue = str | bool | int
+EventSourceDeliveryState = Literal["pending", "delivered", "not_delivered"]
+EventSourceFiringStatus = Literal["pending", "claimed", "delivered", "triaged_no", "failed", "skipped"]
+
+EventSourceNoticeState = Literal["pending", "delivered", "unknown"]
+EventSourceNoticeErrorReason = Literal[
+    "owner_not_human",
+    "owner_not_joined",
+    "payload_conflict",
+    "payload_too_large",
+    "poster_unavailable",
+    "pinned_sender_unavailable",
+    "room_state_unreadable",
+    "store_unavailable",
+    "send_failed",
+]
 
 
 def event_source_hook_source(source_id: str) -> str:
@@ -44,11 +90,64 @@ def github_pr_hook_source(webhook_source_id: str | None) -> str:
 
 
 class EventSourceInactiveError(RuntimeError):
-    """Raised when an EventSourceEmitter emits after its registration was replaced or removed."""
+    """Raised when an EventSourceEmitter's registration was replaced or removed."""
+
+
+class EventSourceReceiptReadError(RuntimeError):
+    """Raised when the delivery receipt ledger cannot be read."""
+
+
+class EventSourceNoticeError(RuntimeError):
+    """A notice refusal or an operational failure, with a machine-readable reason and retry hint."""
+
+    def __init__(self, reason: EventSourceNoticeErrorReason, *, retry: bool) -> None:
+        """Set the reason and whether retrying the same notice may succeed."""
+        self.reason = reason
+        self.retry = retry
+        super().__init__(f"Event source notice: {reason}")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EventSourceNoticeReceipt:
+    """Payload-free ledger state for one notice identity; unknown is not proof of non-delivery."""
+
+    source_id: str
+    room_id: str
+    event_id: str
+    state: EventSourceNoticeState
+    matrix_event_id: str | None
+    created_at: float | None
+    updated_at: float | None
+    retention_seconds: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EventSourceDeliveryReceipt:
+    """Delivery state of a retained firing, without its payload or trigger configuration."""
+
+    trigger_id: str
+    room_id: str
+    event_id: str
+    dedupe_key: str
+    state: EventSourceDeliveryState
+    firing_status: EventSourceFiringStatus
+    matrix_event_id: str | None
+    created_at: float
+    updated_at: float
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EventSourceDeliveryReceipts:
+    """All retained receipts matching an owner-scoped lookup for one source."""
+
+    source_id: str
+    outcome: Literal["found", "unknown"]
+    receipts: tuple[EventSourceDeliveryReceipt, ...]
+    retention_seconds: int
 
 
 class _EventSourceEmitHandler(Protocol):
-    """Async fan-out callback implemented by ReactiveTriggerService.emit_event."""
+    """Async fan-out callback implemented by ReactiveTriggerService._emit_event."""
 
     async def __call__(
         self,
@@ -61,6 +160,110 @@ class _EventSourceEmitHandler(Protocol):
     ) -> int:
         """Fan out one normalized event for source_id and return newly enqueued firing count."""
         ...
+
+
+class _EventSourceReceiptHandler(Protocol):
+    async def __call__(
+        self,
+        source_id: str,
+        *,
+        owner_user_id: str,
+        event_id: str | None,
+        dedupe_key: str | None,
+        trigger_id: str | None,
+        room_id: str | None,
+    ) -> EventSourceDeliveryReceipts: ...
+
+
+class _EventSourceNoticeHandler(Protocol):
+    async def __call__(
+        self,
+        emitter: EventSourceEmitter,
+        *,
+        owner_user_id: str,
+        room_id: str,
+        event_id: str,
+        text: str,
+        thread_id: str | None,
+        content: Mapping[str, object],
+    ) -> str: ...
+
+
+class _EventSourceNoticeReceiptHandler(Protocol):
+    async def __call__(
+        self,
+        emitter: EventSourceEmitter,
+        *,
+        owner_user_id: str,
+        room_id: str,
+        event_id: str,
+    ) -> EventSourceNoticeReceipt: ...
+
+
+def _notice_scope(owner_user_id: str, room_id: str, event_id: str) -> tuple[str, str, str]:
+    owner = _receipt_arg(owner_user_id, "owner_user_id")
+    if not is_concrete_matrix_user_id(owner) or storable_text(owner) is None:
+        msg = "owner_user_id must be a Matrix user ID"
+        raise ValueError(msg)
+    room = _receipt_arg(room_id, "room_id")
+    event = _receipt_arg(event_id, "event_id")
+    if storable_text(room) is None or storable_text(event) is None:
+        msg = "room_id and event_id must be valid UTF-8 text"
+        raise ValueError(msg)
+    return owner, room, event
+
+
+def _notice_content(content: Mapping[str, object] | None) -> dict[str, object]:
+    if content is not None and not isinstance(content, Mapping):
+        msg = "content must be a JSON mapping"
+        raise ValueError(msg)
+    extra = validate_plugin_content_keys(content)
+    try:
+        # Take a detached snapshot before the first await, including nested objects.
+        encoded = json.dumps(extra, allow_nan=False, ensure_ascii=False).encode()
+    except (TypeError, ValueError, RecursionError) as exc:
+        msg = "content must be a strict JSON mapping"
+        raise ValueError(msg) from exc
+    return json.loads(encoded, parse_int=_notice_integer, parse_float=_reject_notice_float)
+
+
+def _notice_integer(raw: str) -> int:
+    value = int(raw)
+    if not -(2**53 - 1) <= value <= 2**53 - 1:
+        msg = "content integers must fit the Matrix canonical JSON range"
+        raise ValueError(msg)
+    return value
+
+
+def _reject_notice_float(_raw: str) -> Never:
+    msg = "content numbers must be integers in Matrix canonical JSON"
+    raise ValueError(msg)
+
+
+def _receipt_arg(value: str, name: str) -> str:
+    if not isinstance(value, str) or not (stripped := value.strip()):
+        msg = f"{name} must be a non-empty string"
+        raise ValueError(msg)
+    return stripped
+
+
+def normalize_receipt_filters(
+    *,
+    event_id: str | None,
+    dedupe_key: str | None,
+    trigger_id: str | None,
+    room_id: str | None,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Strip supplied filters, requiring nonblank strings and an event ID or dedupe key."""
+    if event_id is None and dedupe_key is None:
+        msg = "At least one of event_id or dedupe_key is required"
+        raise ValueError(msg)
+    return (
+        _receipt_arg(event_id, "event_id") if event_id is not None else None,
+        _receipt_arg(dedupe_key, "dedupe_key") if dedupe_key is not None else None,
+        _receipt_arg(trigger_id, "trigger_id") if trigger_id is not None else None,
+        _receipt_arg(room_id, "room_id") if room_id is not None else None,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,9 +472,7 @@ class EventSourceEmitter:
         dedupe_key: str | None = None,
     ) -> int:
         """Emit one normalized event stamped with this emitter's source_id, failing closed once inactive."""
-        if not self._registry._is_active_token(self.source_id, self.token):
-            msg = f"Event source {self.source_id!r} emitter is no longer active"
-            raise EventSourceInactiveError(msg)
+        self._require_active()
         stripped_kind = kind.strip()
         stripped_event_id = event_id.strip()
         if not stripped_kind or not stripped_event_id:
@@ -300,6 +501,110 @@ class EventSourceEmitter:
             dedupe_key=dedupe_key,
         )
 
+    async def delivery_receipts(
+        self,
+        *,
+        owner_user_id: str,
+        event_id: str | None = None,
+        dedupe_key: str | None = None,
+        trigger_id: str | None = None,
+        room_id: str | None = None,
+    ) -> EventSourceDeliveryReceipts:
+        """Look up all retained receipts for an owner, matching every supplied filter."""
+        self._require_active()
+        owner = _receipt_arg(owner_user_id, "owner_user_id")
+        event_id, dedupe_key, trigger_id, room_id = normalize_receipt_filters(
+            event_id=event_id,
+            dedupe_key=dedupe_key,
+            trigger_id=trigger_id,
+            room_id=room_id,
+        )
+        handler = self._registry._receipt_handler
+        if handler is None:
+            msg = "Event source delivery receipt handler is unavailable"
+            raise EventSourceReceiptReadError(msg)
+        result = await handler(
+            self.source_id,
+            owner_user_id=owner,
+            event_id=event_id,
+            dedupe_key=dedupe_key,
+            trigger_id=trigger_id,
+            room_id=room_id,
+        )
+        self._require_active()
+        return result
+
+    async def deliver_notice(
+        self,
+        *,
+        owner_user_id: str,
+        room_id: str,
+        event_id: str,
+        text: str,
+        thread_id: str | None = None,
+        content: Mapping[str, object] | None = None,
+    ) -> str:
+        """Deliver a neutral, idempotent room notice for a plugin-authorized owner and return its Matrix event ID."""
+        self._require_active()
+        owner, room, event = _notice_scope(owner_user_id, room_id, event_id)
+        _receipt_arg(text, "text")
+        if storable_text(text) is None:
+            msg = "text must be valid UTF-8 text"
+            raise ValueError(msg)
+        if thread_id is not None:
+            thread_id = _receipt_arg(thread_id, "thread_id")
+            if (
+                not thread_id.startswith("$")
+                or len(thread_id) == 1
+                or storable_text(thread_id) is None
+                or any(char.isspace() for char in thread_id)
+            ):
+                msg = "thread_id must be a Matrix event ID"
+                raise ValueError(msg)
+        extra = _notice_content(content)
+        handler = self._registry._notice_handler
+        if handler is None:
+            raise EventSourceNoticeError("store_unavailable", retry=True)  # noqa: EM101 - Reason code, not a message.
+        result = await handler(
+            self,
+            owner_user_id=owner,
+            room_id=room,
+            event_id=event,
+            text=text,
+            thread_id=thread_id,
+            content=extra,
+        )
+        self._require_active()
+        return result
+
+    async def notice_receipt(
+        self,
+        *,
+        owner_user_id: str,
+        room_id: str,
+        event_id: str,
+    ) -> EventSourceNoticeReceipt:
+        """Look up one retained notice for this source, owner and room, without reading Matrix."""
+        self._require_active()
+        owner, room, event = _notice_scope(owner_user_id, room_id, event_id)
+        handler = self._registry._notice_receipt_handler
+        if handler is None:
+            msg = "Event source notice receipt handler is unavailable"
+            raise EventSourceReceiptReadError(msg)
+        result = await handler(self, owner_user_id=owner, room_id=room, event_id=event)
+        self._require_active()
+        return result
+
+    def _is_active(self) -> bool:
+        return self._registry._active_registration(self.source_id, self.token) is not None
+
+    def _require_active(self) -> _RegisteredEventSource:
+        registration = self._registry._active_registration(self.source_id, self.token)
+        if registration is None:
+            msg = f"Event source {self.source_id!r} emitter is no longer active"
+            raise EventSourceInactiveError(msg)
+        return registration
+
 
 @dataclass(frozen=True, slots=True)
 class _RegisteredEventSource:
@@ -311,9 +616,20 @@ class _RegisteredEventSource:
 class EventSourceRegistry:
     """Reload-safe, token-fenced registry of built-in and plugin-owned EventSources."""
 
-    def __init__(self, config_provider: Callable[[], Config], emit_handler: _EventSourceEmitHandler) -> None:
+    def __init__(
+        self,
+        config_provider: Callable[[], Config],
+        emit_handler: _EventSourceEmitHandler,
+        receipt_handler: _EventSourceReceiptHandler | None = None,
+        *,
+        notice_handler: _EventSourceNoticeHandler | None = None,
+        notice_receipt_handler: _EventSourceNoticeReceiptHandler | None = None,
+    ) -> None:
         self._config_provider = config_provider
         self._emit_handler = emit_handler
+        self._receipt_handler = receipt_handler
+        self._notice_handler = notice_handler
+        self._notice_receipt_handler = notice_receipt_handler
         self._lock = threading.RLock()
         self._entries: dict[str, _RegisteredEventSource] = {}
 
@@ -384,8 +700,8 @@ class EventSourceRegistry:
             entry = self._entries.get(source_id)
             return entry.emitter if entry is not None and entry.owner_plugin == plugin_name else None
 
-    def _is_active_token(self, source_id: str, token: str) -> bool:
-        """Return whether token still matches the active registration for source_id."""
+    def _active_registration(self, source_id: str, token: str) -> _RegisteredEventSource | None:
+        """Return the source and its owning plugin only for the active emitter token."""
         with self._lock:
             entry = self._entries.get(source_id)
-            return entry is not None and entry.emitter.token == token
+            return entry if entry is not None and entry.emitter.token == token else None

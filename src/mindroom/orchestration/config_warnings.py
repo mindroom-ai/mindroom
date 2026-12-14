@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.declarations import ToolMetadata
 
+__all__ = ["warn_about_config_risks"]
+
 logger = get_logger(__name__)
 
 

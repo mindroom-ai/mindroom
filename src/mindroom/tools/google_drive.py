@@ -18,6 +18,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.google_drive import GoogleDriveTools
 
+__all__ = ["google_drive_tools"]
+
 
 @register_tool_with_metadata(
     name="google_drive",

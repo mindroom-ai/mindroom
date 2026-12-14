@@ -14,6 +14,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from uuid import NAMESPACE_OID, uuid5
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.faults import hold
@@ -25,6 +26,7 @@ from mindroom.script_runs.store import (
     ScriptRunStoreError,
 )
 from mindroom.tool_jobs.resources import ExecutionResources, bind_execution_resources, execution_resources
+from mindroom.tool_system.tool_function import read_shell_service
 from mindroom.tool_system.worker_routing import shared_storage_root, visible_workspace_roots
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES
 from mindroom.workers.named import (
@@ -67,13 +69,7 @@ from mindroom.workflow_runs.models import (
     WorkflowRun,
     WorkflowRunState,
 )
-from mindroom.workflow_runs.peers import (
-    is_sandboxed_workflow_request,
-    script_op,
-    session_turn_message,
-    valid_wait_seconds,
-    withdraw_unread,
-)
+from mindroom.workflow_runs.peers import script_op, session_turn_message, valid_wait_seconds, withdraw_unread
 from mindroom.workflow_runs.replay import (
     CALLING_NODE,
     DIRTY_DIGEST,
@@ -99,6 +95,7 @@ from mindroom.workflow_runs.store import (
     WorkflowRunNotFoundError,
     WorkflowRunStoreError,
     WorkflowRunWorker,
+    is_sandboxed_workflow_request,
 )
 
 if TYPE_CHECKING:
@@ -111,6 +108,25 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.agent_nodes import AgentRuntime
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import NodeRequest
+    from mindroom.workflow_runs.store import WorkflowRunStore
+
+__all__ = [
+    "admit",
+    "append_log",
+    "finish",
+    "node_by_id",
+    "node_receipt",
+    "node_record",
+    "reconcile",
+    "resolve_source",
+    "run_info",
+    "saved_source",
+    "set_status",
+    "settle_from_handle",
+    "sleep_remaining",
+    "start_gated",
+    "submit_node",
+]
 
 _CHANGED_WITHOUT_EDIT = (
     "Call n{seq} changed between attempts without a script edit. It probably contains the time or a random value; "
@@ -221,8 +237,8 @@ def _attempt_run_id(attempt: ScriptRunRecord) -> str:
     return attempt.workflow_run_id
 
 
-def _served_run(engine: WorkflowEngine, attempt: ScriptRunRecord, run_id: str) -> WorkflowRun:
-    run = engine.store.get_run(run_id)
+async def _served_run(engine: WorkflowEngine, attempt: ScriptRunRecord, run_id: str) -> WorkflowRun:
+    run = await run_blocking_until_complete(engine.store.get_run, run_id)
     if run.epoch != engine.launched.get(attempt.run_id):
         msg = f"Attempt {attempt.run_id} is no longer the attempt of {run_id}."
         raise SupersededAttemptError(msg)
@@ -233,7 +249,7 @@ async def _current_run(engine: WorkflowEngine, attempt: ScriptRunRecord) -> Work
     """Return the run *attempt* is the current attempt of."""
     run_id = _attempt_run_id(attempt)
     async with engine.condition(run_id):
-        return _served_run(engine, attempt, run_id)
+        return await _served_run(engine, attempt, run_id)
 
 
 def node_by_id(engine: WorkflowEngine, run_id: str, node_id: str) -> WorkflowNode:
@@ -266,14 +282,45 @@ async def resolve_source(engine: WorkflowEngine, context: ToolExecutionContext, 
     return await engine.scripts.resolve_source(context, source=source, path=path, create_workspace=name is None)
 
 
-async def saved_source(engine: WorkflowEngine, attempt: ScriptRunRecord, name: str) -> tuple[bytes, str]:
-    """Return the saved workflow bytes and SHA-256 for *name*, snapshotted once per attempt."""
+def _pinned_saved_source(
+    store: WorkflowRunStore,
+    run: WorkflowRun,
+    name: str,
+    key: str | None,
+) -> tuple[bytes, str] | None:
+    saved = store.get_node(run.run_id, key) if key is not None else None
+    if (
+        saved is not None
+        and saved.kind == "group"
+        and saved.request.get("op") == "run"
+        and saved.request.get("name") == name
+    ):
+        # Only a group explicitly named in rerun refreshes from disk, not one dirtied by an earlier call.
+        if saved.digest == "":
+            return store.get_source(run.run_id, run.attempt, name)
+        # A different group calling the same workflow may have refreshed the latest snapshot.
+        sha256 = saved.request.get("source_sha256")
+        if isinstance(sha256, str):
+            pinned = store.get_pinned_source(run.run_id, name, up_to_attempt=run.attempt, sha256=sha256)
+            if pinned is not None:
+                return pinned
+    return store.get_pinned_source(run.run_id, name, up_to_attempt=run.attempt)
+
+
+async def saved_source(
+    engine: WorkflowEngine,
+    attempt: ScriptRunRecord,
+    name: str,
+    *,
+    key: str | None = None,
+) -> tuple[bytes, str]:
+    """Return the pinned bytes and SHA-256 for a saved workflow call, snapshotting from disk if needed."""
     run = await _current_run(engine, attempt)
     try:
         validate_workflow_name(name)
     except ValueError as exc:
         raise WorkflowRunStoreError(str(exc)) from exc
-    if (existing := await asyncio.to_thread(engine.store.get_source, run.run_id, run.attempt, name)) is not None:
+    if (existing := await asyncio.to_thread(_pinned_saved_source, engine.store, run, name, key)) is not None:
         return existing
     context = engine.authorize(run)
     if context is None:
@@ -309,7 +356,10 @@ async def admit(
     # Held from the lookup to the dispatch: two requests with one key cannot both find it free, and the run
     # cannot end in between.
     async with (condition := engine.condition(asked_run.run_id)):
-        result = await _admit_gated(engine, engine.store.get_run(asked_run.run_id), asked_run.epoch, attempt, request)
+        current = await run_blocking_until_complete(engine.store.get_run, asked_run.run_id)
+        result = await _admit_gated(engine, current, asked_run.epoch, attempt, request)
+        if result.state not in LIVE_NODE_STATES and current.state is WorkflowRunState.WAITING:
+            await engine.restate(asked_run.run_id)
         engine.wake_node(asked_run.run_id, result.id)
         condition.notify_all()
         return result
@@ -327,7 +377,11 @@ async def _admit_gated(
         # Before anything is kept for the attempt: one that the run left behind leaves nothing behind here.
         msg = f"Run {run.run_id} takes no more calls from attempt {attempt.run_id}."
         raise SupersededAttemptError(msg)
-    turn_ctx = _turn_context(engine, run, request.key, request.args) if request.kind == "turn" else None
+    turn_ctx = (
+        await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
+        if request.kind == "turn"
+        else None
+    )
     digest = node_digest(request.kind, request.args) if turn_ctx is None else turn_ctx.digest
     members = _members(request.meta) if request.kind == "group" else None
     saved, previous, reused = await _resolve_saved(engine, run, epoch, request, turn_ctx, digest, members)
@@ -346,18 +400,21 @@ async def _resolve_saved(
     members: tuple[str, ...] | None,
 ) -> tuple[WorkflowNode | None, WorkflowNode | None, NodeReceipt | None]:
     """Apply the replay rules to any saved row at `request.key`; return `(saved, previous, reused_receipt)`."""
-    saved = engine.store.get_node(run.run_id, request.key)
+    saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key)
     if saved is None:
         return None, None, None
     if saved.attempt == run.attempt and not saved.stale:
         return saved, None, receipt(await asked(engine, run, saved, epoch))
+    if saved.kind in ATTEMPT_DURABLE_WAITS and saved.state is WorkflowNodeState.QUEUED:
+        # This wait never started. Replay must pass admission again, not attach to a question or timer.
+        return saved, None, None
     live, handle = False, None
     if saved.state in LIVE_NODE_STATES:
         # Reconciling a matching agent can start a schema-correction job before the node is restamped.
         if saved.kind == "agent" and saved.digest == digest:
             saved = replace(saved, label=_attempt_label(saved, request.meta))
         live, handle = await reconcile(engine, run, saved, epoch), saved.handle
-        saved = cast("WorkflowNode", engine.store.get_node(run.run_id, request.key))
+        saved = cast("WorkflowNode", await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key))
     cached = request.meta.get("cached") is not False
     action = decide(saved, digest, cached=cached)
     if action != "run":
@@ -419,13 +476,14 @@ async def _reuse_saved(
         **extra,
     )
     if action == "raise_indeterminate":
+        await engine.check_budget(run)
         return replace(receipt(saved), state=WorkflowNodeState.FAILED)
     if action == "attach":
         if saved.kind == "ask":
             await asked(engine, run, saved, epoch)
         elif saved.kind != "sleep":
             wait_for_agent(engine, run, replace(saved, label=label), epoch)
-        elif _sleep_remaining(saved) <= 0:
+        elif sleep_remaining(saved) <= 0:
             return receipt(await _wake_sleep(engine, saved, epoch))
         await engine.restate(run.run_id)
     return replace(receipt(saved), cached=action == "hit")
@@ -478,6 +536,7 @@ def _prepare_shell_worker(
     commit: bool,
 ) -> _ShellExecutionPlan:
     """Validate and optionally lock one workflow shell call's worker/sandbox plan before broker dispatch."""
+    read_shell_service(arguments, allow=False)
     worker, resource_profile = arguments.get("worker"), arguments.get("resource_profile")
     runtime_paths, config = context.runtime_paths, context.current_config
     sandbox_config, sandbox_specified = parse_named_worker_sandbox(
@@ -552,6 +611,19 @@ def _prepare_shell_worker(
     )
 
 
+async def _validate_shell_call(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    node: WorkflowNode,
+    context: ToolExecutionContext,
+    arguments: dict[str, object],
+) -> None:
+    """Refuse unsupported service requests and invalid worker options before taking a run slot."""
+    read_shell_service(arguments, allow=False)
+    if _has_shell_worker_options(arguments):
+        await asyncio.to_thread(_prepare_shell_worker, engine, run, node, context, arguments, commit=False)
+
+
 async def _new_call_error(
     engine: WorkflowEngine,
     run: WorkflowRun,
@@ -582,10 +654,10 @@ async def _new_call_error(
         schema_src = {**turn_ctx.session.request, **node.request} if turn_ctx is not None else node.request
         if (bad_schema := schema_failure(schema_src)) is not None:
             return {"kind": "schema", "message": bad_schema}
-    if grant == _SHELL_COMMAND and authorized is not None and _has_shell_worker_options(arguments):
+    if grant == _SHELL_COMMAND and authorized is not None:
         try:
-            await asyncio.to_thread(_prepare_shell_worker, engine, run, node, authorized, arguments, commit=False)
-        except (NamedWorkerError, WorkflowRunStoreError) as exc:
+            await _validate_shell_call(engine, run, node, authorized, arguments)
+        except (NamedWorkerError, ValueError) as exc:
             return {"kind": "failed", "message": str(exc)}
     return None
 
@@ -654,7 +726,14 @@ async def _dispatch_new(
             if isinstance(prepared_turn, NodeReceipt):
                 return prepared_turn
             follow_up, node = prepared_turn
-        start = partial(dispatch_agent, engine, run, timeout=_timeout(meta), follow_up=follow_up)
+        start = partial(
+            dispatch_agent,
+            engine,
+            run,
+            timeout=_timeout(meta),
+            follow_up=follow_up,
+            session=None if turn_ctx is None else turn_ctx.session,
+        )
         return await engine.enter(run, node, start)
     if grant is not None:
         cached = meta.get("cached") is not False
@@ -686,7 +765,8 @@ def _sleep_deadline(args: dict[str, object], started_at: str) -> datetime:
     raise WorkflowRunStoreError(msg)
 
 
-def _sleep_remaining(node: WorkflowNode) -> float:
+def sleep_remaining(node: WorkflowNode) -> float:
+    """Return seconds to a saved timer's deadline; nonpositive means it is due."""
     return (datetime.fromisoformat(node.links["wake_at"]) - datetime.now(UTC)).total_seconds()
 
 
@@ -739,19 +819,14 @@ async def _save_immediate(
         return await _save_wait(engine, run, epoch, node)
     if kind in ("send", "inbox", "state"):
         try:
-            done, value = await asyncio.to_thread(
-                script_op,
-                engine.store,
-                run.run_id,
-                node.key,
-                node.generation,
-                kind,
-                request.args,
-            )
+            done, value = await asyncio.to_thread(script_op, engine.store, node)
         except WorkflowRunStoreError as exc:
             node = replace(node, state=WorkflowNodeState.FAILED, error={"kind": "failed", "message": str(exc)})
         else:
             if not done:
+                if await engine.check_budget(run):
+                    queued = replace(node, state=WorkflowNodeState.QUEUED, waiting_on=None)
+                    return receipt(await asyncio.to_thread(engine.store.put_node, queued, epoch, dirty_after=True))
                 waiting = replace(node, state=WorkflowNodeState.WAITING, waiting_on="peer", ended_at=None)
                 wait_node = await asyncio.to_thread(engine.store.put_node, waiting, epoch, dirty_after=True)
                 engine.spawn(run.run_id, wait_inbox(engine, run, wait_node, epoch, valid_wait_seconds(value)))
@@ -921,7 +996,7 @@ async def start_gated(
 ) -> None:
     """Start the agent of a call the broker let pass, in its turn among the run's calls; a refusal is its end."""
     outcome = await gate()
-    async with engine.condition(run.run_id):
+    async with (cond := engine.condition(run.run_id)):
         now = await asyncio.to_thread(engine.store.get_run, run.run_id)
         if now.epoch != run.epoch or engine.is_stopping(run.run_id):
             # The run ended while the gate was open: its end settled the call, and nothing of it starts now.
@@ -932,7 +1007,8 @@ async def start_gated(
             engine.enqueue(run, node.key, partial(dispatch_agent, engine, run, node, timeout=None))
         else:
             await engine.settle_node(node, run.epoch, state=outcome[0], error=outcome[2], ignore=True)
-    await engine.notify(run.run_id)
+        await engine.restate(run.run_id)
+        cond.notify_all()
 
 
 async def _dispatch_tool(
@@ -968,22 +1044,11 @@ async def _dispatch_tool(
                     tool_call[1],
                     commit=True,
                 )
-            except (NamedWorkerError, WorkflowRunStoreError) as exc:
+            except (NamedWorkerError, ValueError) as exc:
                 refusal_message = str(exc)
         if refusal_message is not None:
             error: dict[str, object] = {"kind": "failed", "message": refusal_message}
-            settled = await engine.settle_node(
-                node,
-                run.epoch,
-                state=WorkflowNodeState.FAILED,
-                error=error,
-                dirty_after=same_as is not None,
-            )
-            if not settled and not node.seq:
-                refused = replace(node, state=WorkflowNodeState.FAILED, error=error, ended_at=utc_timestamp())
-                await asyncio.to_thread(engine.store.put_node, refused, run.epoch, dirty_after=True)
-            engine.drop_slot(run.run_id, node.key)
-            return receipt(cast("WorkflowNode", engine.store.get_node(run.run_id, node.key)))
+            return await engine.refuse_dispatch(node, run.epoch, error, dirty_after=same_as is not None)
         if shell_plan is not None and shell_plan.prelocked is not None:
             run_resources = engine.worker_resources(node.run_id)
     call_id = _broker_call_id(node)
@@ -1090,9 +1155,9 @@ async def _run_tool_node(
         with suppress(SupersededAttemptError):
             await asyncio.to_thread(_settle_broker, engine, node, epoch, resolution)
             engine.wake_node(node.run_id, f"n{node.seq}")
-        await engine.release_slot(node.run_id, node.key)
+        await engine.release_slot(node.run_id, node.key, epoch)
     except BaseException:
-        engine.drop_slot(node.run_id, node.key)
+        engine.drop_slot(node.run_id, node.key, epoch=epoch)
         raise
 
 
@@ -1193,13 +1258,9 @@ async def reconcile(  # noqa: C901
             await _cancel_wait(engine, run, node, epoch)
         return not stop
     if node.handle is None or node.handle.kind == "run":
-        # Still queued for a place when its attempt or its run ended: it started nothing. Or the group of a run
-        # inside this one, which does not outlive it and is reached only as it ends: the end of that run
-        # settles the group, or this does.
+        # A queued call started nothing. A group only displays a child; `_stop_agents` stops runs by current owner.
         end = WorkflowNodeState.CANCELLED if stop else WorkflowNodeState.FAILED
         error = {"kind": "cancelled", "message": RUN_ENDED} if stop else INTERRUPTED
-        if node.handle is not None:
-            await engine.cancel(node.handle.ref, reason=RUN_ENDED)
         await engine.settle_node(node, epoch, state=end, error=error)
         return False
     if node.handle.kind != "job":
@@ -1220,7 +1281,8 @@ async def reconcile(  # noqa: C901
     try:
         await settle_agent(engine, run, node, epoch, block=False)
         if not stop:
-            await engine.check_budget(engine.store.get_run(run.run_id))
+            current = await run_blocking_until_complete(engine.store.get_run, run.run_id)
+            await engine.check_budget(current, settled_key=node.key)
     except ScriptRuntimeUnavailableError:
         if not stop:
             # The lock is not held while access resolves: the script's SDK asks again, and a Stop gets in.
@@ -1251,11 +1313,16 @@ async def node_receipt(
         async with engine.condition(run_id):
             # Subscribe before the read: some writers settle in a thread without the run's lock.
             event = engine.node_event(run_id, node_id)
-            run = _served_run(engine, attempt, run_id)
-            saved = node_by_id(engine, run_id, node_id)
+            run = await _served_run(engine, attempt, run_id)
+            saved = await run_blocking_until_complete(node_by_id, engine, run_id, node_id)
+            if saved.state not in LIVE_NODE_STATES:
+                # An off-lock settlement can be visible before its task frees the slot and restates the run.
+                if run.state is WorkflowRunState.WAITING:
+                    await engine.restate(run_id)
+                return receipt(saved)
             remaining = deadline - loop.time()
             if saved.kind == "sleep" and saved.state is WorkflowNodeState.WAITING and not engine.is_stopping(run_id):
-                timer = _sleep_remaining(saved)
+                timer = sleep_remaining(saved)
                 if timer <= 0:
                     return receipt(await _wake_sleep(engine, saved, run.epoch))
                 timeout = min(remaining, timer)
@@ -1264,7 +1331,7 @@ async def node_receipt(
             waiting_changed = known_state is not None and (
                 (saved.state is WorkflowNodeState.WAITING) != (known_state == WorkflowNodeState.WAITING)
             )
-            if saved.state not in LIVE_NODE_STATES or waiting_changed or remaining <= 0:
+            if waiting_changed or remaining <= 0:
                 return receipt(saved)
         with suppress(TimeoutError):
             async with asyncio.timeout(timeout):
@@ -1273,13 +1340,23 @@ async def node_receipt(
 
 async def node_record(engine: WorkflowEngine, attempt: ScriptRunRecord, node_id: str) -> WorkflowNode:
     """Return one node of the attempt's run, for its whole result."""
-    return node_by_id(engine, (await _current_run(engine, attempt)).run_id, node_id)
+    run_id = _attempt_run_id(attempt)
+    async with engine.condition(run_id):
+        await _served_run(engine, attempt, run_id)
+        return await run_blocking_until_complete(node_by_id, engine, run_id, node_id)
 
 
 async def append_log(engine: WorkflowEngine, attempt: ScriptRunRecord, text: str) -> None:
     """Add one progress line to the attempt's run."""
     run = await _current_run(engine, attempt)
     await asyncio.to_thread(engine.store.append_log, run.run_id, run.epoch, text)
+
+
+async def set_status(engine: WorkflowEngine, attempt: ScriptRunRecord, text: str | None) -> None:
+    """Set or clear live progress, preserving line boundaries for display redaction."""
+    run = await _current_run(engine, attempt)
+    normalized = None if text is None else text.strip() or None
+    await asyncio.to_thread(engine.store.set_status, run.run_id, run.epoch, normalized)
 
 
 async def _observe_exit(engine: WorkflowEngine, run_id: str, script_run_id: str) -> None:
@@ -1301,7 +1378,17 @@ async def finish(engine: WorkflowEngine, attempt: ScriptRunRecord, *, result: ob
     Also for a run that shows `waiting`: a call an earlier attempt left with a person, which this attempt's
     script did not reach, takes nothing from the report of the attempt the run serves.
     """
-    run = await _current_run(engine, attempt)
-    report = partial(engine.store.update_run, run.run_id, run.epoch, when=SERVED_RUN_STATES)
+    run_id = _attempt_run_id(attempt)
+    async with engine.condition(run_id):
+        run = await _served_run(engine, attempt, run_id)
+        reason = await engine.budget_stop_for_report(run)
+        if reason is not None and not engine.is_stopping(run_id) and await engine.defer_budget_stop(run):
+            raise ScriptRuntimeUnavailableError(_STOPPING)
+    epoch = run.epoch
+    if reason is not None:
+        # Revoke durably before telling the script to exit, even if a budget stop is already scheduled.
+        await engine.cancel(run_id, reason=reason, state=WorkflowRunState.INTERRUPTED, epoch=epoch, budget_stop=True)
+        raise SupersededAttemptError(reason)
+    report = partial(engine.store.update_run, run_id, epoch, when=SERVED_RUN_STATES)
     await asyncio.to_thread(report, result=result, error=error, finished_at=utc_timestamp())
-    engine.spawn(run.run_id, _observe_exit(engine, run.run_id, attempt.run_id))
+    engine.spawn(run_id, _observe_exit(engine, run_id, attempt.run_id))

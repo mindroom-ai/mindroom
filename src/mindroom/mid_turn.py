@@ -26,9 +26,20 @@ from mindroom.tool_system.events import body_with_tool_tags
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.tool_system.events import ToolTraceEntry
+
+__all__ = [
+    "MID_TURN_QUESTION",
+    "MidTurnGate",
+    "MidTurnMode",
+    "MidTurnOutcome",
+    "QueuedMessage",
+    "coalesced_mid_turn_mode",
+    "message_text_for_judgment",
+    "mid_turn_mode",
+]
 
 logger = get_logger(__name__)
 

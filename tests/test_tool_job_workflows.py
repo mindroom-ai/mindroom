@@ -21,14 +21,14 @@ from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.tool_job_helpers import (
     JOB_TEST_TIMEOUT,
     always_owned,

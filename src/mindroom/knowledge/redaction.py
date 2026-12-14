@@ -23,7 +23,6 @@ from base64 import b64decode
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlparse, urlunparse
 
-from mindroom.git_urls import credential_free_repo_url
 from mindroom.redaction import URL_PATTERN, redact_url_credentials
 
 if TYPE_CHECKING:
@@ -41,7 +40,6 @@ _AUTHORIZATION_HEADER_PATTERN: re.Pattern[str] = re.compile(
 MAX_REDACTABLE_TOKEN_LENGTH = 2048
 __all__ = [
     "MAX_REDACTABLE_TOKEN_LENGTH",
-    "credential_free_repo_url",
     "credential_free_url_identity",
     "embedded_http_userinfo",
     "fully_unquoted",

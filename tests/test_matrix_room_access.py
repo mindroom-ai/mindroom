@@ -13,7 +13,7 @@ from mindroom.access_policy import resolve_room_policy
 from mindroom.matrix import client_room_admin
 from mindroom.matrix import rooms as matrix_rooms
 from tests.access_schema_support import membership_config
-from tests.conftest import runtime_paths_for
+from tests.runtime_fixture_helpers import runtime_paths_for
 
 if TYPE_CHECKING:
     from pathlib import Path

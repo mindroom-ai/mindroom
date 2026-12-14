@@ -192,7 +192,7 @@ Each worker gets a read-only copy of the [live config snapshot](#live-config-sna
 Agent-scoped workers get only their agent and its assigned knowledge bases, while `worker_scope: user` workers get every agent that shares them.
 Workers never see `~/.mindroom` or the config-adjacent `.env`.
 The called tool's own inline overrides still reach the worker, but if it needs a secret from `.env` or from elsewhere in `config.yaml`, provide it through a [credential lease](#credential-leases), [environment passthrough](#shell-environment-and-path), or `MINDROOM_DOCKER_WORKER_ENV_JSON` instead.
-Because worker code can reach the host network, `mindroom run` adds a generated `MINDROOM_API_KEY` to `.env` when a dedicated worker backend is configured and the dashboard has no credential; an explicitly empty `MINDROOM_API_KEY=` in `.env` keeps open access.
+Because worker code can reach the host network, `mindroom run` generates a [dashboard API key](../configuration/index.md#dashboard-and-api) if needed with dedicated workers, even on a loopback bind.
 
 ### Kubernetes shared sidecar (`workerBackend: static_runner`)
 
@@ -211,7 +211,7 @@ The runtime chart rejects a file-sourced config inside `agents`, `private_instan
 
 > [!WARNING]
 > The sidecar protects the primary runtime's secrets and state, but it is not an isolation boundary between agents.
-> All proxied tool calls share one runner process and user, and the sidecar sees every agent's state directory, including workspaces, sessions, and memory.
+> All proxied tool calls share one runner process and user, and the sidecar can see every agent's mounted workspace. In storage format v2, `agent_state/` is not mounted in the sidecar, so primary sessions and memory are not exposed by those workspace mounts.
 > The sidecar also shares the pod network namespace, so the primary API must require authentication that tool code cannot forge, such as platform authentication, `MINDROOM_API_KEY`, or trusted-upstream authentication.
 > Without Supabase authentication, both charts give the primary a generated `MINDROOM_API_KEY`.
 > Use dedicated Kubernetes workers through the runtime chart when per-agent filesystem and credential isolation are required.
@@ -279,7 +279,7 @@ agents:
 
 The tools that default to workers when no list is set are `browser_mcp`, `docker`, `filesystem`, and `shell`.
 Any other registered tool can be listed in `worker_tools`, except tools that need the primary runtime or room context, which stay in the primary runtime even when listed.
-These include the Matrix, scheduling, todo, attachment, and thread tools, `gmail` and the other Google tools, `github`, `atlassian`, `slack`, `spotify`, `homeassistant`, `reasoning`, `daytona`, `e2b`, `mem0`, `claude_agent`, `config_manager`, and `oauth_connections`, plus `browserbase`, `composio`, `duckdb`, `pandas`, `sql`, and `zep`, which keep a session, connection, or other state between calls.
+These include the Matrix, scheduling, todo, attachment, and thread tools, `gmail` and the other Google tools, `github`, `atlassian`, `slack`, `spotify`, `homeassistant`, `reasoning`, `daytona`, `e2b`, `boxd`, `mem0`, `claude_agent`, `config_manager`, and `oauth_connections`, plus `browserbase`, `composio`, `duckdb`, `pandas`, `sql`, and `zep`, which keep a session, connection, or other state between calls.
 The built-in `memory`, `delegate`, `self_config`, `agent_manager`, and `contacts` tools and configured MCP `mcp_<server_id>` tools also always run in the primary runtime.
 The `browser` tool chooses per call: `target: desktop` stays in the primary runtime, while `target: host` follows the worker routing.
 
@@ -323,17 +323,18 @@ A `user`-scope tool call whose `base_dir` points at an agent on another scope fa
 
 ### Filesystem isolation and agent data
 
-Each non-private agent's data (context files, workspace, memory, sessions) lives in `agents/<name>/` whatever its `worker_scope`, and every runtime for that agent reads and writes the same directory.
-Private agents keep one state root per requester under `private_instances/<scope-key>/<agent>/`.
+A non-private agent's workspace, including its context files and file-backed memory, lives in `agents/<name>/workspace/` whatever its `worker_scope`.
+Private workspaces live under `private_instances/<scope-key>/<agent>/<private.root>/`.
+The primary keeps sessions, Mem0 data, primary browser profiles, and other non-workspace state in `agent_state/`, or on a separate primary-only session volume for sessions. Private-instance owner records live in `tracking/`.
 Worker runtimes also keep their own virtualenvs, caches, and scratch files, which are not agent data.
 
 What a worker can see depends on the backend:
 
 - **Local execution** shares the primary process filesystem.
-- **The Kubernetes chart's `static_runner` sidecar** sees every agent's state directory, including the whole `private_instances` directory, and every shared directory; a Compose or host-container runner sees only what you mount into it, so the examples above see only scratch storage.
-  Set `MINDROOM_STATIC_RUNNER_AGENT_STORAGE=true` on the primary when its `static_runner` mounts the agents' storage, as the Kubernetes chart does; only then may people in a room type in the [terminals](../tools/execution-and-coding.md#terminal) of agents with `terminals: type` whose shell runs there, and change the [workspace files](../workspace-files.md) of agents whose writing tools run there; otherwise they only watch and read them.
-- **Dedicated Docker and Kubernetes workers** mount only the workspaces listed in the [scope table](#worker-scopes), the shared directories of the agents they serve, their own scratch space, and read-only assigned knowledge, never the sessions or memory beside the workspaces.
-  For private agents they mount only the private root (`private.root`), never the state root around it.
+- **The Kubernetes chart's `static_runner` sidecar** mounts `agents/`, `private_instances/`, and `shared_directories/`, not primary state or tracking. A Compose or host-container runner sees only what you mount into it; keep primary state and any separate session volume out of those mounts.
+  Set `MINDROOM_STATIC_RUNNER_AGENT_STORAGE=true` on the primary when its `static_runner` mounts the agents' workspaces, as the Kubernetes chart does; only then may people in a room type in the [terminals](../tools/execution-and-coding.md#terminal) of agents with `terminals: type` whose shell runs there, and change the [workspace files](../workspace-files.md) of agents whose writing tools run there; otherwise they only watch and read them.
+- **Dedicated Docker and Kubernetes workers** mount only the workspaces listed in the [scope table](#worker-scopes), the shared directories of the agents they serve, their own scratch space, and read-only assigned knowledge, never the primary-owned sessions or memory databases.
+  For private agents they mount only the private root (`private.root`), never the parent directory.
 
 `shell` and `filesystem` use the agent's workspace as their default working directory (`base_dir`); this is a convenience, not a boundary.
 
@@ -364,9 +365,12 @@ Runtime `.env` values and provider API keys such as `OPENAI_API_KEY` and `ANTHRO
 
 To pass more variables to `shell`, set the shell tool's `extra_env_passthrough` to exact names or glob patterns of exported process variables; it does not match config-adjacent `.env` entries.
 Everything that matches passes through, including service tokens and provider credentials, except MindRoom's own control variables such as credential seeds, Docker and Kubernetes worker backend settings, `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`, and any name starting with `MINDROOM_SANDBOX_`.
+`extra_env_passthrough` also excludes the host's `UV_PROJECT_ENVIRONMENT` and `UV_ACTIVE`, even when a wildcard matches them.
+Outside sandbox mode, workspace hooks and explicit per-call settings can still select a separate environment; the launch environment drops settings that target the running service's virtualenv.
 Use `shell_path_prepend` to add directories, such as wrapper directories, ahead of the existing `PATH`.
 Both options are documented with the [shell tool](../tools/execution-and-coding.md#shell).
 A plugin's [`tool:environment` hook](../hooks.md#shell-command-environment-toolenvironment) can also set, remove, or pass through variables for one call's commands.
+The runner makes `mindroom-agent` and `apply_patch` available to worker shells and background scripts through a launcher directory, without adding its virtualenv to `PATH`.
 
 ### Workspace home contract
 
@@ -496,7 +500,7 @@ Unsupported resources or oversized results produce a tool error.
 | `MINDROOM_SANDBOX_EXECUTION_MODE` | `selective`, `all`, or `off`; see [Execution modes](#execution-modes) | _(unset)_ |
 | `MINDROOM_SANDBOX_PROXY_TOOLS` | Comma-separated tools to route when no `worker_tools` list is set | `*` for `all` or an unset mode with a proxy URL, otherwise empty |
 | `MINDROOM_UNSAFE_ALLOW_LOCAL_EXECUTION_TOOLS` | Let worker-default tools run locally when `static_runner` routing is requested without a proxy URL | `false` |
-| `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` | `true` when the `static_runner` mounts the agents' storage; see [Filesystem isolation and agent data](#filesystem-isolation-and-agent-data) | `false` |
+| `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` | `true` when the `static_runner` mounts the agents' workspaces; see [Filesystem isolation and agent data](#filesystem-isolation-and-agent-data) | `false` |
 | `MINDROOM_SANDBOX_PROXY_TIMEOUT_SECONDS` | Time limit for a proxy call that is not an unscoped background job, and for every `browser_mcp` call; an auto-backgrounding `run_shell_command` call waits at most 150 seconds (`min(kill_after, 120) + 30`), an unscoped `run_shell_command` call waits at least its `kill_after` plus 30 seconds, a `browser` call at least 150 seconds, and a `trafilatura` `trafilatura_crawl_website` or `trafilatura_extract(action="batch")` call at least 210 seconds | `120` |
 | `MINDROOM_ATTACHMENT_INLINE_SAVE_MAX_BYTES` | Largest attachment saved into a worker workspace with `attachment(action="get", ..., mindroom_output_path=...)`, and largest Atlassian `confluence_read(action="download_attachment")` download; values above the 64 MiB attachment limit have no effect | `67108864` (64 MiB) |
 | `MINDROOM_SANDBOX_CREDENTIAL_LEASE_TTL_SECONDS` | Credential lease lifetime | `60` |

@@ -22,18 +22,14 @@ from mindroom.config.approval import ToolApprovalConfig
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.custom_tools import matrix_user_writes
 from mindroom.custom_tools.matrix_user_reads import MatrixRequestError
-from mindroom.custom_tools.matrix_user_writes import mark_read
+from mindroom.custom_tools.matrix_user_writes import _mark_read
 from mindroom.entity_resolution import current_entity_id
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.user_masquerade import create_user_masquerade_client
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, ResponsePausedForApproval
-from mindroom.tool_system.runtime_context import (
-    get_tool_runtime_context,
-    register_tool_runtime_media_attachment,
-    tool_runtime_context,
-)
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
-from tests.conftest import install_model_providers, make_turn_context
 from tests.delegation_helpers import approval_calls_for, approval_executor
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
@@ -58,6 +54,7 @@ from tests.matrix_user_helpers import (
     room_event,
     text_message,
 )
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1221,6 +1218,7 @@ async def test_join_leave_invite_create_room(config: Config, paths: RuntimePaths
         ("POST", CREATE_PATH, {"name": "Trip", "preset": "private_chat"}),
     ]
     assert all(request.query["user_id"] == [OWNER] for request in homeserver.requests)
+    assert homeserver.closed
 
 
 @pytest.mark.asyncio
@@ -1818,8 +1816,8 @@ async def test_mark_read_sends_a_private_receipt_and_clears_the_flag(
         create_user_masquerade_client(paths, token=TOKEN, person_user_id=OWNER, agent_user_id=AGENT),
     )
     try:
-        seen = await mark_read(client, ROOM, event_id="$seen")
-        newest = await mark_read(client, ROOM, event_id=None)
+        seen = await _mark_read(client, ROOM, event_id="$seen")
+        newest = await _mark_read(client, ROOM, event_id=None)
     finally:
         await client.close()
 
@@ -1867,7 +1865,7 @@ async def test_mark_read_reports_when_only_the_markers_moved(
     )
     try:
         with pytest.raises(MatrixRequestError) as error:
-            await mark_read(client, ROOM, event_id="$seen")
+            await _mark_read(client, ROOM, event_id="$seen")
     finally:
         await client.close()
 
@@ -1897,7 +1895,7 @@ async def test_mark_read_of_an_event_outside_the_room_changes_nothing(
     )
     try:
         with pytest.raises(MatrixRequestError, match=expected):
-            await mark_read(client, ROOM, event_id="$elsewhere")
+            await _mark_read(client, ROOM, event_id="$elsewhere")
     finally:
         await client.close()
 

@@ -26,6 +26,17 @@ from mindroom.matrix.media import (
 from mindroom.matrix.visible_body import skips_mentions, visible_content_from_content
 from mindroom.tool_system.events import body_without_tool_markers
 
+__all__ = [
+    "DispatchEvent",
+    "DispatchPayloadMetadata",
+    "MediaDispatchEvent",
+    "PreparedIngress",
+    "dispatch_prompt_for_event",
+    "is_media_dispatch_event",
+    "payload_metadata_from_source",
+    "prepare_media_ingress",
+]
+
 # Voice messages are normalized into PreparedIngress before coalescing, so
 # this contract only includes routed image/file/video events.
 type MediaDispatchEvent = MatrixMediaDispatchEvent

@@ -7,6 +7,8 @@ import json
 import os
 import re
 import shutil
+import sys
+from collections import ChainMap
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -14,12 +16,146 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, TypeGuard, cast, overload
 
-from dotenv import dotenv_values
+from dotenv.main import DotEnv
+from dotenv.variables import parse_variables
 
 from mindroom import runtime_env_policy
 from mindroom.atomic_file import atomic_write_bytes_at
-from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
+from mindroom.path_confinement import (
+    LinuxMount,
+    linux_mounts,
+    mount_backing,
+    mount_backings_overlap,
+    mount_tree_backings,
+)
 from mindroom.providers.names import provider_route
+from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
+
+__all__ = [
+    "ACTING_REQUESTER_KEY",
+    "AGENT_AUTHORED_KEY",
+    "AGENT_NAME_PATTERN",
+    "AGENT_STATE_MIGRATION_RECEIPT",
+    "AGENT_STATE_MIGRATION_STAGING",
+    "ATTACHMENT_IDS_KEY",
+    "AUTOMATION_ORIGIN_KEY",
+    "CLASSIC_SYNC_TIMELINE_LIMIT",
+    "CLAUDE_CODE_PARKED_TTL_SECONDS",
+    "CONFIG_CONFIRMATION_REACTION_KEY",
+    "COPIED_MENTIONS_KEY",
+    "DEFAULT_COMPACTION_TIMEOUT_SECONDS",
+    "DEFAULT_KNOWLEDGE_REFRESH_SUBPROCESS_TIMEOUT_SECONDS",
+    "DEFAULT_MATRIX_HOMESERVER",
+    "DEFAULT_MAX_CONCURRENT_KNOWLEDGE_FILE_INDEXES",
+    "DEFAULT_MAX_TOOL_ARGS_PREVIEW_CHARS",
+    "DEFAULT_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS",
+    "DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS",
+    "DEFAULT_MINDROOM_URL",
+    "DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES",
+    "DEFAULT_TOOL_OUTPUT_MAX_BYTES",
+    "DEFAULT_TOOL_TRACE_PREVIEW_LIMITS",
+    "DEFAULT_WORKER_GRANTABLE_CREDENTIALS",
+    "DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX",
+    "EXACT_MENTIONS_KEY",
+    "EXECUTION_ENV_TOOL_NAMES",
+    "FORK_CONTENT_KEY",
+    "HOOK_MESSAGE_RECEIVED_DEPTH_KEY",
+    "HOOK_SOURCE_KEY",
+    "KNOWLEDGE_FILE_INDEX_CONCURRENCY_ENV",
+    "KNOWLEDGE_REFRESH_SUBPROCESS_TIMEOUT_ENV",
+    "MAX_ALLOWED_CONCURRENT_KNOWLEDGE_FILE_INDEXES",
+    "MAX_DELEGATION_DEPTH",
+    "MAX_TOOL_TRACE_PREVIEW_CHARS",
+    "MID_TURN_MODE_KEY",
+    "ORIGINAL_SENDER_KEY",
+    "OWNER_MATRIX_USER_ID_ENV",
+    "OWNER_MATRIX_USER_ID_PLACEHOLDER",
+    "PER_FIRE_THREAD_ROOT_EVENT_ID_KEY",
+    "PER_FIRE_THREAD_ROOT_KEY",
+    "PRIMARY_STORAGE_DIRS",
+    "PROMPT_CACHE_IDLE_SECONDS",
+    "PROVIDER_ENV_KEYS",
+    "REDACTION_LOOKAHEAD_CHARS",
+    "REDACTION_MAX_TEXT_INPUT_CHARS",
+    "RESERVED_ENTITY_NAMES",
+    "RETAINED_MEDIA_MAX_BYTES",
+    "ROUTER_AGENT_NAME",
+    "ROUTER_DISPLAY_NAME",
+    "SKIP_MENTIONS_KEY",
+    "SOURCE_KIND_KEY",
+    "STARTUP_MANIFEST_EAGER_SETUP_PLUGINS",
+    "STARTUP_MANIFEST_SANDBOX_MOUNT",
+    "SUBMISSION_CONTENT_KEY",
+    "TEAM_MEMBERS_CONTENT_KEY",
+    "TURN_RESTRICTIONS_KEY",
+    "VISIBLE_ROUTER_VOICE_ECHO_KEY",
+    "VOICE_PREFIX",
+    "VOICE_RAW_AUDIO_FALLBACK_KEY",
+    "VOICE_SOURCE_EVENT_ID_KEY",
+    "VOICE_STT_POLICY_BLOCKED_MESSAGE",
+    "VOICE_TRANSCRIPT_KEY",
+    "WAKE_MENTIONED_KEY",
+    "WORKER_RUNTIME_PATH_ENV_NAMES",
+    "WORKSPACE_ENV_OVERLAY_TRANSIENT_NAMES",
+    "WORKSPACE_HOME_CONTRACT_ENV_NAMES",
+    "EnvValueSource",
+    "RuntimeEnvFileError",
+    "RuntimePaths",
+    "ToolTracePreviewLimits",
+    "agent_session_namespace",
+    "agent_session_namespace_for_roots",
+    "build_execution_tool_env",
+    "config_relative_path",
+    "config_search_locations",
+    "configured_config_path",
+    "configured_kubernetes_worker_storage_subpath_prefix",
+    "deserialize_runtime_paths",
+    "deserialize_startup_manifest",
+    "encryption_keys_dir",
+    "ensure_writable_config_path",
+    "env_key_for_provider",
+    "exported_process_env",
+    "find_config_path",
+    "is_hosted_matrix_homeserver",
+    "is_workspace_env_overlay_name_allowed",
+    "isolated_runtime_paths",
+    "kubernetes_worker_storage_subpath_prefix",
+    "llm_request_log_dir",
+    "matrix_state_file",
+    "normalize_worker_dir_part",
+    "primary_records_dir",
+    "read_secret_file",
+    "resolve_avatar_path",
+    "resolve_config_relative_path",
+    "resolve_config_relative_path_preserving_leaf",
+    "resolve_primary_runtime_paths",
+    "resolve_runtime_paths",
+    "resolve_session_state_root",
+    "runtime_env_path",
+    "runtime_env_values",
+    "runtime_matrix_homeserver",
+    "runtime_matrix_server_name",
+    "runtime_matrix_ssl_verify",
+    "runtime_mindroom_namespace",
+    "runtime_paths_with_config_path",
+    "runtime_paths_with_storage_root",
+    "safe_replace",
+    "sandbox_startup_manifest_path",
+    "secret_from_env_or_file",
+    "secret_path_env_names",
+    "serialize_public_runtime_paths",
+    "serialize_runtime_paths",
+    "shell_execution_runtime_env_values",
+    "shell_extra_env_values",
+    "startup_manifest_sha256",
+    "subagent_sessions_dir",
+    "subprocess_path_with_prepends",
+    "tracking_dir",
+    "trusted_tool_runtime_env_values",
+    "workspace_avatar_path",
+    "workspace_home_identity_env",
+    "write_startup_manifest",
+]
 
 # Agent names
 ROUTER_AGENT_NAME = "router"
@@ -32,6 +168,50 @@ VISIBLE_ROUTER_VOICE_ECHO_KEY = "com.mindroom.visible_router_voice_echo"
 VOICE_SOURCE_EVENT_ID_KEY = "com.mindroom.voice_source_event_id"
 CONFIG_CONFIRMATION_REACTION_KEY = "com.mindroom.config_confirmation_reaction"
 DEFAULT_MINDROOM_URL = "http://127.0.0.1:8765"
+DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX = "workers"
+AGENT_STATE_MIGRATION_RECEIPT = Path("tracking/agent_state_migrated.json")
+AGENT_STATE_MIGRATION_STAGING = Path("agent_state/.migration-v2")
+_KUBERNETES_SCRATCH_PREFIX_ENV = runtime_env_policy.KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY[
+    "storage_subpath_prefix"
+]
+_WORKER_MOUNT_NAMES = ("agents", "private_instances", "shared_directories", "sandbox-runner")
+PRIMARY_STORAGE_DIRS = (
+    "agent_state",
+    "private_instances",
+    "teams",
+    "system",
+    "team_memory",
+    "encryption_keys",
+    "sync_continuity",
+    "knowledge_db",
+    "knowledge_git",
+    "knowledge_graph",
+    "subagent_sessions",
+    "credentials",
+    "private_oauth",
+    "oauth_state",
+    "temporary_secrets",
+    "plugins",
+    "primary_runtime_scoped_credentials",
+    "accounts",
+    "workers",
+    "control_state",
+    "egress_broker",
+    "mcp_gateway",
+    "attachments",
+    "incoming_media",
+    "budgets",
+    "todo",
+    "call_transcripts",
+    "report_publishing",
+    "thread_exports",
+    "desktop_bridge",
+    "tool_jobs",
+)
+_RESERVED_KUBERNETES_SCRATCH_ROOTS = frozenset(
+    {*PRIMARY_STORAGE_DIRS, *_WORKER_MOUNT_NAMES, "browser-profiles", "logs", "sessions", "tracking"}
+    - {DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX},
+)
 DEFAULT_MATRIX_HOMESERVER = "https://mindroom.chat"
 # Raise the per-room Classic Sync timeline limit above the homeserver default
 # (~10) so a room has to flood much harder before the server truncates its
@@ -79,8 +259,6 @@ DEFAULT_KNOWLEDGE_REFRESH_SUBPROCESS_TIMEOUT_SECONDS = 3600.0
 
 # Search order for existing files: env var > ./config.yaml > ~/.mindroom/config.yaml
 _CONFIG_SEARCH_PATHS = [Path("config.yaml"), Path.home() / ".mindroom" / "config.yaml"]
-CONTROL_STATE_PATH_ENV = runtime_env_policy.CONTROL_STATE_PATH_ENV
-_RUNTIME_PATH_ENV_KEYS = frozenset({"MINDROOM_CONFIG_PATH", "MINDROOM_STORAGE_PATH", CONTROL_STATE_PATH_ENV})
 _SANDBOX_STARTUP_MANIFEST_RELATIVE_PATH = Path(".runtime") / "startup_manifest.json"
 STARTUP_MANIFEST_EAGER_SETUP_PLUGINS = "eager_setup_plugins"
 STARTUP_MANIFEST_SANDBOX_MOUNT = "sandbox_mount"
@@ -109,6 +287,12 @@ WORKER_RUNTIME_PATH_ENV_NAMES = frozenset(
     },
 )
 WORKSPACE_HOME_CONTRACT_ENV_NAMES = _WORKSPACE_HOME_IDENTITY_ENV_NAMES | WORKER_RUNTIME_PATH_ENV_NAMES
+
+
+def normalize_worker_dir_part(value: str) -> str:
+    """Normalize a worker key or agent name for the directory naming scheme."""
+    normalized = re.sub(r"[^a-zA-Z0-9._@+-]+", "_", value.strip()).strip("_")
+    return normalized or "worker"
 
 
 def workspace_home_identity_env(workspace: Path | str) -> dict[str, str]:
@@ -198,7 +382,7 @@ class RuntimePaths:
     def __reduce__(
         self,
     ) -> tuple[type[RuntimePaths], tuple[Path, Path, Path, Path, Path | None, dict[str, str], dict[str, str]]]:
-        """Pickle and copy via the constructor, restoring read-only env layers without the cached digest."""
+        """Pickle and copy via the constructor, restoring read-only env layers without cached properties."""
         return type(self), (
             self.config_path,
             self.config_dir,
@@ -226,8 +410,21 @@ class RuntimePaths:
             return str(self.storage_root)
         if name == CONTROL_STATE_PATH_ENV:
             return str(self.control_state_root) if self.control_state_root is not None else default
-        plain = self.plain_env_value((name,))
-        return default if plain is None else plain[0]
+        cache = self._env_value_cache
+        if name not in cache:
+            plain = self.plain_env_value((name,))
+            cache[name] = None if plain is None else plain[0]
+        value = cache[name]
+        return default if value is None else value
+
+    @cached_property
+    def _env_value_cache(self) -> dict[str, str | None]:
+        return {}
+
+    @cached_property
+    def matrix_state_path(self) -> Path:
+        """Reuse the immutable path across lookups in the Matrix state caches."""
+        return self.storage_root / "matrix_state.yaml"
 
     def plain_env_value_with_source(self, names: Sequence[str]) -> tuple[str, str, EnvValueSource] | None:
         """Return the first usable value of ``names``, the variable that set it, and which layer supplied it.
@@ -291,28 +488,146 @@ class RuntimePaths:
         return hashlib.sha256(json.dumps(inputs, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def resolve_session_state_root(state_root: Path, runtime_paths: RuntimePaths) -> Path:
-    """Map a canonical state root into optional dedicated session storage."""
+def _storage_volume_path(path: Path, *, base_dir: Path | None = None) -> Path:
+    """Canonicalize a healthy volume, but preserve broken roots for startup diagnostics."""
+    try:
+        path = path.expanduser()
+        if base_dir is not None:
+            path = base_dir / path
+        return path if path.is_symlink() and not path.exists() else path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return path
+
+
+def _agent_scope_path(storage_relative_path: Path) -> Path:
+    """Recover the stable logical scope from a storage-relative physical state path."""
+    if storage_relative_path.parts[:2] in {("agent_state", "agents"), ("agent_state", "private_instances")}:
+        return storage_relative_path.relative_to("agent_state")
+    return storage_relative_path
+
+
+def _reject_worker_session_path(path: Path, storage_root: Path, worker_mounts: tuple[Path, ...]) -> None:
+    if path == storage_root or any(path.is_relative_to(mount) or mount.is_relative_to(path) for mount in worker_mounts):
+        msg = "MINDROOM_SESSION_STORAGE_PATH must not be the storage root or overlap a worker-mounted directory"
+        raise ValueError(msg)
+
+
+def _filesystem_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _overlaps_worker_mount_backing(
+    path: Path,
+    storage_root: Path,
+    worker_mounts: tuple[Path, ...],
+    mounts: list[LinuxMount],
+) -> bool:
+    session_backings = mount_tree_backings(path.resolve(), mounts)
+    return mount_backing(storage_root, mounts) in session_backings or mount_backings_overlap(
+        session_backings,
+        (backing for mount in worker_mounts for backing in mount_tree_backings(mount, mounts)),
+    )
+
+
+def _reject_worker_session_alias(
+    path: Path,
+    storage_root: Path,
+    worker_mounts: tuple[Path, ...],
+    mounts: list[LinuxMount],
+) -> None:
+    identities = {ancestor: _filesystem_identity(ancestor) for ancestor in (path, *path.parents)}
+    primary = _filesystem_identity(storage_root)
+    if primary is not None:
+        for ancestor, identity in identities.items():
+            if identity == primary:
+                # Project alternate mounts of the PVC back onto its primary path, even for absent subdirectories.
+                _reject_worker_session_path(storage_root / path.relative_to(ancestor), storage_root, worker_mounts)
+    identity = identities[path]
+    ancestors = set(identities.values()) - {None}
+    inode_overlap = any(
+        _filesystem_identity(mount) in ancestors
+        or (identity is not None and any(_filesystem_identity(parent) == identity for parent in mount.parents))
+        for mount in worker_mounts
+    )
+    if inode_overlap or (mounts and _overlaps_worker_mount_backing(path, storage_root, worker_mounts, mounts)):
+        msg = "MINDROOM_SESSION_STORAGE_PATH must not overlap a worker mount by filesystem identity"
+        raise ValueError(msg)
+
+
+def kubernetes_worker_storage_subpath_prefix(value: str | None) -> str:
+    """Normalize the Kubernetes scratch prefix and keep it out of reserved storage trees."""
+    prefix = (value or "").strip() or DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX
+    parts = prefix.split("/")
+    if any(part in {"", ".", ".."} for part in parts) or "\x00" in prefix:
+        msg = f"{_KUBERNETES_SCRATCH_PREFIX_ENV} must be a relative path without traversal segments."
+        raise ValueError(msg)
+    if parts[0] in _RESERVED_KUBERNETES_SCRATCH_ROOTS:
+        msg = f"{_KUBERNETES_SCRATCH_PREFIX_ENV} overlaps the reserved storage namespace {parts[0]!r}."
+        raise ValueError(msg)
+    return prefix
+
+
+def configured_kubernetes_worker_storage_subpath_prefix(runtime_paths: RuntimePaths) -> str:
+    """Read and validate the effective Kubernetes scratch prefix."""
+    return kubernetes_worker_storage_subpath_prefix(runtime_paths.env_value(_KUBERNETES_SCRATCH_PREFIX_ENV))
+
+
+def resolve_session_state_root(
+    state_root: Path,
+    runtime_paths: RuntimePaths,
+    *,
+    mounts: list[LinuxMount] | None = None,
+) -> Path:
+    """Map primary state into optional dedicated session storage using its unchanged logical scope."""
     configured_root = runtime_paths.env_value(runtime_env_policy.SESSION_STORAGE_PATH_ENV)
     if configured_root is None:
         return state_root
 
-    session_storage_root = Path(configured_root).expanduser()
-    if not session_storage_root.is_absolute():
-        session_storage_root = runtime_paths.config_dir / session_storage_root
-    session_storage_root = session_storage_root.resolve()
-    canonical_storage_root = runtime_paths.storage_root.expanduser().resolve()
-    canonical_state_root = state_root.expanduser().resolve()
+    storage_root = runtime_paths.storage_root.expanduser().resolve()
+    kubernetes_scratch = configured_kubernetes_worker_storage_subpath_prefix(runtime_paths)
+    # Both charts mount the sidecar scratch directory and workspace trees. Docker always uses workers/;
+    # Kubernetes can mount its scratch space below a different prefix on the same volume.
+    worker_mounts = tuple(
+        storage_root / mount
+        for mount in dict.fromkeys((*_WORKER_MOUNT_NAMES, DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX, kubernetes_scratch))
+    )
+    configured_path = runtime_paths.config_dir / Path(configured_root).expanduser()
+    _reject_worker_session_path(Path(os.path.normpath(configured_path)), storage_root, worker_mounts)
+    session_storage_root = _storage_volume_path(configured_path)
+    canonical_mounts = tuple(mount.resolve() for mount in worker_mounts)
+    _reject_worker_session_path(session_storage_root.resolve(), storage_root, canonical_mounts)
+    if mounts is None:
+        mounts = linux_mounts() if sys.platform == "linux" else []
+    _reject_worker_session_alias(session_storage_root, storage_root, canonical_mounts, mounts)
+    if state_root in {runtime_paths.storage_root, storage_root}:
+        return session_storage_root
     try:
-        relative_state_root = canonical_state_root.relative_to(canonical_storage_root)
+        relative_state_root = state_root.expanduser().absolute().relative_to(storage_root)
     except ValueError as exc:
         msg = "Session state root must originate inside the canonical storage root"
         raise ValueError(msg) from exc
-    resolved_session_state_root = (session_storage_root / relative_state_root).resolve()
-    if not resolved_session_state_root.is_relative_to(session_storage_root):
+    resolved_session_state_root = (session_storage_root / _agent_scope_path(relative_state_root)).resolve()
+    if not resolved_session_state_root.is_relative_to(session_storage_root.resolve()):
         msg = "Session state root must stay within the session storage root"
         raise ValueError(msg)
+    _reject_worker_session_path(resolved_session_state_root, storage_root, canonical_mounts)
+    _reject_worker_session_alias(resolved_session_state_root, storage_root, canonical_mounts, mounts)
     return resolved_session_state_root
+
+
+def agent_session_namespace(runtime_paths: RuntimePaths) -> Path:
+    """Return the parent of the logical agent session namespaces, not the separate team/system stores."""
+    root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
+    return agent_session_namespace_for_roots(runtime_paths.storage_root, root)
+
+
+def agent_session_namespace_for_roots(storage_root: Path, session_root: Path) -> Path:
+    """Map resolved volume roots to the parent of the agent session trees."""
+    return session_root / "agent_state" if session_root == storage_root else session_root
 
 
 def llm_request_log_dir(configured: str | None, storage_root: Path) -> Path:
@@ -330,12 +645,18 @@ class RuntimeEnvFileError(ValueError):
     """The `.env` beside `config.yaml` cannot be read; its message names the file and the fix."""
 
 
-def _runtime_env_file_values_for_path(env_path: Path) -> dict[str, str]:
-    """Read string env values from one runtime-adjacent `.env` file, naming it when it is not UTF-8 text."""
+def _runtime_env_file_values_for_path(env_path: Path, process_env: Mapping[str, str]) -> dict[str, str]:
+    """Read a runtime `.env`, expanding references against its own entries and process env snapshot."""
     if not env_path.is_file():
         return {}
+    values: dict[str, str | None] = {}
+    # Match dotenv_values' precedence: earlier .env lines win over exported variables during interpolation.
+    expansion_env = ChainMap(values, dict[str, str | None](process_env))
     try:
-        values = dotenv_values(env_path, encoding="utf-8-sig")
+        for key, value in DotEnv(env_path, encoding="utf-8-sig").parse():
+            values[key] = (
+                None if value is None else "".join(part.resolve(expansion_env) for part in parse_variables(value))
+            )
     except UnicodeDecodeError as exc:
         msg = f"{env_path} is not UTF-8 text ({exc.reason} at byte {exc.start}); save it as UTF-8."
         raise RuntimeEnvFileError(msg) from exc
@@ -353,8 +674,10 @@ def _resolve_runtime_relative_path(raw_value: str, *, base_dir: Path, home_dir: 
     return path.resolve()
 
 
-def _configured_config_path(process_env: Mapping[str, str]) -> Path | None:
-    configured_path = process_env.get("MINDROOM_CONFIG_PATH", "").strip()
+def configured_config_path(process_env: Mapping[str, str] | None = None) -> Path | None:
+    """Return the explicitly configured path, expanding `~` without resolving symlinks."""
+    source = os.environ if process_env is None else process_env
+    configured_path = source.get("MINDROOM_CONFIG_PATH", "").strip()
     if not configured_path:
         return None
     return Path(configured_path).expanduser()
@@ -368,7 +691,7 @@ def config_search_locations(process_env: Mapping[str, str]) -> list[Path]:
     """
     seen: set[Path] = set()
     locations: list[Path] = []
-    if configured_path := _configured_config_path(process_env):
+    if configured_path := configured_config_path(process_env):
         resolved = configured_path.resolve()
         seen.add(resolved)
         locations.append(resolved)
@@ -384,7 +707,7 @@ def _storage_root_from_env_values(env_file_values: dict[str, str], *, config_dir
     value = env_file_values.get("MINDROOM_STORAGE_PATH")
     if value is None or not value.strip():
         return None
-    return _resolve_runtime_relative_path(value, base_dir=config_dir)
+    return _storage_volume_path(Path(value), base_dir=config_dir)
 
 
 def _control_state_root_from_env_values(env_values: Mapping[str, str], *, config_dir: Path) -> Path | None:
@@ -395,37 +718,45 @@ def _control_state_root_from_env_values(env_values: Mapping[str, str], *, config
 
 
 def _default_control_state_root(storage_root: Path) -> Path:
-    return (storage_root / "control_state").resolve()
+    path = storage_root / "control_state"
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return path  # The startup gate diagnoses the malformed storage root before using this path.
 
 
 def resolve_runtime_paths(
     *,
     config_path: Path | None = None,
+    config_dir: Path | None = None,
     storage_path: Path | None = None,
     process_env: dict[str, str] | None = None,
+    env_file_source: Path | None = None,
 ) -> RuntimePaths:
     """Resolve the runtime config/env/storage paths for one execution context.
 
+    An explicit ``config_dir`` anchors relative paths and ``.env`` independently of the resolved config file.
+    ``env_file_source`` reads a staged .env as if installed beside the target config.
     This is a pure resolver. It does not mutate `os.environ` or any module globals.
     """
     resolved_config_arg = Path(config_path).expanduser().resolve() if config_path is not None else None
     resolved_process_env = _copy_process_env(process_env)
     resolved_config_path = resolved_config_arg or find_config_path(process_env=resolved_process_env)
-    config_dir = resolved_config_path.parent
+    config_dir = config_dir.expanduser().resolve() if config_dir is not None else resolved_config_path.parent
     env_path = config_dir / ".env"
-    env_file_values = _runtime_env_file_values_for_path(env_path)
+    env_file_values = _runtime_env_file_values_for_path(env_file_source or env_path, resolved_process_env)
 
     configured_storage_root = resolved_process_env.get("MINDROOM_STORAGE_PATH", "").strip()
-    configured_storage_path = Path(configured_storage_root).expanduser().resolve() if configured_storage_root else None
+    configured_storage_path = _storage_volume_path(Path(configured_storage_root)) if configured_storage_root else None
 
     if storage_path is not None:
-        resolved_storage_root = Path(storage_path).expanduser().resolve()
+        resolved_storage_root = _storage_volume_path(Path(storage_path))
     elif configured_storage_path is not None:
         resolved_storage_root = configured_storage_path
     elif env_storage_root := _storage_root_from_env_values(env_file_values, config_dir=config_dir):
         resolved_storage_root = env_storage_root
     else:
-        resolved_storage_root = (config_dir / "mindroom_data").resolve()
+        resolved_storage_root = _storage_volume_path(config_dir / "mindroom_data")
     resolved_control_state_root = _control_state_root_from_env_values(
         resolved_process_env,
         config_dir=config_dir,
@@ -875,7 +1206,8 @@ def _sandbox_shell_execution_runtime_env_values(
             process_env=process_env,
         ),
     )
-    return cast("Mapping[str, str]", MappingProxyType(merged_env))
+    cleaned_env = runtime_env_policy.scrub_active_service_venv_env(merged_env, process_env=process_env)
+    return cast("Mapping[str, str]", MappingProxyType(cleaned_env))
 
 
 # Keep the retired "python" name for compatibility with sandbox execution requests.
@@ -986,7 +1318,7 @@ def runtime_mindroom_namespace(runtime_paths: RuntimePaths) -> str | None:
 
 def matrix_state_file(runtime_paths: RuntimePaths) -> Path:
     """Return the matrix-state file for one runtime context."""
-    return runtime_paths.storage_root / "matrix_state.yaml"
+    return runtime_paths.matrix_state_path
 
 
 def tracking_dir(runtime_paths: RuntimePaths) -> Path:
@@ -995,12 +1327,9 @@ def tracking_dir(runtime_paths: RuntimePaths) -> Path:
 
 
 def primary_records_dir(state_root: Path, runtime_paths: RuntimePaths) -> Path:
-    """Map a canonical state root to the primary-only directory for the records the primary trusts about it.
-
-    The Kubernetes sandbox runner sidecar mounts `agents` and `private_instances` read-write,
-    so these records keep the state root's storage-relative path below the tracking directory, which no worker mounts.
-    """
-    return tracking_dir(runtime_paths) / state_root.relative_to(runtime_paths.storage_root.expanduser().resolve())
+    """Keep primary authority records under tracking at the original logical scope path."""
+    relative = state_root.relative_to(runtime_paths.storage_root.expanduser().resolve())
+    return tracking_dir(runtime_paths) / _agent_scope_path(relative)
 
 
 def encryption_keys_dir(runtime_paths: RuntimePaths) -> Path:
@@ -1128,7 +1457,7 @@ def find_config_path(*, process_env: Mapping[str, str]) -> Path:
     Otherwise the first existing search location wins, falling back to ~/.mindroom/config.yaml.
     """
     locations = config_search_locations(process_env)
-    if _configured_config_path(process_env) is not None:
+    if configured_config_path(process_env) is not None:
         return locations[0]
     return next((path for path in locations if path.exists()), locations[-1])
 
@@ -1144,44 +1473,10 @@ AGENT_AUTHORED_KEY = "io.mindroom.agent_authored"
 # The human or configured bot account an entity's reply was written for; entities it mentions act for that requester.
 ACTING_REQUESTER_KEY = "com.mindroom.acting_requester"
 SOURCE_KIND_KEY = "com.mindroom.source_kind"
-# Outbound notice metadata, not an inbound turn source.
-TRIGGER_HEALTH_SOURCE_KIND = "trigger_health"
-TRIGGER_HEALTH_KEY = "io.mindroom.trigger_health"
 # Preserves a trusted automation source kind across router relays whose SOURCE_KIND_KEY is "trusted_internal_relay".
 AUTOMATION_ORIGIN_KEY = "com.mindroom.automation_origin"
 PER_FIRE_THREAD_ROOT_KEY = "com.mindroom.per_fire_thread_root"
 PER_FIRE_THREAD_ROOT_EVENT_ID_KEY = "com.mindroom.per_fire_thread_root_event_id"
-SCHEDULED_HISTORY_LIMIT_KEY = "com.mindroom.history_limit"
-SCHEDULED_MODEL_KEY = "com.mindroom.scheduled_model"
-SILENT_SCHEDULE_EVENT_TYPE = "io.mindroom.scheduled.trigger"
-# The hidden event a room's steward sends to the responder it selected for a message that names nobody.
-# Its content holds, under this same key, the responder's Matrix ID as `entity`, optional team member IDs as `entities`, the person's events as
-# `event_ids` (the answer replies to the last), and the thread the answer belongs in as `thread_id`.
-ROUTE_EVENT_TYPE = "io.mindroom.route"
-# On the normalized turn source: whether the steward routed original media, even if registration failed.
-ROUTE_HAS_MEDIA_KEY = "io.mindroom.route_has_media"
-# Journal-only field outside the normalized message content: which bot may execute a team route.
-ROUTE_TEAM_OWNER_KEY = "io.mindroom.route_team_owner"
-# In a route's content: whether its `body`, the steward's prompt for the turn, holds the steward's own message tags.
-ROUTE_PROMPT_STRUCTURED_KEY = "io.mindroom.route_prompt_structured"
-# In a route handed to its responder: the long-text file of a route whose prompt is too long for one event.
-ROUTE_PROMPT_FILE_KEY = "io.mindroom.route_prompt_file"
-# In a route's content: the turn is too long to read, and its responder posts ROUTE_TOO_LARGE_NOTICE instead of a reply.
-ROUTE_TOO_LARGE_KEY = "io.mindroom.route_too_large"
-ROUTE_TOO_LARGE_NOTICE = "Your message is too long for me to read."
-# In a waiting message's content and its route's: the sender's edit its text is, as [origin_server_ts, event ID].
-ROUTE_REVISION_KEY = "io.mindroom.route_revision"
-ROUTE_DISPOSITION_KEY = "io.mindroom.route_disposition"
-# What a read appends to the body of a message whose long-text file, or later edit, it could not read.
-UNREADABLE_SIDECAR_NOTICE = "[The rest of this message could not be loaded.]"
-UNREADABLE_EDIT_NOTICE = "[A later edit of this message could not be read.]"
-# In a route's content: the steward's transcript of each voice message it routes, by event ID.
-ROUTE_VOICE_TRANSCRIPTS_KEY = "io.mindroom.voice_transcripts"
-# Transcripts over this many encoded bytes are left to the responder's own checkpoint.
-ROUTE_VOICE_TRANSCRIPTS_LIMIT = 16 * 1024
-# Room state holding one scheduled task, keyed by its task ID.
-SCHEDULED_TASK_EVENT_TYPE = "com.mindroom.scheduled.task"
-SILENT_SCHEDULE_NO_REPLY_TOKEN = "NO_REPLY"  # noqa: S105 - Public no-report marker, not a credential.
 HOOK_SOURCE_KEY = "com.mindroom.hook_source"
 TURN_RESTRICTIONS_KEY = "com.mindroom.turn_restrictions"
 HOOK_MESSAGE_RECEIVED_DEPTH_KEY = "com.mindroom.message_received_depth"
@@ -1203,116 +1498,14 @@ WAKE_MENTIONED_KEY = "io.mindroom.wake_mentioned"
 VOICE_RAW_AUDIO_FALLBACK_KEY = "com.mindroom.voice_raw_audio_fallback"
 VOICE_TRANSCRIPT_KEY = "com.mindroom.voice_transcript"
 ATTACHMENT_IDS_KEY = "com.mindroom.attachment_ids"
-AI_RUN_METADATA_VERSION = 1
-AI_RUN_METADATA_KEY = "io.mindroom.ai_run"
 # Agent names on a managed account's ad hoc team reply.
 TEAM_MEMBERS_CONTENT_KEY = "io.mindroom.team_members"
-MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY = "matrix_turn_discovery_event_ids"
-MATRIX_EVENT_ID_METADATA_KEY = "matrix_event_id"
-# Run metadata key holding the trusted hook source of the message that started the run, such as an automation prompt.
-HOOK_SOURCE_RUN_METADATA_KEY = "hook_source"
-# Run metadata key holding the intent of the message that started the run, such as a background job follow-up.
-TURN_INTENT_RUN_METADATA_KEY = "turn_intent"
-OWNER_RUN_METADATA_KEY = "mindroom_owner_run"
-# Run metadata key holding the usage of the attempts the run's turn spent before it, summed, as run metrics are stored.
-PRIOR_USAGE_RUN_METADATA_KEY = "mindroom_prior_usage"
-# Run metadata key holding that usage by the run id of each attempt, so two runs' views of one turn merge by attempt.
-PRIOR_USAGE_BY_RUN_METADATA_KEY = "mindroom_prior_usage_by_run"
-# Run metadata key holding what the subagent turns whose results the run's turn received cost so far, in USD.
-SUBAGENT_COST_RUN_METADATA_KEY = "mindroom_subagent_cost_usd"
-# Run metadata key holding that cost by the delegation id of each received turn, which the sum above totals.
-SUBAGENT_RECEIPTS_RUN_METADATA_KEY = "mindroom_subagent_receipts"
-RECEIVED_DELEGATIONS_KEY = "mindroom_received_delegations"
-DIRECT_CHILD_RUNS_KEY = "mindroom_direct_child_runs"
-# The id a turn's carried cost is kept under when it was stored as one sum, without the ids above.
-LEGACY_COST_ID = "legacy"
-ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY = "absent_mentioned_entities"
-MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY = "matrix_message_target"
-MATRIX_RESPONSE_EVENT_ID_METADATA_KEY = "matrix_response_event_id"
-# The recovered runs a turn's replay continued, which its answer's message is linked to as well.
-CONTINUED_RUNS_METADATA_KEY = "mindroom_continued_runs"
-MATRIX_SEEN_EVENT_IDS_METADATA_KEY = "matrix_seen_event_ids"
-MATRIX_SOURCE_EVENT_IDS_METADATA_KEY = "matrix_source_event_ids"
-MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY = "matrix_source_event_prompts"
-MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY = "matrix_source_event_revisions"
-# Session metadata key holding the database owner's history state: its force-compaction flag.
-MINDROOM_HISTORY_METADATA_KEY = "mindroom_history"
-COMPACTION_NOTICE_CONTENT_KEY = "io.mindroom.compaction"
-# The automatic history compactions a reply ran, in start order, recorded on the reply itself.
-COMPACTIONS_CONTENT_KEY = "io.mindroom.compactions"
-SKILL_REVIEW_NOTICE_CONTENT_KEY = "io.mindroom.skill_review"
-TODO_POKE_CONTENT_KEY = "io.mindroom.todo_poke"
-UI_ACTION_CONTENT_KEY = "io.mindroom.ui_action"
-# MindRoom runtime meta notices that are never conversation turns (excludes thread summaries).
-NON_TURN_META_NOTICE_CONTENT_KEYS = (
-    COMPACTION_NOTICE_CONTENT_KEY,
-    SKILL_REVIEW_NOTICE_CONTENT_KEY,
-    UI_ACTION_CONTENT_KEY,
-)
-# Per-message map of encrypted inline <img src="mxc://..."> URIs to their Matrix EncryptedFile descriptors.
-INLINE_MEDIA_CONTENT_KEY = "io.mindroom.inline_media"
-THREAD_SUMMARY_CONTENT_KEY = "io.mindroom.thread_summary"
-# Marks a notice that asks its reader to reply in its thread, so clients show it as a conversation, not a status.
-CONVERSATION_CONTENT_KEY = "io.mindroom.conversation"
-# The row names its call in its content, and so does the transcript message.
-CALL_CONTENT_KEY = "io.mindroom.call"
-ROOM_THREAD_MODE_EVENT_TYPE = "io.mindroom.thread_mode"
-# A finished call's duration and spoken turns by sender ID, on its transcript message.
-CALL_TRANSCRIPT_CONTENT_KEY = "io.mindroom.call_transcript"
-STREAM_STATUS_KEY = "io.mindroom.stream_status"
-# Marks a finalized reply or handoff that should not trigger push while work continues.
-SUPPRESS_PUSH_KEY = "io.mindroom.suppress_push"
-# Marks a managed reply sent by a turn that resolved its thread (or continuing a segmented reply), so it never auto-reopens it.
-RESOLVED_IN_TURN_KEY = "io.mindroom.resolved_in_turn"
-# The model reasoning a streamed reply showed, with how long it was observed, on the reply's terminal update.
-REASONING_CONTENT_KEY = "io.mindroom.reasoning"
-STREAM_VISIBLE_BODY_KEY = "io.mindroom.visible_body"
-STREAM_WARMUP_SUFFIX_KEY = "io.mindroom.warmup_suffix"
-TOOL_TRACE_CONTENT_KEY = "io.mindroom.tool_trace"
-# Rich payloads that belong to a Matrix edit's replacement, not its fallback.
-EDIT_REPLACEMENT_ONLY_CONTENT_KEYS = frozenset(
-    (INLINE_MEDIA_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY, WORKFLOW_RUN_CONTENT_KEY),
-)
-# The identity of the outbox row a payload was frozen for; a write sent outside the outbox carries none.
-DURABLE_DELIVERY_ID_KEY = "io.mindroom.delivery_id"
-STREAM_STATUS_PENDING = "pending"
-STREAM_STATUS_STREAMING = "streaming"
-STREAM_STATUS_APPROVAL_PENDING = "approval_pending"
-STREAM_STATUS_COMPLETED = "completed"
-STREAM_STATUS_CANCELLED = "cancelled"
-STREAM_STATUS_INTERRUPTED = "interrupted"
-STREAM_STATUS_ERROR = "error"
-# A reply with one of these statuses is still being streamed.
-NONTERMINAL_STREAM_STATUSES = frozenset({STREAM_STATUS_PENDING, STREAM_STATUS_STREAMING})
-# A reply with one of these statuses is still being written or waits for a tool approval.
-UNFINISHED_REPLY_STATUSES = frozenset(
-    {STREAM_STATUS_PENDING, STREAM_STATUS_STREAMING, STREAM_STATUS_APPROVAL_PENDING},
-)
 
 # Placeholder used in starter config templates. `mindroom connect` can
 # automatically replace this token with the owner Matrix user ID returned
 # by the provisioning service.
 OWNER_MATRIX_USER_ID_PLACEHOLDER = "__MINDROOM_OWNER_USER_ID_FROM_PAIRING__"
 OWNER_MATRIX_USER_ID_ENV = "MINDROOM_OWNER_USER_ID"
-
-
-def _is_no_report_line(line: str) -> bool:
-    """Return whether one line holds only the no-report token, in any case."""
-    return line.strip().casefold() == SILENT_SCHEDULE_NO_REPLY_TOKEN.casefold()
-
-
-def is_silent_schedule_no_report_response(response_text: str) -> bool:
-    """Return whether one silent-schedule final text reports nothing: it is blank, or its last non-blank line is the token.
-
-    The token matches in any case, and the line holds nothing else, so a report must not end with it.
-    """
-    lines = response_text.strip().splitlines()
-    return not lines or _is_no_report_line(lines[-1])
-
-
-def without_no_report_lines(text: str) -> str:
-    """Return ``text`` without the lines that hold only the no-report token, which a reply never shows."""
-    return "\n".join(line for line in text.splitlines() if not _is_no_report_line(line)).rstrip()
 
 
 # Canonical mapping from provider name to the environment variable it requires.
@@ -1331,7 +1524,7 @@ PROVIDER_ENV_KEYS: dict[str, str] = {
 }
 # Dedicated workers start with no mirrored/shared credentials by default.
 # Any service exposure into an isolated worker runtime must be explicitly authored.
-DEFAULT_WORKER_GRANTABLE_CREDENTIALS = frozenset()
+DEFAULT_WORKER_GRANTABLE_CREDENTIALS: frozenset[str] = frozenset()
 
 
 def env_key_for_provider(provider: str) -> str | None:
@@ -1359,11 +1552,7 @@ def safe_replace(tmp_path: Path, target_path: Path) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
-def ensure_writable_config_path(
-    *,
-    create_minimal: bool = False,
-    runtime_paths: RuntimePaths,
-) -> bool:
+def ensure_writable_config_path(*, runtime_paths: RuntimePaths) -> bool:
     """Ensure the writable config path exists when running from a managed template.
 
     Returns whether a config file exists after the call.
@@ -1381,10 +1570,4 @@ def ensure_writable_config_path(
         print(f"Seeded config from template {template_path} -> {config_path}")
         return True
 
-    if not create_minimal:
-        return False
-
-    config_path.write_text("agents: {}\nmodels: {}\n", encoding="utf-8")
-    config_path.chmod(0o600)
-    print(f"Created new config file at {config_path}")
-    return True
+    return False

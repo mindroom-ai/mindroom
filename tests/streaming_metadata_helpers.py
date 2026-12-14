@@ -15,35 +15,40 @@ from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import AI_RUN_METADATA_KEY, STREAM_STATUS_KEY
-from mindroom.event_journal import ApprovalDecisionMetadata, CallKey, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.approval_calls import CallKey
+from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.usage import MessageMetrics
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY
 from mindroom.providers.identity import model_identity
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    initialize_approval_store_for_test,
-    install_model_providers,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    runtime_paths_for,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-    wrap_extracted_collaborators,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _target
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.approvals import initialize_approval_store_for_test
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import (
+    install_runtime_journal_support,
+    unwrap_extracted_collaborator,
+    wrap_extracted_collaborators,
+)
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
@@ -54,7 +59,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.budgets import BudgetsConfig
     from mindroom.config.cold_cache import ColdCacheConfig
-    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.response_runner import ResponseRunner
 
 SOURCE = "$event"

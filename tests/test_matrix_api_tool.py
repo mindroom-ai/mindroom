@@ -23,13 +23,13 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     ROUTER_AGENT_NAME,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_KEY,
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.custom_tools.matrix_api import MatrixApiTools, _MatrixSearchResponse
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -39,7 +39,7 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_matrix_client_mock,
@@ -807,8 +807,7 @@ async def test_matrix_api_redact_happy_path(reason: str, expected_reason: str | 
 async def test_matrix_api_redact_errors_when_thread_classification_fails() -> None:
     """Redact should fail closed when thread classification cannot be resolved, without spending write budget."""
     tool = MatrixApiTools()
-    ctx = _make_context()
-    ctx.client.room_get_event.side_effect = RuntimeError("lookup boom")
+    ctx = _make_context(relations=make_relation_lookup(failure=RuntimeError("lookup boom")))
 
     with tool_runtime_context(ctx):
         payload = json.loads(
@@ -1135,6 +1134,7 @@ async def test_matrix_api_search_pagination_round_trips_next_batch() -> None:
                 limit=1,
             ),
         )
+        ctx.client._send.assert_awaited_once()
         second_payload = json.loads(
             await tool.matrix_api_read(
                 action="search",
@@ -2249,6 +2249,8 @@ async def test_matrix_api_cross_room_access_allowed_uses_target_room_id(
     tool = MatrixApiTools()
     ctx = _make_context()
     getattr(ctx.client, client_attr).return_value = response
+    if action == "redact":
+        ctx.client.room_get_event.return_value = _event_response(event_id="$evt:localhost", room_id="!other:localhost")
 
     with (
         patch("mindroom.custom_tools.matrix_api.room_access_allowed", return_value=True),

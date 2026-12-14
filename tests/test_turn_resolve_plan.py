@@ -13,37 +13,31 @@ from mindroom.agent_modes import resolve_agent_mode_override, set_agent_mode
 from mindroom.commands.mode_commands import handle_mode_command
 from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.constants import ROUTER_AGENT_NAME
-from mindroom.hooks import (
-    EVENT_TURN_ENDED,
-    EVENT_TURN_RESOLVE_PLAN,
-    HookRegistry,
-    TurnPlan,
-    TurnPlanContext,
-    TurnPromptCacheEstimate,
-    WorkflowPlan,
-    emit_turn_plan,
-    hook,
-)
+from mindroom.hooks.context import TurnPlanContext, TurnPromptCacheEstimate
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.execution import emit_turn_plan
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TURN_ENDED, EVENT_TURN_RESOLVE_PLAN, TurnPlan, WorkflowPlan
 from mindroom.llm.prompt_cache import PromptCacheStatus
+from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.participation import ParticipationGate
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.script_runs import manager
 from mindroom.thread_models import resolve_thread_model_override
 from mindroom.turn_model import TurnModel
 from mindroom.turn_plan import resolve_turn_plan
-from mindroom.turn_record import SourceDisposition
 from mindroom.workflow_runs.saved import save_source
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import test_runtime_paths
 from tests.fakes.scripted_model import answer
 from tests.response_runner_helpers import _config, _envelope, _plain_request, _target, streamed_answer
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_reply_endings_characterization import _silent_schedule, _turn
 from tests.test_turn_lifecycle_events import _publish_hooks
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.hooks import TurnLifecycleContext
+    from mindroom.hooks.context import TurnLifecycleContext
     from mindroom.response_turn import ResponseTurnContext
 
 
@@ -456,7 +450,10 @@ async def test_ineligible_turn_does_not_discover_or_accept_workflow(  # noqa: C9
     elif gate == "quiet":
         request = _silent_schedule(request)
     elif gate == "fulfilled_owner":
-        request = replace(request, disposition=SourceDisposition.GOAL, owner_run_fulfilled=True)
+        request = replace(
+            request,
+            recovered_owner_run=OwnerRun(OwnerRunOption.GOAL, request.owner_run_invocation, True, "Check the report"),
+        )
     participation = ParticipationGate(instructions="Decide.") if gate == "participation" else None
     plan = await resolve_turn_plan(
         runtime,

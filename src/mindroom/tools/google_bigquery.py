@@ -18,6 +18,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.google_bigquery import GoogleBigQueryTools
 
+__all__ = ["google_bigquery_tools"]
+
 
 @register_tool_with_metadata(
     name="google_bigquery",
@@ -86,6 +88,10 @@ if TYPE_CHECKING:
     helper_text="Connect Google Cloud, then set the project, dataset, and location. Queries run as the connected account with read-only access.",
     function_names=("google_bigquery_inspect", "google_bigquery_run_sql_query"),
     action_scoped_grants=("google_bigquery_inspect",),
+    function_action_toggles={
+        "google_bigquery_inspect": ("list_tables", "describe_table"),
+        "google_bigquery_run_sql_query": ("run_sql_query",),
+    },
 )
 def google_bigquery_tools() -> type[GoogleBigQueryTools]:
     """Return Google BigQuery tools for data analytics."""

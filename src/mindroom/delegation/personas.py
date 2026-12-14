@@ -19,7 +19,7 @@ from mindroom.knowledge.utils import semantic_agent_knowledge_base_ids
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.declarations import ToolAuthoredOverrideValidator
-from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import live_plugins
 from mindroom.tool_system.skills import (
     SKILL_FUNCTION_NAMES,
     SkillMarkdownError,
@@ -38,6 +38,21 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import PersonaSourceKind
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.tool_function import ToolFunction
+
+__all__ = [
+    "caller_knowledge_names",
+    "caller_skill_names",
+    "caller_toolkit_names",
+    "declared_function_names",
+    "follow_up_refusal",
+    "list_profiles",
+    "missing_persona_tool",
+    "persona_allows",
+    "persona_tool_policy",
+    "render_profile_listing",
+    "require_built_persona_tools",
+    "resolve_persona_request",
+]
 
 _MAX_PERSONA_PROMPT_BYTES = 64 << 10
 _PROFILE_DIRNAME = "subagents"
@@ -241,7 +256,7 @@ def _load_profile(workspace_root: Path, name: str) -> _PersonaProfile:
 
 
 def render_profile_listing(entries: Sequence[_PersonaProfile | _InvalidPersonaProfile]) -> str:
-    """Render profiles for the `run_subagent` description, bounded to 2,000 characters."""
+    """Render profiles for the `run_subagent` profile parameter, bounded to 2,000 characters."""
     # Each entry stays on one line, so a description or parse error cannot add entries of its own.
     lines = [
         " ".join(
@@ -274,7 +289,12 @@ def caller_toolkit_names(
         return {}
     agent_tools = resolve_agent_tools(config, agent_name, tools)
     names = agent_tools.toolkit_names(agent_tools.candidates(depth=delegation_depth))
-    return {name: declared_function_names(name, tools) for name in names}
+    return {
+        name: tuple(toolkit.functions)
+        if (toolkit := agent_tools.local_toolkits.get(name)) is not None
+        else declared_function_names(name, tools)
+        for name in names
+    }
 
 
 def caller_skill_names(
@@ -289,9 +309,8 @@ def caller_skill_names(
     toolkit = build_skills_toolkit(
         agent_name,
         config,
-        runtime_paths,
         workspace_root=workspace_root,
-        plugin_skill_roots=config_plugins(config, runtime_paths).skill_roots,
+        plugin_skill_roots=live_plugins(config, runtime_paths).skill_roots,
     )
     return [] if toolkit is None else [skill.name for skill in toolkit.skills]
 

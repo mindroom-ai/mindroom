@@ -14,7 +14,6 @@ import yaml
 
 from mindroom import yaml_io
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.thread_export import clear_thread_export_root
 from mindroom.thread_export import storage as thread_export_storage
 from mindroom.thread_export.models import ThreadExportRoom
 from mindroom.thread_export.storage import (
@@ -22,6 +21,7 @@ from mindroom.thread_export.storage import (
     _ROOT_MARKER_TEXT,
     _safe_path_segment,
     _UnsafeThreadExportPathError,
+    clear_thread_export_root,
     exported_content,
     prepare_export_root,
     reconcile_room_directories,
@@ -617,7 +617,7 @@ def test_thread_too_long_to_parse_whole_stays_indexed_and_is_not_rewritten(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The primary's own export of a thread above the YAML node limit is indexed and left alone while unchanged."""
-    monkeypatch.setattr(yaml_io, "_MAX_UNTRUSTED_NODES", 500)
+    monkeypatch.setattr(yaml_io, "MAX_UNTRUSTED_NODES", 500)
     output_dir = tmp_path / "thread_exports"
     room = _room()
     messages = [
@@ -1044,7 +1044,7 @@ def test_written_thread_entries_index_a_room_as_a_rebuild_from_disk_would(
     at_limit = yaml_io.safe_dump(payloads["$at-node-limit:localhost"], sort_keys=False, allow_unicode=True)
     monkeypatch.setattr(
         yaml_io,
-        "_MAX_UNTRUSTED_NODES",
+        "MAX_UNTRUSTED_NODES",
         sum(isinstance(event, yaml.NodeEvent) for event in yaml.parse(at_limit)),
     )
     # A scalar in the message list is one more node, though not a message.
@@ -1151,7 +1151,7 @@ def test_written_thread_whose_file_cannot_be_checked_after_the_write_is_still_wr
             raise PermissionError(path)
         return real_stat(path, *args, **kwargs)
 
-    with patch.object(thread_export_storage.os, "stat", side_effect=stat_failing_for_the_thread):
+    with patch.object(os, "stat", side_effect=stat_failing_for_the_thread):
         written = write_thread_payload(
             output_dir,
             room,

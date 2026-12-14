@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
 if TYPE_CHECKING:
     from playwright.async_api import Page
 
+__all__ = ["MAX_WORKER_STREAM_MESSAGE_BYTES", "BrowserSession", "ComputerDisplay", "ComputerStatus"]
+
 # A worker stream message is a chunk of the desktop's RFB stream.
 MAX_WORKER_STREAM_MESSAGE_BYTES = 4 * 1024 * 1024
 

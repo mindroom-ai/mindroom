@@ -11,13 +11,13 @@ from mindroom.authorization import (
     classify_responder_candidates_from_cached_room,
     is_sender_allowed_for_responder,
 )
-from mindroom.constants import NON_TURN_META_NOTICE_CONTENT_KEYS, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_reads import complete_thread_history
+from mindroom.matrix_content_keys import NON_TURN_META_NOTICE_CONTENT_KEYS, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.requester_identity import is_human_requester_id
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Sequence
 
     import nio
 
@@ -27,6 +27,19 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.thread_history_result import ThreadHistoryResult
+
+__all__ = [
+    "THREAD_SUMMARY_MAX_LENGTH",
+    "SummaryState",
+    "TruncatedThreadHistoryError",
+    "current_thread_summary",
+    "current_thread_summary_from_history",
+    "human_summary_authorizer",
+    "is_trusted_meta_notice",
+    "load_complete_thread_history",
+    "summary_state",
+    "trusted_summary_metadata",
+]
 
 logger = get_logger(__name__)
 THREAD_SUMMARY_MAX_LENGTH = 300
@@ -310,6 +323,7 @@ async def current_thread_summary(
     entity_name: str,
     membership_index: AgentReplyMembershipIndex,
     trusted_sender_ids: Collection[str],
+    allows_history: Callable[[str, Sequence[ResolvedVisibleMessage]], Awaitable[bool]] | None = None,
 ) -> SummaryState | None:
     """Return a thread's summary state under the trust and pin rules summary writers use.
 
@@ -329,6 +343,8 @@ async def current_thread_summary(
             thread_id=thread_id,
             error=str(exc),
         )
+        return None
+    if allows_history is not None and not await allows_history(thread_id, thread_history):
         return None
     return current_thread_summary_from_history(
         client,

@@ -28,10 +28,12 @@ from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.event_journal import DeliveryStage, EventClass, EventKind, RoomMembershipPosition
-from mindroom.hooks import EVENT_BOT_READY, HookRegistry, hook
+from mindroom.event_journal.models import EventClass, EventKind, RoomMembershipPosition
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_BOT_READY
 from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
-from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.media import transport_closed_for_shutdown
 from mindroom.matrix.personal_rooms import PersonalRoomService
@@ -39,17 +41,19 @@ from mindroom.matrix.state import MatrixState
 from mindroom.orchestration import entity_fleet
 from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
 from mindroom.personal_room_lifecycle import PersonalRoomTarget
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.room_settings import MODEL, resolve_room_setting
 from mindroom.runtime_shutdown import ShutdownBudget
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.startup_errors import PermanentStartupError
 from tests.access_schema_support import refresh_memberships
 from tests.bot_helpers import _hook_plugin, make_matrix_client_mock
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, legacy_default_store_client, start_call_manager
 from tests.durable_sync_helpers import skip_crypto_maintenance
 from tests.journal_helpers import admit_dispatch_event, membership_position
 from tests.matrix_state_helpers import save_matrix_state
 from tests.room_settings_helpers import set_room_model_override
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.delivery import legacy_default_store_client, start_call_manager
 from tests.test_bot_ready_hook import _agent_bot
 from tests.test_durable_ingestion_admission import ROOM, Session, message
 from tests.test_event_journal_store import admit, interactive_edit, interactive_prompt, projection
@@ -118,8 +122,8 @@ async def test_personal_room_reconciliation_does_not_delay_sync_ack(
     session = Session(batch)
     preparation = None
     try:
-        async with asyncio.timeout(2):
-            await consume_one_ingestion_batch(
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            await _consume_one_ingestion_batch(
                 session,
                 principal,
                 account_id=bot.agent_user.user_id,
@@ -130,6 +134,7 @@ async def test_personal_room_reconciliation_does_not_delay_sync_ack(
         assert not release.is_set()
         bot._sync_shutdown_budget = ShutdownBudget.start(0.01)
         preparation = asyncio.create_task(bot.prepare_for_sync_shutdown())
+        # Finish on the injected 0.01s budget, not the 5s default.
         done, _ = await asyncio.wait((preparation,), timeout=2)
         assert preparation in done, "maintenance cancellation exceeded the shutdown budget"
         await preparation
@@ -164,17 +169,25 @@ async def test_slow_first_frame_side_effect_does_not_delay_a_stewards_dispatch( 
     bot.client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
     entered = asyncio.Event()
     release = asyncio.Event()
+    exited = asyncio.Event()
     dispatched = asyncio.Event()
     dispatched_ids: list[str] = []
 
-    @hook(EVENT_BOT_READY)
+    # A hook timeout must not unblock the pump before the test deadline.
+    @hook(EVENT_BOT_READY, timeout_ms=int((SETTLE_TIMEOUT_SECONDS + 5) * 1000))
     async def slow_ready(_ctx: object) -> None:
         entered.set()
-        await release.wait()
+        try:
+            await release.wait()
+        finally:
+            exited.set()
 
     async def slow_reconcile(_room_id: str, _only: set[str] | None) -> set[str]:
         entered.set()
-        await release.wait()
+        try:
+            await release.wait()
+        finally:
+            exited.set()
         return set()
 
     if slow_side_effect == "bot_ready_hook":
@@ -218,7 +231,7 @@ async def test_slow_first_frame_side_effect_does_not_delay_a_stewards_dispatch( 
     async def pump() -> None:
         """Consume the first frame, then the batch behind it, waking the dispatcher as the pump does."""
         for following in (next_batch, None):
-            await consume_one_ingestion_batch(
+            await _consume_one_ingestion_batch(
                 session,
                 principal,
                 account_id=bot.agent_user.user_id,
@@ -229,7 +242,7 @@ async def test_slow_first_frame_side_effect_does_not_delay_a_stewards_dispatch( 
 
     frames = asyncio.create_task(pump())
     try:
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             await entered.wait()
             await dispatched.wait()
             # Neither holds the frame's acknowledgement, so the batch behind it is admitted and dispatched as well.
@@ -237,8 +250,9 @@ async def test_slow_first_frame_side_effect_does_not_delay_a_stewards_dispatch( 
             while "$next:localhost" not in dispatched_ids:
                 dispatched.clear()
                 await dispatched.wait()
-        assert session.acked == [batch, next_batch]
-        assert not release.is_set()
+            assert session.acked == [batch, next_batch]
+            assert not release.is_set()
+            assert not exited.is_set()
     finally:
         release.set()
         await frames
@@ -320,7 +334,7 @@ async def test_real_poisoned_sync_recovers_on_the_same_store(tmp_path: Path, mon
     runtime.on_session_poisoned = notified
     bot.running = True
 
-    def disk_full() -> None:
+    def disk_full(_connection: sqlite3.Connection) -> None:
         msg = "disk full"
         raise sqlite3.OperationalError(msg)
 
@@ -328,7 +342,7 @@ async def test_real_poisoned_sync_recovers_on_the_same_store(tmp_path: Path, mon
         stream_id = session.stream_id
         skip_crypto_maintenance(session)
         session._transport.request = AsyncMock(return_value=b'{"next_batch":"retry-me"}')
-        monkeypatch.setattr(session._store.database, "commit", disk_full)
+        monkeypatch.setattr(session._store._writer, "_commit", disk_full)
         try:
             runtime.fleet.start_sync([bot])
             sync_task = runtime.fleet._slots[bot.agent_name].sync_task
@@ -436,9 +450,9 @@ async def _consume_frame(bot: AgentBot, session: DurableSync, frame: bytes) -> N
         completed = True
 
     try:
-        async with asyncio.timeout(30):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             while not completed:
-                facts = await consume_one_ingestion_batch(
+                facts = await _consume_one_ingestion_batch(
                     session,
                     bot.journal_principal(),
                     account_id=bot.agent_user.user_id,
@@ -478,12 +492,12 @@ async def _consume_repaired_frame(
         complete = True
 
     try:
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             while not complete:
                 batch = await session.next_batch()
                 if batch is not None:
                     seen.extend(batch.records)
-                facts = await consume_one_ingestion_batch(
+                facts = await _consume_one_ingestion_batch(
                     session,
                     bot.journal_principal(),
                     account_id=bot.matrix_id.full_id,
@@ -518,7 +532,7 @@ async def test_replayed_completion_does_not_complete_the_first_sync(tmp_path: Pa
     account = bot.agent_user.user_id
 
     async def consume(session: Session) -> None:
-        await consume_one_ingestion_batch(
+        await _consume_one_ingestion_batch(
             session,
             principal,
             account_id=account,
@@ -527,7 +541,7 @@ async def test_replayed_completion_does_not_complete_the_first_sync(tmp_path: Pa
         await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
     # The stopped process admitted the marker; its acknowledgement was not yet durable when it was killed.
-    await consume_one_ingestion_batch(Session(marker), principal, account_id=account)
+    await _consume_one_ingestion_batch(Session(marker), principal, account_id=account)
     replayed = Session(marker)
     try:
         # The marker drains while the first new response is still outstanding.
@@ -545,7 +559,7 @@ async def test_replayed_completion_does_not_complete_the_first_sync(tmp_path: Pa
 
         # The receive loop admitted one more completion and ended before acknowledging it; its successor replays it.
         unacknowledged = SyncBatch(marker.stream_id, 3, (), completes_sync=True)
-        await consume_one_ingestion_batch(Session(unacknowledged), principal, account_id=account)
+        await _consume_one_ingestion_batch(Session(unacknowledged), principal, account_id=account)
         membership_sync.observer_loop_started(bot.config, bot.matrix_id.full_id)
         await consume(Session(unacknowledged))
         assert bot.first_sync_complete
@@ -676,10 +690,22 @@ async def test_invite_authorization_is_rechecked_after_membership_waits(
     reached = asyncio.Event()
     release = asyncio.Event()
 
-    async def change(room_id: str, target: str, *, is_authorized: Callable[[], bool] | None = None) -> bool:
+    async def change(
+        room_id: str,
+        target: str,
+        *,
+        is_authorized: Callable[[], bool] | None = None,
+        on_http_error: Callable[[HttpError], None] | None = None,
+    ) -> bool:
         if wait_at == "lock":
             reached.set()
-        return await AgentBot.change_local_membership(bot, room_id, target, is_authorized=is_authorized)
+        return await AgentBot.change_local_membership(
+            bot,
+            room_id,
+            target,
+            is_authorized=is_authorized,
+            on_http_error=on_http_error,
+        )
 
     bot._room_lifecycle.deps = replace(bot._room_lifecycle.deps, change_membership=change)
     async with _owned_session(bot) as session:
@@ -698,7 +724,7 @@ async def test_invite_authorization_is_rechecked_after_membership_waits(
             monkeypatch.setattr(session, waiting, wait_for_release)
         task = asyncio.create_task(_handle_invite(bot, room, event))
         try:
-            await asyncio.wait_for(reached.wait(), 2)
+            await asyncio.wait_for(reached.wait(), SETTLE_TIMEOUT_SECONDS)
             if replacement is None:
                 bot.client.invited_rooms.pop(room.room_id)
             else:
@@ -706,7 +732,7 @@ async def test_invite_authorization_is_rechecked_after_membership_waits(
             if wait_at == "lock":
                 bot._local_membership_lock.release()
             release.set()
-            await asyncio.wait_for(task, 2)
+            await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
             request.assert_not_awaited()
             assert room.room_id not in bot._room_lifecycle.invited_room_ids()
             assert not bot._room_lifecycle.decrypt_notice_is_fenced(room.room_id)
@@ -893,7 +919,7 @@ async def test_quiesce_retains_projection_ownership_until_drain_or_timeout(  # n
         monkeypatch.setattr(bot, "_recover_unacknowledged_matrix_deliveries", recover_projection)
         sync = asyncio.create_task(bot.sync_forever())
         try:
-            await asyncio.wait_for(recovery_attempted.wait(), timeout=2)
+            await asyncio.wait_for(recovery_attempted.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
             source = session._running
             assert source is not None
             if process_shutdown:
@@ -901,9 +927,10 @@ async def test_quiesce_retains_projection_ownership_until_drain_or_timeout(  # n
             quiescing = asyncio.create_task(bot.quiesce_matrix_ingestion())
             await asyncio.sleep(0)
             release_recovery.set()
+            # With no recovery, quiesce must return on the patched budget, not the 5s default.
             await asyncio.wait_for(quiescing, timeout=1)
             if projection_recovers:
-                await asyncio.wait_for(sync, timeout=1)
+                await asyncio.wait_for(sync, timeout=SETTLE_TIMEOUT_SECONDS)
                 assert not source.cancelled()
                 assert await session.next_batch() is None
                 assert await principal.load_event("$reaction") is not None
@@ -1053,10 +1080,10 @@ async def test_startup_cleanup_leaves_room_before_first_membership_observation(
         skip_crypto_maintenance(session)
         runner = asyncio.create_task(session.run())
         try:
-            await asyncio.wait_for(first_poll.wait(), timeout=2)
-            await asyncio.wait_for(bot._room_lifecycle.leave_unconfigured_rooms(), timeout=2)
+            await asyncio.wait_for(first_poll.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            await asyncio.wait_for(bot._room_lifecycle.leave_unconfigured_rooms(), timeout=SETTLE_TIMEOUT_SECONDS)
             assert len(leave_requests) == 1
-            facts = await consume_one_ingestion_batch(session, principal, account_id=bot.agent_user.user_id)
+            facts = await _consume_one_ingestion_batch(session, principal, account_id=bot.agent_user.user_id)
             assert facts is not None
             assert await membership_position(principal, ROOM) == RoomMembershipPosition("leave", 0)
             assert await principal.ingestion_membership_position(ROOM) == RoomMembershipPosition("leave", 0)
@@ -1078,7 +1105,7 @@ async def _retain_membership_before_admission(bot: AgentBot, retained: str) -> N
         skip_crypto_maintenance(session)
         runner = asyncio.create_task(session.run())
         try:
-            await asyncio.wait_for(session.wait_for_work(), timeout=2)
+            await asyncio.wait_for(session.wait_for_work(), timeout=SETTLE_TIMEOUT_SECONDS)
             assert await principal.ingestion_membership_position(ROOM) == (
                 RoomMembershipPosition("join", 0) if retained == "leave" else None
             )
@@ -1113,6 +1140,7 @@ async def test_entity_removal_leaves_with_retained_input_before_closing_stores(
     async with _owned_session(bot) as session:
         assert bot.client is not None
         monkeypatch.setattr(bot.client, "joined_rooms", AsyncMock(return_value=nio.JoinedRoomsResponse(rooms=[ROOM])))
+        assert ROOM in bot.client.rooms
         # The room's settings are read as the client, not through the transport, before an event of it is handled.
         no_setting = nio.RoomGetStateEventError("Not found", "M_NOT_FOUND")
         monkeypatch.setattr(bot.client, "room_get_state_event", AsyncMock(return_value=no_setting))
@@ -1138,7 +1166,7 @@ async def test_entity_removal_leaves_with_retained_input_before_closing_stores(
         monkeypatch.setattr(entity_fleet, "sync_forever_with_restart", run_source)
         orchestrator.fleet.start_sync([bot])
         try:
-            await asyncio.wait_for(orchestrator.fleet.remove({bot.agent_name}), timeout=2)
+            await asyncio.wait_for(orchestrator.fleet.remove({bot.agent_name}), timeout=SETTLE_TIMEOUT_SECONDS)
             assert len(leaves) == 1
             assert bot.agent_name not in orchestrator.agent_bots
             assert [task.done() for task in sync_tasks] == [True]
@@ -1146,6 +1174,9 @@ async def test_entity_removal_leaves_with_retained_input_before_closing_stores(
             for task in sync_tasks:
                 task.cancel()
             await asyncio.gather(*sync_tasks, return_exceptions=True)
+    # Sending the request is not enough: the leave must settle before removal closes the store.
+    async with _owned_session(bot) as session:
+        assert ROOM not in session.client.rooms
 
 
 @pytest.mark.asyncio

@@ -18,6 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 from mindroom.http_error_detail import error_detail_from_response
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.placement import sandbox_proxy_config
+from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.sandbox_proxy import lease_worker_manager, worker_proxy_client_config, worker_route
 from mindroom.tool_system.worker_proxy_client import worker_request_headers
 from mindroom.workers.backend_kinds import worker_backend_kind
@@ -30,6 +31,16 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
     from mindroom.workers.models import WorkerHandle
     from mindroom.workers.protocol import WorkerRoute
+
+__all__ = [
+    "SERVICE_NAME_PATTERN",
+    "WorkerService",
+    "WorkerServiceError",
+    "WorkerServiceState",
+    "ensure_worker_service",
+    "stop_started_worker_services",
+    "stop_worker_service",
+]
 
 logger = get_logger(__name__)
 
@@ -96,6 +107,9 @@ def _target_worker(
     start: bool,
 ) -> tuple[WorkerRoute, _Endpoint | None]:
     """Return the target's worker's route, and its endpoint unless it does not run. Blocking."""
+    if (identity := current_execution_identity()) is not None and identity.channel == "headless":
+        msg = "Worker services are unavailable in headless runs."
+        raise WorkerServiceError(msg)
     if not worker_backend_kind(paths).dedicated:
         msg = "Worker services need a dedicated worker backend: set MINDROOM_WORKER_BACKEND to docker or kubernetes."
         raise WorkerServiceError(msg)

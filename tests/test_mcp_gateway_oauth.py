@@ -6,6 +6,7 @@ import asyncio
 import multiprocessing
 import sqlite3
 import stat
+import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
@@ -15,7 +16,6 @@ from mcp.server.auth.provider import AuthorizationParams, AuthorizeError, Regist
 from mcp.shared.auth import OAuthClientInformationFull
 from pydantic import AnyUrl
 
-import mindroom.mcp_gateway.oauth as oauth_module
 from mindroom.constants import RuntimePaths
 from mindroom.mcp_gateway.oauth import GatewayOAuthProvider, _GatewayAuthorizationCode
 from mindroom.mcp_gateway.store import GatewayOAuthCapacityError
@@ -285,7 +285,7 @@ async def test_expiry_and_non_sliding_grant_lifetime(
 ) -> None:
     """Expiry and non sliding grant lifetime."""
     clock = [2_000_000_000.0]
-    monkeypatch.setattr(oauth_module.time, "time", lambda: clock[0])
+    monkeypatch.setattr(time, "time", lambda: clock[0])
     code = await issue_code(provider, client)
     tokens = await provider.exchange_authorization_code(client, code)
     refresh = await provider.load_refresh_token(client, tokens.refresh_token)
@@ -371,7 +371,7 @@ async def test_pending_and_code_expire(
 ) -> None:
     """Pending and code expire."""
     clock = [2_000_000_000.0]
-    monkeypatch.setattr(oauth_module.time, "time", lambda: clock[0])
+    monkeypatch.setattr(time, "time", lambda: clock[0])
     state = await pending(provider, client)
     clock[0] += 600
     with pytest.raises(AuthorizeError):
@@ -609,7 +609,7 @@ async def test_expired_onboarding_rows_are_collected(
 ) -> None:
     """Expired capabilities cannot accumulate just because lookups reject them."""
     clock = _Clock()
-    monkeypatch.setattr(oauth_module.time, "time", clock)
+    monkeypatch.setattr(time, "time", clock)
     await pending(provider, client)
     clock.now += 600
     assert await provider.get_client("desktop") is not None

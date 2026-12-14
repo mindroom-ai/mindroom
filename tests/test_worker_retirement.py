@@ -6,7 +6,6 @@ import os
 import stat
 from typing import TYPE_CHECKING
 
-from mindroom.workers import worker_retirement
 from mindroom.workers.worker_retirement import remove_directory_tree_at
 
 if TYPE_CHECKING:
@@ -67,7 +66,7 @@ def test_a_read_only_directory_whose_mode_cannot_change_is_still_removed_when_em
     def refuse(_fd: int, _mode: int) -> None:
         raise PermissionError(1, "Operation not permitted")
 
-    monkeypatch.setattr(worker_retirement.os, "fchmod", refuse)
+    monkeypatch.setattr(os, "fchmod", refuse)
     _remove(tmp_path, "worker")
 
     assert not (tmp_path / "worker").exists()

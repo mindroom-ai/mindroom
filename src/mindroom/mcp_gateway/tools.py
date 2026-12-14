@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.approval.tool_approval import tool_may_require_approval, toolkit_approval_alias
-from mindroom.hooks import HookBindings
+from mindroom.hooks.context import HookBindings
 from mindroom.mcp_gateway.execution import run_gateway_sync
 from mindroom.mcp_gateway.toolkits import run_toolkit_operation
 from mindroom.mcp_gateway.types import (
@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.tool_function import ToolFunction
+
+__all__ = ["get_tool", "invoke_tool", "may_need_approval", "search_agents", "search_tools"]
 
 _MESSAGES: dict[GatewayErrorCode, str] = {
     GatewayErrorCode.CONNECTION_REQUIRED: "Connect this service to continue.",
@@ -103,9 +105,11 @@ def _require_entry(context: AgentToolContext, name: str) -> EffectiveToolConfig:
 
 
 def may_need_approval(context: AgentToolContext, toolkit_name: str, function: ToolFunction) -> bool:
-    """Return whether a call of ``function`` may need approval: its gate confirms, or an approval rule may ask."""
+    """Return whether a function needs chat review or may be gated by approval policy."""
+    if function.reviews_in_job or function.gate is ToolGate.CONFIRM:
+        return True
     alias = toolkit_approval_alias(context.config, context.plugins.tools, toolkit_name, function.name)
-    return function.gate is ToolGate.CONFIRM or tool_may_require_approval(
+    return tool_may_require_approval(
         context.config,
         function.name,
         alias,

@@ -7,11 +7,13 @@ from dataclasses import replace
 import pytest
 
 from mindroom.desktop.accessibility import (
+    PRIMARY_SCREEN_APP_ID,
     STATE_TTL_SECONDS,
     AccessibilityElement,
     AccessibilityState,
     DesktopRect,
     DesktopWindowInfo,
+    InputDestination,
     state_fingerprint,
 )
 from mindroom.desktop.observations import DesktopObservations, ResolvedBatchStep, redact_accessibility_state
@@ -164,7 +166,11 @@ def test_screenshot_backed_observation_allows_fallback_while_screenshotless_reje
     cache = DesktopObservations()
     degraded = replace(STATE, **state_updates)
     cache.remember(degraded, COMMAND, screenshot_captured=True, tree_captured=tree_captured)
-    assert cache.allows_window_fallback("snapshot-1") is True
+    assert cache.input_destination("snapshot-1") == InputDestination(
+        STATE.app_id,
+        "snapshot-1",
+        validation="same_window",
+    )
     for action, params in (
         ("click", {"x": 100, "y": 100, "button": "left"}),
         ("type_text", {"text": "hello"}),
@@ -179,7 +185,7 @@ def test_screenshot_backed_observation_allows_fallback_while_screenshotless_reje
 
     no_shot = replace(degraded, state_id="snapshot-no-shot")
     cache.remember(no_shot, COMMAND, screenshot_captured=False, tree_captured=tree_captured)
-    assert cache.allows_window_fallback("snapshot-no-shot") is False
+    assert cache.input_destination("snapshot-no-shot") == InputDestination(STATE.app_id, "snapshot-no-shot")
     rejected = replace(
         COMMAND,
         action="click",
@@ -190,7 +196,23 @@ def test_screenshot_backed_observation_allows_fallback_while_screenshotless_reje
 
     complete = replace(STATE, state_id="snapshot-complete", truncated=False, stability="stable")
     cache.remember(complete, COMMAND, screenshot_captured=True, tree_captured=True)
-    assert cache.allows_window_fallback("snapshot-complete") is False
+    assert cache.input_destination("snapshot-complete") == InputDestination(STATE.app_id, "snapshot-complete")
+
+
+def test_screen_destination_keeps_geometry_validation_for_screenshot_only_observations() -> None:
+    """A screen observation is not an unnumbered application window and cannot relax validation."""
+    cache = DesktopObservations()
+    for app_id in (PRIMARY_SCREEN_APP_ID, STATE.app_id):
+        state = replace(STATE, app_id=app_id, state_id=app_id, elements=())
+        command = replace(COMMAND, parameters={"app": app_id})
+        cache.remember(state, command, screenshot_captured=True, tree_captured=False)
+
+    screen = cache.input_destination(PRIMARY_SCREEN_APP_ID)
+    window = cache.input_destination(STATE.app_id)
+    assert screen == InputDestination(PRIMARY_SCREEN_APP_ID, PRIMARY_SCREEN_APP_ID)
+    assert screen.is_screen
+    assert window == InputDestination(STATE.app_id, STATE.app_id, validation="same_window")
+    assert not window.is_screen
 
 
 def test_filtered_observations_disallow_window_fallback_but_allow_returned_element_actions() -> None:
@@ -207,7 +229,7 @@ def test_filtered_observations_disallow_window_fallback_but_allow_returned_eleme
     )
     cache.remember(filtered_state, COMMAND, screenshot_captured=True, tree_captured=True)
 
-    assert cache.allows_window_fallback("filtered-1") is False
+    assert cache.input_destination("filtered-1") == InputDestination(STATE.app_id, "filtered-1")
     for action, params in (
         ("click", {"x": 100, "y": 100, "button": "left"}),
         ("keypress", {"keys": ["enter"]}),
@@ -317,6 +339,9 @@ def test_previous_state_returns_newest_complete_stable_observation() -> None:
     cache.remember(screenshot_only, COMMAND, screenshot_captured=True, tree_captured=False)
     other_cmd = replace(COMMAND, requester_id="@bob:example.org")
     cache.remember(other_caller_state, other_cmd)
+    assert cache.previous_state("com.example.Editor") is None
+    for state in (s2, other_app, truncated, unstable, screenshot_only, other_caller_state):
+        cache.mark_delivered(state.state_id)
 
     assert cache.previous_state("com.example.Other") is None
     assert cache.previous_state("com.example.Notes") == other_app
@@ -329,6 +354,7 @@ def test_previous_state_returns_newest_complete_stable_observation() -> None:
     # Diff-rendered observations (rendered_full=False) are skipped as diff bases and reject bare element_index.
     diff_only = replace(STATE, state_id="s-diff")
     cache.remember(diff_only, COMMAND, rendered_full=False)
+    cache.mark_delivered(diff_only.state_id)
     assert cache.previous_state("com.example.Editor", command=COMMAND) == s2
     with pytest.raises(DesktopProtocolError, match=r"element_ref.*full_state=True"):
         cache.resolve(
@@ -363,13 +389,16 @@ def test_previous_state_skips_filtered_and_checks_newest_base_include_bounds() -
     full_without_bounds = replace(STATE, state_id="s-plain")
 
     cache.remember(full_with_bounds, COMMAND, include_bounds=True)
+    cache.mark_delivered(full_with_bounds.state_id)
     cache.remember(filtered, COMMAND, include_bounds=True)
+    cache.mark_delivered(filtered.state_id)
     assert cache.previous_state("com.example.Editor", command=COMMAND) == full_with_bounds
     assert cache.previous_state("com.example.Editor", command=COMMAND, include_bounds=True) == full_with_bounds
 
     # A newer full unfiltered state rendered without passive bounds becomes the newest base;
     # asking for include_bounds=True must return None rather than jumping back to s-bounds.
     cache.remember(full_without_bounds, COMMAND, include_bounds=False)
+    cache.mark_delivered(full_without_bounds.state_id)
     assert cache.previous_state("com.example.Editor", command=COMMAND) == full_without_bounds
     assert cache.previous_state("com.example.Editor", command=COMMAND, include_bounds=True) is None
 
@@ -383,14 +412,18 @@ def test_previous_state_isolates_windows_pinning_and_filtered_reads() -> None:
     win_a_filtered = replace(STATE, state_id="a-filtered", window_id=101, window_title="Window A", filtered=True)
 
     cache.remember(win_a_unpinned, COMMAND, pinned_window_id=None)
+    cache.mark_delivered(win_a_unpinned.state_id)
     assert cache.previous_state("com.example.Editor", command=COMMAND, window_id=101) == win_a_unpinned
     # Switching to another active window or explicitly pinning must not reuse the mismatched base.
     assert cache.previous_state("com.example.Editor", command=COMMAND, window_id=202) is None
     assert cache.previous_state("com.example.Editor", command=COMMAND, window_id=101, pinned_window_id=101) is None
 
     cache.remember(win_a_pinned, COMMAND, pinned_window_id=101)
+    cache.mark_delivered(win_a_pinned.state_id)
     cache.remember(win_b_pinned, COMMAND, pinned_window_id=202)
+    cache.mark_delivered(win_b_pinned.state_id)
     cache.remember(win_a_filtered, COMMAND, pinned_window_id=101)
+    cache.mark_delivered(win_a_filtered.state_id)
 
     # Reading Window B or a filtered view of Window A never clobbers Window A's pinned base.
     assert (
@@ -404,6 +437,7 @@ def test_previous_state_isolates_windows_pinning_and_filtered_reads() -> None:
     # Even when state.window_id is None, distinct pinned_window_id values remain isolated.
     no_wid_101 = replace(STATE, state_id="no-wid-101", window_id=None)
     cache.remember(no_wid_101, COMMAND, pinned_window_id=101)
+    cache.mark_delivered(no_wid_101.state_id)
     assert (
         cache.previous_state("com.example.Editor", command=COMMAND, window_id=None, pinned_window_id=101) == no_wid_101
     )
@@ -439,27 +473,23 @@ def test_batch_resolution_maps_refs_per_step_state_ids_and_window_fallback_flags
         ResolvedBatchStep(
             action="set_value",
             parameters={"element_index": 0, "value": "hello"},
-            state_id="snapshot-1",
-            allow_window_fallback=False,
+            destination=InputDestination(STATE.app_id, "snapshot-1"),
         ),
-        ResolvedBatchStep(action="wait", parameters={"ms": 200}, state_id=None, allow_window_fallback=False),
+        ResolvedBatchStep(action="wait", parameters={"ms": 200}),
         ResolvedBatchStep(
             action="keypress",
             parameters={"element_index": 0, "keys": ["return"]},
-            state_id="snapshot-1",
-            allow_window_fallback=False,
+            destination=InputDestination(STATE.app_id, "snapshot-1"),
         ),
         ResolvedBatchStep(
             action="click",
             parameters={"x": 100, "y": 200, "button": "left"},
-            state_id="snapshot-2",
-            allow_window_fallback=True,
+            destination=InputDestination(STATE.app_id, "snapshot-2", validation="same_window"),
         ),
         ResolvedBatchStep(
             action="click_element",
             parameters={"element_index": 0},
-            state_id="snapshot-2",
-            allow_window_fallback=True,
+            destination=InputDestination(STATE.app_id, "snapshot-2", validation="same_window"),
         ),
     )
 
@@ -568,26 +598,17 @@ def test_batch_resolution_with_delta_filtered_and_pinned_observations() -> None:
         ResolvedBatchStep(
             action="set_value",
             parameters={"element_index": 1, "value": "query"},
-            state_id="snapshot-delta",
-            allow_window_fallback=False,
-            pinned_window_id=202,
-            window_id=202,
+            destination=InputDestination(STATE.app_id, "snapshot-delta", window_id=202, pinned_window_id=202),
         ),
         ResolvedBatchStep(
             action="keypress",
             parameters={"element_index": 1, "keys": ["return"]},
-            state_id="snapshot-delta",
-            allow_window_fallback=False,
-            pinned_window_id=202,
-            window_id=202,
+            destination=InputDestination(STATE.app_id, "snapshot-delta", window_id=202, pinned_window_id=202),
         ),
         ResolvedBatchStep(
             action="click_element",
             parameters={"element_index": 0},
-            state_id="snapshot-base",
-            allow_window_fallback=False,
-            pinned_window_id=202,
-            window_id=202,
+            destination=InputDestination(STATE.app_id, "snapshot-base", window_id=202, pinned_window_id=202),
         ),
     )
 
@@ -611,7 +632,12 @@ def test_batch_resolution_with_delta_filtered_and_pinned_observations() -> None:
         ),
     )
     assert filtered_resolved[0].parameters == {"element_index": 1, "keys": ["return"]}
-    assert (filtered_resolved[0].pinned_window_id, filtered_resolved[0].window_id) == (202, 202)
+    assert filtered_resolved[0].destination == InputDestination(
+        STATE.app_id,
+        "snapshot-filtered",
+        window_id=202,
+        pinned_window_id=202,
+    )
 
     with pytest.raises(DesktopProtocolError, match="unfiltered observation"):
         observations.resolve_batch(
@@ -696,6 +722,7 @@ def test_redact_accessibility_state_and_remember_scrub_secrets_and_preserve_secu
     observations = DesktopObservations(clock=lambda: 10.0)
     cmd = replace(COMMAND, parameters={"app": "com.example.Editor", "state_id": "snapshot-secrets", "element_index": 0})
     observations.remember(raw_state, cmd)
+    observations.mark_delivered(raw_state.state_id)
     # Retained state is redacted, while structural fingerprint still matches the unredacted backend snapshot.
     retained = observations.previous_state("com.example.Editor", command=cmd)
     assert retained is not None

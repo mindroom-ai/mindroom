@@ -14,6 +14,8 @@ export interface RequestErrorMessages {
   notFound?: string;
   /** Show a 403 response's own `detail` when it has one, with `forbidden` as the fallback. */
   forbiddenDetail?: boolean;
+  /** Show a 503 string detail for an endpoint that supplies only public messages. */
+  unavailableDetail?: boolean;
 }
 
 // Conflicts, failed preconditions, oversized bodies, and invalid bodies explain themselves.
@@ -68,12 +70,40 @@ async function readDetail(response: Response): Promise<unknown> {
  * @returns A `Promise<T>` that resolves to the parsed response payload, or
  * `undefined` for an empty `204` response.
  */
-export async function requestConnection<T>(
+export function requestConnection<T>(
   path: string,
   signal: AbortSignal,
   method = "GET",
   body: object = {},
   messages: RequestErrorMessages = {},
+  headers: Record<string, string> = {},
+): Promise<T> {
+  return requestSameOrigin<T>(path, signal, method, body, messages, {
+    ...(signedInUser ? { "X-MindRoom-Connections-User": signedInUser } : {}),
+    ...headers,
+  });
+}
+
+/** Use dashboard cookies without sending the portal's signed-in user hint. */
+export function requestDashboard<T>(
+  path: string,
+  signal: AbortSignal,
+  method = "GET",
+  body: object = {},
+  messages: RequestErrorMessages = {},
+): Promise<T> {
+  return requestSameOrigin<T>(path, signal, method, body, {
+    ...messages,
+    forbidden: "Administrator access required.",
+  });
+}
+
+async function requestSameOrigin<T>(
+  path: string,
+  signal: AbortSignal,
+  method: string,
+  body: object,
+  messages: RequestErrorMessages,
   headers: Record<string, string> = {},
 ): Promise<T> {
   const hasBody = method === "POST" || method === "PUT";
@@ -84,9 +114,6 @@ export async function requestConnection<T>(
       signal,
       credentials: "same-origin",
       headers: {
-        ...(signedInUser
-          ? { "X-MindRoom-Connections-User": signedInUser }
-          : {}),
         ...(hasBody ? { "Content-Type": "application/json" } : {}),
         ...headers,
       },
@@ -113,6 +140,10 @@ export async function requestConnection<T>(
     // These messages are written for the user and never echo submitted values.
     const message = detailMessage(await readDetail(response));
     if (message) throw new Error(message);
+  }
+  if (response.status === 503 && messages.unavailableDetail) {
+    const detail = await readDetail(response);
+    if (typeof detail === "string" && detail) throw new Error(detail);
   }
   if (!response.ok)
     throw new Error("Could not complete the request. Try again.");

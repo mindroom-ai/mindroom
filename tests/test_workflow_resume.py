@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import sqlite3
 import threading
 from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 import pytest_asyncio
@@ -21,10 +24,18 @@ from mindroom.script_runs.models import ScriptRunState, utc_timestamp
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED, RUNTIME_RESTARTED
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
-from mindroom.workflow_runs.engine import SupersededAttemptError
 from mindroom.workflow_runs.limits import WorkflowLimits
-from mindroom.workflow_runs.models import DispatchHandle, NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
-from mindroom.workflow_runs.store import WorkflowRunStoreError
+from mindroom.workflow_runs.models import (
+    LIVE_RUN_STATES,
+    DispatchHandle,
+    NodeRequest,
+    WorkflowNode,
+    WorkflowNodeState,
+    WorkflowRunState,
+)
+from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
+from tests.fakes.scripted_model import Await, answer
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_tool_result_transform import _broken, _registry
 from tests.workflow_helpers import HeldWrite, NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
@@ -32,7 +43,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
-    from mindroom.workflow_runs.models import NodeReceipt
+    from mindroom.workflow_runs.models import NodeReceipt, WorkflowRun
 
 _A = tool_args("counter", "append", line="a")
 _B = tool_args("counter", "append", line="b")
@@ -53,7 +64,7 @@ async def stack(tmp_path: Path) -> AsyncIterator[WorkflowStack]:
 
 async def _resume(stack: WorkflowStack, state: ScriptRunState = ScriptRunState.FAILED, **options: object) -> None:
     """End the attempt, if it still runs, and start the next one as a person's resume does."""
-    if stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING:
+    if stack.store.get_run(stack.run_id).state in LIVE_RUN_STATES:
         await stack.end_attempt(state)
     await stack.resume(stack.run_id, **options)  # type: ignore[arg-type]
 
@@ -70,17 +81,42 @@ async def _group(stack: WorkflowStack, key: str, members: list[str]) -> NodeRece
 
 
 @pytest.mark.asyncio
-async def test_resume_reuses_saved_results_and_runs_only_what_failed(stack: WorkflowStack) -> None:
+@pytest.mark.parametrize("duplicate_submit", [False, True], ids=["receipt", "duplicate-submit"])
+async def test_resume_reuses_saved_results_and_runs_only_what_failed(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    duplicate_submit: bool,
+) -> None:
     """A finished write is not made again; the call that was refused before its tool runs as its next generation."""
     assert await stack.result("@0", "tool", _A) == "appended"
+    releasing, continue_release = asyncio.Event(), asyncio.Event()
+    release_slot = stack.engine.release_slot
+    failed_epoch = stack.store.get_run(stack.run_id).epoch
+
+    async def held_release(run_id: str, key: str, epoch: int) -> None:
+        if (key, epoch) == ("@1", failed_epoch):
+            releasing.set()
+            await continue_release.wait()
+        await release_slot(run_id, key, epoch)
+
+    monkeypatch.setattr(stack.engine, "release_slot", held_release)
     approved = stack.resolver.decision
     stack.resolver.decision = ToolApprovalDecision(approved=False, reason="Not now.")
-    with pytest.raises(NodeFailed) as denied:
-        await stack.result("@1", "tool", _B)
-    assert denied.value.kind == "denied"
-
-    stack.resolver.decision = approved
-    await _resume(stack)
+    try:
+        submitted = await stack.submit("@1", "tool", _B)
+        await asyncio.wait_for(releasing.wait(), SETTLE_TIMEOUT_SECONDS)
+        # The denial is durable but the node task has yet to update the run. A waiter can read without a wake.
+        assert stack.store.get_run(stack.run_id).state is WorkflowRunState.WAITING
+        if duplicate_submit:
+            denied = await stack.submit("@1", "tool", _B)
+        else:
+            denied = await nodes_module.node_receipt(stack.engine, stack.attempt, submitted.id, wait=0)
+        assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
+        assert (denied.state, (denied.error or {}).get("kind")) == ("failed", "denied")
+        stack.resolver.decision = approved
+        await _resume(stack)
+    finally:
+        continue_release.set()
 
     first = await stack.submit("@0", "tool", _A)
     assert (first.cached, first.state, first.result) == (True, "completed", "appended")
@@ -251,6 +287,46 @@ async def test_unsettled_node_of_a_dead_attempt_is_read_from_its_handle_before_a
 
 
 @pytest.mark.asyncio
+async def test_replaying_finished_waiting_agent_restates_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cached agent receipt lets the replayed workflow count working time again."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+        await stack.open_jobs()
+        try:
+            stack.continues = lambda job: job.kind == "delegation"
+            stack.script_agents(monkeypatch)
+            await stack.start()
+            request: dict[str, object] = {"prompt": "Say hi"}
+            first = stack.child_script([Await(asyncio.Event().wait), *answer("not reached")])
+            await stack.submit("@0", "agent", request)
+            await stack.until(lambda: bool(first.requests))
+            epoch = stack.store.get_run(stack.run_id).epoch
+            # The primary stopped before it saw the job leave its approval wait.
+            node = _node(stack, "@0")
+            await stack.engine.stamp(node, epoch, state=WorkflowNodeState.WAITING, waiting_on="approval")
+
+            await stack.restart()
+            assert await stack.recover() == [stack.run_id]
+            # Recompute the run's state while the inherited node is still waiting.
+            await stack.engine.notify(stack.run_id)
+            stack.child_script(answer("done"))
+            await stack.continue_agents()
+            await stack.until(lambda: stack.node_job("@0").status != "running")
+            assert stack.node_job("@0").status == "completed"
+            assert _node(stack, "@0").state is WorkflowNodeState.WAITING
+            assert stack.store.get_run(stack.run_id).state is WorkflowRunState.WAITING
+
+            receipt = await stack.submit("@0", "agent", request)
+
+            assert (receipt.state, receipt.cached, receipt.result) == (WorkflowNodeState.COMPLETED, True, "done")
+            assert stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING
+        finally:
+            await stack.close()
+
+
+@pytest.mark.asyncio
 async def test_cached_false_runs_again_and_an_equal_result_keeps_the_lane_clean(stack: WorkflowStack) -> None:
     """A check that runs on every resume dirties what follows it only when it answers something else."""
     await stack.result("@0", "tool", _TEXT, _EVERY_TIME)
@@ -403,9 +479,12 @@ async def test_changed_call_after_a_script_edit_logs_nothing(stack: WorkflowStac
 async def test_old_attempt_is_refused_after_resume(stack: WorkflowStack) -> None:
     """Only the run's current attempt is served, so a leftover process of the earlier one cannot act."""
     old = stack.attempt
+    await nodes_module.set_status(stack.engine, old, "First attempt")
     await stack.end_attempt(ScriptRunState.FAILED)
+    assert stack.store.get_run(stack.run_id).status_text == "First attempt"
 
-    await stack.engine.reopen(stack.run_id, stack.context)
+    reopened = await stack.engine.reopen(stack.run_id, stack.context)
+    assert reopened.status_text is None
     with pytest.raises(SupersededAttemptError):
         # The run is ready for its next attempt and names none: the old one gets no call in.
         await nodes_module.submit_node(stack.engine, old, NodeRequest("@0", "tool", _A, {}))
@@ -600,6 +679,24 @@ async def test_resume_whose_script_cannot_start_fails_the_run_with_the_reason(st
     assert (run.state, run.error, run.attempt) == (WorkflowRunState.FAILED, "No worker is available.", 1)
 
 
+@pytest.mark.asyncio
+async def test_attend_cancels_reopened_run_when_launch_cannot_read_budget(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An inline resume must clean up its committed reservation when budget recovery fails at launch."""
+    await stack.end_attempt(ScriptRunState.FAILED)
+    owner = "turn:reply:delivery"
+    reopen = partial(stack.engine.reopen, stack.run_id, stack.context, owner=owner, max_cost_usd=1.0)
+    monkeypatch.setattr(stack.store, "owner_chain", Mock(side_effect=sqlite3.DatabaseError("Cannot read owners")))
+
+    with pytest.raises(sqlite3.DatabaseError, match="Cannot read owners"):
+        await stack.engine.attend(owner, reopen, stack.context)
+
+    run = stack.store.get_run(stack.run_id)
+    assert (run.state, run.owner, run.attempt) == (WorkflowRunState.CANCELLED, owner, 1)
+
+
 @pytest_asyncio.fixture
 async def timed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[WorkflowStack]:
     """The harness with a run that may work for one hour, and an engine that charges working time every 10 ms."""
@@ -682,6 +779,103 @@ async def test_working_time_limit_interrupts_and_resume_continues(timed: Workflo
 
     assert (_left(timed), (await timed.submit("@0", "tool", _A)).cached) == (7200, True)
     assert timed.store.get_run(timed.run_id).state is WorkflowRunState.RUNNING
+
+
+def _lock_next_time_write(timed: WorkflowStack, monkeypatch: pytest.MonkeyPatch, **expected: object) -> threading.Event:
+    update = timed.store.update_run
+    locked = threading.Event()
+
+    def once(run_id: str, epoch: int, **changes: object) -> WorkflowRun:
+        if not locked.is_set() and all(changes.get(key) == value for key, value in expected.items()):
+            locked.set()
+            msg = "database is locked"
+            raise sqlite3.OperationalError(msg)
+        return update(run_id, epoch, **changes)
+
+    monkeypatch.setattr(timed.store, "update_run", once)
+    return locked
+
+
+@pytest.mark.asyncio
+async def test_working_time_charge_retries_after_sqlite_lock(
+    timed: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The next charge includes all the time since the last successful write, including the failed tick."""
+    locked = _lock_next_time_write(timed, monkeypatch, **_CHARGED)
+    timed.now += 600
+    await timed.until(locked.is_set)
+
+    timed.now += 300
+    with suppress(TimeoutError):
+        await asyncio.wait_for(timed.until(lambda: _left(timed) == 2700), timeout=3)
+    remaining = _left(timed)
+
+    timed.now += 2701
+    with suppress(TimeoutError):
+        await asyncio.wait_for(timed.engine.wait(timed.run_id), timeout=3)
+    run = timed.store.get_run(timed.run_id)
+    assert (remaining, run.state, run.error, run.runtime_seconds_left) == (
+        2700,
+        WorkflowRunState.INTERRUPTED,
+        _OUT_OF_TIME,
+        0,
+    )
+    assert timed.attempt.state is ScriptRunState.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_working_time_expiry_retries_after_sqlite_lock(
+    timed: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even if the final write after revoking the script fails, the run must still end as out of time."""
+    locked = _lock_next_time_write(timed, monkeypatch, state=WorkflowRunState.INTERRUPTED, runtime_seconds_left=0)
+    timed.now += 3600
+    await timed.until(locked.is_set)
+
+    with suppress(TimeoutError):
+        await asyncio.wait_for(timed.engine.wait(timed.run_id), timeout=3)
+    run = timed.store.get_run(timed.run_id)
+    assert (run.state, run.error, run.runtime_seconds_left) == (WorkflowRunState.INTERRUPTED, _OUT_OF_TIME, 0)
+    assert timed.attempt.state is ScriptRunState.CANCELLED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [True, False], ids=["expiry", "explicit-stop"])
+async def test_shutdown_waits_for_workflow_stop_to_be_saved(
+    timed: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    expired: bool,
+) -> None:
+    """Once an engine task has stopped the script, shutdown must wait for it to save the workflow outcome."""
+    reconciling = threading.Event()
+    reconcile = timed.engine._stop_and_reconcile
+
+    async def mark_reconciliation(run: WorkflowRun, *, ended: bool) -> WorkflowRun:
+        reconciling.set()
+        return await reconcile(run, ended=ended)
+
+    monkeypatch.setattr(timed.engine, "_stop_and_reconcile", mark_reconciliation)
+    read = HeldWrite(timed.store, "get_run", monkeypatch, when=lambda _run_id: reconciling.is_set())
+    reason = _OUT_OF_TIME if expired else "The reply that owned this workflow was interrupted."
+    if expired:
+        timed.now += 3600
+    else:
+        timed.engine.cancel_as_task(timed.run_id, reason=reason, state=WorkflowRunState.INTERRUPTED)
+    await read.reached()
+    try:
+        assert timed.attempt.state is ScriptRunState.CANCELLED
+        closing = asyncio.create_task(timed.engine.close())
+        await timed.until(lambda: timed.engine.closed)
+        assert not closing.done()
+    finally:
+        await read.release()
+    await closing
+
+    run = timed.store.get_run(timed.run_id)
+    assert (run.state, run.error) == (WorkflowRunState.INTERRUPTED, reason)
+    assert run.runtime_seconds_left == (0 if expired else 3600)
 
 
 @pytest.mark.asyncio

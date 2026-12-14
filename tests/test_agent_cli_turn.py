@@ -47,16 +47,20 @@ from mindroom.agent_cli.shell_contract import (
 )
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
 from mindroom.cancellation import request_task_cancel
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, ToolBeforeCallContext, hook
+from mindroom.hooks.context import HookBindings, ToolBeforeCallContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
+from mindroom.memory.contracts import MemoryExposure
 from mindroom.redaction import REDACTED
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.runtime_state import get_api_server_address
 from mindroom.session_storage.agent_storage import create_agent_state_storage
@@ -66,17 +70,20 @@ from mindroom.tool_jobs.execution import with_job_admission
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
-from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool
+from mindroom.tool_system.authoring import Toolkit, passthrough_tool
+from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
-from tests.agent_tool_helpers import detached_policy
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, live_turn_tools_for_test, stored_session_state
+from tests.agent_tool_helpers import detached_policy, pause_final_progress
 from tests.history_helpers import seed_folded_tool_output
 from tests.minimal_agent_fixtures import capture_bash_batch, cli_window, run_bash_batch, settled_receipt
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.sessions import stored_session_state
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_tool_calls import _catalog, _function, _toolkit
 from tests.test_tool_hooks import _plugin
@@ -362,7 +369,7 @@ async def _allow(key, arguments) -> None:
 
 @pytest.mark.asyncio
 async def test_nested_shell_receipt_masks_progress_before_keeping_its_latest_tail(tmp_path: Path) -> None:
-    secret = "top-secret-token-" + "a" * 400
+    secret = "top-secret-token-" + "a" * 10_000
     lead = "old output\n" + "x" * 300 + "\nAuthorization: Bearer "
     latest = "\nlatest output"
     release = asyncio.Event()
@@ -388,6 +395,38 @@ async def test_nested_shell_receipt_masks_progress_before_keeping_its_latest_tai
 
     assert receipt["status"] == "running"
     assert receipt["progress"] == (lead + REDACTED + latest)[-256:]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True], ids=["completed", "failed"])
+async def test_cancelling_cli_final_progress_keeps_the_observed_outcome(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    failed: bool,
+) -> None:
+    """Cancelling a draining receipt does not change its observed terminal status or deliver stale progress."""
+
+    async def finish() -> ToolOutcome:
+        report_tool_progress("last update")
+        return ToolOutcome(content="finished", is_error=failed)
+
+    owner = await _native_owner(tmp_path, [finish], _allow)
+    with pause_final_progress(monkeypatch) as wait_for_drain:
+
+        async def outer_shell() -> dict[str, object]:
+            queued = await _start_call(owner, "calls", "finish")
+            await wait_for_drain()
+            return await owner.cancel_call(str(queued["call_id"]), window=cli_window())
+
+        try:
+            receipt = await owner.run_native_shell(outer_shell)
+        finally:
+            await owner.close()
+
+    assert receipt["status"] == ("failed" if failed else "completed")
+    assert receipt["outcome"] == "finished"
+    assert receipt["progress_revision"] == 0
 
 
 @pytest.mark.asyncio
@@ -541,7 +580,12 @@ async def test_a_cli_approval_pause_records_its_run_and_that_run_s_model(tmp_pat
     catalog.store = create_agent_state_storage("helper", tmp_path)
     catalog.run = replace(catalog.run, model_name="run-model")
 
+    recall = MemoryExposure("plugin:notes", "recall")
+    exposures = [recall, recall]
+
     async def approve(paused):
+        exposures.clear()
+        assert paused.memory_exposures == (recall, recall)
         pauses.append((paused.session_id, paused.run_id, paused.runtime_model_name))
         requirement = paused.requirements[0]
         requirement.confirm()
@@ -552,6 +596,7 @@ async def test_a_cli_approval_pause_records_its_run_and_that_run_s_model(tmp_pat
         catalog.runtime_context,
         cli_approval_handler=approve,
         active_model_name="ambient-model",
+        _memory_exposures=exposures,
     )
     owner = live_turn_tools_for_test(
         CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
@@ -2400,7 +2445,8 @@ async def test_minimal_bash_delivers_cli_media_on_nonzero_exit_and_drops_when_wi
 ) -> None:
     """Minimal bash delivers inner CLI media to the model on non-zero exit and drops it when withheld."""
     from mindroom.agent_loop.tools import tool_result_message  # noqa: PLC0415
-    from mindroom.hooks import EVENT_TOOL_RESULT_TRANSFORM, ToolResultTransformContext  # noqa: PLC0415
+    from mindroom.hooks.context import ToolResultTransformContext  # noqa: PLC0415
+    from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM  # noqa: PLC0415
     from mindroom.llm.runs import ToolExecution  # noqa: PLC0415
 
     async def produce() -> ToolValue:
@@ -2536,7 +2582,7 @@ async def test_describe_includes_output_metadata(tmp_path: Path, *, paged: bool)
 
 
 @pytest.mark.asyncio
-async def test_describe_without_function_rejects_ambiguous_missing_and_empty_toolkits(tmp_path: Path) -> None:
+async def test_single_function_resolution_rejects_ambiguous_missing_and_empty_toolkits(tmp_path: Path) -> None:
     loaded: list[str] = []
     catalog = await _catalog(
         tmp_path,
@@ -2560,11 +2606,85 @@ async def test_describe_without_function_rejects_ambiguous_missing_and_empty_too
                 with pytest.raises(CliOperationError, match=pattern):
                     await owner.operation(
                         window=window,
-                        operation=ToolDescribeOperation(operation="tools.describe", toolkit=toolkit),
+                        operation=ToolDescribeOperation(
+                            operation="tools.describe",
+                            toolkit=toolkit,
+                            require_single=toolkit == "multi",
+                        ),
                     )
     finally:
         await owner.close()
     assert loaded == ["empty"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paged", [False, True], ids=["inline", "paged"])
+async def test_cli_and_python_discover_multi_function_toolkits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    *,
+    paged: bool,
+) -> None:
+    def hidden() -> None:
+        pytest.fail("describing a tool must not invoke it")
+
+    async def authorize(key: ToolKey | str, arguments: dict[str, object]) -> None:
+        if key == ToolKey("desktop", "hidden"):
+            raise PermissionError
+
+    loaded: list[str] = []
+    large_text = "📄" * (19000 if paged else 1)
+    parameters = {"type": "object", "description": large_text}
+    read = passthrough_tool(name="read", parameters=parameters)(lambda **_: None)
+    other = _toolkit("other", _named_tool("solo"))
+    owner = await _native_owner(tmp_path, [], authorize, extra_toolkits=(other,))
+    owner.catalog.add_deferred(_deferred_toolkit("desktop", [read, _named_tool("control"), hidden], loaded))
+    running_api.register(owner)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    address = get_api_server_address()
+    assert address is not None
+    try:
+        async with owner._window("bash") as window:
+            for key, value in AgentCliShellEnv(address.base_url, grant.raw_token, window=window).env().items():
+                monkeypatch.setenv(key, value)
+            cli_list = ["tools", "list", "desktop", "--limit", "1"]
+            assert await asyncio.to_thread(cli_main, cli_list) == 0
+            listing = json.loads(capsys.readouterr().out)
+            assert listing["items"][0]["deferred"] is True
+            assert listing["next_cursor"] is None
+            assert loaded == []
+
+            assert await asyncio.to_thread(cli_main, ["tools", "describe", "desktop"]) == 0
+            described = json.loads(capsys.readouterr().out)
+            assert described["toolkit"] == "desktop"
+            if paged:
+                assert described["context"]["operation"] == "context.read"
+            else:
+                assert [entry["function"] for entry in described["functions"]] == ["control", "read"]
+            assert loaded == ["desktop"]
+
+            assert await asyncio.to_thread(cli_main, cli_list) == 0
+            first = json.loads(capsys.readouterr().out)
+            assert first["items"][0]["function"] == "read"
+            assert await asyncio.to_thread(cli_main, [*cli_list, "--cursor", first["next_cursor"]]) == 0
+            assert json.loads(capsys.readouterr().out)["items"][0]["function"] == "control"
+
+            code = """assert any(row["toolkit"] == "other" for row in list_tools())
+assert any(row["toolkit"] == "other" for row in list_tools(limit=50))
+assert [row["function"] for row in list_tools("desktop", limit=1)] == ["read"]
+assert all(row["toolkit"] == "desktop" for row in list_tools(toolkit="desktop", limit=50))
+assert describe_tool("other")["function"] == "solo"
+entries = describe_tool("desktop")
+assert [row["function"] for row in entries] == ["control", "read"]
+assert describe_tool("desktop.read") == describe_tool("desktop", "read") == entries[1]
+len(entries[1]["input_schema"]["description"])
+"""
+            assert await asyncio.to_thread(cli_main, ["python", "-c", code]) == 0
+            assert json.loads(capsys.readouterr().out) == len(large_text)
+    finally:
+        await owner.close()
 
 
 @pytest.mark.asyncio
@@ -2814,7 +2934,7 @@ async def test_raw_result_ack_releases_cap_without_forgetting_call_id(tmp_path: 
 async def test_search_keeps_the_largest_ranked_prefix_within_16_kib(tmp_path: Path, monkeypatch) -> None:
     owner = await _native_owner(tmp_path, [], _allow)
     items = [{"toolkit": "data", "function": str(index), "description": "match ✓\t" * 140} for index in range(100)]
-    monkeypatch.setattr(owner.catalog, "metadata", lambda: items)
+    monkeypatch.setattr(owner.catalog, "metadata", lambda _toolkit=None: items)
     operation = ToolSearchOperation(operation="tools.search", query="match", limit=100)
     try:
         async with owner._window("search") as window:

@@ -14,7 +14,7 @@ from mindroom import background_tasks
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentThreadExportConfig
 from mindroom.config.main import Config
-from mindroom.event_journal import EventJournalStore
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.identity import MatrixID
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
@@ -34,7 +34,8 @@ from mindroom.tool_system.worker_routing import (
     private_instance_scope_root_path,
     resolve_worker_key,
 )
-from tests.conftest import bind_runtime_paths, runtime_paths_for, swap_fleet_bot, test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.config_reload import swap_fleet_bot
 from tests.thread_export_helpers import write_thread_export_matrix_state
 
 if TYPE_CHECKING:
@@ -156,7 +157,7 @@ def _materialize_private_instance(config: Config, runtime_paths: RuntimePaths, r
             session_id="session",
         ),
         create=True,
-    ).state_root
+    ).workspace.root.parent
 
 
 async def test_activity_marks_coalesce_into_one_exact_room_pass(tmp_path: Path) -> None:

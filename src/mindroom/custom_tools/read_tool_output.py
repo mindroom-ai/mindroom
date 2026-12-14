@@ -8,13 +8,15 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_system.context_scope import current_tool_call
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from mindroom.history.tool_output_lookup import PrunedToolOutputLookupResult, ToolOutputMatch
     from mindroom.tool_system.tool_function import ToolFunction
+
+__all__ = ["READ_TOOL_OUTPUT_NAME", "ReadToolOutputTools"]
 
 READ_TOOL_OUTPUT_NAME = "read_tool_output"
 _MAX_BYTES = 14_000

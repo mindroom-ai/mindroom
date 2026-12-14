@@ -12,22 +12,43 @@ from aiohttp import ClientError
 from nio.responses import Response, RoomThreadsError, RoomThreadsResponse, verify
 from nio.schemas import Schemas
 
-from mindroom.constants import CALL_CONTENT_KEY, CONVERSATION_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.matrix.client_visible_messages import (
     RawRoomEventResponse,
     decrypt_bundled_replacement,
     has_redaction_marker,
+    is_visible_poll_start_event,
 )
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.state_failures import StateFailure, state_failure
-from mindroom.matrix_identifiers import has_agent_username, is_concrete_matrix_user_id
+from mindroom.matrix_content_keys import CALL_CONTENT_KEY, CONVERSATION_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE
+from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
     from nio.events import BadEventType
 
+__all__ = [
+    "MAX_FILTERED_THREADS_PAGES",
+    "ROOM_HISTORY_MESSAGE_TYPES",
+    "RoomThreadsPageError",
+    "ThreadRootEvent",
+    "bundled_thread_metadata",
+    "event_activity_ts",
+    "is_standalone_thread_root",
+    "is_thread_root_event",
+    "message_tail_ts",
+    "raw_room_messages_page",
+    "read_room_thread_mode",
+    "refresh_buffered_standalone_roots",
+    "room_thread_mode_from_state_events",
+    "room_threads_page",
+    "thread_root_ids_page",
+]
+
+MAX_FILTERED_THREADS_PAGES = 10
 ROOM_HISTORY_MESSAGE_TYPES = ("m.room.message", "m.room.encrypted")
 
 type ThreadRootEvent = nio.Event | nio.BadEvent
@@ -75,13 +96,14 @@ def _matrix_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _bundled_thread(source: Mapping[str, Any]) -> dict[str, Any]:
+def bundled_thread_metadata(source: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the event's bundled `m.thread` aggregation, empty for malformed metadata."""
     return _object(_object(_object(source.get("unsigned")).get("m.relations")).get("m.thread"))
 
 
 def _has_bundled_thread_replies(source: Mapping[str, Any]) -> bool:
     """Report whether the server bundled replies to this root."""
-    bundle = _bundled_thread(source)
+    bundle = bundled_thread_metadata(source)
     return (_matrix_int(bundle.get("count")) or 0) > 0 or isinstance(bundle.get("latest_event"), dict)
 
 
@@ -91,7 +113,7 @@ def is_thread_root_event(event: object) -> TypeGuard[ThreadRootEvent]:
 
 
 def _activity_ts(source: dict[str, Any], root_ts: object) -> int:
-    latest_ts = _matrix_int(_object(_bundled_thread(source).get("latest_event")).get("origin_server_ts"))
+    latest_ts = _matrix_int(_object(bundled_thread_metadata(source).get("latest_event")).get("origin_server_ts"))
     return latest_ts if latest_ts is not None else _matrix_int(root_ts) or 0
 
 
@@ -176,7 +198,7 @@ async def raw_room_messages_page(
         start=start,
         limit=100,
         direction=nio.MessageDirection.back,
-        message_filter={"types": list(ROOM_HISTORY_MESSAGE_TYPES)},
+        message_filter={"types": [*ROOM_HISTORY_MESSAGE_TYPES, *POLL_START_EVENT_TYPES]},
     )
     return await _send_thread_page(client, _RawRoomMessagesResponse, method, path, room_id)
 
@@ -240,22 +262,23 @@ def is_standalone_thread_root(client: nio.AsyncClient, room_id: str, event: nio.
         or not _object(source.get("content"))
         or has_redaction_marker(source)
         or not EventInfo.from_event(source).can_be_thread_root
+        or _has_bundled_thread_replies(source)
     ):
-        return False
-    if _has_bundled_thread_replies(source):
         return False
     clear = readable_event(client, event)
     if (
         clear is None
         or isinstance(clear, nio.RedactedEvent)
-        or clear.source.get("type") != "m.room.message"
         or not EventInfo.from_event(clear.source).can_be_thread_root
     ):
         return False
+    if clear.source.get("type") != "m.room.message":
+        return is_visible_poll_start_event(clear)
     edit, _unreadable = decrypt_bundled_replacement(
         client,
         source,
         sender=event.sender,
+        event_type="m.room.message",
         event_id=event.event_id,
         room_id=room_id,
     )
@@ -265,8 +288,7 @@ def is_standalone_thread_root(client: nio.AsyncClient, room_id: str, event: nio.
         return True
     user_id = getattr(client, "user_id", None)
     if (
-        not has_agent_username(event.sender)
-        or not isinstance(user_id, str)
+        not isinstance(user_id, str)
         or not is_concrete_matrix_user_id(user_id)
         or event.sender.partition(":")[2] != user_id.partition(":")[2]
     ):
@@ -279,7 +301,7 @@ def is_standalone_thread_root(client: nio.AsyncClient, room_id: str, event: nio.
 class _RoomThreadRootIds(Response):
     """One /threads page without parsing its roots into events."""
 
-    entries: list[tuple[str, int]]
+    entries: list[tuple[str, int, int | None]]
     next_batch: str | None
 
     @classmethod
@@ -288,7 +310,12 @@ class _RoomThreadRootIds(Response):
         """Return IDs and activity times, or nio's error for a page that fails its schema."""
         del room_id
         entries = [
-            (root["event_id"], _activity_ts(root, root.get("origin_server_ts"))) for root in parsed_dict["chunk"]
+            (
+                root["event_id"],
+                _activity_ts(root, root.get("origin_server_ts")),
+                _matrix_int(root.get("origin_server_ts")),
+            )
+            for root in parsed_dict["chunk"]
         ]
         return cls(entries, parsed_dict.get("next_batch"))
 
@@ -299,8 +326,8 @@ async def thread_root_ids_page(
     *,
     limit: int,
     page_token: str | None = None,
-) -> tuple[list[tuple[str, int]], str | None]:
-    """Fetch root IDs and activity times without building any events."""
+) -> tuple[list[tuple[str, int, int | None]], str | None]:
+    """Fetch root IDs, activity times, and origin timestamps without building events."""
     response = await room_threads_page(client, room_id, _RoomThreadRootIds, limit=limit, page_token=page_token)
     return response.entries, response.next_batch
 

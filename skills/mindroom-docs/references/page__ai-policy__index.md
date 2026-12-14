@@ -24,7 +24,7 @@ models:
     tags: [local]
   cloud:
     provider: openai
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
 
 agents:
   general:
@@ -132,7 +132,7 @@ models:
     tags: [local]
   approved_cloud:
     provider: openai
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
     extra_kwargs:
       base_url: https://ai-gateway.example.com/v1
     tags: [zdr]
@@ -254,7 +254,8 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
 New, resumed, and detached work uses the live policy when it executes.
 Changes to `ai_policy` or destination tags restart bots in active Matrix calls.
 
-**Global policy only:** AI responder selection (both `router.model` with any applicable overrides and router judgments), call speech transport, composer dictation, call transcripts and their notes, room topics, and shared background knowledge-base refreshes do not use an agent trust zone.
+**Global policy only:** AI responder selection (both `router.model` with any applicable overrides and router judgments), call speech transport, composer dictation, human-to-human call transcripts and their notes, room topics, and shared background knowledge-base refreshes do not use an agent trust zone.
+Automatic thread titles for an agent's own call transcript follow that agent's trust zone as well as the global `summary` policy.
 In a `realtime` or `live` call, the speech-to-speech model receives the agent's prompt and follows the instance-wide `speech` policy, not the agent's zone.
 Within calls, the agent's zone still applies to tool calls and MindRoom responder turns, including `cascaded` replies and `live` delegated turns.
 

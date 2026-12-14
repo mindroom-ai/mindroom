@@ -21,7 +21,11 @@ from pydantic import ValidationError
 from mindroom.credentials.manager import load_scoped_credentials
 from mindroom.credentials.policy import credential_service_policy
 from mindroom.logging_config import get_logger
-from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
+from mindroom.runtime_env_policy import (
+    SANDBOX_RUNTIME_ENV_BY_KEY,
+    scrub_active_service_venv_path_prepends,
+    shell_path_prepend_entries,
+)
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
 from mindroom.tool_system.output_files import saved_output_envelope
@@ -33,7 +37,13 @@ from mindroom.tool_system.progress import (
     report_tool_progress,
     structured_result_requested,
 )
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, tool_outcome
+from mindroom.tool_system.tool_function import (
+    NATIVE_TOOL_FAILURE_METADATA,
+    ToolOutcome,
+    ToolValue,
+    note_native_tool_failure,
+    tool_outcome,
+)
 from mindroom.workers.in_flight import acquire_worker_in_flight
 from mindroom.workers.models import WorkerHandle, normalize_sandbox_runner_api_root, worker_api_endpoint
 from mindroom.workers.protocol import (
@@ -62,6 +72,19 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import CallOutputStream
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
     from mindroom.workers.backend import WorkerBackend
+
+__all__ = [
+    "EXECUTE_KEEPALIVE_SECONDS",
+    "STOP_CONFIRMATION_SECONDS",
+    "WorkerCallCancellation",
+    "WorkerProxyClientConfig",
+    "execute_worker_proxy_request",
+    "post_worker_proxy_request",
+    "record_proxy_response_failure_for_worker",
+    "strip_primary_shell_settings",
+    "to_json_compatible",
+    "worker_request_headers",
+]
 
 _SANDBOX_PROXY_TOKEN_HEADER = "x-mindroom-sandbox-token"  # noqa: S105
 _EXECUTE_CANCEL_TIMEOUT_SECONDS = 10.0
@@ -794,6 +817,8 @@ def _checked_execute_answer(
     if metadata.pop(OUTPUT_WRITE_STARTED, None) is not False:
         # An older worker reports no proof; treat its output as a possible write.
         note_tool_output_write()
+    if metadata.pop(NATIVE_TOOL_FAILURE_METADATA, None) is True:
+        note_native_tool_failure()
     report_tool_metadata(**metadata)
     return answer
 
@@ -843,10 +868,30 @@ def _create_credential_lease(
 
 
 def strip_primary_shell_settings(tool_name: str, overrides: dict[str, object]) -> None:
-    """Local OS sandbox settings apply only to primary execution, not to a worker rebuild."""
-    if tool_name == "shell":
-        overrides.pop("local_sandbox", None)
-        overrides.pop("local_sandbox_network", None)
+    """Keep primary-only shell settings out of worker requests and leases."""
+    if tool_name != "shell":
+        return
+    overrides.pop("local_sandbox", None)
+    overrides.pop("local_sandbox_network", None)
+    if not isinstance(configured := overrides.get("shell_path_prepend"), str):
+        return
+
+    changed = False
+    cleaned: list[str] = []
+    for entry in shell_path_prepend_entries(configured):
+        current = entry
+        while current:
+            parts = tuple(part for part in current.split(os.pathsep) if part)
+            kept = scrub_active_service_venv_path_prepends(parts)
+            if kept == parts:
+                cleaned.append(current)
+                break
+            changed = True
+            # The runner trims each comma-delimited entry, which can expose another venv bin.
+            current = os.pathsep.join(kept).strip()
+    if changed:
+        # Keep an empty override explicit so the runner does not fall back to another setting.
+        overrides["shell_path_prepend"] = ", ".join(cleaned)
 
 
 def _collect_credential_overrides(

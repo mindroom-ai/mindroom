@@ -1,9 +1,9 @@
-"""MindRoom's tool authoring API: ``Toolkit``, ``@tool``, and ``current_call()``.
+"""MindRoom's tool authoring API: ``Toolkit`` and ``@tool``.
 
 A toolkit groups the functions an agent is offered under one name, with instructions the prompt shows while the agent
 offers any of them. Each function's model-facing description and parameter schema come from its docstring and
 annotations (``tool_schema``), and every parameter is the model's to fill: a function reads the call it runs for
-through ``current_call()`` instead of taking it as a parameter.
+through ``mindroom.tool_system.context_scope.current_call()`` instead of taking it as a parameter.
 The module keeps its import surface lean so plugin code importing ``mindroom.plugin_api`` stays fast.
 """
 
@@ -13,8 +13,6 @@ import inspect
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, overload
-
-from mindroom.tool_system.context_scope import CurrentCall, current_call
 
 if TYPE_CHECKING:
     from mindroom.tool_system.construction import ToolConstruction
@@ -199,6 +197,7 @@ class Toolkit:
     requires_connect: bool = False
     offer_background_after: bool = True
     offer_output_path: bool = True
+    audit_failure_type: type[str] | None = None
     # Unlike offer_output_path, this disables both explicit and automatic output file handling.
     allow_output_files: bool = True
     # MindRoom-owned metadata set during toolkit configuration/construction; plugin subclasses should not redefine.
@@ -257,10 +256,8 @@ def tool_attributes(cls: type[Toolkit]) -> tuple[str, ...]:
 
 __all__ = [
     "CapabilityRequirement",
-    "CurrentCall",
     "ToolMark",
     "Toolkit",
-    "current_call",
     "passthrough_tool",
     "tool",
     "tool_attributes",

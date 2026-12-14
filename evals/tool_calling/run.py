@@ -11,9 +11,11 @@ import tempfile
 import time
 from collections import Counter
 from dataclasses import asdict
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.models import DebugConfig
 from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
@@ -167,11 +169,14 @@ async def run_cli(
             prov = (
                 provider_factory(spec)
                 if provider_factory
-                else resolve_provider(
-                    spec,
-                    config_path=args.config,
-                    base_url=args.base_url,
-                    tmp_dir=Path(tmp_root) / f"p{i}",
+                else await run_blocking_until_complete(
+                    partial(
+                        resolve_provider,
+                        spec,
+                        config_path=args.config,
+                        base_url=args.base_url,
+                        tmp_dir=Path(tmp_root) / f"p{i}",
+                    ),
                 )
             )
             results = await evaluate_model(prov, cases, max_turns=args.max_turns, concurrency=args.concurrency)

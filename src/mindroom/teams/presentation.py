@@ -13,17 +13,17 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
+from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS, ToolTracePreviewLimits
 from mindroom.delegation.state import member_slot_id
-from mindroom.llm.events import TextDelta, ToolCompleted, ToolStarted
+from mindroom.llm.events import ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.matrix.message_builder import opens_with_markdown_block
 from mindroom.teams.legacy_team_presentation import upgrade_v2_team_snapshot
 from mindroom.teams.runtime import MemberEvent
 from mindroom.tool_system.events import (
-    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
     StreamingToolTracker,
     StructuredStreamChunk,
     ToolTraceEntry,
-    ToolTracePreviewLimits,
     append_stream_text,
     complete_pending_tool_block,
     is_visible_tool_marker_line,
@@ -78,7 +78,7 @@ def _with_consensus(contributions: list[str], consensus: str, *, finished: bool)
     return [*contributions, _NO_CONSENSUS_NOTE] if contributions and finished else contributions
 
 
-def render_team_member_slots(
+def _render_team_member_slots(
     member_ids: Sequence[str],
     *,
     display_names_by_id: Mapping[str, str],
@@ -342,7 +342,7 @@ class TeamStreamPresentation:
             per_member = {member_id: strip_visible_tool_markers(text) for member_id, text in per_member.items()}
             consensus = strip_visible_tool_markers(consensus)
         return "\n\n".join(
-            render_team_member_slots(
+            _render_team_member_slots(
                 self.member_ids,
                 display_names_by_id=self.display_names_by_id,
                 per_member=per_member,
@@ -356,7 +356,7 @@ class TeamStreamPresentation:
 
         Only a finished reply whose leader said nothing ends with the no-consensus note.
         """
-        parts = render_team_member_slots(
+        parts = _render_team_member_slots(
             self.member_ids,
             display_names_by_id=self.display_names_by_id,
             per_member=self.per_member,
@@ -403,6 +403,5 @@ __all__ = [
     "apply_team_event",
     "format_team_header",
     "publish_team_presentation",
-    "render_team_member_slots",
     "strip_team_display",
 ]

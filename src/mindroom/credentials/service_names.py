@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+__all__ = ["SERVICE_NAME_CHARACTERS", "SERVICE_NAME_PATTERN", "validate_service_name"]
+
 # The characters a credential service name may contain. A config name that becomes part of one, such as a model
 # name in its dashboard key ``model:<name>``, follows the same rule.
 SERVICE_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9:_-]+$")

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 from . import interactive_questions, journal, matrix_delivery_rows, membership_hooks, outbox, projection, reads
 from .approval_store import ApprovalStore
 from .matrix_delivery_rows import ReplyRowRefusedError
-from .membership_state import current_active_membership_epoch, projection_generation
+from .membership_state import current_active_membership_epoch, current_membership_epoch, projection_generation
 from .principal_rows import PrincipalRows
 from .replies import ReplyStore
 
@@ -33,15 +33,15 @@ if TYPE_CHECKING:
         HistoryRecoveryOutcome,
         RoomHistoryRecovery,
     )
+    from mindroom.interactive_models import InteractiveSelection
+    from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
     from .approval_signals import ApprovalSignals
-    from .interactive_questions import InteractiveSelection
     from .models import (
         AdmissionFacts,
         ConversationCursor,
         ConversationPage,
         DeliveryAcknowledgement,
-        DeliveryStage,
         FinalAnswerEnqueue,
         HydrationCoverage,
         IngestionBatchAdmission,
@@ -55,7 +55,7 @@ if TYPE_CHECKING:
         UnreadableMatrixDelivery,
     )
     from .projection import ProjectedEvent
-    from .replies import PreparedReplyRow, ReplyRowEnqueue, ReplyRowRequest
+    from .replies import AppliedTransition, Decide, PreparedReplyRow, ReplyRowEnqueue, ReplyRowRequest
 
 _DEFAULT_PENDING_LIMIT = 256
 _DEFAULT_UNACKNOWLEDGED_LIMIT = 256
@@ -234,7 +234,7 @@ class _MembershipEpochView(PrincipalRows):
 
     async def membership_epoch(self, room_id: str) -> int:
         """Return the current membership epoch for one room."""
-        return await self._read(journal.current_membership_epoch, room_id)
+        return await self._read(current_membership_epoch, room_id)
 
     async def active_membership_epoch(self, room_id: str) -> int | None:
         """Return the room's epoch only while it is not departure-fenced."""
@@ -271,6 +271,7 @@ class ConversationReadView(_HydrationMarkerView):
         thread_id: str | None,
         limit: int,
         before: ConversationCursor | None = None,
+        exclude_event_types: tuple[str, ...] = (),
     ) -> ConversationPage:
         """Return one bounded page of a conversation."""
         return await self._read(
@@ -279,6 +280,7 @@ class ConversationReadView(_HydrationMarkerView):
             thread_id=thread_id,
             limit=limit,
             before=before,
+            exclude_event_types=exclude_event_types,
         )
 
     async def read_room_after(
@@ -288,13 +290,26 @@ class ConversationReadView(_HydrationMarkerView):
         after: ConversationCursor | None,
         limit: int,
         until_ts: int | None = None,
+        exclude_event_types: tuple[str, ...] = (),
     ) -> RoomPage:
         """Return one bounded page of a whole room after a cursor, oldest first, stamped no later than ``until_ts``."""
-        return await self._read(reads.read_room_after, room_id=room_id, after=after, limit=limit, until_ts=until_ts)
+        return await self._read(
+            reads.read_room_after,
+            room_id=room_id,
+            after=after,
+            limit=limit,
+            until_ts=until_ts,
+            exclude_event_types=exclude_event_types,
+        )
 
-    async def latest_room_cursor(self, *, room_id: str) -> ConversationCursor | None:
-        """Return the position of a room's newest visible message, or nothing."""
-        return await self._read(reads.latest_room_cursor, room_id=room_id)
+    async def latest_room_cursor(
+        self,
+        *,
+        room_id: str,
+        exclude_event_types: tuple[str, ...] = (),
+    ) -> ConversationCursor | None:
+        """Return the position of a room's newest visible message of a non-excluded type."""
+        return await self._read(reads.latest_room_cursor, room_id=room_id, exclude_event_types=exclude_event_types)
 
     async def room_thread_activity(
         self,
@@ -457,6 +472,7 @@ class HydrationView(_MembershipEpochView, _HydrationMarkerView):
         revision_event_id: str,
         revision_ts: int,
         revision_sender: str,
+        revision_event_type: str = "m.room.message",
         revision_transaction_id: str | None = None,
         content: Mapping[str, object],
     ) -> int | None:
@@ -465,6 +481,7 @@ class HydrationView(_MembershipEpochView, _HydrationMarkerView):
             projection.install_refetched_revision,
             request,
             revision_event_id=revision_event_id,
+            revision_event_type=revision_event_type,
             revision_ts=revision_ts,
             revision_sender=revision_sender,
             revision_transaction_id=revision_transaction_id,
@@ -589,6 +606,27 @@ class MatrixDeliveryView(_MembershipEpochView):
             turn_key=turn_key,
         )
 
+    async def settle_silent_run(
+        self,
+        *,
+        reply_id: str,
+        span_id: str,
+        author_generation: str,
+        decide: Decide,
+        delivery_id: str,
+        payload: Mapping[str, object],
+    ) -> tuple[AppliedTransition, bool]:
+        """Settle a suppressed reply and atomically enqueue its audit if it showed nothing."""
+        return await self._write(
+            matrix_delivery_rows.settle_silent_run,
+            reply_id=reply_id,
+            span_id=span_id,
+            author_generation=author_generation,
+            decide=decide,
+            delivery_id=delivery_id,
+            payload=payload,
+        )
+
     async def enqueue_reply_row(self, request: ReplyRowRequest, prepared: PreparedReplyRow) -> ReplyRowEnqueue | None:
         """Decide and record one durable write of an agent or team reply.
 
@@ -646,6 +684,10 @@ class MatrixDeliveryView(_MembershipEpochView):
     async def load_matrix_delivery(self, *, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
         """Return one delivery without claiming it."""
         return await self._read(outbox.load, delivery_id=delivery_id, stage=stage)
+
+    async def acknowledged_response_outcomes(self, source_event_ids: tuple[str, ...]) -> dict[str, bool]:
+        """Return recorded run outcomes only when the source's final answer was confirmed."""
+        return await self._read(matrix_delivery_rows.acknowledged_response_outcomes, source_event_ids)
 
     async def materialize_matrix_delivery(
         self,

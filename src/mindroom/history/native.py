@@ -5,16 +5,26 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from mindroom.history.replay import current_summary_text
+from mindroom.history.replay import current_summary_text, scope_visible_runs
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.tool_pruning import SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS, is_prunable_tool_output
 from mindroom.history.types import NativeHistory, history_scope_state_from_metadata
-from mindroom.native_compaction import recorded_native_settings, request_replay_basis
+from mindroom.native_compaction import (
+    native_replay,
+    recorded_native_settings,
+    request_replay_basis,
+    resumed_replay_basis,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from mindroom.history.types import HistoryPreparationInputs, ResolvedHistoryExecutionPlan, ResolvedHistorySettings
+    from mindroom.history.types import (
+        HistoryPreparationInputs,
+        ResolvedHistoryExecutionPlan,
+        ResolvedHistorySettings,
+        ResolvedReplayPlan,
+    )
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest, NativeCompactionReplay
     from mindroom.llm.runs import AnyRunRecord
@@ -59,7 +69,9 @@ def configure_native_history(
     )
     if native is not None:
         summary = current_summary_text(session) if session is not None else None
-        native = replace(native, basis=request_replay_basis(summary, runs, native.route))
+        basis = request_replay_basis(summary, runs, native.route)
+        # Never replay from a route whose checkpoint is known to skip intervening runs.
+        native = replace(native, basis=basis) if basis else None
     return NativeHistory(native_compaction=native, portable_replay=limit is not None)
 
 
@@ -75,27 +87,97 @@ def _has_projected_tool_outputs(session: ConversationSession | None, runs: Seque
     )
 
 
+def _resumed_native_compaction(
+    provider: ModelProvider,
+    candidate: NativeCompactionReplay | None,
+    *,
+    persisted_run: AnyRunRecord,
+    session: ConversationSession | None,
+    replay_plan: ResolvedReplayPlan | None = None,
+    history_settings: ResolvedHistorySettings | None = None,
+    stamp_basis: bool = True,
+) -> NativeCompactionReplay | None:
+    """Derive the native replay basis for the actual prefix a resume sends, or disable native replay if unsafe."""
+    if (candidate is not None and candidate.basis == "") or (history_route := provider.native_history_route) is None:
+        return None
+    current = history_route.native_compaction_settings(
+        threshold=candidate.threshold if candidate is not None else None,
+        history_generation=_history_generation(session),
+        allow_authored=stamp_basis and candidate is not None and candidate.threshold is None,
+    )
+    if current is None or (candidate is not None and current.route != candidate.route):
+        return None
+    if session is None:
+        if native_replay(persisted_run.messages, current.route).route is None:
+            return None
+        return replace(current, basis=candidate.basis) if stamp_basis and candidate is not None else current
+    narrowed = (
+        replay_plan is not None
+        and (
+            not replay_plan.add_history_to_context
+            or replay_plan.num_history_runs is not None
+            or replay_plan.num_history_messages is not None
+        )
+    ) or (history_settings is not None and not history_settings.replays_whole_history)
+    runs = [run for run in scope_visible_runs(session) if run.run_id != persisted_run.run_id]
+    if narrowed or _has_projected_tool_outputs(session, runs):
+        return None
+    basis = resumed_replay_basis(current_summary_text(session), runs, persisted_run, current.route)
+    return (replace(current, basis=basis) if stamp_basis else current) if basis else None
+
+
 def restore_native_history(
     provider: ModelProvider,
     *,
     persisted_run: AnyRunRecord,
     session: ConversationSession | None,
+    replay_plan: ResolvedReplayPlan | None = None,
+    history_settings: ResolvedHistorySettings | None = None,
 ) -> NativeHistory | None:
     """Return the native settings a resume of ``persisted_run`` sends: the paused request's policy when its route holds."""
-    history_route = provider.native_history_route
-    if history_route is None:
+    if provider.native_history_route is None:
         return None
     latest = next((message for message in reversed(persisted_run.messages) if message.role == "assistant"), None)
     saved = recorded_native_settings(latest) if latest is not None else None
-    native = history_route.native_compaction_settings(
-        threshold=saved.threshold if saved is not None else None,
-        history_generation=_history_generation(session),
-        allow_authored=saved is not None and saved.threshold is None,
+    native = _resumed_native_compaction(
+        provider,
+        saved,
+        persisted_run=persisted_run,
+        session=session,
+        replay_plan=replay_plan,
+        history_settings=history_settings,
+        stamp_basis=saved is not None,
     )
-    if native is not None and saved is not None:
-        # The continuation replays at least what the paused request did, so its checkpoints cover that history.
-        native = replace(native, basis=saved.basis) if native.route == saved.route else None
     return NativeHistory(native_compaction=native, portable_replay=_restored_portable_replay(latest))
+
+
+def rebase_resumed_native_history(
+    provider: ModelProvider,
+    template: ModelRequest,
+    *,
+    persisted_run: AnyRunRecord,
+    session: ConversationSession | None,
+    replay_plan: ResolvedReplayPlan | None = None,
+    history_settings: ResolvedHistorySettings | None = None,
+) -> ModelRequest:
+    """Re-derive ``template.native_compaction`` from the stored prefix the resume will actually send."""
+    candidate = template.native_compaction
+    if candidate is None:
+        return template
+    rebased = (
+        None
+        if session is not None and replay_plan is None
+        else _resumed_native_compaction(
+            provider,
+            candidate,
+            persisted_run=persisted_run,
+            session=session,
+            replay_plan=replay_plan,
+            history_settings=history_settings,
+            stamp_basis=candidate.basis is not None or candidate.threshold is not None,
+        )
+    )
+    return replace(template, native_compaction=rebased)
 
 
 def with_native_history(template: ModelRequest, native: NativeHistory | None) -> ModelRequest:
@@ -197,6 +279,7 @@ __all__ = [
     "configure_native_history",
     "latest_native_settings",
     "native_history_route",
+    "rebase_resumed_native_history",
     "restore_native_history",
     "warm_native_basis",
     "with_native_history",

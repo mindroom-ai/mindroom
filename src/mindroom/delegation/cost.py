@@ -1,4 +1,4 @@
-"""What the subagent turns whose results one agent turn received cost, collected while that turn runs.
+"""What the subagents and workflows whose results one agent turn received cost.
 
 A reply publishes it beside its own cost, and a child's settlement adds it to the child's own, so nested children
 roll up into the reply that received the outermost one.
@@ -11,47 +11,34 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from mindroom.constants import (
+from mindroom.run_metadata_keys import (
     DIRECT_CHILD_RUNS_KEY,
     LEGACY_COST_ID,
     RECEIVED_DELEGATIONS_KEY,
     SUBAGENT_COST_RUN_METADATA_KEY,
     SUBAGENT_RECEIPTS_RUN_METADATA_KEY,
 )
+from mindroom.usage.turn import merge_by_key, stored_by_id
+from mindroom.workflow_constants import WORKFLOW_RECEIPT_PREFIX, WORKFLOW_SCOPE_RECEIPT_PREFIX
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+    from collections.abc import Collection, Iterator, Mapping
 
     from mindroom.delegation.state import DelegationChild
 
-
-def merge_by_key[T](views: Iterable[Mapping[str, T]], size: Callable[[T], float]) -> dict[str, T]:
-    """Return every key of ``views`` with its largest value by ``size``: an older view of a turn holds less, never more."""
-    merged: dict[str, T] = {}
-    for view in views:
-        for key, value in view.items():
-            if key not in merged or size(value) > size(merged[key]):
-                merged[key] = value
-    return merged
-
-
-def stored_by_id(metadata: Mapping[str, Any] | None, key: str, sum_key: str) -> dict[str, Any]:
-    """Return what a run's ``metadata`` stores under ``key`` by id; a run that stored only its sum holds one entry."""
-    # LEGACY_COMPAT: Run metadata stored with what its turn spent or received before it only as a sum.
-    # Legacy format: a run's metadata holds ``mindroom_subagent_cost_usd`` or ``mindroom_prior_usage`` without the map
-    # by id beside it (``mindroom_subagent_receipts``, ``mindroom_prior_usage_by_run``), or, once such a release
-    # resumed the run after a rollback, a ``mindroom_subagent_cost_usd`` larger than its map's total.
-    # Last legacy release: v2026.11.512; the next, still unreleased, release writes each map beside its sum.
-    # Handling: the sum, or what it exceeds its map by (``stored_receipts``), reads as one entry under
-    # ``LEGACY_COST_ID``, so a resume of that run reports it as those releases did; restart recovery and a job's
-    # continuation drop that entry, which may cover what they read by id.
-    # Coverage: tests/test_restart_turn_cost.py::test_values_stored_as_sums_resume_as_one_entry_that_restart_recovery_drops,
-    # tests/test_restart_turn_cost.py::test_a_continuation_leaves_out_what_its_cut_short_turn_stored_as_a_sum,
-    # tests/test_restart_turn_cost.py::test_a_sum_an_earlier_release_advanced_past_its_map_resumes_with_the_difference.
-    metadata = metadata or {}
-    if isinstance(stored := metadata.get(key), dict):
-        return dict(stored)
-    return {} if metadata.get(sum_key) is None else {LEGACY_COST_ID: metadata[sum_key]}
+__all__ = [
+    "DirectChildRun",
+    "SubagentCost",
+    "carried_subagent_cost",
+    "descendant_receipts",
+    "receipts_metadata",
+    "receive_subagent_cost",
+    "received_delegation_ids",
+    "receiving_subagent_cost",
+    "stored_direct_runs",
+    "stored_receipts",
+    "subagent_cost_metadata",
+]
 
 
 class DirectChildRun(TypedDict):
@@ -62,9 +49,14 @@ class DirectChildRun(TypedDict):
     storage_bindings: dict[str, dict[str, object]]
 
 
+def _is_workflow_receipt(key: str) -> bool:
+    """Distinguish managed job receipts and inline workflow budget scopes from child runs."""
+    return key.startswith((WORKFLOW_RECEIPT_PREFIX, WORKFLOW_SCOPE_RECEIPT_PREFIX))
+
+
 @dataclass
 class SubagentCost:
-    """The priced cost of the subagent turns one turn received, by delegation id, so a receipt it holds twice counts once.
+    """Cost one turn received, keyed by receipt ID so a repeated receipt counts once.
 
     `unknown` says that it received a turn whose cost nobody knows, so `usd` is a lower bound.
     """
@@ -78,6 +70,22 @@ class SubagentCost:
     def usd(self) -> float | None:
         """Return what they cost together, None while the turn received none of known cost."""
         return sum(self.receipts.values()) if self.receipts else None
+
+    @property
+    def subagents_usd(self) -> float | None:
+        """Return the priced receipts from subagents, if any."""
+        costs = [usd for key, usd in self.receipts.items() if not _is_workflow_receipt(key)]
+        return sum(costs) if costs else None
+
+    @property
+    def workflows_usd(self) -> float | None:
+        """Return the priced receipts from workflows, if any."""
+        costs = [usd for key, usd in self.receipts.items() if _is_workflow_receipt(key)]
+        return sum(costs) if costs else None
+
+    def reply_cost_unknown(self, *, has_cost: bool) -> bool:
+        """Flag an incomplete subtotal or workflow, but not a bare unpriced model on its own."""
+        return (self.unknown and (has_cost or bool(self.receipts))) or any(map(_is_workflow_receipt, self.received))
 
     @classmethod
     def from_metadata(cls, *stored: Mapping[str, Any] | None) -> SubagentCost:
@@ -100,6 +108,14 @@ class SubagentCost:
     def add(self, receipts: Mapping[str, float]) -> None:
         """Merge another view of what the turn received into this one."""
         self.receipts.update({key: max(usd, self.receipts.get(key, usd)) for key, usd in receipts.items()})
+
+    def _record_receipt(self, receipt_id: str, usd: float | None, *, unknown: bool = False) -> None:
+        """Keep the largest known amount for this receipt and remember if it is incomplete."""
+        if usd is not None:
+            self.add({receipt_id: usd})
+        if usd is None or unknown:
+            self.unknown = True
+            self.received.add(receipt_id)
 
 
 _RECEIVING: ContextVar[SubagentCost | None] = ContextVar("received_subagent_cost", default=None)
@@ -131,23 +147,19 @@ def receive_subagent_cost(
                 execution_identity=direct.execution_identity,
                 storage_bindings=direct.storage_bindings,
             )
-        if usd is not None:
-            cost.add({delegation_id: usd})
-        if usd is None or unknown:
-            cost.unknown = True
-            cost.received.add(delegation_id)
+        cost._record_receipt(delegation_id, usd, unknown=unknown)
 
 
-def received_subagent_cost_usd() -> float | None:
-    """Return what the subagent turns the turn running in this context received cost, None for none of known cost."""
-    cost = _RECEIVING.get()
-    return None if cost is None else cost.usd
-
-
-def received_subagent_cost_unknown() -> bool:
-    """Return whether a subagent turn received in this context lacks a price."""
-    cost = _RECEIVING.get()
-    return cost is not None and cost.unknown
+def descendant_receipts(metadata: Mapping[str, Any] | None = None, *, live: bool = False) -> SubagentCost:
+    """Read descendant spend separately from own usage, preferring the live receipt subtotal when present."""
+    retained = SubagentCost.from_metadata(metadata)
+    if live and (received := _RECEIVING.get()) is not None:
+        # The live collector already carries prior receipts, including any legacy subtotal.
+        if received.receipts:
+            retained.receipts = received.receipts.copy()
+        retained.received.update(received.received)
+        retained.unknown |= received.unknown
+    return retained
 
 
 def stored_receipts(metadata: Mapping[str, Any] | None) -> dict[str, float]:

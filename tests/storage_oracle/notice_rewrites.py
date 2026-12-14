@@ -13,7 +13,8 @@ from copy import deepcopy
 from typing import TYPE_CHECKING
 
 from mindroom.history.run_visibility import is_model_history_visible_run
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

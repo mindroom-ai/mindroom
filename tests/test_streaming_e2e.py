@@ -18,22 +18,21 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
-from mindroom.streaming import StreamingResponse, send_streaming_response
+from mindroom.streaming import _StreamingResponse, send_streaming_response
 from mindroom.tool_system.runtime_context import WorkerProgressEvent, get_worker_progress_pump
 from mindroom.workers.models import WorkerReadyProgress
 from tests.bot_helpers import make_test_agent_bot, owned_matrix_login
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
+from tests.runtime_fixture_helpers import (
     TEST_ACCESS_TOKEN,
-    TEST_PASSWORD,
     bind_runtime_paths,
-    drain_coalescing,
-    install_runtime_journal_support,
     make_matrix_client_mock,
-    orchestrator_runtime_paths,
     runtime_paths_for,
 )
 from tests.streaming_helpers import FakeReplyRecords
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.config_reload import orchestrator_runtime_paths
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import drain_coalescing
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -67,7 +66,7 @@ async def test_streaming_e2e_worker_warmup_edit_sequence(tmp_path: Path) -> None
     deliveries: list[tuple[str, str]] = []
     delivered = asyncio.Event()
 
-    class FastProgressStreamingResponse(StreamingResponse):
+    class FastProgressStreamingResponse(_StreamingResponse):
         def __init__(self, **kwargs: object) -> None:
             super().__init__(**kwargs)
             self.update_interval = 0.01
@@ -154,7 +153,10 @@ async def test_streaming_e2e_worker_warmup_edit_sequence(tmp_path: Path) -> None
         await asyncio.sleep(0.02)
         yield "x" * 300
 
-    with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
+    with (
+        patch("mindroom.streaming._StreamingResponse", new=FastProgressStreamingResponse),
+        patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)),
+    ):
         await send_streaming_response(
             provenance=UNRESTRICTED_OUTPUT,
             client=client,
@@ -163,11 +165,10 @@ async def test_streaming_e2e_worker_warmup_edit_sequence(tmp_path: Path) -> None
             runtime_paths=runtime_paths_for(runtime_config),
             response_stream=stream(),
             show_tool_calls=False,
-            streaming_cls=FastProgressStreamingResponse,
-            **FakeReplyRecords(send=record_send, edit=record_edit).hooks(),
+            **FakeReplyRecords(send=record_send).hooks(),
         )
 
-    assert len(deliveries) == 6
+    assert len(deliveries) == 5
     assert deliveries[0][0] == "send"
     assert "Thinking..." in deliveries[0][1]
     assert "Preparing isolated worker" not in deliveries[0][1]
@@ -185,8 +186,6 @@ async def test_streaming_e2e_worker_warmup_edit_sequence(tmp_path: Path) -> None
     assert deliveries[4][0] == "edit"
     assert "Preparing isolated worker" not in deliveries[4][1]
     assert "x" * 300 in deliveries[4][1]
-    assert deliveries[5][0] == "edit"
-    assert "Preparing isolated worker" not in deliveries[5][1]
 
 
 @pytest.mark.asyncio

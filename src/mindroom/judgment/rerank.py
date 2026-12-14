@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from mindroom.judgment.evaluator import BatchEvaluator
     from mindroom.judgment.state import JudgmentRequest
 
+__all__ = ["create_judgment_reranker"]
+
 #: Concurrent turns of one agent each rerank, so reranking does not share the one-request-per-owner budget.
 _RERANK_CAPACITY = JudgmentCapacity(max_concurrent=8, max_per_owner=8)
 _GATE = JudgmentQuestion(

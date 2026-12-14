@@ -24,6 +24,69 @@ if TYPE_CHECKING:
 
     from mindroom.response_sources import ResponseSources
 
+__all__ = [
+    "SOURCES_PENDING_OUTCOMES",
+    "ApprovalFailureKind",
+    "CancelSpan",
+    "ClaimContext",
+    "ClaimRequest",
+    "Effect",
+    "FenceApproval",
+    "NoteKind",
+    "Outcome",
+    "OwedWrite",
+    "OwnerLostFacts",
+    "PauseWrite",
+    "ProgressConfirmation",
+    "Reply",
+    "ReplyState",
+    "Rollback",
+    "SettleGoal",
+    "SettleSources",
+    "Span",
+    "SpanKind",
+    "SpanOutcome",
+    "StopFacts",
+    "TerminalWrite",
+    "Transition",
+    "WriteFacts",
+    "WriteStage",
+    "admits_tool_start",
+    "approval_failure_note",
+    "approval_released",
+    "approval_settled",
+    "claim",
+    "claim_blocked",
+    "confirm_progress",
+    "departed",
+    "dispatch_failed",
+    "enqueue_initial",
+    "fail",
+    "finish",
+    "flush_owed_write",
+    "interactive_acknowledgement",
+    "owed_write_refused",
+    "owner_lost",
+    "pause",
+    "record_stop_button",
+    "redactions_done",
+    "release",
+    "removed_entity",
+    "replay_dropped",
+    "replay_superseded",
+    "resumed_in_place",
+    "sources_deleted",
+    "sources_settled_without_reply",
+    "span_left_behind",
+    "stop",
+    "stopped",
+    "suppress",
+    "write_acknowledged",
+    "write_ahead",
+    "write_failed",
+]
+
+
 # ---------------------------------------------------------------------------
 # Vocabulary
 
@@ -84,7 +147,7 @@ class Outcome(StrEnum):
 
 
 class WriteStage(StrEnum):
-    """The outbox stage of one durable write; the journal calls it ``DeliveryStage``.
+    """The outbox stage of one durable write.
 
     ``EDIT`` is a non-terminal durable write of an agent or team reply (a
     pause, or a note that keeps the reply's sources pending). It lives on a
@@ -119,6 +182,7 @@ class ApprovalFailureKind(StrEnum):
 
     ERROR = "error"
     USER_STOP = "user_stop"
+    SUPERSEDED_BY_EDIT = "superseded_by_edit"
     # A sync restart replaced the bot whose resume ran.
     RESTART = "restart"
     INTERRUPTED = "interrupted"
@@ -186,6 +250,8 @@ class OwedWrite:
     text: str | None = None
     # Structured ``io.mindroom.ai_run["error"]`` payload when the note reports an error.
     error_info: Mapping[str, Any] | None = None
+    # Attribution for a dispatch error, kept after settlement clears the source event payload.
+    silent_schedule: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,7 +341,15 @@ class CancelSpan:
     by_stop: bool = False
 
 
-type Effect = SettleSources | FenceApproval | CancelSpan
+@dataclass(frozen=True, slots=True)
+class SettleGoal:
+    """In the transaction: settle active work still bound to this reply."""
+
+    action: Literal["pause", "empty", "progress"]
+    reason: str = ""
+
+
+type Effect = SettleSources | FenceApproval | CancelSpan | SettleGoal
 
 
 @dataclass(frozen=True, slots=True)
@@ -1190,6 +1264,7 @@ class PauseWrite:
     stage: WriteStage | None
     # The span's last direct progress edit, which this durable write confirms.
     confirms: ProgressConfirmation | None = None
+    frozen_display: str | None = None
 
 
 def pause(
@@ -1222,7 +1297,8 @@ def pause(
     )
     row = None
     if write.stage is not None:
-        updated, row = _row(updated, span, write.stage, shown=write.shown)
+        shown = write.shown if write.frozen_display is None else write.frozen_display
+        updated, row = _row(updated, span, write.stage, shown=shown)
     if in_place:
         return Transition(outcome=Outcome.APPLIED, reply=updated, row=row)
     updated = _clear_current(updated, span.span_id)
@@ -1307,7 +1383,9 @@ def _approval_failed(
         or (reply.state is ReplyState.ACTIVE and (resumed or orphaned or approved_in_place))
     ):
         return _unchanged(Outcome.STALE, reply)
-    stopped_by_user = failure_kind is ApprovalFailureKind.USER_STOP or reply.unapplied_stop
+    stopped_by_user = (
+        failure_kind in {ApprovalFailureKind.USER_STOP, ApprovalFailureKind.SUPERSEDED_BY_EDIT} or reply.unapplied_stop
+    )
     state = ReplyState.CANCELLED if stopped_by_user else ReplyState.FAILED
     spans: tuple[Span, ...] = ()
     updated = reply
@@ -1394,6 +1472,7 @@ class StopFacts:
     receipt_order: int
     # The reply has a current span of the active generation that has not ended.
     span_live: bool
+    superseded_by_edit: bool = False
 
 
 def stop(reply: Reply, span: Span | None, facts: StopFacts, *, now_ns: int) -> Transition:  # noqa: PLR0911
@@ -1420,10 +1499,11 @@ def stop(reply: Reply, span: Span | None, facts: StopFacts, *, now_ns: int) -> T
         if reply.approval_id is None:
             return _unmodeled(recorded, unended, reason="stop_on_an_unheld_approval_reply", now_ns=now_ns)
         cancel = () if live is None else (CancelSpan(live.span_id, by_stop=True),)
+        cause = ApprovalFailureKind.SUPERSEDED_BY_EDIT if facts.superseded_by_edit else ApprovalFailureKind.USER_STOP
         return Transition(
             outcome=Outcome.APPLIED,
             reply=recorded,
-            effects=(FenceApproval(reply.approval_id, ApprovalFailureKind.USER_STOP), *cancel),
+            effects=(FenceApproval(reply.approval_id, cause), *cancel),
         )
     if live is not None:
         return Transition(outcome=Outcome.APPLIED, reply=recorded, effects=(CancelSpan(live.span_id, by_stop=True),))
@@ -1464,6 +1544,7 @@ def dispatch_failed(
     *,
     error_text: str,
     error_info: Mapping[str, Any] | None = None,
+    silent_schedule: Mapping[str, str] | None = None,
     now_ns: int,
 ) -> Transition:
     """A dispatch failed before or after a claim: the reply shows the error."""
@@ -1480,6 +1561,7 @@ def dispatch_failed(
         NoteKind.ERROR,
         error_text,
         error_info=dict(error_info) if error_info is not None else None,
+        silent_schedule=dict(silent_schedule) if silent_schedule is not None else None,
     )
     updated = _set_state(updated, ReplyState.FAILED, now_ns, owed_write=owed)
     return Transition(outcome=Outcome.APPLIED, reply=updated, spans=spans, effects=(SettleSources(reply.last_span_id),))

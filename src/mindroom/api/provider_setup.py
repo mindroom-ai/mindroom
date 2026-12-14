@@ -25,6 +25,16 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "ConnectProviderRequest",
+    "ConnectProviderResponse",
+    "MissingProviderKey",
+    "ProviderSetupStatus",
+    "connect_provider",
+    "get_provider_setup_status",
+    "router",
+]
+
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/provider-setup", tags=["provider-setup"])
@@ -105,7 +115,7 @@ async def _verify_provider_key(provider: _ConnectableProvider, api_key: str) -> 
     label = ROUTE_PROVIDERS[provider]
     url, headers = PROVIDER_KEY_CHECKS[provider].request(api_key)
     try:
-        async with httpx.AsyncClient(timeout=_KEY_CHECK_TIMEOUT_SECONDS) as client:
+        async with httpx.AsyncClient(timeout=_KEY_CHECK_TIMEOUT_SECONDS, follow_redirects=False) as client:
             response = await client.get(url, headers=headers)
     except httpx.HTTPError as exc:
         logger.warning("provider_key_check_unreachable", provider=provider, error_type=type(exc).__name__)
@@ -119,7 +129,7 @@ async def _verify_provider_key(provider: _ConnectableProvider, api_key: str) -> 
             status_code=400,
             detail=f"{label} rejected this API key. Check that you copied the whole key and that it is active.",
         )
-    if response.is_error:
+    if not response.is_success:
         logger.warning("provider_key_check_failed", provider=provider, status_code=response.status_code)
         raise HTTPException(
             status_code=502,

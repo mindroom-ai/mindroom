@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -17,6 +18,7 @@ from urllib.parse import urlparse
 import httpx
 import pytest
 from fastapi import HTTPException
+from fastapi.routing import iter_route_contexts
 from fastapi.testclient import TestClient
 
 import scripts.local_mindroom_provisioning_service as provisioning
@@ -116,10 +118,10 @@ ALICE_OPENID_HEADERS = {OPENID_TOKEN_HEADER: "openid-alice"}
 BOB_OPENID_HEADERS = {OPENID_TOKEN_HEADER: "openid-bob"}
 
 
-def _patch_openid_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+def _patch_openid_auth(monkeypatch: pytest.MonkeyPatch, *, server_name: str = "mindroom.chat") -> None:
     token_to_user = {
-        "openid-alice": "@alice:mindroom.chat",
-        "openid-bob": "@bob:mindroom.chat",
+        "openid-alice": f"@alice:{server_name}",
+        "openid-bob": f"@bob:{server_name}",
     }
 
     async def _fake_matrix_openid_userinfo(config: provisioning.ServiceConfig, openid_token: str) -> str:
@@ -1078,10 +1080,10 @@ def test_cli_device_pairing_messages_match_service_models(tmp_path: Path) -> Non
     calls: list[tuple[str, dict[str, object]]] = []
     post = _fake_transport([httpx.Response(200, json=_START), httpx.Response(200, json=_CONNECTED)], calls)
 
-    cli_connect.run_device_pairing(
+    cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
-        client_fingerprint=cli_connect.local_client_fingerprint(config_path=tmp_path / "config.yaml"),
+        client_fingerprint=cli_connect._local_client_fingerprint(config_path=tmp_path / "config.yaml"),
         announce=lambda _session: None,
         post_request=post,
         sleep=lambda _seconds: None,
@@ -1089,7 +1091,8 @@ def test_cli_device_pairing_messages_match_service_models(tmp_path: Path) -> Non
 
     (start_url, start_payload), (poll_url, poll_payload) = calls
     service_paths = {
-        route.path for route in provisioning.create_app(_service_config(tmp_path / "state.sqlite3")).routes
+        route.path
+        for route in iter_route_contexts(provisioning.create_app(_service_config(tmp_path / "state.sqlite3")).routes)
     }
     assert urlparse(start_url).path in service_paths
     assert urlparse(poll_url).path in service_paths
@@ -1114,7 +1117,7 @@ async def test_cli_register_agent_messages_match_service_models(
 
     real_async_client = httpx.AsyncClient
     monkeypatch.setattr(
-        matrix_provisioning.httpx,
+        httpx,
         "AsyncClient",
         lambda **kwargs: real_async_client(transport=httpx.MockTransport(_handle), **kwargs),
     )
@@ -1130,7 +1133,8 @@ async def test_cli_register_agent_messages_match_service_models(
 
     (request,) = requests
     service_paths = {
-        route.path for route in provisioning.create_app(_service_config(tmp_path / "state.sqlite3")).routes
+        route.path
+        for route in iter_route_contexts(provisioning.create_app(_service_config(tmp_path / "state.sqlite3")).routes)
     }
     assert request.url.path in service_paths
     payload = json.loads(request.content)
@@ -1201,7 +1205,9 @@ def test_device_pairing_happy_path(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         assert claimed_again.json()["detail"] == "Pair session already claimed"
 
         listed = client.get("/v1/local-mindroom/connections", headers=ALICE_OPENID_HEADERS)
-        assert [item["id"] for item in listed.json()["connections"]] == [body["client_id"]]
+        assert listed.status_code == 200
+        assert listed.headers["Cache-Control"] == "private, no-store"
+        assert listed.json() == {"connections": [body["connection"]], "desktop_pairing_shares": []}
 
 
 def test_device_pairing_credentials_register_agents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2728,3 +2734,224 @@ def test_homeserver_api_url_routes_all_server_calls_while_keeping_public_homeser
         ("POST", b"/_matrix/client/v3/register"),
         ("PUT", f"/_matrix/client/v3/profile/%40{username}%3Aexample.org/displayname".encode()),
     ]
+
+
+_SHARES_URL = "/v1/local-mindroom/desktop-pairing-shares"
+_CONNECTIONS_URL = "/v1/local-mindroom/connections"
+_SHARE_AUDIENCE = "https://mindroom.chat/local-mindroom/desktop-pairing-shares"
+
+
+def _linked_headers(paired: dict[str, str]) -> dict[str, str]:
+    return {
+        "X-Local-MindRoom-Client-Id": paired["client_id"],
+        "X-Local-MindRoom-Client-Secret": paired["client_secret"],
+    }
+
+
+def test_desktop_pairing_shares_require_linked_credentials(tmp_path: Path) -> None:
+    """There is no unlinked or browser-authenticated publication path."""
+    with TestClient(provisioning.create_app(_service_config(tmp_path / "state.sqlite3"))) as client:
+        assert client.put(_SHARES_URL, json={"shares": []}).status_code == 401
+
+
+def _share_payload(user_id: str, *recipients: str, proof: str = "example-proof") -> dict[str, object]:
+    return {"user_id": user_id, "openid_token": proof, "recipients": list(recipients or ("@bob:mindroom.chat",))}
+
+
+@pytest.mark.parametrize("namespace", ["ab12cd34", ""])
+def test_desktop_pairing_shares_are_exact_private_leases(  # noqa: PLR0915 - one linked-install lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    namespace: str,
+) -> None:
+    """Projected identities survive restart until cleared, expired, or revoked; they do not convey ownership."""
+    clock = _FrozenClock(monkeypatch)
+    path = tmp_path / "state.sqlite3"
+    config = _service_config(
+        path,
+        required_room="!lobby:mindroom.chat",
+        matrix_homeserver_api_url="https://matrix.example.test",
+    )
+    _patch_openid_auth(monkeypatch)
+    app = provisioning.create_app(config)
+    username = "mindroom_lark_blue" + (f"_{namespace}" if namespace else "")
+    agent_id = f"@{username}:mindroom.chat"
+    payload = {"shares": [_share_payload(agent_id, "@bob:mindroom.chat", "@alice:mindroom.chat")]}
+    expected = {
+        "connections": [],
+        "desktop_pairing_shares": [{"user_id": agent_id, "agent_name": "lark_blue", "namespace": namespace}],
+    }
+    real_client = httpx.AsyncClient
+    audience_binding = True
+    calls: list[str] = []
+
+    def matrix(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "matrix.example.test"
+        calls.append(request.url.path)
+        if request.url.path == "/_matrix/client/versions":
+            return httpx.Response(200, json={"unstable_features": {"io.mindroom.openid_audience": audience_binding}})
+        assert request.url.path == "/_matrix/federation/v1/openid/userinfo"
+        params = request.url.params
+        assert set(params) == {"io.mindroom.audience", "access_token"}  # No human-only room check.
+        assert params["io.mindroom.audience"] == _SHARE_AUDIENCE
+        match params["access_token"]:
+            case "example-proof":
+                return httpx.Response(200, json={"sub": agent_id})
+            case "wrong-subject":
+                return httpx.Response(200, json={"sub": "@mindroom_unrelated:mindroom.chat"})
+            case _:
+                return httpx.Response(401)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(matrix), **kw))
+    with TestClient(app) as client:
+        link = _pair_local_client(client)
+        headers = _linked_headers(link)
+    _set_connection_namespace(path, link["client_id"], namespace)
+    with TestClient(app) as client:
+        assert client.put(_SHARES_URL, headers=headers, json=payload).status_code == 204
+        assert client.get(_CONNECTIONS_URL, headers=BOB_OPENID_HEADERS).json() == expected
+        assert client.get(_CONNECTIONS_URL, headers=ALICE_OPENID_HEADERS).json()["desktop_pairing_shares"] == []
+        assert _check_agents(client, [username], BOB_OPENID_HEADERS).json() == {"owned_usernames": []}
+        assert _check_agents(client, [username]).json() == {"owned_usernames": [username]}
+        stored_shares = _stored_rows(path, "desktop_pairing_shares")
+        assert set(stored_shares[0]) == {
+            "connection_id",
+            "namespace",
+            "user_id",
+            "recipient_id",
+            "expires_at",
+        }
+        # The first entry may already have passed proof validation; the second failure rejects the whole replacement.
+        other_agent = f"@mindroom_wren{f'_{namespace}' if namespace else ''}:mindroom.chat"
+        rejected = {
+            "shares": [
+                _share_payload(agent_id, "@new:mindroom.chat"),
+                _share_payload(other_agent, proof="wrong-subject"),
+            ],
+        }
+        assert client.put(_SHARES_URL, headers=headers, json=rejected).status_code == 403
+        assert _stored_rows(path, "desktop_pairing_shares") == stored_shares
+        assert (
+            client.put(
+                _SHARES_URL,
+                headers=headers,
+                json={"shares": [_share_payload(agent_id, proof="expired")]},
+            ).status_code
+            == 403
+        )
+        audience_binding = False
+        assert client.put(_SHARES_URL, headers=headers, json=payload).status_code == 503
+        audience_binding = True
+        assert client.get(_CONNECTIONS_URL, headers=BOB_OPENID_HEADERS).json() == expected
+
+    with TestClient(app) as client:
+        assert client.get(_CONNECTIONS_URL, headers=BOB_OPENID_HEADERS).json() == expected
+        clock.advance(timedelta(minutes=6))
+        assert client.get(_CONNECTIONS_URL, headers=BOB_OPENID_HEADERS).json()["desktop_pairing_shares"] == []
+        assert client.put(_SHARES_URL, headers=headers, json=payload).status_code == 204
+        call_count = len(calls)
+        assert client.put(_SHARES_URL, headers=headers, json={"shares": []}).status_code == 204
+        assert len(calls) == call_count
+        assert client.get(_CONNECTIONS_URL, headers=BOB_OPENID_HEADERS).json()["desktop_pairing_shares"] == []
+        assert client.put(_SHARES_URL, headers=headers, json=payload).status_code == 204
+        url = f"{_CONNECTIONS_URL}/{link['client_id']}"
+        assert client.delete(url, headers=ALICE_OPENID_HEADERS).status_code == 200
+        assert client.put(_SHARES_URL, headers=headers, json=payload).status_code == 403
+        assert client.get(_CONNECTIONS_URL, headers=BOB_OPENID_HEADERS).json()["desktop_pairing_shares"] == []
+
+
+@pytest.mark.parametrize(
+    ("localpart", "namespace", "recipients", "status"),
+    [
+        ("mindroom_router", "", [], 403),
+        ("mindroom_router_ab12cd34", "ab12cd34", [], 403),
+        ("mindroom_wren_ab12cd34", "", [], 403),
+        ("mindroom_wren_gjkz2345", "", [], 403),
+        ("mindroom_wren_retired", "", [], 403),
+        ("mindroom_wren_ab12cd34", "bc23de45", [], 403),
+        ("mindroom_wren", "ab12cd34", [], 403),
+        ("mindroom_wren", "", ["@bob:example.org"], 422),
+        ("mindroom_wren", "", ["@bob*:mindroom.chat"], 422),
+        ("mindroom_wren", "", ["@mindroom_lark:mindroom.chat"], 422),
+        ("mindroom_wren", "", ["@bob:mindroom.chat"] * 2, 422),
+    ],
+)
+def test_desktop_share_rejects_out_of_scope_names_before_proof_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    localpart: str,
+    namespace: str,
+    recipients: list[str],
+    status: int,
+) -> None:
+    """Exemption is literal; even a valid proof cannot move an account outside its connection scope."""
+    _patch_openid_auth(monkeypatch)
+    path = tmp_path / "state.sqlite3"
+    app = provisioning.create_app(_service_config(path))
+    with TestClient(app) as client:
+        link = _pair_local_client(client)
+    _set_connection_namespace(path, link["client_id"], namespace)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO claimed_namespaces VALUES (?, ?)", ("retired", "@other:mindroom.chat"))
+
+    async def unexpected_proof(*_: object) -> None:
+        pytest.fail("request must not reach Matrix proof verification")
+
+    monkeypatch.setattr(provisioning, "_verify_desktop_share_proofs", unexpected_proof)
+    with TestClient(app) as client:
+        payload = {"shares": [_share_payload(f"@{localpart}:mindroom.chat", *recipients)]}
+        assert client.put(_SHARES_URL, headers=_linked_headers(link), json=payload).status_code == status
+
+
+def test_desktop_share_bounds_and_redacts_even_invalid_payloads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validation, size and rate failures don't reach the verifier or echo any proof."""
+    _patch_openid_auth(monkeypatch)
+    with TestClient(provisioning.create_app(_service_config(tmp_path / "state.sqlite3"))) as client:
+        link = _pair_local_client(client)
+        headers = _linked_headers(link)
+        share = _share_payload(f"@mindroom_wren_{link['namespace']}:mindroom.chat")
+        invalid = [
+            ({"shares": [{**share, "openid_token": {"bad": "example-proof"}}]}, 422),
+            ({"shares": [{**share, "unexpected": "example-proof"}]}, 422),
+            ({"shares": [share, share]}, 422),
+            ({"shares": [share] * 17}, 422),
+            ({"shares": [{**share, "openid_token": "example-proof" * 20000}]}, 413),
+        ]
+        for payload, status in invalid:
+            result = client.put(_SHARES_URL, headers=headers, json=payload)
+            assert result.status_code == status
+            assert "example-proof" not in result.text
+        for _ in range(5):
+            assert client.put(_SHARES_URL, headers=headers, json={"shares": []}).status_code == 204
+        assert client.put(_SHARES_URL, headers=headers, json={"shares": []}).status_code == 429
+
+
+def test_desktop_share_revocation_during_matrix_proof_cannot_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proof work must release the service lock; a concurrent revocation wins before the commit."""
+    _patch_openid_auth(monkeypatch)
+    app = provisioning.create_app(_service_config(tmp_path / "state.sqlite3"))
+    with TestClient(app) as client:
+        link = _pair_local_client(client)
+
+        async def matrix_proof(*_: object) -> None:
+            async with (
+                asyncio.timeout(3),
+                httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="https://provision.example.test") as api,
+            ):
+                response = await api.delete(f"{_CONNECTIONS_URL}/{link['client_id']}", headers=ALICE_OPENID_HEADERS)
+                assert response.status_code == 200
+
+        monkeypatch.setattr(provisioning, "_verify_desktop_share_proofs", matrix_proof)
+        response = client.put(
+            _SHARES_URL,
+            headers=_linked_headers(link),
+            json={"shares": [_share_payload(f"@mindroom_wren_{link['namespace']}:mindroom.chat")]},
+        )
+        assert response.status_code == 403
+        assert _stored_rows(tmp_path / "state.sqlite3", "desktop_pairing_shares") == []

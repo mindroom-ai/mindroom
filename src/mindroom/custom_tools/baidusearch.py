@@ -11,6 +11,8 @@ from baidusearch.baidusearch import search
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit, tool
 
+__all__ = ["BaiduSearchTools"]
+
 logger = get_logger(__name__)
 
 
@@ -42,10 +44,8 @@ class BaiduSearchTools(Toolkit):
     ) -> None:
         self.fixed_max_results = fixed_max_results
         self.fixed_language = fixed_language
-        self.headers = headers
-        self.proxy = proxy
-        self.timeout = timeout
-        self.debug = debug
+        # Retain constructor options accepted by existing configurations.
+        del headers, proxy, timeout, debug
 
         super().__init__(name="baidusearch")
         if not (all or enable_baidu_search):

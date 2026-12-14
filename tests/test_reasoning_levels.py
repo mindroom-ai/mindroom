@@ -15,7 +15,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.thread_summary.generation import _summary_provider
-from tests.conftest import load_config_yaml
+from tests.support.config_reload import load_config_yaml
 
 if TYPE_CHECKING:
     from pathlib import Path

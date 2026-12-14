@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import nio
 import pytest
@@ -25,11 +25,11 @@ from mindroom.entity_resolution import current_entity_id
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_invited_room
 from mindroom.matrix.personal_room_store import personal_room_record_path
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from tests.conftest import TEST_PASSWORD, make_matrix_client_mock
 from tests.contacts.test_tools import (
     BOB_ROOM,
     CAROL,
@@ -48,6 +48,8 @@ from tests.contacts.test_tools import (
     _stored,
     _terms,
 )
+from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.support.common import TEST_PASSWORD
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal
 
 if TYPE_CHECKING:
@@ -339,7 +341,7 @@ async def test_accept_kicks_off_requesting_agent_as_its_owner(tmp_path: Path) ->
         ORIGIN_THREAD,
         f"native:contacts:{record.id}",
         {ORIGINAL_SENDER_KEY: OWNER},
-        provenance=SYSTEM_OUTPUT,
+        provenance=UNRESTRICTED_OUTPUT,
         trigger_dispatch=True,
         mentions=[current_entity_id("mind_alice", paths).full_id],
     )
@@ -594,7 +596,7 @@ async def test_a_cancellation_during_the_store_write_keeps_the_contact_it_activa
     runtime = _runtime()
     record = await _pending(config, paths, runtime)
     writing, release = threading.Event(), threading.Event()
-    store = flow.update_contacts
+    store = update_contacts
 
     def slow_update(runtime_paths: RuntimePaths, change: Callable[[Any], Any]) -> Any:  # noqa: ANN401
         # The write that activates the contact comes once the room is named.
@@ -838,7 +840,7 @@ async def test_a_contact_room_is_never_kept_as_an_invited_room(
     await lifecycle.join_configured_rooms()
 
     assert lifecycle.invited_room_ids() == {ADHOC_ROOM}
-    lifecycle.deps.change_membership.assert_awaited_once_with(ADHOC_ROOM, "join")
+    lifecycle.deps.change_membership.assert_awaited_once_with(ADHOC_ROOM, "join", on_http_error=ANY)
 
 
 @pytest.mark.asyncio

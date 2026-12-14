@@ -7,22 +7,18 @@ acknowledgement belong to matrix/durable_ingestion.py.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Protocol, cast
 
 import nio
 
-from mindroom.constants import ROUTE_EVENT_TYPE, ROUTE_REVISION_KEY, SILENT_SCHEDULE_EVENT_TYPE
-from mindroom.event_journal import (
-    EventClass,
-    EventKind,
-    InboundEvent,
-    ProjectedEvent,
-    thread_root,
-)
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.projection import ProjectedEvent, thread_root
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.event_types import (
     CALL_MEMBER_EVENT_TYPE,
+    POLL_START_EVENT_TYPES,
     RTC_NOTIFICATION_EVENT_TYPE,
     WORKFLOW_ANSWER_EVENT_TYPE,
     WORKFLOW_CONTROL_EVENT_TYPE,
@@ -33,15 +29,24 @@ from mindroom.matrix.media import (
     is_encrypted_media_event_source,
     parse_matrix_media_event_source,
 )
+from mindroom.matrix.polls import parse_poll_start_event_content
 from mindroom.matrix.transport_progress import is_transport_progress_revision, is_unfinished_reply
+from mindroom.matrix_content_keys import (
+    ROUTE_EVENT_TYPE,
+    ROUTE_REVISION_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    is_member_notification,
+)
 from mindroom.matrix_identifiers import has_agent_username, storable_matrix_id
 from mindroom.router.route_event import ROUTE_CONTENT_FORBIDDEN_KEYS, ROUTE_SOURCE_MARKS
 from mindroom.tool_system.events import tool_markers_in_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
-    from mindroom.event_journal import JournalEvent
+    from mindroom.event_journal.models import JournalEvent
+
+__all__ = ["TEXTUAL_MESSAGE_EVENT_TYPE", "JournalCorruptionError", "ingestion_timeline_views", "parse_journal_event"]
 
 logger = get_logger(__name__)
 
@@ -58,6 +63,7 @@ _UNKNOWN_EVENT_KINDS = {
     _BACKGROUND_JOB_CANCEL_EVENT_TYPE: EventKind.JOB_CANCEL,
     WORKFLOW_CONTROL_EVENT_TYPE: EventKind.WORKFLOW_CONTROL,
     WORKFLOW_ANSWER_EVENT_TYPE: EventKind.WORKFLOW_ANSWER,
+    **dict.fromkeys(POLL_START_EVENT_TYPES, EventKind.MESSAGE),
 }
 # Kinds only an account MindRoom manages may send; anyone else's is settled without work.
 _MANAGED_SENDER_KINDS = frozenset({EventKind.SCHEDULE_TRIGGER, EventKind.ROUTE})
@@ -145,6 +151,11 @@ def _happened_while_member(provenance: nio.TimelineEventProvenance) -> bool:
     return provenance is not nio.TimelineEventProvenance.HISTORY
 
 
+def _is_member_notification(content: Mapping[str, object]) -> bool:
+    new = content.get("m.new_content")
+    return is_member_notification(content) or (isinstance(new, Mapping) and is_member_notification(new))
+
+
 def _event_class_for(
     provenance: nio.TimelineEventProvenance,
     event: nio.Event,
@@ -169,6 +180,8 @@ def _event_class_for(
 
     That subsumes the narrower rule this used to carry for this bot's own
     stream frames: those are notices, so they are covered by being notices.
+
+    Member notifications are context-only regardless of sender, but use push-capable message types.
 
     A msgtype nio could not type is another exception, for a plainer reason:
     `RoomMessageUnknown` carries no `body`, so there is no utterance for a turn
@@ -195,11 +208,13 @@ def _event_class_for(
     changes the room itself, and its handlers must see that change whoever
     wrote its content.
     """
-    if not _happened_while_member(provenance):
+    if event.source.get("type") in POLL_START_EVENT_TYPES or not _happened_while_member(provenance):
         return EventClass.CONTEXT_ONLY
     if isinstance(event, nio.RoomMessageNotice | nio.RoomMessageUnknown):
         return EventClass.CONTEXT_ONLY
     content = event.source.get("content")
+    if kind in {EventKind.MESSAGE, EventKind.MEDIA} and isinstance(content, dict) and _is_member_notification(content):
+        return EventClass.CONTEXT_ONLY
     if isinstance(event, TEXTUAL_MESSAGE_EVENT_TYPE) and is_unfinished_reply(content or {}):
         return EventClass.CONTEXT_ONLY
     if (
@@ -276,6 +291,9 @@ def _projected_event(
     """
     if kind not in _PROJECTED_KINDS:
         return None
+    event_type = event.source.get("type")
+    if not isinstance(event_type, str):
+        return None
     content = event.source.get("content")
     content = content if isinstance(content, dict) else {}
     # _ingested_kind checked the redaction target. Room version 11 moved `redacts` into
@@ -292,7 +310,11 @@ def _projected_event(
         replaces_event_id=None,
         redacts_event_id=redacts,
         transaction_id=event.transaction_id,
+        event_type=event_type,
     )
+    if event_type in POLL_START_EVENT_TYPES:
+        # Preserve wire content in content_json. The visible read renders the structured poll body.
+        return projected if parse_poll_start_event_content(content, event_type) else None
     if is_transport_progress_revision(projected, self_sender=self_sender):
         return None
     return projected
@@ -328,7 +350,11 @@ def ingestion_timeline_views(
 ) -> tuple[InboundEvent, ProjectedEvent | None] | None:
     """Classify one durable timeline input, or return its compatibility fate."""
     message = "Unsupported ingestion event"
-    if isinstance(content := source.get("content"), dict) and has_agent_username(source.get("sender")):
+    if (
+        source.get("type") not in POLL_START_EVENT_TYPES
+        and isinstance(content := source.get("content"), dict)
+        and has_agent_username(source.get("sender"))
+    ):
         source = {**source, "content": tool_markers_in_text(cast("dict[str, object]", content))}
     parsed = parse_matrix_media_event_source(source) if is_encrypted_media_event_source(source) else None
     if not isinstance(parsed, MATRIX_MEDIA_EVENT_TYPES):

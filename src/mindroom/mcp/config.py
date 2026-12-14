@@ -10,6 +10,18 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import OptionalNonBlankStr  # noqa: TC001
 
+__all__ = [
+    "MCPOAuthConfig",
+    "MCPServerConfig",
+    "MCPTransport",
+    "mcp_oauth_bridge_function_names",
+    "normalize_mcp_server_id",
+    "normalize_mcp_tool_name_filter",
+    "resolved_mcp_tool_prefix",
+    "validate_mcp_agent_overrides",
+    "validate_mcp_function_name",
+]
+
 MCPTransport = Literal["stdio", "sse", "streamable-http"]
 _MCPOAuthDiscoveryMode = Literal["auto", "manual"]
 _MCPOAuthTokenEndpointAuthMethod = Literal["none", "client_secret_post", "client_secret_basic"]
@@ -42,6 +54,15 @@ def validate_mcp_function_name(value: str, *, subject: str) -> str:
         msg = f"{subject} must contain only letters, numbers, underscores, and dashes"
         raise ValueError(msg)
     return value
+
+
+def normalize_mcp_tool_name_filter(value: list[str] | str | None) -> list[str] | None:
+    """Normalize filter values passed from tool config and runtime overrides."""
+    if value is None:
+        return None
+    parts = value.replace("\n", ",").split(",") if isinstance(value, str) else value
+    normalized = [part.strip() for part in parts if part.strip()]
+    return normalized or None
 
 
 def _validate_mcp_tool_filter_overlap(include_tools: list[str], exclude_tools: list[str], *, message: str) -> None:
@@ -92,6 +113,16 @@ class MCPOAuthConfig(BaseModel):
         default=True,
         description="Whether a client may be obtained automatically, by dynamic registration or client ID metadata document",
     )
+    # Keep existing timed grant hashes unchanged in the default registration mode.
+    client_registration: Literal["auto", "dcr", "cimd"] = Field(
+        default="auto",
+        exclude_if=lambda value: value == "auto",
+        description=(
+            "Automatic client setup: auto prefers dynamic client registration (DCR) and uses a client ID metadata "
+            "document (CIMD) only without a registration endpoint; dcr or cimd requires that method. "
+            "An operator-configured client takes precedence."
+        ),
+    )
     token_endpoint_auth_method: _MCPOAuthTokenEndpointAuthMethod = Field(
         default="none",
         description="OAuth token endpoint client authentication method",
@@ -106,6 +137,19 @@ class MCPOAuthConfig(BaseModel):
     )
     client_config_services: list[str] = Field(default_factory=list, description="Provider-specific client config")
     shared_client_config_services: list[str] = Field(default_factory=list, description="Shared client config services")
+
+    @model_validator(mode="after")
+    def validate_client_registration(self) -> Self:
+        """Require settings compatible with the selected client registration mode."""
+        if self.client_registration != "auto" and not self.dynamic_client_registration:
+            msg = f"client_registration: {self.client_registration} requires dynamic_client_registration: true"
+            raise ValueError(msg)
+        if self.client_registration == "cimd" and (
+            self.discovery != "auto" or self.token_endpoint_auth_method != "none"  # noqa: S105
+        ):
+            msg = "client_registration: cimd requires discovery: auto and token_endpoint_auth_method: none"
+            raise ValueError(msg)
+        return self
 
     @field_validator("provider_id")
     @classmethod
@@ -175,6 +219,13 @@ class MCPServerConfig(BaseModel):
             "cluster-internal service; loopback, link-local and cloud metadata addresses stay blocked"
         ),
     )
+    allow_loopback: bool = Field(
+        default=False,
+        description=(
+            "Let a remote server's URL reach loopback (localhost, *.localhost, 127.0.0.0/8, ::1), such as a local "
+            "sidecar; private networks require a separate opt-in, and link-local and cloud metadata stay blocked"
+        ),
+    )
     headers: dict[str, str] = Field(
         default_factory=dict,
         description="HTTP headers for remote transports",
@@ -185,7 +236,14 @@ class MCPServerConfig(BaseModel):
     include_tools: list[str] = Field(default_factory=list, description="Optional remote tool allowlist")
     exclude_tools: list[str] = Field(default_factory=list, description="Optional remote tool denylist")
     startup_timeout_seconds: float = Field(default=20.0, gt=0, description="Startup timeout")
-    call_timeout_seconds: float = Field(default=120.0, gt=0, description="Default call timeout")
+    call_timeout_seconds: float = Field(default=300.0, gt=0, description="Default call timeout")
+    close_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        strict=True,
+        allow_inf_nan=False,
+        description="Close timeout",
+    )
     max_concurrent_calls: int = Field(default=1, ge=1, description="Maximum concurrent calls")
     auto_reconnect: bool = Field(default=True, description="Whether to reconnect automatically")
 
@@ -217,6 +275,9 @@ class MCPServerConfig(BaseModel):
             raise ValueError(msg)
         if self.allow_private_network:
             msg = "stdio MCP servers do not allow allow_private_network"
+            raise ValueError(msg)
+        if self.allow_loopback:
+            msg = "stdio MCP servers do not allow allow_loopback"
             raise ValueError(msg)
         if self.auth is not None:
             msg = "OAuth-backed MCP servers require remote HTTP transport"

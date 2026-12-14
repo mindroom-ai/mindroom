@@ -4,24 +4,31 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from typing import cast
 
 import pytest
 
+from mindroom.custom_tools.desktop import _DESKTOP_CONTROL_PARAMETERS, _action_parameters, _AppArguments
+from mindroom.desktop.accessibility import InputDestination
+from mindroom.desktop.gui_actions import execute_fallback_control, execute_semantic_control
 from mindroom.desktop.protocol import (
-    BATCH_STEP_ACTIONS,
+    _BATCH_STEP_ACTIONS,
+    _MAX_BATCH_TOTAL_WAIT_MS,
     DEFAULT_WAIT_FOR_TIMEOUT_MS,
     DESKTOP_APP_ACTIONS,
     DESKTOP_APP_CONTROL_ACTIONS,
     DESKTOP_CONTROL_ACTIONS,
     DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE,
     DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
+    DESKTOP_GUI_CONTROL_ACTIONS,
+    DESKTOP_NATIVE_CONTROL_ACTIONS,
     DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
     DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE,
+    DESKTOP_SEMANTIC_CONTROL_ACTIONS,
     DESKTOP_SETUP_OFFER_EVENT_TYPE,
     DESKTOP_SETUP_REQUEST_EVENT_TYPE,
     MAX_BATCH_STEP_WAIT_MS,
     MAX_BATCH_STEPS,
-    MAX_BATCH_TOTAL_WAIT_MS,
     MAX_COMMAND_TTL_MS,
     MAX_SETTLE_MS,
     MAX_SHELL_OUTPUT_BYTES,
@@ -35,11 +42,13 @@ from mindroom.desktop.protocol import (
     DesktopPairingClaim,
     DesktopPairingConfirm,
     DesktopPairingConfirmed,
+    DesktopPairingMetadata,
     DesktopProtocolError,
     DesktopResponse,
     DesktopSetupDescriptor,
     DesktopSetupOffer,
     DesktopSetupRequest,
+    DesktopTargetedDeviceRequest,
     EncryptedDesktopMedia,
     desktop_app_state_options,
     desktop_full_state,
@@ -49,8 +58,11 @@ from mindroom.desktop.protocol import (
     desktop_wait_for_timeout_ms,
     desktop_wait_state,
     desktop_window_id,
+    normalize_gui_control_action,
     validate_batch_steps,
 )
+from tests.desktop_helpers import APP_ID, FakeProvider
+from tests.desktop_helpers import _command as _helper_command
 
 
 def test_native_setup_descriptor_preserves_exact_pairing_scope() -> None:
@@ -160,6 +172,7 @@ def test_browser_commands_share_the_pinned_desktop_wire_protocol(action: str) ->
     ("field", "value", "match"),
     [
         ("action", "shell", "Unsupported desktop action"),
+        ("action", "check_direct_capture", "Unsupported desktop action"),
         ("sequence", -1, "non-negative"),
         ("expires_at_ms", 1_000, "TTL"),
         ("expires_at_ms", 1_000 + MAX_COMMAND_TTL_MS + 1, "TTL"),
@@ -406,7 +419,11 @@ def test_olm_pairing_confirm_and_status_responses_round_trip_and_validate() -> N
     )
     confirm_content = confirm.to_content()
     assert confirm_content["v"] == 1
+    assert "multi_computer" not in confirm_content
     assert DesktopPairingConfirm.from_content(confirm_content) == confirm
+    multi = replace(confirm, multi_computer=True)
+    assert multi.to_content()["multi_computer"] is True
+    assert DesktopPairingConfirm.from_content(multi.to_content()) == multi
     for change in (
         {"v": 2},
         {"nonce": "   "},
@@ -415,9 +432,14 @@ def test_olm_pairing_confirm_and_status_responses_round_trip_and_validate() -> N
         {"verification": "v" * 65},
         {"device_id": "d" * 257},
         {"device_ed25519": "k" * 257},
+        {"multi_computer": "true"},
+        {"multi_computer": 1},
+        {"multi_computer": None},
     ):
         with pytest.raises(DesktopProtocolError):
             DesktopPairingConfirm.from_content({**confirm_content, **change})
+    with pytest.raises(DesktopProtocolError, match="label cannot start with 'pair:'"):
+        DesktopPairingConfirm.from_content({**confirm_content, "label": " PaIr:desk "})
 
     for cls in (DesktopPairingConfirmed, DesktopDisconnectConfirmed):
         ok_reply = cls(nonce=nonce, agent_name="computer", ok=True)
@@ -553,8 +575,8 @@ def test_app_state_filter_options_validation() -> None:
         root_ref="a1b2c3d4",
         include_bounds=True,
     )
-    assert options.is_filtered is True
-    assert desktop_app_state_options("get_app_state", {"include_bounds": True}).is_filtered is False
+    assert options._is_filtered is True
+    assert desktop_app_state_options("get_app_state", {"include_bounds": True})._is_filtered is False
     assert desktop_app_state_options("screenshot", {}) == DesktopAppStateOptions()
 
     for action, params, mode, pattern in (
@@ -597,8 +619,8 @@ def test_full_state_validation() -> None:
 
 def test_validate_batch_steps_normalizes_valid_steps_and_enforces_limits() -> None:
     """Every allowed batch step validates and defaults cleanly; disallowed actions, keys, and waits fail closed."""
-    assert "batch" not in BATCH_STEP_ACTIONS
-    assert "launch_app" not in BATCH_STEP_ACTIONS
+    assert "batch" not in _BATCH_STEP_ACTIONS
+    assert "launch_app" not in _BATCH_STEP_ACTIONS
     normalized = validate_batch_steps(
         [
             {"action": "click_element", "element_ref": "ref-0"},
@@ -651,12 +673,12 @@ def test_validate_batch_steps_normalizes_valid_steps_and_enforces_limits() -> No
         (
             [{"action": "wait", "ms": 2_000}, {"action": "wait", "ms": 1_001}],
             0,
-            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+            f"exceed {_MAX_BATCH_TOTAL_WAIT_MS}ms",
         ),
         (
             [{"action": "wait", "ms": 2_000}],
             1_001,
-            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+            f"exceed {_MAX_BATCH_TOTAL_WAIT_MS}ms",
         ),
         (
             [
@@ -664,13 +686,221 @@ def test_validate_batch_steps_normalizes_valid_steps_and_enforces_limits() -> No
                 {"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10, "duration_ms": 1_001},
             ],
             0,
-            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+            f"exceed {_MAX_BATCH_TOTAL_WAIT_MS}ms",
         ),
         (
             [{"action": "drag", "start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10}, {"action": "wait", "ms": 2_000}],
             501,
-            f"exceed {MAX_BATCH_TOTAL_WAIT_MS}ms",
+            f"exceed {_MAX_BATCH_TOTAL_WAIT_MS}ms",
         ),
     ):
         with pytest.raises(DesktopProtocolError, match=pattern):
             validate_batch_steps(bad_steps, settle_ms=settle_ms)
+
+
+_CONTRACT_VALID_CASES: tuple[tuple[str, dict[str, object], dict[str, object]], ...] = (
+    ("click_element", {"element_index": 0}, {"element_index": 0}),
+    (
+        "click_element",
+        {"element_index": 0, "click_count": 3, "modifiers": ["Command", "Option"]},
+        {"element_index": 0, "click_count": 3, "modifiers": ["cmd", "alt"]},
+    ),
+    ("set_value", {"element_index": 1, "value": ""}, {"element_index": 1, "value": ""}),
+    (
+        "scroll_element",
+        {"element_index": 2, "direction": "down"},
+        {"element_index": 2, "direction": "down", "pages": 1},
+    ),
+    (
+        "perform_action",
+        {"element_index": 0, "action_name": "AXPress"},
+        {"element_index": 0, "action_name": "AXPress"},
+    ),
+    ("select_text", {"element_index": 0, "text": "Save"}, {"element_index": 0, "text": "Save"}),
+    (
+        "select_text",
+        {"element_index": 0, "start": 0, "end": 5},
+        {"element_index": 0, "start": 0, "end": 5},
+    ),
+    (
+        "select_text",
+        {"element_index": 0, "start": 3, "end": 3},
+        {"element_index": 0, "start": 3, "end": 3},
+    ),
+    ("click", {"x": 10, "y": 20}, {"x": 10, "y": 20, "button": "left"}),
+    (
+        "click",
+        {"x": 10, "y": 20, "button": "right", "click_count": 2, "modifiers": ["Shift"]},
+        {"x": 10, "y": 20, "button": "right", "click_count": 2, "modifiers": ["shift"]},
+    ),
+    ("double_click", {"x": 10, "y": 20}, {"x": 10, "y": 20, "button": "left"}),
+    ("hover", {"x": 50, "y": 60}, {"x": 50, "y": 60}),
+    (
+        "drag",
+        {"start_x": 1, "start_y": 2, "end_x": 3, "end_y": 4},
+        {"start_x": 1, "start_y": 2, "end_x": 3, "end_y": 4, "duration_ms": 500},
+    ),
+    ("type_text", {"text": "hello"}, {"text": "hello"}),
+    ("type_text", {"element_index": 0, "text": "line1\nline2"}, {"element_index": 0, "text": "line1\nline2"}),
+    ("paste", {"text": "a\nb\tc"}, {"text": "a\nb\tc", "format": "text"}),
+    (
+        "paste",
+        {"element_index": 0, "text": "**bold**", "format": "md"},
+        {"element_index": 0, "text": "**bold**", "format": "md"},
+    ),
+    ("scroll", {"element_index": 2}, {"element_index": 2}),
+    ("scroll", {"element_index": 2, "direction": "up"}, {"element_index": 2, "direction": "up", "pages": 1}),
+    ("scroll", {"direction": "down"}, {"direction": "down", "pages": 1}),
+    ("scroll", {"direction": "up", "pages": 2, "x": 5, "y": 6}, {"direction": "up", "pages": 2, "x": 5, "y": 6}),
+    ("keypress", {"keys": ["Return"]}, {"keys": ["return"]}),
+    (
+        "keypress",
+        {"element_index": 0, "keys": ["Command", "A"]},
+        {"element_index": 0, "keys": ["command", "a"]},
+    ),
+)
+
+_CONTRACT_INVALID_CASES: tuple[tuple[str, dict[str, object]], ...] = (
+    ("select_text", {"element_index": 0}),
+    ("select_text", {"element_index": 0, "text": "hi", "start": 0, "end": 2}),
+    ("select_text", {"element_index": 0, "text": "hi", "start": 0}),
+    ("select_text", {"element_index": 0, "start": 0}),
+    ("select_text", {"element_index": 0, "end": 4}),
+    ("select_text", {"element_index": 0, "start": 5, "end": 2}),
+    ("select_text", {"element_index": 0, "start": -1, "end": 2}),
+    ("select_text", {"element_index": 0, "text": ""}),
+    ("scroll", {"element_index": 0, "pages": 2}),
+    ("scroll", {"element_index": 0, "x": 10, "y": 20}),
+    ("scroll", {"element_index": 0, "direction": "down", "x": 10}),
+    ("scroll", {"direction": "down", "x": 10}),
+    ("scroll", {"direction": "down", "y": 20}),
+    ("scroll", {"pages": 2}),
+    ("scroll", {"direction": "diagonal"}),
+    ("scroll", {"direction": "down", "pages": 11}),
+    ("scroll", {"direction": "down", "x": 1001, "y": 0}),
+    ("click_element", {"element_index": 0, "click_count": 4}),
+    ("click_element", {"element_index": 0, "click_count": True}),
+    ("click_element", {"element_index": 0, "modifiers": ["cmd", "command"]}),
+    ("click_element", {"element_index": 0, "modifiers": ["super"]}),
+    ("click_element", {"element_index": 0, "x": 10}),
+    ("click", {"x": 10, "y": 20, "button": "back"}),
+    ("click", {"x": 1001, "y": 20}),
+    ("hover", {"x": 10, "y": 20, "button": "right"}),
+    ("drag", {"start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10, "duration_ms": 50}),
+    ("drag", {"start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10, "duration_ms": True}),
+    ("type_text", {"text": "line1\nline2"}),
+    ("type_text", {"text": "bad\ttext"}),
+    ("paste", {"text": "bad\x00char"}),
+    ("paste", {"text": "ok", "format": "rtf"}),
+    ("keypress", {"keys": ["command", "tab"]}),
+)
+
+
+def _standalone_args(raw: dict[str, object]) -> _AppArguments:
+    kwargs: dict[str, object] = {"app": APP_ID, "state_id": "s1"}
+    for key, value in raw.items():
+        kwargs["paste_format" if key == "format" else key] = value
+    return _AppArguments(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_gui_control_action_contract_matches_across_standalone_batch_and_helper() -> None:
+    """Standalone tool, batch step, and gui_actions execution share identical normalization and rejection rules."""
+    assert set(_BATCH_STEP_ACTIONS) - {"wait", "wait_for"} == set(DESKTOP_GUI_CONTROL_ACTIONS)
+    assert len(DESKTOP_GUI_CONTROL_ACTIONS) == 13
+
+    properties = cast("dict[str, dict[str, object]]", _DESKTOP_CONTROL_PARAMETERS["properties"])
+    step_schema = cast("dict[str, dict[str, object]]", properties["steps"]["items"])
+    step_properties = step_schema["properties"]
+    assert properties["action"]["enum"] == list(DESKTOP_NATIVE_CONTROL_ACTIONS)
+    assert cast("dict[str, object]", step_properties["action"])["enum"] == list(_BATCH_STEP_ACTIONS)
+
+    for action, raw, expected in _CONTRACT_VALID_CASES:
+        assert raw.keys() <= properties.keys() & step_properties.keys()
+        assert normalize_gui_control_action(action, raw) == expected
+        assert _action_parameters(action, _standalone_args(raw)) == {"app": APP_ID, "state_id": "s1", **expected}
+        assert validate_batch_steps([{"action": action, **raw}]) == [{"action": action, **expected}]
+
+        provider = FakeProvider()
+        runner = execute_semantic_control if action in DESKTOP_SEMANTIC_CONTROL_ACTIONS else execute_fallback_control
+        cmd = _helper_command(action, parameters={"app": APP_ID, "state_id": "s1", **raw})
+        await runner(provider, cmd, destination=InputDestination(APP_ID, "s1"))
+        assert len(provider.calls) == 1
+        assert provider.calls[0][0] == action
+
+    # element_ref works identically on standalone and batch (including control chars in element-targeted type_text).
+    for action, raw in (
+        ("click_element", {"element_ref": "ref-0"}),
+        ("scroll", {"element_ref": "ref-1"}),
+        ("type_text", {"element_ref": "ref-2", "text": "line1\nline2"}),
+    ):
+        assert normalize_gui_control_action(action, raw) == raw
+        assert _action_parameters(action, _standalone_args(raw)) == {"app": APP_ID, "state_id": "s1", **raw}
+        assert validate_batch_steps([{"action": action, **raw}]) == [{"action": action, **raw}]
+
+    # Wire-default invariants: standalone omits default click_count=1/modifiers=[], while explicit batch keys stay.
+    assert _action_parameters(
+        "click_element",
+        _AppArguments(app=APP_ID, state_id="s1", element_index=0, click_count=1, modifiers=[]),
+    ) == {"app": APP_ID, "state_id": "s1", "element_index": 0}
+    assert _action_parameters(
+        "click",
+        _AppArguments(app=APP_ID, state_id="s1", x=10, y=20, click_count=1, modifiers=[]),
+    ) == {"app": APP_ID, "state_id": "s1", "x": 10, "y": 20, "button": "left"}
+    assert validate_batch_steps([{"action": "click_element", "element_index": 0}]) == [
+        {"action": "click_element", "element_index": 0},
+    ]
+    assert validate_batch_steps(
+        [{"action": "click_element", "element_index": 0, "click_count": 1, "modifiers": []}],
+    ) == [{"action": "click_element", "element_index": 0, "click_count": 1, "modifiers": []}]
+
+    for action, raw in _CONTRACT_INVALID_CASES:
+        with pytest.raises(DesktopProtocolError):
+            normalize_gui_control_action(action, raw)
+        with pytest.raises(DesktopProtocolError):
+            _action_parameters(action, _standalone_args(raw))
+        with pytest.raises(DesktopProtocolError):
+            validate_batch_steps([{"action": action, **raw}])
+        provider = FakeProvider()
+        runner = execute_semantic_control if action in DESKTOP_SEMANTIC_CONTROL_ACTIONS else execute_fallback_control
+        cmd = _helper_command(action, parameters={"app": APP_ID, "state_id": "s1", **raw})
+        with pytest.raises(DesktopProtocolError):
+            await runner(provider, cmd, destination=InputDestination(APP_ID, "s1"))
+        assert provider.calls == []
+
+
+def test_pairing_metadata_is_additive_and_sanitized() -> None:
+    """Old payloads still parse; new optional display strings are bounded and cannot carry control characters."""
+    old = DesktopPairingClaim("code").to_content()
+    claim = DesktopPairingClaim.from_content(
+        {**old, "hostname": " mac.local ", "platform": "darwin", "label": "Desk", "computer_name": "unused"},
+    )
+    assert "computer_name" not in claim.to_content()
+    assert claim.metadata == DesktopPairingMetadata(label="Desk", hostname="mac.local", platform="darwin")
+    for invalid in ("a\nb", "a" * 256, 1, "  "):
+        with pytest.raises(DesktopProtocolError, match="hostname"):
+            DesktopPairingClaim.from_content({**old, "hostname": invalid})
+    with pytest.raises(DesktopProtocolError, match="label cannot start with 'pair:'"):
+        DesktopPairingClaim.from_content({**old, "label": " PaIr:desk "})
+    assert DesktopPairingClaim.from_content({**old, "hostname": "pair:desk", "platform": "pair:mac"}).metadata == (
+        DesktopPairingMetadata(hostname="pair:desk", platform="pair:mac")
+    )
+
+
+def test_targeted_disconnect_has_a_distinct_version_and_rename_requires_label_field() -> None:
+    """Old disconnect parsers must never accept a targeted payload, and null explicitly clears a label."""
+    request = DesktopTargetedDeviceRequest("nonce-test-0123456", "code", "DEVICE", "Ref_1")
+    content = request.to_content()
+    assert DesktopTargetedDeviceRequest.from_content(content) == request
+    with pytest.raises(DesktopProtocolError, match="version"):
+        DesktopDisconnectRequest.from_content(content)
+    for fields in ({"device_id": " "}, {"pairing_ref": "invalid.ref"}, {"pairing_ref": None}):
+        with pytest.raises(DesktopProtocolError):
+            DesktopTargetedDeviceRequest.from_content({**content, **fields})
+    rename = request.to_content(update_label=True)
+    assert DesktopTargetedDeviceRequest.from_content(rename, update_label=True) == request
+    with pytest.raises(DesktopProtocolError, match="label cannot start with 'pair:'"):
+        DesktopTargetedDeviceRequest.from_content({**rename, "label": " PaIr:desk "}, update_label=True)
+    del rename["label"]
+    with pytest.raises(DesktopProtocolError, match="missing label"):
+        DesktopTargetedDeviceRequest.from_content(rename, update_label=True)

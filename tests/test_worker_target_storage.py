@@ -16,7 +16,7 @@ from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement
-from tests.conftest import bind_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable

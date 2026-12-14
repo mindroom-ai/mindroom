@@ -17,7 +17,7 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
-from mindroom.event_journal import (
+from mindroom.event_journal.models import (
     DepartureSource,
     EventClass,
     EventKind,
@@ -25,7 +25,7 @@ from mindroom.event_journal import (
     IngestionRecordAdmission,
     IngestionRecordDisposition,
 )
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_reply_grant_call_effects import _Calls
 
 if TYPE_CHECKING:
@@ -55,6 +55,9 @@ class _Bot:
 
     def schedule_pending_invite_reconciliation(self) -> None:
         self.calls.log.append((self.name, "invites"))
+
+    def personal_room_reply_memberships_published(self, live_join: tuple[str, str] | None = None) -> None:
+        """Ignore personal-room onboarding in this fake."""
 
     async def revoke_reply_authorized_calls(self) -> None:
         if self.failures:

@@ -16,6 +16,7 @@ from mindroom.tool_system import plugin_imports
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.registry import builtin_tool_registry
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 runner = CliRunner()
 
 
@@ -70,7 +71,7 @@ def _valid_plugin(root: Path) -> Path:
                 "    del ctx\n"
             ),
             "oauth.py": (
-                "from mindroom.oauth import OAuthProvider\n"
+                "from mindroom.oauth.providers import OAuthProvider\n"
                 "def register_oauth_providers(settings, runtime_paths):\n"
                 "    assert settings == {}\n"
                 "    assert runtime_paths.process_env == {}\n"
@@ -90,12 +91,19 @@ def _valid_plugin(root: Path) -> Path:
     )
 
 
+def test_check_plugin_discovers_live_test_plugin_hooks() -> None:
+    """The repository's live-test plugin loads and exposes both tool interception hooks."""
+    result = check_plugin(REPO_ROOT / "test_plugin")
+
+    assert result.hook_names == ("decline_secret_read_file", "record_tool_outcome")
+
+
 def test_check_plugin_validates_all_registration_surfaces_and_restores_state(tmp_path: Path) -> None:
     """One check should exercise tools, hooks, OAuth, and skills without leaking state."""
     plugin_root = _valid_plugin(tmp_path / "plugin")
     original_tool_metadata = dict(builtin_tool_registry().entries)
     published = plugins_module._PUBLISHED
-    original_module_import_cache = plugin_imports._MODULE_IMPORT_CACHE.copy()
+    original_module_import_cache = plugin_imports.MODULE_IMPORT_CACHE.copy()
     original_synthetic_modules = {name for name in sys.modules if name.startswith("mindroom_plugin_")}
 
     result = check_plugin(plugin_root)
@@ -106,7 +114,7 @@ def test_check_plugin_validates_all_registration_surfaces_and_restores_state(tmp
     assert result.skill_directories == ("skills",)
     assert original_tool_metadata == dict(builtin_tool_registry().entries)
     assert plugins_module._PUBLISHED is published
-    assert original_module_import_cache == plugin_imports._MODULE_IMPORT_CACHE
+    assert original_module_import_cache == plugin_imports.MODULE_IMPORT_CACHE
     assert {name for name in sys.modules if name.startswith("mindroom_plugin_")} == original_synthetic_modules
 
 
@@ -447,12 +455,41 @@ def test_plugins_check_cli_prints_compatibility_as_json(tmp_path: Path) -> None:
         "skills": ["skills"],
         "internal_imports": [
             {"path": "hooks.py", "line": 1, "name": "mindroom.hooks.hook"},
-            {"path": "oauth.py", "line": 1, "name": "mindroom.oauth.OAuthProvider"},
+            {"path": "oauth.py", "line": 1, "name": "mindroom.oauth.providers.OAuthProvider"},
             {"path": "tools.py", "line": 2, "name": "mindroom.tool_system.declarations.ToolCategory"},
             {"path": "tools.py", "line": 2, "name": "mindroom.tool_system.declarations.ToolFileAccess"},
             {"path": "tools.py", "line": 3, "name": "mindroom.tool_system.registration.register_tool_with_metadata"},
         ],
     }
+
+
+def test_plugins_check_strict_accepts_a_public_oauth_verifier(tmp_path: Path) -> None:
+    """Plugins can register a typed access verifier using just the documented API."""
+    plugin_root = _write_plugin(
+        tmp_path / "plugin",
+        manifest={"name": "destination-demo", "oauth_module": "oauth.py", "mindroom_plugin_api": "1.61"},
+        modules={
+            "oauth.py": (
+                "from mindroom.plugin_api import OAuthAccessVerificationContext, OAuthAccessVerificationResult, OAuthProvider\n"
+                "\n"
+                "async def verify(context: OAuthAccessVerificationContext) -> OAuthAccessVerificationResult:\n"
+                "    return OAuthAccessVerificationResult('ok' if context.access_token else 'reauth_required')\n"
+                "\n"
+                "def register_oauth_providers(settings, runtime_paths):\n"
+                "    return [OAuthProvider(\n"
+                "        id='destination_demo', display_name='Destination demo',\n"
+                "        authorization_url='https://example.com/authorize', token_url='https://example.com/token',\n"
+                "        scopes=('read',), credential_service='destination_demo_oauth', access_verifier=verify,\n"
+                "        client_config_services=('destination_demo_oauth_client',),\n"
+                "    )]\n"
+            ),
+        },
+    )
+
+    result = runner.invoke(app, ["plugins", "check", "--strict", "--json", str(plugin_root)])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["internal_imports"] == []
 
 
 def test_plugins_check_cli_prints_failure_as_json(tmp_path: Path) -> None:
@@ -507,7 +544,7 @@ def test_check_plugin_lists_automations(tmp_path: Path) -> None:
         manifest={"name": "digest", "hooks_module": "hooks.py"},
         modules={
             "hooks.py": (
-                "from mindroom.automations import automation\n"
+                "from mindroom.plugin_api import automation\n"
                 "@automation('weekly_digest')\n"
                 "def check(ctx):\n"
                 "    return None\n"
@@ -525,7 +562,7 @@ def test_check_plugin_rejects_an_automation_named_like_a_built_in(tmp_path: Path
         manifest={"name": "shadow", "hooks_module": "hooks.py"},
         modules={
             "hooks.py": (
-                "from mindroom.automations import automation\n"
+                "from mindroom.plugin_api import automation\n"
                 "@automation('dreaming')\n"
                 "def check(ctx):\n"
                 "    return None\n"

@@ -33,6 +33,11 @@ logger = get_logger(__name__)
 
 _DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
 _MAX_PENDING_REQUESTS_PER_PEER = 256
+# Keep in sync with PAUSED_RPC_METHODS in browser_extension/background.js.
+_PAUSED_RPC_METHODS = frozenset(
+    {"tabs.create", "tabs.attach", "tabs.keep", "tabs.remove", "tabs.activate", "debugger.sendCommand"},
+)
+_DETACH_CLOSE_FLAGS = {"tabs.detach": "closeAgentTab", "tabs.detachAll": "closeAgentTabs"}
 
 
 class ExtensionRPCError(RuntimeError):
@@ -44,7 +49,7 @@ class ExtensionRPCError(RuntimeError):
         self.rpc_message = message
 
 
-class ExtensionPeerDisconnectedError(ExtensionRPCError):
+class _ExtensionPeerDisconnectedError(ExtensionRPCError):
     """The connected browser extension peer disconnected before answering."""
 
     def __init__(self, message: str = "Browser extension peer disconnected.") -> None:
@@ -71,6 +76,7 @@ class ExtensionPeer:
     instance_id: str = ""
     paused: bool = False
     attached_tab_ids: set[int] = field(default_factory=set)
+    relay_retirement: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
     _write_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _pending: dict[str, asyncio.Future[Any]] = field(default_factory=dict, repr=False)
     _pending_hooks: dict[str, Callable[[Any, ExtensionRPCError | None], None]] = field(default_factory=dict, repr=False)
@@ -81,18 +87,37 @@ class ExtensionPeer:
         """Whether this peer transport is still open."""
         return not self._disconnected and not self.writer.is_closing()
 
-    async def send_message(self, payload: dict[str, Any]) -> None:
+    def _apply_pause(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not self.paused or payload.get("t") != "req":
+            return payload
+        method = payload["method"]
+        if method in _PAUSED_RPC_METHODS:
+            msg = "MindRoom Browser Control is paused. Resume it from the extension toolbar popup and retry."
+            raise ExtensionRPCError(msg)
+        if (close_flag := _DETACH_CLOSE_FLAGS.get(method)) is not None and payload["params"].get(close_flag) is True:
+            # Older workers may still close tabs during teardown. Only send detach while paused.
+            return {**payload, "params": {**payload["params"], close_flag: False}}
+        return payload
+
+    async def send_message(
+        self,
+        payload: dict[str, Any],
+        *,
+        before_send: Callable[[], None] | None = None,
+    ) -> None:
         """Encode and send one JSON message over the Unix socket with transparent chunking."""
         if not self.connected:
-            raise ExtensionPeerDisconnectedError
-        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        if len(raw) > MAX_FRAME_BYTES:
-            msg = f"Outbound extension payload exceeds {MAX_FRAME_BYTES} bytes."
-            raise ValueError(msg)
-        frames = encode_chunked_frames(raw)
+            raise _ExtensionPeerDisconnectedError
         async with self._write_lock:
             if not self.connected:
-                raise ExtensionPeerDisconnectedError
+                raise _ExtensionPeerDisconnectedError
+            raw = json.dumps(self._apply_pause(payload), separators=(",", ":")).encode("utf-8")
+            if len(raw) > MAX_FRAME_BYTES:
+                msg = f"Outbound extension payload exceeds {MAX_FRAME_BYTES} bytes."
+                raise ValueError(msg)
+            frames = encode_chunked_frames(raw)
+            if before_send is not None:
+                before_send()
             for frame in frames:
                 self.writer.write(struct.pack("<I", len(frame)) + frame)
             await self.writer.drain()
@@ -104,20 +129,25 @@ class ExtensionPeer:
         *,
         timeout_seconds: float = _DEFAULT_RPC_TIMEOUT_SECONDS,
         on_response: Callable[[Any, ExtensionRPCError | None], None] | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> Any:  # noqa: ANN401 - JSON RPC result varies by method
         """Send one correlated RPC request and await the extension response."""
         if not self.connected:
-            raise ExtensionPeerDisconnectedError
+            raise _ExtensionPeerDisconnectedError
         if len(self._pending) >= _MAX_PENDING_REQUESTS_PER_PEER:
             msg = "Too many in-flight requests to browser extension."
             raise ExtensionRPCError(msg)
+
         request_id = uuid4().hex
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         if on_response is not None:
             self._pending_hooks[request_id] = on_response
         try:
-            await self.send_message({"t": "req", "id": request_id, "method": method, "params": params or {}})
+            await self.send_message(
+                {"t": "req", "id": request_id, "method": method, "params": params or {}},
+                before_send=before_send,
+            )
             return await asyncio.wait_for(future, timeout=timeout_seconds)
         except TimeoutError as exc:
             msg = f"Browser extension RPC {method!r} timed out after {timeout_seconds:g}s."
@@ -126,7 +156,7 @@ class ExtensionPeer:
             self._pending.pop(request_id, None)
             self._pending_hooks.pop(request_id, None)
 
-    def resolve_response(self, request_id: str, message: dict[str, Any]) -> None:
+    def _resolve_response(self, request_id: str, message: dict[str, Any]) -> None:
         """Complete a pending RPC future from an incoming ``res`` frame."""
         future = self._pending.get(request_id)
         hook = self._pending_hooks.pop(request_id, None)
@@ -149,13 +179,13 @@ class ExtensionPeer:
                 hook(result, exc)
         future.set_exception(exc) if exc is not None else future.set_result(result)
 
-    def mark_disconnected(self) -> None:
+    def _mark_disconnected(self) -> None:
         """Fail all in-flight RPC futures and mark the peer closed."""
         self._disconnected = True
         self._pending_hooks.clear()
         for future in list(self._pending.values()):
             if not future.done():
-                future.set_exception(ExtensionPeerDisconnectedError())
+                future.set_exception(_ExtensionPeerDisconnectedError())
         self._pending.clear()
 
 
@@ -200,6 +230,8 @@ class BrowserExtensionHub:
         self._bound_socket_inode: tuple[int, int] | None = None
         self._server: asyncio.AbstractServer | None = None
         self._peers: dict[str, ExtensionPeer] = {}
+        self._relay_tabs: dict[str, dict[object, tuple[set[int], Callable[[int], None] | None]]] = {}
+        self._blocked_tabs: dict[str, dict[int, object | None]] = {}
         self._active_peer_id: str | None = None
         self._preferred_instance_id: str | None = None
         self._client_tasks: set[asyncio.Task[None]] = set()
@@ -249,7 +281,37 @@ class BrowserExtensionHub:
         """Register a callback invoked whenever ``active_peer`` switches or fails over."""
         return self._subscribe(self._active_peer_listeners, callback)
 
-    def set_active_peer(self, peer_id: str) -> bool:
+    def register_relay(
+        self,
+        peer: ExtensionPeer,
+        tab_ids: set[int],
+        *,
+        clear_console: Callable[[int], None] | None = None,
+    ) -> Callable[[], tuple[set[int], ...]]:
+        """Track the relay's live attachments and return its retirement callback."""
+        token = object()
+        relays = self._relay_tabs.setdefault(peer.peer_id, {})
+        relays[token] = (tab_ids, clear_console)
+
+        def retire() -> tuple[set[int], ...]:
+            relays.pop(token, None)
+            if not relays:
+                self._relay_tabs.pop(peer.peer_id, None)
+            return tuple(ids for ids, _ in relays.values())
+
+        return retire
+
+    def clear_tab_console(self, peer: ExtensionPeer, tab_id: int) -> None:
+        """Discard a refused tab's buffered output on every relay before releasing quarantine."""
+        for tab_ids, clear_console in self._relay_tabs.get(peer.peer_id, {}).values():
+            if tab_id in tab_ids and clear_console is not None:
+                clear_console(tab_id)
+
+    def tab_quarantine(self, peer: ExtensionPeer) -> dict[int, object | None]:
+        """Share refusals across account relays and transport reconnects for this browser instance."""
+        return self._blocked_tabs.setdefault(peer.instance_id or peer.peer_id, {})
+
+    def _set_active_peer(self, peer_id: str) -> bool:
         """Select ``peer_id`` as the active browser peer if connected."""
         if (peer := self._peers.get(peer_id)) is None:
             return False
@@ -317,7 +379,7 @@ class BrowserExtensionHub:
                 if (st.st_dev, st.st_ino) == bound_inode:
                     bound_path.unlink()
         for peer in self._peers.values():
-            peer.mark_disconnected()
+            peer._mark_disconnected()
         tasks = tuple(self._client_tasks)
         for task in tasks:
             task.cancel()
@@ -355,7 +417,7 @@ class BrowserExtensionHub:
                 parsed = json.loads((await _read_async_frame(reader)).decode("utf-8"))
                 if isinstance(parsed, dict) and (message := reassembler.feed(parsed)) is not None:
                     peer = await self._handle_peer_message(peer, writer, message)
-        except (asyncio.CancelledError, EOFError, ConnectionError, ExtensionPeerDisconnectedError):
+        except (asyncio.CancelledError, EOFError, ConnectionError, _ExtensionPeerDisconnectedError):
             pass
         except (OSError, TypeError, ValueError) as exc:
             logger.warning("browser_extension_peer_read_error", error=str(exc))
@@ -387,7 +449,7 @@ class BrowserExtensionHub:
             return self._register_or_update_peer(peer, writer, message)
         if peer is not None:
             if msg_type == "res" and isinstance(request_id := message.get("id"), str):
-                peer.resolve_response(request_id, message)
+                peer._resolve_response(request_id, message)
             elif msg_type == "event" and isinstance(method := message.get("method"), str):
                 raw_params = message.get("params")
                 self._handle_peer_event(peer, method, raw_params if isinstance(raw_params, list) else [])
@@ -439,7 +501,7 @@ class BrowserExtensionHub:
         return peer
 
     def _unregister_peer(self, peer: ExtensionPeer, *, replaced: bool = False) -> None:
-        peer.mark_disconnected()
+        peer._mark_disconnected()
         if self._peers.pop(peer.peer_id, None) is None:
             return
         active_changed = self._active_peer_id == peer.peer_id
@@ -460,26 +522,39 @@ class BrowserExtensionHub:
                 self._spawn_client_task(self._send_hub_info(peer), name="browser_extension_hub_info")
 
     async def _send_hub_info(self, peer: ExtensionPeer) -> None:
-        with suppress(ExtensionPeerDisconnectedError, OSError):
+        with suppress(_ExtensionPeerDisconnectedError, OSError):
             await peer.send_message(
                 {
                     "t": "hub_info",
                     "bundledExtensionVersion": self._bundled_extension_version,
                     "activePeer": peer.peer_id == self._active_peer_id,
-                    "outdated": is_extension_version_outdated(peer.extension_version, self._bundled_extension_version),
+                    "outdated": False,  # Legacy popups cannot verify what their browser would reload.
                 },
             )
 
     def _handle_peer_event(self, peer: ExtensionPeer, method: str, params: list[Any]) -> None:
         first = params[0] if params else None
         if method == "extension.activatePeer":
-            self.set_active_peer(peer.peer_id)
+            self._set_active_peer(peer.peer_id)
         elif method == "extension.stateChanged" and isinstance(first, dict):
             if isinstance(first.get("paused"), bool):
                 peer.paused = first["paused"]
             if "attachedTabIds" in first:
                 peer.attached_tab_ids = _parse_tab_id_set(first.get("attachedTabIds"))
             self._notify_status()
+        elif (
+            method == "chrome.tabs.onCreated"
+            and isinstance(first, dict)
+            and first.get("agentPopup") is True
+            and type(tab_id := first.get("tabId")) is int
+        ):
+            self.tab_quarantine(peer)[tab_id] = None
+        elif (
+            method == "chrome.tabs.onRemoved"
+            and type(first) is int
+            and (blocked := self._blocked_tabs.get(peer.instance_id or peer.peer_id)) is not None
+        ):
+            blocked.pop(first, None)
         for callback in tuple(self._event_listeners):
             with suppress(Exception):
                 callback(peer, method, params)
@@ -497,4 +572,4 @@ class BrowserExtensionHub:
                 logger.exception("browser_extension_hub_status_callback_failed")
 
 
-__all__ = ["BrowserExtensionHub", "ExtensionPeer", "ExtensionPeerDisconnectedError", "ExtensionRPCError"]
+__all__ = ["BrowserExtensionHub", "ExtensionPeer", "ExtensionRPCError"]

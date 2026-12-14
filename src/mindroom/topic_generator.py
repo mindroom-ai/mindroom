@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["configured_room_topic", "ensure_room_has_topic", "generate_room_topic_ai"]
+
 logger = get_logger(__name__)
 
 
@@ -95,7 +97,7 @@ Examples:
 Generate the topic:"""
 
     try:
-        provider = provider_registry.build_model_provider(config, runtime_paths, "default", purpose="summary")
+        provider = await provider_registry.abuild_model_provider(config, runtime_paths, "default", purpose="summary")
     except AIPolicyError:
         return None
 

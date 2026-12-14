@@ -29,13 +29,10 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import ProviderError, incomplete_stream_error
 from mindroom.llm.provider import (
-    ReasoningDelta,
     ReportedUsage,
-    StreamProgress,
-    TextDelta,
-    ToolCallReady,
     TurnCompleted,
     UsageReported,
+    commits_attempt,
 )
 from mindroom.llm.request_identity import v2_digest
 from mindroom.llm.usage import add_usage
@@ -55,7 +52,7 @@ if TYPE_CHECKING:
     )
     from mindroom.llm.usage import MessageMetrics
 
-__all__ = ["RequestProjection", "Retry", "WrappedProvider", "attempts", "commits_attempt", "with_carried_usage"]
+__all__ = ["RequestProjection", "Retry", "WrappedProvider", "attempts", "with_carried_usage"]
 
 type _Stage = Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]
 
@@ -167,13 +164,11 @@ async def attempts(
     inner: ModelProvider,
     request: ModelRequest,
     retry: Callable[[ProviderError], Retry | None | Awaitable[Retry | None]],
-    *,
-    next_event: Callable[[AsyncIterator[StreamEvent]], Awaitable[StreamEvent]] = anext,
 ) -> AsyncIterator[StreamEvent]:
     """Stream ``request``, reissuing it as ``retry`` decides after a failure that came before the attempt committed.
 
     ``retry`` sees only the failures of attempts that committed nothing, and returns how to reissue the request, or
-    None to let the failure propagate; ``next_event`` reads each event, so a stage can bound the wait for it. A failed
+    None to let the failure propagate. A failed
     attempt's partial usage is settled before the retry, and the finished turn carries the failed attempts' usage.
     Once an attempt went without provider-encrypted replay state, every reissue goes without it too.
     An attempt whose stream ends without ``TurnCompleted`` ended before the provider finished the turn, on every
@@ -188,11 +183,7 @@ async def attempts(
         try:
             events = inner.stream(request)
             async with closing_async_stream(events):
-                while True:
-                    try:
-                        event = await next_event(events)
-                    except StopAsyncIteration:
-                        break
+                async for event in events:
                     usage.observe(event)
                     committed = committed or commits_attempt(event)
                     finished = finished or isinstance(event, TurnCompleted)
@@ -220,18 +211,6 @@ async def attempts(
         request = (
             replace(reissue.request, strip_encrypted_replay=True, retry_budget=budget) if stripped else reissue.request
         )
-
-
-def commits_attempt(event: StreamEvent) -> bool:
-    """Return whether a retry after this event could repeat work: output the caller received, or a hosted tool's run.
-
-    It decides for a failure the adapter raised and for a stage's own stall alike.
-    """
-    if isinstance(event, TextDelta | ReasoningDelta):
-        return bool(event.text)
-    if isinstance(event, StreamProgress):
-        return event.commits
-    return isinstance(event, ToolCallReady)
 
 
 def with_carried_usage(event: StreamEvent, carried: MessageMetrics | None) -> StreamEvent:

@@ -8,12 +8,12 @@ from structlog.testing import capture_logs
 
 from mindroom.ai_policy import (
     AIPolicyError,
+    _reset_reported_blocks,
     allowed_tags,
     check_tags_allowed,
     check_tool_allowed,
     model_tags,
     require_tags_allowed,
-    reset_reported_blocks,
 )
 from mindroom.config.ai_policy import AI_PURPOSES, AIPolicyConfig, AITags
 from mindroom.config.calls import CascadedCallProfile, LiveCallProfile, RealtimeCallProfile
@@ -146,7 +146,7 @@ def test_block_reporting_resets_for_a_reloaded_policy() -> None:
                 consequence="excluded_fallback",
             )
         assert check_tags_allowed(reloaded, purpose="chat", destination="models.test", tags=[], site="model_provider")
-        reset_reported_blocks()
+        _reset_reported_blocks()
         assert check_tags_allowed(reloaded, purpose="chat", destination="models.test", tags=[], site="model_provider")
     assert [(event["site"], event["consequence"]) for event in logs] == [
         ("model_fallback", "excluded_fallback"),

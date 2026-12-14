@@ -13,6 +13,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { API_ENDPOINTS, fetchJSON } from "@/lib/api";
+import { ModelAccounts } from "@/connections/ModelAccounts";
 import {
   SERVICE_NAME_CHARACTERS,
   SERVICE_NAME_PATTERN,
@@ -464,6 +465,7 @@ export function Credentials() {
     <div className="h-full overflow-y-auto overflow-x-hidden">
       <div className="h-full flex flex-col gap-4">
         <EgressBroker />
+        <ModelAccounts shared />
 
         <Card>
           <CardHeader className="pb-3">

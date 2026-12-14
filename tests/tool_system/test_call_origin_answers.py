@@ -15,7 +15,9 @@ from typing import TYPE_CHECKING, NoReturn
 import pytest
 
 from mindroom.agent_loop.tools import PlannedCall, dispatch_tool_calls
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookRegistry, ToolBeforeCallContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.matrix_rtc.call_tools import _wrap_tool_function
 from mindroom.mcp_gateway import tools as gateway
 from mindroom.message_target import MessageTarget
@@ -30,7 +32,8 @@ from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import adapt_callable
 from tests.agent_loop.helpers import context as run_context
 from tests.agent_tool_helpers import detached_policy
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_agent_tool_calls import _catalog, _events, _toolkit
 from tests.test_matrix_rtc_call_tools import (
     _CALL_CONTEXT,
@@ -59,7 +62,8 @@ if TYPE_CHECKING:
     from typing import Literal
 
     from mindroom.api.connection_agents import AgentToolContext
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.hooks.context import ToolBeforeCallContext
     from mindroom.tool_system.invocation import ToolMiddleware
 
 _OAUTH_MESSAGE = "Connect Google to continue."

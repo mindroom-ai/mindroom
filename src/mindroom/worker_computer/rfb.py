@@ -2,6 +2,8 @@
 
 import struct
 
+__all__ = ["RfbClientFilter", "RfbProtocolError"]
+
 _MAX_BUFFER = 1024 * 1024
 
 

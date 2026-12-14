@@ -97,6 +97,7 @@ class ScriptCheckSummary:
     source_digest: str
     last_run_at: int | None = None
     consecutive_errors: int | None = None
+    auto_wake_count: int | None = None
     last_error_code: str | None = None
     last_error_message: str | None = None
 
@@ -115,6 +116,7 @@ class TriggerRow:
     target_thread_id: str | None
     thread_mode: _TriggerThreadMode
     reopen_on_fire: bool
+    silent: bool
     enabled: bool
     disabled_reason: str | None
     once: bool
@@ -125,6 +127,7 @@ class TriggerRow:
     script_check: ScriptCheckSummary | None = None
     source_id: str | None = None
     paused_reason: str | None = None
+    draft_only: bool = False
 
 
 class UpdateRoomTriggerRequest(BaseModel):
@@ -176,7 +179,7 @@ async def _list_trigger_rows(
 
     # A script check can appear in two rooms; read its owner-only health just once.
     script_checks = {
-        record.trigger_id
+        record.trigger_id: record.rule_uid
         for items in matched.values()
         for item in items
         if isinstance(record := item.record, ReactiveTriggerRecord)
@@ -185,7 +188,10 @@ async def _list_trigger_rows(
     }
 
     def _load_checkpoints() -> dict[str, ScriptCheckCheckpoint | None]:
-        return {trigger_id: reactive_store.get_script_check_checkpoint(trigger_id) for trigger_id in script_checks}
+        return {
+            trigger_id: reactive_store.get_script_check_checkpoint(trigger_id, expected_rule_uid=rule_uid)
+            for trigger_id, rule_uid in script_checks.items()
+        }
 
     checkpoints = await _run_store(_load_checkpoints) if script_checks else {}
     room_states: dict[str, RoomStateSnapshot | None] = {}
@@ -314,7 +320,10 @@ async def update_room_trigger(
             refreshed_tag_present=refreshed_tag_present,
         )
         cp = (
-            ReactiveTriggerStore(runtime_paths).get_script_check_checkpoint(result.trigger_id)
+            ReactiveTriggerStore(runtime_paths).get_script_check_checkpoint(
+                result.trigger_id,
+                expected_rule_uid=result.rule_uid,
+            )
             if isinstance(result, ReactiveTriggerRecord) and isinstance(result.source, ScriptCheckSourceSpec)
             else None
         )
@@ -504,18 +513,17 @@ def _build_trigger_row(
         prompt = None if redacted else record.target.prompt
         once = record.once
         if isinstance(record.source, ScriptCheckSourceSpec) and not redacted:
+            health = checkpoint if can_manage else None
+            last_run_at = health.last_run_at if health is not None else None
             script_check = ScriptCheckSummary(
                 executing_agent=record.source.agent,
                 poll_interval_seconds=record.source.poll_interval_seconds,
                 source_digest=record.source.source_digest,
-                last_run_at=(
-                    int(checkpoint.last_run_at * 1000)
-                    if can_manage and checkpoint is not None and checkpoint.last_run_at is not None
-                    else None
-                ),
-                consecutive_errors=checkpoint.consecutive_errors if can_manage and checkpoint is not None else None,
-                last_error_code=checkpoint.last_error_code if can_manage and checkpoint is not None else None,
-                last_error_message=checkpoint.last_error_message if can_manage and checkpoint is not None else None,
+                last_run_at=int(last_run_at * 1000) if last_run_at is not None else None,
+                consecutive_errors=health.consecutive_errors if health is not None else None,
+                auto_wake_count=health.auto_wake_count if health is not None else None,
+                last_error_code=health.last_error_code if health is not None else None,
+                last_error_message=health.last_error_message if health is not None else None,
             )
         source_id = (
             record.source.source_id if not redacted and isinstance(record.source, ExternalEventSourceSpec) else None
@@ -532,6 +540,8 @@ def _build_trigger_row(
         target_thread_id=None if redacted else target_thread_id,
         thread_mode=thread_mode,
         reopen_on_fire=False if redacted else target.reopen_on_fire,
+        silent=not redacted and target.silent,
+        draft_only=not redacted and target.draft_only,
         enabled=enabled,
         disabled_reason=disabled_reason,
         once=once,

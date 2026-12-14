@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from mindroom.attachments.ids import normalize_attachment_id
 from mindroom.matrix.encrypted_file import encrypted_file_content_from_values
 
+__all__ = ["RuntimeEncryptedMediaAttachment"]
+
 
 @dataclass(frozen=True, slots=True)
 class RuntimeEncryptedMediaAttachment:

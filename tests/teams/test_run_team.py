@@ -10,29 +10,44 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from contextlib import nullcontext
+from contextvars import Context
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope
+from mindroom.config.agent import AgentConfig, TeamConfig
+from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig
+from mindroom.helper_usage import get_helper_usage_owner
+from mindroom.history.session_context import load_bound_scope_session
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
-from mindroom.llm.runs import RunMetrics, RunRecord, RunStatus, TeamRunRecord
-from mindroom.teams.delegate_tools import MEMBER_PAUSED_RESULT, NO_MEMBER_RESPONSE
+from mindroom.llm.request_context import current_llm_request_log_context
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
+from mindroom.llm.usage import RunMetrics
+from mindroom.shell.background_scope import current_shell_background_scope
+from mindroom.teams import envelope as team_envelope
+from mindroom.teams.delegate_tools import _MEMBER_PAUSED_RESULT, _NO_MEMBER_RESPONSE
 from mindroom.teams.prompt import TEAM_MEMBER_NOT_FOUND_TEMPLATE, render_members_roster
-from mindroom.teams.runtime import MemberEvent, leader_tool_specs, team_usage
+from mindroom.teams.runtime import MemberEvent, leader_tool_specs
 from mindroom.teams.spec import MemberBuild, TeamMember, TeamMode
-from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_system.context_scope import current_tool_call
+from mindroom.tool_system.runtime_context import current_execution_identity
+from mindroom.tool_system.worker_routing import build_tool_execution_identity
+from mindroom.usage.turn import attempt_metrics
 from tests.agent_loop.helpers import add, echo, external, gated, toolkit
-from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.providers.gemini_ollama_support import build_adapter, ollama_ndjson
 from tests.providers.golden_support import Wire, hide_provider_environment, streamed_reply
 from tests.providers.openai_family_support import openai_family_adapter
 from tests.run_record_helpers import PROVIDER, execution, reply, result, run_metrics, settled
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 from tests.teams.squad import (
     CHECKER_PAUSED_PIECE,
     PANEL,
@@ -48,12 +63,14 @@ from tests.teams.squad import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     import httpx
 
+    from mindroom.history.session_context import ScopeSessionContext
     from mindroom.llm.usage import MessageMetrics
+    from mindroom.shell.background_scope import ShellBackgroundScope
     from mindroom.teams.runtime import TeamRunEvent
 
 pytestmark = pytest.mark.asyncio
@@ -153,6 +170,7 @@ async def test_a_coordinate_run_with_a_member_tool_call_stores_the_team_and_memb
             ],
             tools=[execution(delegation, is_error=False, result="5")],
             metrics=run_metrics(*(("leader-model", step) for step in leader_usage)),
+            model_calls=2,
             metadata=_METADATA,
         ),
     )
@@ -177,6 +195,7 @@ async def test_a_coordinate_run_with_a_member_tool_call_stores_the_team_and_memb
             ],
             tools=[execution(addition, is_error=False, result=sum_result)],
             metrics=run_metrics(*(("writer-model", step) for step in writer_usage)),
+            model_calls=2,
         ),
     )
     # The team's metadata stays on the team's record; the member's record stores none of it.
@@ -268,6 +287,7 @@ async def test_a_failing_member_reaches_the_leader_as_its_error_text_and_stores_
             ],
             tools=[execution(delegation, is_error=False, result="Checker overloaded")],
             metrics=run_metrics(*(("leader-model", step) for step in leader_usage)),
+            model_calls=2,
             metadata=_METADATA,
         ),
     )
@@ -289,6 +309,7 @@ async def test_a_failing_member_reaches_the_leader_as_its_error_text_and_stores_
                 Message(role="user", content="Check that 2 + 3 = 5"),
             ],
             metrics=RunMetrics(),
+            model_calls=1,
         ),
     )
     assert store.statuses == [("checker", "ERROR"), ("squad", "COMPLETED")]
@@ -328,8 +349,9 @@ async def test_a_member_approval_pauses_the_team_with_the_member_run_embedded() 
         ],
         tools=[waiting],
         metrics=run_metrics(("checker-model", usage(85, 5))),
+        model_calls=1,
     )
-    paused_notice = MEMBER_PAUSED_RESULT.format(name="Checker")
+    paused_notice = _MEMBER_PAUSED_RESULT.format(name="Checker")
     assert settled(member) == settled(paused_member)
     assert settled(record) == settled(
         TeamRunRecord(
@@ -349,6 +371,7 @@ async def test_a_member_approval_pauses_the_team_with_the_member_run_embedded() 
             # The delegation names the member run it waits on.
             tools=[execution(delegation, is_error=False, result=paused_notice, child_run_id=member.run_id)],
             metrics=run_metrics(("leader-model", usage(430, 12))),
+            model_calls=1,
             metadata=_METADATA,
             member_responses=[paused_member],
         ),
@@ -410,6 +433,7 @@ async def test_a_collaborate_run_stores_labeled_member_results_in_member_order()
             ],
             tools=[execution(delegation, is_error=False, result=labeled)],
             metrics=run_metrics(*(("leader-model", step) for step in leader_usage)),
+            model_calls=2,
             metadata=metadata,
         ),
     )
@@ -434,6 +458,7 @@ async def test_a_collaborate_run_stores_labeled_member_results_in_member_order()
                     reply(text, model=f"{agent_id}-model", metrics=metrics),
                 ],
                 metrics=run_metrics((f"{agent_id}-model", metrics)),
+                model_calls=1,
             ),
         )
         for member, (agent_id, (text, metrics)) in zip(members, answers.items(), strict=True)
@@ -450,7 +475,7 @@ async def test_a_collaborate_run_stores_labeled_member_results_in_member_order()
     assert sorted(store.statuses[:2]) == [("checker", "COMPLETED"), ("writer", "COMPLETED")]
     assert store.statuses[2:] == [("panel", "COMPLETED")]
     # The turn's usage is the leader's plus each member's, counted once, within the leader's duration.
-    total = team_usage(record)
+    total = attempt_metrics(record)
     assert total is not None
     assert (total.tokens.input_tokens, total.tokens.output_tokens, total.tokens.total_tokens) == (911, 23, 934)
     assert total.duration == record.metrics.duration  # type: ignore[union-attr]
@@ -611,7 +636,7 @@ async def test_a_member_s_external_call_pauses_the_team_with_the_member_s_raw_ca
     assert f"{requirement.member_agent_id}:{requirement.tool_execution.tool_call_id}" == "checker:call-sub"
     assert requirement.member_run_id == member.run_id
     assert record.tools is not None
-    assert record.tools[0].result == MEMBER_PAUSED_RESULT.format(name="Checker")
+    assert record.tools[0].result == _MEMBER_PAUSED_RESULT.format(name="Checker")
     assert record.content is None
 
 
@@ -671,7 +696,7 @@ async def test_cancelling_the_team_stores_the_member_s_cancelled_row_before_the_
         pytest.param(
             [_blank()],
             [_silent()],
-            f"Agent Writer: {NO_MEMBER_RESPONSE}\n\nAgent Checker: {NO_MEMBER_RESPONSE}",
+            f"Agent Writer: {_NO_MEMBER_RESPONSE}\n\nAgent Checker: {_NO_MEMBER_RESPONSE}",
             id="empty",
         ),
         pytest.param(
@@ -947,8 +972,8 @@ async def test_a_member_whose_build_failed_is_built_again_on_its_next_delegation
 @pytest.mark.parametrize(
     ("writer_turns", "expected"),
     [
-        pytest.param([answer("")], NO_MEMBER_RESPONSE, id="empty"),
-        pytest.param([_blank()], NO_MEMBER_RESPONSE, id="blank"),
+        pytest.param([answer("")], _NO_MEMBER_RESPONSE, id="empty"),
+        pytest.param([_blank()], _NO_MEMBER_RESPONSE, id="blank"),
         pytest.param([calls(tool_call("echo", "call-x", text="x")), _silent()], "x", id="tool-only"),
     ],
 )
@@ -1086,75 +1111,83 @@ async def test_the_leader_reads_an_ollama_member_s_answer_without_its_thinking(
     assert [body["stream"] for body in sent] == [True]
 
 
-async def test_run_prepared_team_binds_and_closes_shell_background_scope(
+@pytest.mark.parametrize("ending", ["exhausted", "closed", "failed"])
+async def test_detached_team_events_load_off_loop_and_close_under_run_context(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    ending: str,
 ) -> None:
-    from types import SimpleNamespace  # noqa: PLC0415
+    config = Config(
+        agents={"writer": AgentConfig(display_name="Writer", allow_ai_tags=["local"])},
+        models={"default": ModelConfig(provider="synthetic", id="leader")},
+        teams={"squad": TeamConfig(display_name="Squad", role="Write together", agents=["writer"])},
+    )
+    config.memory.backend = "none"
+    runtime_paths = test_runtime_paths(tmp_path)
+    identity = build_tool_execution_identity(
+        channel="openai_compat",
+        agent_name="team/squad",
+        requester_id=REQUESTER,
+        session_id="detached-session",
+        runtime_paths=runtime_paths,
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
+    )
+    load_threads: list[int] = []
+    load: Callable[..., ScopeSessionContext] = load_bound_scope_session
 
-    from mindroom.shell.background_scope import ShellBackgroundScope, current_shell_background_scope  # noqa: PLC0415
-    from mindroom.teams import envelope as team_envelope  # noqa: PLC0415
+    def load_scope(**kwargs: object) -> ScopeSessionContext:
+        load_threads.append(threading.get_ident())
+        return load(**kwargs)
 
-    seen_scopes: list[ShellBackgroundScope] = []
-    inner_closed: list[bool] = []
+    scopes: list[ShellBackgroundScope] = []
 
-    async def fake_start(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
+    def observe_run_context() -> None:
+        assert getattr(get_helper_usage_owner(), "session_id", None) == "detached-session"
+        assert current_ai_policy_scope() == AIPolicyScope(frozenset({"local"}), "teams.squad", ("writer",))
+        scope = current_shell_background_scope()
+        assert current_execution_identity() == identity
+        assert current_llm_request_log_context()["agent_id"] == "team/squad"
+        assert scope is not None
+        assert not scope.closed
+        scopes.append(scope)
+
+    first = TextDelta("raw team delta")
+
+    async def run(*_args: object, **_kwargs: object) -> AsyncIterator[TeamRunEvent]:
         try:
-            for item in ("ev1", "ev2"):
-                scope = current_shell_background_scope()
-                assert isinstance(scope, ShellBackgroundScope)
-                seen_scopes.append(scope)
-                yield item
+            observe_run_context()
+            yield first
+            observe_run_context()
+            if ending == "failed":
+                msg = "leader failed"
+                raise RuntimeError(msg)
         finally:
-            inner_closed.append(True)
+            observe_run_context()
 
-    monkeypatch.setattr(team_envelope, "scope_run_storage", lambda _ctx: None)
-    monkeypatch.setattr(team_envelope, "_leader_run", lambda *_a, **_kw: SimpleNamespace(start=fake_start))
-    prepared = SimpleNamespace(run_input=lambda: None, run_metadata={})
+    install_model_providers(monkeypatch, {"default": ScriptedModel([])})
+    monkeypatch.setattr(team_envelope, "load_bound_scope_session", load_scope)
+    monkeypatch.setattr("mindroom.teams.leader.run_team", run)
+    events = team_envelope.detached_team_events(
+        "squad",
+        "Write this",
+        "detached-session",
+        config,
+        runtime_paths,
+        execution_identity=identity,
+    )
+    assert await asyncio.create_task(anext(events), context=Context()) is first
+    [load_thread] = load_threads
+    assert load_thread != threading.get_ident()
+    assert current_shell_background_scope() is None
 
-    def start_stream() -> AsyncIterator[object]:
-        seen_scopes.clear()
-        inner_closed.clear()
-        return team_envelope.run_prepared_team(
-            SimpleNamespace(ai_policy_scope=lambda _config: nullcontext()),  # type: ignore[arg-type]
-            prepared,  # type: ignore[arg-type]
-            config=SimpleNamespace(),  # type: ignore[arg-type]
-            runtime_paths=SimpleNamespace(),  # type: ignore[arg-type]
-            scope_context=SimpleNamespace(),  # type: ignore[arg-type]
-            user_id="@alice:example.org",
-        )
-
-    # Normal completion binds one scope during iteration and closes it when exhausted.
-    events = [event async for event in start_stream()]
-    assert events == ["ev1", "ev2"]
-    assert len(seen_scopes) == 2
-    assert seen_scopes[0] is seen_scopes[1]
-    assert seen_scopes[0].closed
-    assert inner_closed == [True]
-
-    # Early close also closes both the inner stream and the ShellBackgroundScope.
-    early_stream = start_stream()
-    first = await anext(early_stream)
-    assert first == "ev1"
-    assert len(seen_scopes) == 1
-    assert not seen_scopes[0].closed
-    await early_stream.aclose()  # type: ignore[attr-defined]
-    assert inner_closed == [True]
-    assert seen_scopes[0].closed
-
-    # Cross-task pull and close (as Starlette/Uvicorn streaming does) never raises a ContextVar token mismatch.
-    cross_task_stream = start_stream()
-    first_cross = await asyncio.create_task(anext(cross_task_stream))
-    assert first_cross == "ev1"
-    assert len(seen_scopes) == 1
-    assert not seen_scopes[0].closed
-
-    async def _drain_and_close() -> str:
-        second = await anext(cross_task_stream)
-        await cross_task_stream.aclose()  # type: ignore[attr-defined]
-        return str(second)
-
-    assert await asyncio.create_task(_drain_and_close()) == "ev2"
-    assert len(seen_scopes) == 2
-    assert seen_scopes[0] is seen_scopes[1]
-    assert inner_closed == [True]
-    assert seen_scopes[0].closed
+    if ending == "closed":
+        await asyncio.create_task(events.aclose(), context=Context())
+    elif ending == "failed":
+        with pytest.raises(RuntimeError, match="leader failed"):
+            await asyncio.create_task(anext(events), context=Context())
+    else:
+        assert await asyncio.create_task(anext(events, None), context=Context()) is None
+    assert len(scopes) == (2 if ending == "closed" else 3)
+    assert all(scope is scopes[0] and scope.closed for scope in scopes)

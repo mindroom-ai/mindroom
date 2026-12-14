@@ -11,6 +11,8 @@ import asyncio
 import re
 from collections import OrderedDict
 
+__all__ = ["PROMPT_COMMAND", "PromptMarks", "TerminalLine", "forget_line", "prompt_after", "terminal_line"]
+
 # The shell's prompt command (``terminal_launch``) prints this before each prompt: the last command's exit status, and
 # the prompt's number, which lets a mark replayed with the scrollback count once. It keeps itself from the shells
 # started inside, whose own prompts would count from 1 again; until such a shell exits, the line waits for a prompt.

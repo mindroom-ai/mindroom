@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from mindroom.llm.events import ReportedCall
+
 __all__ = [
     "CONFIG_RELOAD_CALL",
     "MAX_CLI_GRANT_LIFETIME_NS",
@@ -19,6 +26,7 @@ __all__ = [
     "TurnToolRegistry",
     "cli_turn_owner",
     "headless_agent_cli_endpoint",
+    "reload_stop_text",
     "scoped_agent_cli_endpoint",
 ]
 
@@ -35,8 +43,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_cli.protocol import AgentCliOperation
     from mindroom.response_turn import ResponseTurnContext
-    from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import DetachedToolRuntime, ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 MAX_CLI_GRANT_LIFETIME_NS = 24 * 60 * 60 * 1_000_000_000
@@ -58,6 +65,13 @@ class CliOperationError(ValueError):
 # The control call a minimal turn reports once a config reload refused a call, which stops its run, and the key of
 # its run's metadata that holds why the run ended.
 CONFIG_RELOAD_CALL = "mindroom:config_reload"
+
+
+def reload_stop_text(controls: Sequence[ReportedCall]) -> str | None:
+    """Return the visible explanation when a config reload ended an attempt."""
+    return next((call.result for call in controls if call.tool_name == CONFIG_RELOAD_CALL), None)
+
+
 RELOAD_STOPPED = (
     "MindRoom's configuration was reloaded while this turn ran, so the turn stopped: a MindRoom call it made did not "
     "run. A new turn runs under the reloaded configuration."
@@ -81,7 +95,7 @@ def cli_turn_owner(
     runtime_context: ToolRuntimeContext | None,
     turn_context: ResponseTurnContext,
     *,
-    detached: HeadlessToolAuthority | None = None,
+    detached: DetachedToolRuntime | None = None,
 ) -> CliTurnOwner:
     """Build one owner only from matching trusted runtime objects."""
     if runtime_context is None:
@@ -132,14 +146,14 @@ def cli_turn_owner(
 
 
 def _headless_cli_turn_owner(
-    detached: HeadlessToolAuthority | None,
+    detached: DetachedToolRuntime | None,
     turn: ResponseTurnContext,
 ) -> CliTurnOwner:
     msg = "CLI turn owner requires matching headless requester and turn identities"
     if detached is None:
         raise ValueError(msg)
     identity = detached.execution_identity
-    requester = detached.context.requester_id
+    requester = detached.requester_id
     if (
         headless_agent_cli_endpoint(identity) is None
         or turn.execution_identity != identity

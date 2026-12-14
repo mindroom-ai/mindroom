@@ -27,8 +27,8 @@ from mindroom.tools import shell as shell_module
 from mindroom.workers.backend import WorkerBackendError
 from tests.agent_tool_helpers import blocking_entrypoint, call_entrypoint, offered_function, run_offered
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:

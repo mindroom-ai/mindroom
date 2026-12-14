@@ -16,13 +16,13 @@ from fastapi.testclient import TestClient
 
 from mindroom.ai import TurnResult
 from mindroom.background_tasks import wait_for_background_tasks
-from mindroom.budgets.monitor import BudgetMonitor
+from mindroom.budgets.monitor import BudgetMonitor, budget_allows_model_fallback
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, RouterConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import note_child_run_id, prepare_child_turn
 from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, FinalDeliveryOutcome, Owed, TurnEnding
@@ -31,24 +31,18 @@ from mindroom.history.types import PreparedHistoryState
 from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
-from mindroom.memory import MemoryPromptParts
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
-from mindroom.teams.envelope import PreparedTeamExecution
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.teams.envelope import _PreparedTeamExecution
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from mindroom.turn_model import TeamTurnModelSelection
 from tests.api.conftest import publish_api_config
 from tests.approval_continuation_helpers import approval_continuation
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    completed_ai_response_mock,
-    install_model_providers,
-    patch_response_runner_module,
-    unwrap_extracted_collaborator,
-)
 from tests.delegation_helpers import default_delegation_executor
 from tests.fakes.scripted_model import ScriptedModel, answer, usage
 from tests.identity_helpers import persist_entity_accounts
@@ -56,6 +50,9 @@ from tests.providers.bare_adapter import drain
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
 from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app
 from tests.scripted_agent_helpers import raising
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_mocks import completed_ai_response_mock, install_model_providers, patch_response_runner_module
 from tests.teams.squad import built_team, team_spec
 from tests.test_delegate_tools import _delegate_runtime_context, _make_config, _runtime_paths
 
@@ -209,9 +206,9 @@ def test_a_finished_approval_continuation_recounts_instead_of_adding_its_cost(
     coordinator = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
     monitor = _budgets_with_spend(coordinator, monkeypatch, 23.0)
 
-    deps = coordinator.approvals._approval_post_response_deps(approval_continuation(requester_id=_ALICE))
+    deps = coordinator.approvals._approval_post_response_deps(approval_continuation(requester_id=_ALICE), [])
     assert deps.notify_response_finished is not None
-    deps.notify_response_finished(4.0)
+    deps.notify_response_finished(4.0, True)
 
     assert monitor._spend_usd(_ALICE) == 23.0
     assert monitor._wake.is_set()
@@ -228,7 +225,7 @@ def test_budgets_hear_of_a_finished_reply_when_automations_fail(
     monkeypatch.setattr(coordinator.deps.runtime.orchestrator, "_automations", automations)
 
     with pytest.raises(RuntimeError, match="automation store unavailable"):
-        coordinator.locked.response_finished_notifier(("$event",), _ALICE, datetime.now(UTC))(0.5)
+        coordinator.locked.response_finished_notifier(("$event",), _ALICE, datetime.now(UTC))(0.5, True)
 
     assert monitor._spend_usd(_ALICE) == 23.5
 
@@ -463,14 +460,14 @@ def test_openai_compat_agent_completion_budgets_mapped_requesters(
 
 
 def _memberless_team(leader: ScriptedModel | None = None) -> BuiltTeam:
-    """Return what ``_build_team`` builds for a team whose leader answers on its own: no members materialized."""
+    """Return what ``_build_detached_team`` builds for a team whose leader answers on its own: no members materialized."""
     model = leader or ScriptedModel([answer("Team answer")])
     return built_team(team_spec("super-team", "Super Team", model, "You lead the team.", ()))
 
 
-def _prepared_team_turn() -> PreparedTeamExecution:
+def _prepared_team_turn() -> _PreparedTeamExecution:
     """Return a prepared team turn of one prompt, with no history to replay."""
-    return PreparedTeamExecution(
+    return _PreparedTeamExecution(
         turn=TurnMessages(prompt=Message(role="user", content="Build it"), context=()),
         history=(),
         summary=None,
@@ -484,9 +481,9 @@ def _prepared_team_turn() -> PreparedTeamExecution:
 def test_openai_compat_team_completion_budgets_priced_models(tmp_path: Path, stream: bool) -> None:
     with (
         _openai_client(tmp_path, _openai_config(), authenticated=True) as client,
-        patch("mindroom.api.openai_compat._build_team", return_value=_memberless_team()) as build,
+        patch("mindroom.teams.envelope._build_detached_team", return_value=_memberless_team()) as build,
         patch(
-            "mindroom.api.openai_compat._prepare_openai_team_execution",
+            "mindroom.teams.envelope._prepare_materialized_team_execution",
             new=AsyncMock(return_value=_prepared_team_turn()),
         ) as prepare,
     ):
@@ -499,7 +496,7 @@ def test_openai_compat_team_completion_budgets_priced_models(tmp_path: Path, str
     assert reply.status_code == 200
     expected = TeamTurnModelSelection(team_model_name="luna", member_model_names={"general": "luna", "code": "local"})
     assert build.call_args.kwargs["models"] == expected
-    assert prepare.await_args.kwargs["team_model_name"] == "luna"
+    assert prepare.await_args.kwargs["runtime_model"].model_name == "luna"
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -518,9 +515,9 @@ def test_openai_compat_completion_adds_its_cost_for_its_requester(
         _openai_client(tmp_path, config, authenticated=True) as client,
         patch.object(monitor, "response_finished") as response_finished,
         patch("mindroom.ai.build_memory_prompt_parts", new=AsyncMock(return_value=MemoryPromptParts())),
-        patch("mindroom.api.openai_compat._build_team", return_value=_memberless_team(luna)),
+        patch("mindroom.teams.envelope._build_detached_team", return_value=_memberless_team(luna)),
         patch(
-            "mindroom.api.openai_compat._prepare_openai_team_execution",
+            "mindroom.teams.envelope._prepare_materialized_team_execution",
             new=AsyncMock(return_value=_prepared_team_turn()),
         ),
     ):
@@ -576,7 +573,7 @@ async def test_capped_user_cannot_fail_over_from_unpriced_primary_to_priced_fall
     context = replace(
         base_ctx,
         requester_id=_ALICE,
-        orchestrator=SimpleNamespace(budgets=monitor),
+        orchestrator=SimpleNamespace(budgets=monitor, config=config),
         active_model_name="opus",
     )
     # Build the reusable voice agent while Alice is still under budget (spend = 0 < 10).
@@ -596,6 +593,21 @@ async def test_capped_user_cannot_fail_over_from_unpriced_primary_to_priced_fall
 
     assert len(models_by_ref["opus"].requests) == 1
     assert models_by_ref["bedrock-opus"].requests == []
+
+
+def test_retargeted_fallback_checks_live_prices_for_its_retained_identity(tmp_path: Path) -> None:
+    config = _make_config({"leader": AgentConfig(display_name="Leader")})
+    _budget(config)
+    paths = _runtime_paths(tmp_path)
+    pinned = config.models["backup"] = ModelConfig(provider="openai", id="retained-model")
+    live = config.model_copy(deep=True)
+    live.models["backup"] = ModelConfig(provider="ollama", id="local-free")
+    live.budgets = BudgetsConfig(fallback_model="backup", monthly_limit_usd=0)
+    live.models["priced-retained"] = pinned.model_copy(update={"pricing": ModelPricing(input=5, output=25)})
+
+    assert budget_allows_model_fallback(config, config, paths, None, _ALICE, "backup")
+    assert budget_allows_model_fallback(live, live, paths, None, _ALICE, "backup")
+    assert not budget_allows_model_fallback(config, live, paths, None, _ALICE, "backup")
 
 
 def test_context_scope_precedence_and_restoration(tmp_path: Path) -> None:

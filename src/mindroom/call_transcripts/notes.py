@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["ModelNotesWriter"]
+
 # Longer notes are cut to this length, so the notes never make the message too large for one event by themselves.
 _MAX_NOTES_CHARACTERS = 4000
 _INSTRUCTIONS = """A call between people has ended, and you get its transcript. Write the notes someone who missed it would read.
@@ -77,7 +79,12 @@ class ModelNotesWriter:
         model_name = _notes_model(config)
         if model_name is None:
             return None
-        provider = provider_registry.build_model_provider(config, self.runtime_paths, model_name, purpose="summary")
+        provider = await provider_registry.abuild_model_provider(
+            config,
+            self.runtime_paths,
+            model_name,
+            purpose="summary",
+        )
         result = await complete_prompt(
             provider,
             _prompt(transcript),

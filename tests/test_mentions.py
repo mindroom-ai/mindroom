@@ -22,8 +22,9 @@ from mindroom.matrix.mentions import (
     resolve_mentioned_user_ids_from_text,
 )
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.thread_utils import RoomMentionAnalysis, analyze_message_mentions
-from mindroom.tool_system.events import _TOOL_TRACE_KEY, ToolTraceEntry
+from mindroom.tool_system.events import ToolTraceEntry
 from tests.cpu_budget_helpers import cpu_budget
 from tests.identity_helpers import entity_ids, persist_actual_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state

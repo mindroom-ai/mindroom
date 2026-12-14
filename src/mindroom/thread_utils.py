@@ -4,17 +4,16 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom import authorization
+from mindroom.commands.parsing import command_parser
 from mindroom.constants import (
     COPIED_MENTIONS_KEY,
     EXACT_MENTIONS_KEY,
-    NON_TURN_META_NOTICE_CONTENT_KEYS,
     ROUTER_AGENT_NAME,
     TEAM_MEMBERS_CONTENT_KEY,
-    THREAD_SUMMARY_CONTENT_KEY,
-    TODO_POKE_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     VOICE_TRANSCRIPT_KEY,
     WAKE_MENTIONED_KEY,
@@ -23,8 +22,14 @@ from mindroom.contacts.turns import contact_room
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND, source_kind_from_content
 from mindroom.entity_resolution import entity_identity_registry, persisted_owner_matrix_id
 from mindroom.matrix.mentions import resolve_mentioned_user_ids_from_text
-from mindroom.matrix.room_membership import room_membership_is_complete
+from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
 from mindroom.matrix.visible_body import skips_mentions, visible_content_from_content
+from mindroom.matrix_content_keys import (
+    NON_TURN_META_NOTICE_CONTENT_KEYS,
+    THREAD_SUMMARY_CONTENT_KEY,
+    TODO_POKE_CONTENT_KEY,
+    is_member_notification,
+)
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 
 if TYPE_CHECKING:
@@ -39,6 +44,25 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
 
+__all__ = [
+    "AgentResponseDecision",
+    "RoomMentionAnalysis",
+    "analyze_message_mentions",
+    "command_mention_names",
+    "decide_agent_response",
+    "explicit_team_request_members",
+    "get_agents_in_thread",
+    "get_last_thread_responder",
+    "has_multiple_non_agent_users_in_thread",
+    "history_mentioned_user_ids",
+    "local_thread_history",
+    "mentions_another_participant",
+    "mentions_owner_alone",
+    "merge_mention_analyses",
+    "thread_participation_messages",
+    "thread_requires_explicit_agent_targeting",
+    "unjoined_mentions_in_sources",
+]
 
 # Matches <a href="https://matrix.to/#/@user:domain">...</a> pills used by bridges.
 # Accepts both single and double quotes (mautrix bridges use single quotes).
@@ -137,14 +161,14 @@ def _listed_or_found_user_ids(
     content marks it exact. Otherwise, when that field is absent or empty, falls
     back to Matrix HTML pills and finally raw visible-body mention tokens.
     """
-    explicit = explicit_mentioned_user_ids(content)
+    explicit = _explicit_mentioned_user_ids(content)
     if explicit is not None:
         return explicit
     body = content.get("body")
     return resolve_mentioned_user_ids_from_text(body, config, runtime_paths) if isinstance(body, str) else []
 
 
-def explicit_mentioned_user_ids(content: Mapping[str, object]) -> list[str] | None:
+def _explicit_mentioned_user_ids(content: Mapping[str, object]) -> list[str] | None:
     """Read Matrix mention metadata or HTML pills from visible content, never from plain text."""
     mentions = content.get("m.mentions")
     raw_user_ids = cast("dict[str, object]", mentions).get("user_ids") if isinstance(mentions, dict) else None
@@ -157,6 +181,23 @@ def explicit_mentioned_user_ids(content: Mapping[str, object]) -> list[str] | No
     return None
 
 
+def command_mention_names(
+    content: Mapping[str, object],
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[str, ...]:
+    """Return the names and Matrix IDs of agents and teams a message's pills can use to aim a command."""
+    if not (user_ids := _explicit_mentioned_user_ids(visible_content_from_content(content))):
+        return ()
+    registry = entity_identity_registry(config, runtime_paths)
+    return tuple(
+        name
+        for user_id in user_ids
+        if (entity := registry.current_entity_name_for_user_id(user_id, include_router=False)) is not None
+        for name in (config.entity_display_name(entity), entity, user_id[1:], user_id[1:].partition(":")[0])
+    )
+
+
 def _split_room_mentioned_agents(
     raw_mentioned_agents: Sequence[MatrixID],
     room: nio.MatrixRoom,
@@ -164,7 +205,7 @@ def _split_room_mentioned_agents(
     """Partition mentions in message order, treating unknown membership as joined."""
     if not raw_mentioned_agents or not room_membership_is_complete(room):
         return list(raw_mentioned_agents), []
-    joined = authorization.cached_joined_member_ids(room)
+    joined = cached_joined_member_ids(room)
     live: list[MatrixID] = []
     unjoined: list[MatrixID] = []
     for agent in raw_mentioned_agents:
@@ -197,10 +238,7 @@ def analyze_message_mentions(
     ]
     has_non_agent_mentions = persisted_owner_matrix_id(runtime_paths) in all_mentioned_ids or (
         bool(non_agent_mentions)
-        and (
-            not room_membership_is_complete(room)
-            or not authorization.cached_joined_member_ids(room).isdisjoint(non_agent_mentions)
-        )
+        and (not room_membership_is_complete(room) or not cached_joined_member_ids(room).isdisjoint(non_agent_mentions))
     )
 
     return RoomMentionAnalysis(live, unjoined, raw, agent_id in raw, has_non_agent_mentions)
@@ -319,7 +357,7 @@ def mentions_another_participant(
     return None
 
 
-def _local_thread_history(
+def local_thread_history(
     history: Iterable[ResolvedVisibleMessage],
     room_id: str | None,
 ) -> Iterator[ResolvedVisibleMessage]:
@@ -335,13 +373,15 @@ def thread_participation_messages(
     room_id: str | None = None,
 ) -> Iterator[tuple[ResolvedVisibleMessage, str | None, tuple[str, ...] | None]]:
     """Yield local conversation messages with their managed sender and, only for ad hoc replies, member names."""
-    for msg in _local_thread_history(history, room_id):
+    for msg in local_thread_history(history, room_id):
+        content = msg.content
+        if is_member_notification(content):
+            continue
         sender = registry.current_entity_name_for_user_id(msg.sender, include_router=True)
         if sender is None:
             yield msg, None, None
             continue
         # Only a managed sender can mark a message as runtime bookkeeping or an ad hoc team reply.
-        content = msg.content
         if (
             source_kind_from_content(content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
             or content.get(VOICE_TRANSCRIPT_KEY)
@@ -416,6 +456,18 @@ def _agents_from_user_ids(user_ids: Iterable[str], registry: EntityIdentityRegis
     return agents
 
 
+def _is_command_message(msg: ResolvedVisibleMessage, config: Config, runtime_paths: RuntimePaths) -> bool:
+    visible = visible_content_from_content(msg.content)
+    if visible.get("msgtype") not in (None, "m.text", "m.emote"):
+        return False
+    visible_body = visible.get("body")
+    body = visible_body if isinstance(visible_body, str) else msg.body
+    mention_names = command_mention_names(msg.content, config, runtime_paths)
+    # Historical plugin commands are identified by their saved event claims, not today's registry.
+    is_command = command_parser.parse(body, mention_names) is not None
+    return is_command and not mentions_owner_alone(msg.content, config, runtime_paths)
+
+
 def has_multiple_non_agent_users_in_thread(
     thread_history: Sequence[ResolvedVisibleMessage],
     config: Config,
@@ -423,24 +475,45 @@ def has_multiple_non_agent_users_in_thread(
     *,
     current_sender_id: str | None = None,
     room_id: str | None = None,
+    command_event_ids: frozenset[str] = frozenset(),
 ) -> bool:
-    """Return True when more than one non-agent user has posted in the thread.
+    """Return True when more than one human has contributed to the conversation in the thread.
 
     Senders that are MindRoom agents or listed in ``config.bot_accounts`` are
     excluded from the count. Human bridge aliases count as their canonical
     identity, without changing the original message sender. Cross-room fork
     prefix messages (whose ``room_id`` differs from ``room_id``) are ignored so
-    destination-local participation governs routing.
+    destination-local participation governs routing. MindRoom commands and
+    bare ``/goal`` usage do not count as conversational participation, including
+    commands already claimed by a responder whose spelling no longer parses.
+    Member notifications do not count, even from senders not managed here.
     Each distinct sender is classified once: long threads repeat a few
     senders, and classifying one is far costlier than reading a message.
     """
-    non_agent_senders: set[str] = set()
-    local_senders = (msg.sender for msg in _local_thread_history(thread_history, room_id))
-    for sender in dict.fromkeys((current_sender_id, *local_senders)):
+
+    @cache
+    def canonical_human_id(sender: str) -> str | None:
         if sender and is_human_requester_id(sender, config, runtime_paths):
-            non_agent_senders.add(resolve_human_requester_alias(sender, config, runtime_paths))
-            if len(non_agent_senders) > 1:
-                return True
+            return resolve_human_requester_alias(sender, config, runtime_paths)
+        return None
+
+    non_agent_senders: set[str] = set()
+    if current_sender_id is not None and (current_human := canonical_human_id(current_sender_id)) is not None:
+        non_agent_senders.add(current_human)
+    for msg in local_thread_history(thread_history, room_id):
+        if is_member_notification(msg.content):
+            continue
+        canonical_id = canonical_human_id(msg.sender)
+        if (
+            canonical_id is None
+            or canonical_id in non_agent_senders
+            or msg.event_id in command_event_ids
+            or _is_command_message(msg, config, runtime_paths)
+        ):
+            continue
+        non_agent_senders.add(canonical_id)
+        if len(non_agent_senders) > 1:
+            return True
     return False
 
 
@@ -453,6 +526,7 @@ def thread_requires_explicit_agent_targeting(
     membership_index: AgentReplyMembershipIndex,
     available_responders_in_room: Sequence[MatrixID] | None = None,
     room_id: str | None = None,
+    command_event_ids: frozenset[str] = frozenset(),
 ) -> bool:
     """Block steward routing when one agent already owns the thread or multiple humans are talking."""
     sender_visible_responders = _filter_thread_agents_for_sender(
@@ -471,6 +545,7 @@ def thread_requires_explicit_agent_targeting(
         runtime_paths,
         current_sender_id=sender_id,
         room_id=room_id,
+        command_event_ids=command_event_ids,
     )
 
 
@@ -508,6 +583,7 @@ def _decide_thread_agent_response(
     available_responders: Sequence[MatrixID],
     agents_in_thread: Sequence[MatrixID] | None,
     room_id: str,
+    command_event_ids: frozenset[str],
 ) -> AgentResponseDecision:
     """Decide unmentioned thread continuation for an available agent."""
     if has_multiple_non_agent_users_in_thread(
@@ -516,6 +592,7 @@ def _decide_thread_agent_response(
         runtime_paths,
         current_sender_id=sender_id,
         room_id=room_id,
+        command_event_ids=command_event_ids,
     ):
         return AgentResponseDecision(False, "multiple_non_agent_users_in_thread")
 
@@ -566,6 +643,7 @@ def decide_agent_response(
     available_responders_in_room: list[MatrixID] | None = None,
     agents_in_thread: Sequence[MatrixID] | None = None,
     require_resolved_membership: bool = False,
+    command_event_ids: frozenset[str] = frozenset(),
 ) -> AgentResponseDecision:
     """Decide if an agent should respond to a message individually.
 
@@ -586,6 +664,7 @@ def decide_agent_response(
         available_responders_in_room: Optional precomputed sender-visible responders for the room
         agents_in_thread: Optional precomputed agents that have participated in the thread
         require_resolved_membership: Retain durable work when this responder has an unresolved grant
+        command_event_ids: Commands already claimed in this room, including removed plugin commands
 
     """
     if not authorization.is_sender_allowed_for_agent_reply_in_room(
@@ -639,4 +718,5 @@ def decide_agent_response(
         available_responders=available_responders,
         agents_in_thread=agents_in_thread,
         room_id=room.room_id,
+        command_event_ids=command_event_ids,
     )

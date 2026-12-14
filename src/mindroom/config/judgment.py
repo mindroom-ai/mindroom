@@ -8,6 +8,19 @@ from mindroom.config.ai_policy import AITags
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import CredentialServiceName
 
+__all__ = [
+    "DEFAULT_JUDGMENT",
+    "DISABLED_JUDGMENT",
+    "JudgmentAlias",
+    "JudgmentConfig",
+    "JudgmentThreshold",
+    "LLMJudgmentConfig",
+    "OpenAIDecisionsJudgmentConfig",
+    "ProbabilityJudgmentConfig",
+    "TypeSafeJudgmentConfig",
+    "reject_disabled_judgment",
+]
+
 DEFAULT_JUDGMENT = "default"
 DISABLED_JUDGMENT = "disabled"
 

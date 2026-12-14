@@ -17,7 +17,8 @@ import pytest
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import SCHEDULED_TASK_EVENT_TYPE, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling import tasks as scheduling
@@ -46,13 +47,13 @@ from mindroom.scheduling.tasks import (
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.identity_helpers import entity_ids, persist_entity_accounts
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
 )
-from tests.identity_helpers import entity_ids, persist_entity_accounts
 from tests.scheduling_helpers import (
     SCHEDULE_WRITER_ID,
     joined_member_state,

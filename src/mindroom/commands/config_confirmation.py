@@ -30,6 +30,16 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.message_target import MessageTarget
+
+__all__ = [
+    "ConfigConfirmationContext",
+    "ensure_pending_change",
+    "handle_confirmation_reaction",
+    "recover_confirmation_setup",
+    "resolve_reaction_pending_change",
+    "resume_committed_confirmation",
+]
+
 logger = get_logger(__name__)
 
 

@@ -17,8 +17,9 @@ from structlog.testing import capture_logs
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
-from mindroom.ai_policy import current_ai_policy_scope, narrow_ai_policy_scope
+from mindroom.ai_policy import _narrow_ai_policy_scope, current_ai_policy_scope
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.coalescing.batch import (
     CoalescingKey,
@@ -27,14 +28,15 @@ from mindroom.coalescing.batch import (
     active_follow_up_coalescing_key,
     build_prepared_turn,
 )
-from mindroom.coalescing.gate import CoalescingGate, ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import (
@@ -46,7 +48,7 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import (
     Cancelled,
     Completed,
@@ -59,18 +61,20 @@ from mindroom.final_delivery import (
 )
 from mindroom.history.request_messages import TurnMessages, build_request, scope_history_messages
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import MessageEnvelope
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.interactive import InteractiveMetadata
 from mindroom.interactive_models import InteractivePrompt
 from mindroom.llm.media import Image
+from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message as OwnedMessage
-from mindroom.llm.messages import MessageMeta, is_queued_notice_message
+from mindroom.llm.messages import is_queued_notice_message
 from mindroom.llm.runs import AnyRunRecord, RunRecord
 from mindroom.llm.runs import RunStatus as OwnedRunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.media_inputs import MediaInputs
 from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnGate, MidTurnMode, QueuedMessage
@@ -104,32 +108,26 @@ from mindroom.turns.dispatch import TurnDispatcher
 from tests.access_schema_support import with_current_room_member_access
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    install_model_providers,
-    install_runtime_journal_support,
-    loop_runs_while_blocked,
-    make_conversation_reader_mock,
-    make_ingress_facts,
-    make_matrix_client_mock,
-    make_membership_stub,
-    make_pending_event,
-    message_origin,
-    patch_response_runner_module,
-    request_envelope,
-    runtime_paths_for,
-    seed_session,
-    serve_conversation_reader,
-    summarized_lines,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-    wrap_extracted_collaborators,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.response_runner_helpers import _noop_typing, streamed_answer
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD, loop_runs_while_blocked
+from tests.support.delivery import make_membership_stub, serve_conversation_reader, summarized_lines
+from tests.support.sessions import seed_session
+from tests.support.turn_deps import (
+    install_runtime_journal_support,
+    unwrap_extracted_collaborator,
+    wrap_extracted_collaborators,
+)
+from tests.support.turn_inputs import make_ingress_facts, make_pending_event, message_origin, request_envelope
+from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.turn_dispatch_helpers import dispatch_test_turn, nothing_else_queued, prepared_turn_recorder
 
 if TYPE_CHECKING:
@@ -137,12 +135,12 @@ if TYPE_CHECKING:
     from contextvars import Context
     from pathlib import Path
 
-    from mindroom.ai import ResponseTurnContext
     from mindroom.bot import AgentBot
     from mindroom.delivery_gateway import FinalDeliveryRequest
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
+    from mindroom.response_turn import ResponseTurnContext
     from mindroom.turn_origin import TurnOrigin
 
 
@@ -441,6 +439,9 @@ class _StaticQueuedState:
 
     def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]:
         return ()
+
+    async def wait_for_requester_steer(self) -> None:
+        await asyncio.Event().wait()
 
 
 def test_queued_message_state_tracks_source_event_ids_idempotently() -> None:
@@ -888,7 +889,6 @@ async def _run_queued_summary(
         coro: Coroutine[object, object, None],
         *,
         name: str,
-        error_handler: object | None = None,  # noqa: ARG001
         owner: object | None = None,  # noqa: ARG001
         context: Context | None = None,
     ) -> asyncio.Task[None]:
@@ -960,7 +960,7 @@ async def test_retitling_a_thread_summarizes_it_now_counting_the_message_just_po
         tasks.append(asyncio.create_task(coro, context=context))
 
     with (
-        narrow_ai_policy_scope([], label="another execution"),
+        _narrow_ai_policy_scope([], label="another execution"),
         patch("mindroom.post_response_effects.create_background_task", side_effect=schedule),
     ):
         support.retitle_thread("!room:localhost", "$thread", event_id="$notes", body="We planned the launch.")
@@ -975,6 +975,66 @@ async def test_retitling_a_thread_summarizes_it_now_counting_the_message_just_po
     assert sent["body"] == "Launch plan call"
     assert sent["m.relates_to"]["event_id"] == "$thread"
     assert sent[THREAD_SUMMARY_CONTENT_KEY]["message_count"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("thread_summary_baselines")
+@pytest.mark.parametrize(
+    ("agent_tag", "use_global_ai_policy", "blocked"),
+    [
+        pytest.param("remote", False, False, id="agent-allows-model"),
+        pytest.param("local", False, True, id="agent-blocks-model"),
+        pytest.param("local", True, False, id="global-allows-model"),
+    ],
+)
+async def test_retitle_new_call_transcript_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agent_tag: str,
+    use_global_ai_policy: bool,
+    blocked: bool,
+) -> None:
+    """Title an unechoed transcript under the selected policy, without inheriting an ambient agent scope."""
+    model = ScriptedModel([answer('{"title": "Launch plan call"}')])
+    monkeypatch.setattr("mindroom.providers.registry._build_adapter", lambda *_, **__: model)
+    config = _config(tmp_path)
+    config.ai_policy = AIPolicyConfig(default=["remote"])
+    config.models["default"].tags = ["remote"]
+    config.agents["general"].allow_ai_tags = [agent_tag]
+    runtime_paths = runtime_paths_for(config)
+    client = make_matrix_client_mock()
+    room_id, root_id, body = "!room:localhost", "$transcript", "We planned the launch."
+    client.room_send.return_value = nio.RoomSendResponse(event_id="$summary", room_id=room_id)
+    runtime = BotRuntimeState(orchestrator=ready_runtime(config, runtime_paths), client=client)
+    support = PostResponseEffectsSupport(
+        runtime=runtime,
+        logger=MagicMock(),
+        runtime_paths=runtime_paths,
+        conversation_reader=make_conversation_reader_mock(),
+        membership=make_membership_stub(),
+        agent_name="general",
+    )
+
+    with _narrow_ai_policy_scope([], label="another execution"), capture_logs() as logs:
+        support.retitle_thread(room_id, root_id, event_id=root_id, body=body, use_global_ai_policy=use_global_ai_policy)
+        assert await wait_for_background_tasks(owner=runtime)
+
+    if blocked:
+        assert not model.requests
+        client.room_send.assert_not_awaited()
+        (denial,) = [log for log in logs if log["event"] == "ai_policy_blocked"]
+        assert (denial["purpose"], denial["destination"], denial["scope"]) == (
+            "summary",
+            "models.default",
+            "agents.general",
+        )
+    else:
+        (request,) = model.requests
+        assert summarized_lines(request) == [f"{client.user_id}: {body}"]
+        (sent,) = [call.kwargs["content"] for call in client.room_send.await_args_list]
+        assert sent["body"] == "Launch plan call"
+        assert sent["m.relates_to"]["event_id"] == root_id
+        assert sent[THREAD_SUMMARY_CONTENT_KEY]["message_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -1487,6 +1547,7 @@ async def test_refresh_model_history_after_lock_refreshes_empty_thread_history(t
         "!room:localhost",
         "$thread",
         requester_id="@user:localhost",
+        include_cross_room_forks=True,
     )
     assert request.thread_history == fresh_history
 
@@ -1507,9 +1568,7 @@ async def test_refresh_model_history_after_lock_does_not_reprove_room_target(
         "fetch_thread_history",
         new=AsyncMock(side_effect=AssertionError("room targets have no model thread history to refresh")),
     ):
-        request = await coordinator.locked.refresh_model_history(
-            _request(envelope, requires_model_history_refresh=True),
-        )
+        request = await coordinator.locked.refresh_model_history(_request(envelope))
 
     assert request.thread_id is None
     assert request.thread_history == []

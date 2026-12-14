@@ -11,9 +11,11 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -38,12 +40,14 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.script_runs.launch_contract import RUN_ID_ENV
 from mindroom.shell import streaming
-from mindroom.tool_system import sandbox_proxy
+from mindroom.shell.streaming import stream_command as streaming_stream_command
+from mindroom.tool_system import sandbox_proxy, worker_proxy_client
+from mindroom.tool_system.runtime_context import CallOutputStream
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.workers.runtime import reset_primary_worker_manager
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.minimal_agent_fixtures import capture_bash_batch
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.terminal.conftest import agent_toolkit, primary_paths, serve_runner
 from tests.test_workers_run_control import _make_owner
 
@@ -53,6 +57,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_cli.turn import LiveTurnTools
+    from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.placement import SandboxProxyConfig
 
 pytestmark = pytest.mark.asyncio
 
@@ -617,25 +623,54 @@ async def test_a_reader_paused_past_the_calls_time_budget_still_gets_its_output_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Time the primary waits for a slow reader is not time it waited for the runner, so the call is not given up."""
-    budgeted = sandbox_proxy.worker_proxy_client_config
-    monkeypatch.setattr(
-        sandbox_proxy,
-        "worker_proxy_client_config",
-        lambda *args, **kwargs: replace(budgeted(*args, **kwargs), proxy_timeout_seconds=1.0),
-    )
+    budget: float | None = None
+    real_config = sandbox_proxy.worker_proxy_client_config
+
+    def capture_budget(
+        proxy_config: SandboxProxyConfig,
+        runtime_paths: RuntimePaths,
+        *,
+        request_budget_seconds: float = 0.0,
+    ) -> worker_proxy_client.WorkerProxyClientConfig:
+        nonlocal budget
+        config = real_config(proxy_config, runtime_paths, request_budget_seconds=request_budget_seconds)
+        budget = config.proxy_timeout_seconds
+        return config
+
+    monkeypatch.setattr(sandbox_proxy, "worker_proxy_client_config", capture_budget)
+    real_monotonic, offset = time.monotonic, 0.0
+    monkeypatch.setattr(worker_proxy_client, "time", SimpleNamespace(monotonic=lambda: real_monotonic() + offset))
+
+    paused, resume = asyncio.Event(), threading.Event()
+    real_put = CallOutputStream.put
+
+    def pause_on_output(self: CallOutputStream, frame: dict[str, object]) -> None:
+        if frame.get("t") == "out" and not resume.is_set():
+            self._loop.call_soon_threadsafe(paused.set)
+            assert resume.wait(timeout=4 * SETTLE_TIMEOUT_SECONDS), "the reader pause was never released"
+        real_put(self, frame)
+
+    monkeypatch.setattr(CallOutputStream, "put", pause_on_output)
+    leader = tmp_path / "leader"
     async with _stack(tmp_path) as stack:
-        process = await stack.spawn("--timeout", "2", "--", "yes")
-        assert process.stdout is not None
-        assert process.stderr is not None
-        await _until(lambda: _stream_frames(stack.owner) is not None, what="the call never streamed")
-        # Nothing reads the CLI's stdout until the call's budget and the command's time limit have both passed.
-        await asyncio.sleep(3)
-        async with asyncio.timeout(4 * SETTLE_TIMEOUT_SECONDS):
-            stdout, stderr = await process.communicate()
+        try:
+            process = await stack.spawn("--timeout", "1", "--", f"echo $$ > {leader}; exec yes")
+            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                await paused.wait()
+            pid = await _pid(leader)
+            assert budget is not None
+            # Spend more than the full call budget inside on_frame, not waiting for the runner.
+            offset += budget + 60.0
+            await _until(lambda: not _alive(pid), what="the command did not stop at its time limit")
+            resume.set()
+            async with asyncio.timeout(4 * SETTLE_TIMEOUT_SECONDS):
+                stdout, stderr = await process.communicate()
+        finally:
+            resume.set()
         assert process.returncode == 124
         assert stdout
         assert not stdout.replace(b"y\n", b"")
-        assert stderr == b"mindroom-agent: stopped after 2s\n"
+        assert stderr == b"mindroom-agent: stopped after 1s\n"
 
 
 async def test_a_command_that_never_reads_stdin_holds_one_pending_chunk(
@@ -744,7 +779,7 @@ async def test_output_written_before_the_time_limit_reaches_a_reader_that_was_pa
 ) -> None:
     """A stop at the time limit drops nothing the command had written, however long its reader takes to read it."""
     resume = asyncio.Event()
-    stream_command = sandbox_runner.stream_command
+    stream_command = streaming_stream_command
 
     async def paused(*args: Any, on_output: Any, **kwargs: Any) -> None:  # noqa: ANN401
         async def held(kind: str, chunk: bytes) -> None:
@@ -803,7 +838,7 @@ async def test_a_cancel_after_the_command_ended_on_its_own_does_not_say_it_stopp
 ) -> None:
     """Only the runner's word that the process group is gone says "stopped": a command's own exit leaves it unsaid."""
     child = tmp_path / "child"
-    stream_command = sandbox_runner.stream_command
+    stream_command = streaming_stream_command
 
     async def slow_to_answer(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         await stream_command(*args, **kwargs)

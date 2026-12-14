@@ -21,6 +21,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = ["scrapegraph_tools"]
+
 logger = get_logger(__name__)
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, BinaryIO
@@ -17,22 +18,14 @@ from structlog.testing import capture_logs
 
 import mindroom.live_frames.publisher as live_publisher_module
 import mindroom.streaming as streaming_module
-from mindroom import interactive, reply_scope
 from mindroom import reply_lifecycle as rl
+from mindroom import reply_scope
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.participation import ParticipationConfig
-from mindroom.constants import (
-    COMPACTIONS_CONTENT_KEY,
-    SKIP_MENTIONS_KEY,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
-    TURN_RESTRICTIONS_KEY,
-)
+from mindroom.constants import SKIP_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import DeliveryStage, DepartureSource, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, InboundEvent
 from mindroom.event_journal.replies import ReplyStore
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.runtime import run_scope_compaction_with_lifecycle
@@ -42,28 +35,41 @@ from mindroom.history.types import (
     HistoryScope,
     ResolvedHistoryExecutionPlan,
 )
-from mindroom.hooks import FinalResponseDraft, HookRegistry, ResponseDraft
+from mindroom.hooks.context import FinalResponseDraft, ResponseDraft
+from mindroom.hooks.registry import HookRegistry
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.live_frames.transport import LiveSendOutcome
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.media import Image
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind, send_frozen_outcome
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix_content_keys import (
+    COMPACTIONS_CONTENT_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
+)
 from mindroom.mid_turn import MidTurnGate
 from mindroom.participation import ParticipationDecision
 from mindroom.reactive_triggers.matching import observed_room_message_denials
-from mindroom.reply_presentation import TEAM_PLACEHOLDER, decode_presentation, render_body
-from mindroom.response_lifecycle import ResponseLifecycle
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.reply_presentation import (
+    _CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
+    _RESTART_INTERRUPTED_RESPONSE_NOTE,
+    TEAM_PLACEHOLDER,
+    ProgressPermission,
+    _format_stream_error_note,
+    decode_presentation,
+    render_body,
+)
+from mindroom.response_lifecycle import ResponseLifecycle, response_lifecycle_reservation_context
 from mindroom.response_runner import ResponseRunner, _mid_turn_for_request
 from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
 from mindroom.response_turn import skip_unapproved_attempt
 from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, SYNC_RESTART_SHUTDOWN, RuntimeShutdownIntent
-from mindroom.streaming import (
-    CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
-    RESTART_INTERRUPTED_RESPONSE_NOTE,
-    ProgressPermission,
-    format_stream_error_note,
-)
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_in_text
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.turn_policy import ResponseAction
@@ -72,16 +78,13 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_
 from mindroom.turn_store import SourcePreparation
 from tests.agent_tool_helpers import tool_policy
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    make_ingress_facts,
-    message_origin,
-    patch_response_runner_module,
-    unwrap_extracted_collaborator,
-)
 from tests.identity_helpers import entity_ids
 from tests.journal_membership_helpers import admit_room_membership
 from tests.response_runner_helpers import _bot, _envelope, _noop_typing, _plain_request, _target, streamed_answer
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import make_ingress_facts, message_origin
+from tests.support.turn_mocks import patch_response_runner_module
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -115,10 +118,11 @@ async def _streaming_bot(tmp_path: Path) -> AgentBot:
     assert await bot._reply_runtime.store.is_pending("$event")
     unique_room_send_responses(bot.client)
     streaming = bot.config.defaults.streaming
-    # Send every progress edit, so the write-ahead path runs on each chunk.
-    streaming.update_interval = 0.001
-    streaming.min_update_interval = 0.001
-    streaming.max_idle = 0.001
+    # Send a progress edit for every chunk: the throttle has no idle timer, so with any positive interval a chunk
+    # yielded just after an edit can wait for a later chunk that a stalled stream never sends.
+    streaming.update_interval = 0.0
+    streaming.min_update_interval = 0.0
+    streaming.max_idle = 0.0
     return bot
 
 
@@ -541,6 +545,7 @@ async def test_a_progress_edit_written_ahead_after_a_stop_commits_is_never_sent(
         yield "never"
 
     with (
+        patch.object(streaming_module, "time", wraps=time) as clock,
         patch.object(ReplyStore, "write_ahead", new=held_write_ahead),
         patch.object(reply_scope.ReplyRuntime, "write_ahead", new=recorded_permit),
         patch_response_runner_module(
@@ -549,6 +554,8 @@ async def test_a_progress_edit_written_ahead_after_a_stop_commits_is_never_sent(
             typing_indicator=_noop_typing,
         ),
     ):
+        # Exercise consecutive chunks at zero elapsed wall time without freezing asyncio.
+        clock.time.return_value = 1000.0
         response = asyncio.create_task(runner.generate_response(_plain_request(_target())))
         await asyncio.wait_for(hold.holding.wait(), timeout=5)
         reply = await _reply(bot)
@@ -712,7 +719,11 @@ async def test_a_reply_ending_early_keeps_what_its_live_frames_showed(
     assert _sent_bodies(bot)[-1] == f"Partial and the words after it\n\n{note}"
 
 
-async def test_setup_failure_after_the_placeholder_shows_the_dispatch_error(tmp_path: Path) -> None:
+@pytest.mark.parametrize("adopt_acknowledgement", [False, True], ids=["fresh", "adopted"])
+async def test_setup_failure_after_the_placeholder_shows_the_dispatch_error(
+    tmp_path: Path,
+    adopt_acknowledgement: bool,
+) -> None:
     """A preparation failure after the placeholder fails the reply and delivers its error through the reply.
 
     The span ends while the turn still holds the conversation, so a claim
@@ -720,6 +731,12 @@ async def test_setup_failure_after_the_placeholder_shows_the_dispatch_error(tmp_
     """
     bot = await _streaming_bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
+    request = _plain_request(_target())
+    if adopt_acknowledgement:
+        ack_event_id, span_id = await _acknowledge_selection(bot)
+        assert ack_event_id == "$sent1"
+        assert span_id is not None
+        request = replace(request, existing_event_id=ack_event_id, interactive_span_id=span_id)
     conversation = runner.lifecycle_coordinator._conversation_for(_target()).lock
     held_at_exit: list[bool] = []
     exit_span = runner._exit_span_on_error
@@ -737,7 +754,7 @@ async def test_setup_failure_after_the_placeholder_shows_the_dispatch_error(tmp_
         ),
     ):
         # The failed reply's records own the sources, so the response returns instead of raising.
-        assert await runner.generate_response(_plain_request(_target())) == Owned()
+        assert await runner.generate_response(request) == Owned()
 
     reply = await _reply(bot)
     assert reply.event_id == "$sent1"
@@ -746,7 +763,61 @@ async def test_setup_failure_after_the_placeholder_shows_the_dispatch_error(tmp_
     assert await _span_outcomes(bot, reply) == [rl.SpanOutcome.FAILED]
     assert reply.confirmed_seq == reply.reply_sequence == 2
     assert not await bot._reply_runtime.store.is_pending("$event")
+    assert _sent_statuses(bot) == [STREAM_STATUS_PENDING, STREAM_STATUS_ERROR]
+    assert bot.client.room_send.await_args.kwargs["content"]["m.relates_to"]["event_id"] == reply.event_id
     assert held_at_exit == [True]
+
+
+async def test_a_claimed_turn_returning_unended_releases_before_the_next_claim(tmp_path: Path) -> None:
+    """A successful return that forgot its span releases it under the lock and keeps its sources pending."""
+    bot = await _streaming_bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    coordinator = runner.lifecycle_coordinator
+    request = _plain_request(_target())
+    first_claimed: asyncio.Future[reply_scope.SpanHandle] = asyncio.get_running_loop().create_future()
+    return_unclaimed = asyncio.Event()
+    ended_at_unlock: list[bool] = []
+
+    async def leave_unended(*_args: object, **_kwargs: object) -> Unclaimed:
+        handle = reply_scope.current_span()
+        assert handle is not None
+        first_claimed.set_result(handle)
+        await return_unclaimed.wait()
+        return Unclaimed(UnclaimedReason.NOTHING_TO_RUN)
+
+    async def claim_again() -> None:
+        assert ended_at_unlock == [True]
+        async with runner.deps.replies.span_scope():
+            await runner._claim_reply_span(request, history_scope=runner.deps.state_writer.history_scope())
+            retried = reply_scope.current_span()
+            assert retried is not None
+            assert retried.span.kind is rl.SpanKind.REPLAY
+            await runner.deps.delivery_gateway.end_reply_span(retried, reply_scope.release_decision(retried))
+
+    lock = coordinator._conversation_for(_target()).lock
+    unlock = lock.release
+    with patch.object(runner, "_prepare_claimed_request", new=leave_unended):
+        async with asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(runner.generate_response(request))
+            handle = await first_claimed
+            reservation = await coordinator.reserve_response_lifecycle(request.response_envelope)
+
+            def record_unlock() -> None:
+                ended_at_unlock.append(handle.exited)
+                unlock()
+
+            with response_lifecycle_reservation_context(reservation), patch.object(lock, "release", new=record_unlock):
+                return_unclaimed.set()
+                await coordinator.run_locked_response(
+                    target=_target(),
+                    response_envelope=request.response_envelope,
+                    pipeline_timing=None,
+                    locked_operation=claim_again,
+                )
+
+    assert first.result() == Owned()
+    assert await _span_outcomes(bot, await _reply(bot)) == [rl.SpanOutcome.RELEASED, rl.SpanOutcome.RELEASED]
+    assert await bot._reply_runtime.store.is_pending("$event")
 
 
 async def test_a_participation_turn_whose_preparation_fails_leaves_nothing_behind(tmp_path: Path) -> None:
@@ -1196,6 +1267,29 @@ async def test_regeneration_failing_before_its_first_write_keeps_the_old_answer(
     assert _sent_bodies(bot) == ["Thinking...", "First answer."]
 
 
+async def test_regeneration_setup_failure_releases_the_edit_without_overwriting_the_answer(tmp_path: Path) -> None:
+    """A preparation error over a substantive answer is not treated as a placeholder failure."""
+    bot = await _streaming_bot(tmp_path)
+    await _answer(bot, _plain_request(_target()), AsyncMock(return_value="First answer."))
+    before = await _reply(bot)
+    assert before.confirmed
+    assert not before.placeholder_only
+    await _admit_edit(bot)
+
+    with (
+        patch.object(ResponseRunner, "prepare_response_runtime", new=AsyncMock(side_effect=RuntimeError("down"))),
+        pytest.raises(RuntimeError, match="down"),
+    ):
+        await _answer(bot, _regeneration(answer_event_id=before.event_id), AsyncMock())
+
+    reply = await _reply(bot)
+    assert reply.event_id == before.event_id
+    assert reply.presentation == before.presentation
+    assert await _span_outcomes(bot, reply) == [rl.SpanOutcome.COMPLETED, rl.SpanOutcome.RELEASED]
+    assert await bot._reply_runtime.store.is_pending("$edit")
+    assert _sent_bodies(bot) == ["Thinking...", "First answer."]
+
+
 async def test_an_edit_regenerates_in_place_the_streaming_answer_it_stopped(tmp_path: Path) -> None:
     """An edit stops a still-streaming answer as a Stop does, and its regeneration then rewrites that answer."""
     bot = await _streaming_bot(tmp_path)
@@ -1507,7 +1601,7 @@ async def test_a_selection_no_reply_took_does_not_leave_its_acknowledgement_proc
     bot = await _streaming_bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     selections = bot._interactive_selections
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question",
         question_text="Proceed?",
         selection_key="1",
@@ -1615,8 +1709,10 @@ async def test_a_silent_schedule_whose_hook_fails_reports_the_failure(tmp_path: 
     bot = await _streaming_bot(tmp_path)
     hooks = unwrap_extracted_collaborator(bot._delivery_gateway).deps.response_hooks
     request = _plain_request(_target())
+    task = {"task_id": "poll", "trigger_event_id": request.response_envelope.source_event_id}
     silent = replace(
         request,
+        silent_schedule=task,
         response_envelope=replace(
             request.response_envelope,
             origin=message_origin(
@@ -1634,6 +1730,9 @@ async def test_a_silent_schedule_whose_hook_fails_reports_the_failure(tmp_path: 
     assert reply.state is rl.ReplyState.FAILED
     assert await _span_outcomes(bot, reply) == [rl.SpanOutcome.FAILED]
     assert _sent_bodies(bot) == ["Response failed. Please retry."]
+    [sent] = bot.client.room_send.await_args_list
+    assert sent.kwargs["message_type"] == "m.room.message"
+    assert sent.kwargs["content"][SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **task}
     assert not await bot._reply_runtime.store.is_pending("$event")
 
 
@@ -1777,7 +1876,7 @@ async def test_a_coalesced_turn_retried_message_by_message_answers_each(tmp_path
         response = await _blocked_stream(bot, "Partial", coalesced)
         # Once the reply showed "Partial", the replay continues it below that text.
         await asyncio.wait_for(_wait_until_sent(bot, "Partial"), timeout=5)
-        first_answer = f"Partial\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nAnswer one."
+        first_answer = f"Partial\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nAnswer one."
         bot = _bot(tmp_path)
         unique_room_send_responses(bot.client)
         await bot._take_over_replies()
@@ -1904,7 +2003,11 @@ async def test_a_stop_before_the_create_is_acknowledged_applies_when_it_is(tmp_p
     first_recovery = await bot._delivery_gateway.recover_deliveries()
     assert first_recovery.recovered >= 1
     # Recovering the create applies the Stop, so the live response may already be sending the final edit.
-    assert first_recovery.failed_deliveries <= {("$event", DeliveryStage.FINAL)}
+    assert all(
+        (item.delivery_id, item.stage) == ("$event", DeliveryStage.FINAL)
+        for item in first_recovery.unsent
+        if item.stage is not None
+    )
     await asyncio.wait_for(response, timeout=5)
     assert (await bot._delivery_gateway.recover_deliveries()).complete
     reply = await _reply(bot)
@@ -2013,12 +2116,14 @@ async def test_a_stop_after_a_restart_cancels_the_reply_the_old_instance_left(tm
         sender = entity_ids(restarted.config, restarted.runtime_paths)["general"].full_id
         assert sender == restarted.client.user_id
         # The actual matcher watch_room calls for include_bots=True, on the latest visible replacement.
-        assert observed_room_message_denials(
+        observed = observed_room_message_denials(
             sender,
             replacement,
             config=restarted.config,
             runtime_paths=restarted.runtime_paths,
-        ) == (AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY)
+        )
+        assert observed.denied == frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY})
+        assert not observed.no_tools
         assert [call.args[1] for call in restarted.client.room_redact.await_args_list] == [left.stop_button_event_id]
         assert not await restarted._reply_runtime.store.is_pending("$event")
     finally:
@@ -2077,7 +2182,7 @@ async def test_a_replay_continues_below_what_a_restart_stopped_and_tells_the_mod
         assert "Partial" in account
         # The stopped attempt made no tool call, so the account names none.
         assert "tool calls below" not in account
-        assert _sent_bodies(restarted)[-1] == f"Partial\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
+        assert _sent_bodies(restarted)[-1] == f"Partial\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
         # The replay streams below what the restart stopped, though its requester is away.
         assert _sent_statuses(restarted) == ["streaming", "completed"]
         assert not await restarted._reply_runtime.store.is_pending("$event")
@@ -2110,9 +2215,9 @@ async def _replayed_body(bot: AgentBot, response: asyncio.Task[SourceFate]) -> s
 @pytest.mark.parametrize(
     ("replaced_by", "note"),
     [
-        (CONFIG_RELOAD_SHUTDOWN, CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE),
+        (CONFIG_RELOAD_SHUTDOWN, _CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE),
         # A replacement no config edit caused, as an MCP catalog refresh's, says what it always said.
-        (SYNC_RESTART_SHUTDOWN, RESTART_INTERRUPTED_RESPONSE_NOTE),
+        (SYNC_RESTART_SHUTDOWN, _RESTART_INTERRUPTED_RESPONSE_NOTE),
     ],
     ids=["config_reload", "other_replacement"],
 )
@@ -2138,7 +2243,7 @@ async def test_a_config_reload_does_not_rename_what_an_earlier_restart_stopped(t
 
     body = await _replayed_body(replacement, response)
 
-    assert body == f"Partial\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
+    assert body == f"Partial\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
 
 
 async def test_a_retried_start_keeps_naming_the_config_change(tmp_path: Path) -> None:
@@ -2148,7 +2253,7 @@ async def test_a_retried_start_keeps_naming_the_config_change(tmp_path: Path) ->
 
     body = await _replayed_body(restarted, response)
 
-    assert body == f"Partial\n\n{CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
+    assert body == f"Partial\n\n{_CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
 
 
 @pytest.mark.parametrize("config_reload", [False, True], ids=["restart", "config_reload"])
@@ -2163,7 +2268,7 @@ async def test_an_owed_restart_note_names_why_its_own_span_stopped(tmp_path: Pat
 
     await bot._delivery_gateway.settle_reply_debt(answered.reply_id)
 
-    note = CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE if config_reload else RESTART_INTERRUPTED_RESPONSE_NOTE
+    note = _CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE if config_reload else _RESTART_INTERRUPTED_RESPONSE_NOTE
     assert _sent_bodies(bot)[-1] == f"An answer.\n\n{note}"
 
 
@@ -2235,7 +2340,7 @@ async def test_a_replay_no_longer_shows_the_call_its_stopped_attempt_left_runnin
         assert ("The `counter` tool was still running" in account) is runs
         assert "The `counter` tool finished" not in account
         assert _sent_bodies(restarted)[-1] == (
-            f"🔧 `counter` [1]\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
+            f"🔧 `counter` [1]\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
         )
         assert _last_trace_types(restarted) == ["tool_call_completed"]
     finally:
@@ -2449,7 +2554,7 @@ async def test_a_replay_that_fails_before_it_streams_keeps_what_the_restart_stop
             await runner.generate_response(_plain_request(_target()))
 
         restarted.client.room_redact.assert_not_awaited()
-        assert _sent_bodies(restarted)[-1] == f"Partial\n\n{format_stream_error_note('model unavailable')}"
+        assert _sent_bodies(restarted)[-1] == f"Partial\n\n{_format_stream_error_note('model unavailable')}"
     finally:
         response.cancel()
         with suppress(asyncio.CancelledError):

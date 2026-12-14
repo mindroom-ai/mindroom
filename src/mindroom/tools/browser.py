@@ -19,6 +19,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.browser import BrowserTools
 
+__all__ = ["browser_tools"]
+
 
 @register_tool_with_metadata(
     name="browser",
@@ -83,21 +85,21 @@ if TYPE_CHECKING:
             label="Desktop Matrix User ID",
             type="text",
             required=False,
-            description="Required for target=desktop; dedicated Matrix account used by the local desktop bridge.",
+            description="Standalone desktop pin only: Matrix account used by the local bridge. Self-service pairs use the Desktop roster.",
         ),
         ConfigField(
             name="device_id",
             label="Desktop Matrix Device ID",
             type="text",
             required=False,
-            description="Required for target=desktop; exact device ID printed by 'mindroom desktop login'.",
+            description="Standalone desktop pin only: exact device ID printed by 'mindroom desktop login'.",
         ),
         ConfigField(
             name="device_ed25519",
             label="Desktop Device Fingerprint",
             type="text",
             required=False,
-            description="Required for target=desktop; exact Ed25519 fingerprint of the local bridge device.",
+            description="Standalone desktop pin only: exact Ed25519 fingerprint of the local bridge device.",
         ),
         ConfigField(
             name="timeout_seconds",

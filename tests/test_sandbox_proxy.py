@@ -25,7 +25,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Self, cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -39,6 +39,7 @@ import mindroom.tool_system.sandbox_proxy as sandbox_proxy_module
 import mindroom.tool_system.worker_proxy_client as worker_proxy_client_module
 import mindroom.tools  # noqa: F401
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv, bound_agent_cli_shell_env
+from mindroom.api import sandbox_worker_prep
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
 from mindroom.browser.call_limit import browser_request_budget_seconds
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
@@ -55,7 +56,7 @@ from mindroom.constants import (
     subprocess_path_with_prepends,
 )
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager, save_scoped_credentials
-from mindroom.hooks import HookRegistry
+from mindroom.hooks.registry import HookRegistry
 from mindroom.llm.media import Image
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_env_policy import SHARED_CREDENTIALS_PATH_ENV, VENDOR_TELEMETRY_ENV_VALUES
@@ -74,10 +75,10 @@ from mindroom.tool_system.declarations import (
     ToolValidationInfo,
 )
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
-from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
+from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call, run_tool_call
 from mindroom.tool_system.media_transport import encode_media_result
 from mindroom.tool_system.metadata import get_tool_by_name
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, ToolOutputFilePolicy
+from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -89,9 +90,10 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.settings import ToolInitOverrideError
 from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import (
     SyncToolCompletionTracker,
+    build_tool_hook_middleware,
     owned_sync_tool_completion,
     run_sync_tool_entrypoint,
     track_sync_tool_completion,
@@ -103,9 +105,11 @@ from mindroom.tool_system.toolkits import (
     toolkit_functions,
 )
 from mindroom.tool_system.worker_proxy_client import (
+    WorkerCallCancellation,
     WorkerProxyClientConfig,
     _WorkerHttpError,
     execute_worker_proxy_request,
+    to_json_compatible,
 )
 from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
@@ -117,6 +121,7 @@ from mindroom.tool_system.worker_routing import (
     serialize_tool_execution_identity,
     subagent_worker_key,
 )
+from mindroom.tools import apify
 from mindroom.workers import runtime as workers_runtime_module
 from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backend_kinds import WorkerBackendKind
@@ -142,28 +147,25 @@ from mindroom.workers.protocol import (
     WorkerFailure,
     WorkerRoute,
 )
+from tests.agent_activity.helpers import recording
 from tests.agent_tool_helpers import blocking_entrypoint, detached_policy
 from tests.api.sandbox_runner_support import execute_call
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    FakeCredentialsManager,
-    call_proxy_sync_for_test,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    register_test_tool,
-    replace_test_tool_factory,
-    requires_linux,
-)
 from tests.process_helpers import assert_linux_pid_not_running
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, requires_linux
+from tests.support.config_reload import FakeCredentialsManager
+from tests.support.plugins import register_test_tool, replace_test_tool_factory
+from tests.support.turn_inputs import call_proxy_sync_for_test
 from tests.test_agent_tool_calls import _catalog, _events
 from tests.test_attachments_tool import _tool_context
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator, Mapping
 
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.workers.backend import WorkerBackend
     from mindroom.workers.models import WorkerLaunchConfig
 
@@ -663,13 +665,13 @@ def _runner_routes_responder(runner_runtime_paths: RuntimePaths) -> Callable[[st
     def responder(url: str, payload: dict[str, Any]) -> object:
         if url.endswith("/leases"):
             lease_request = LeaseRequest.model_validate(payload)
-            lease = sandbox_runner_module.sandbox_worker_prep.create_credential_lease(
+            lease = sandbox_worker_prep.create_credential_lease(
                 **lease_request.model_dump(exclude={"protocol"}),
             )
             return {"lease_id": lease.lease_id, "expires_at": lease.expires_at, "max_uses": lease.uses_remaining}
         request = ExecuteRequest.model_validate(payload)
         credential_overrides = (
-            sandbox_runner_module.sandbox_worker_prep.consume_credential_lease(
+            sandbox_worker_prep.consume_credential_lease(
                 request.lease_id,
                 tool_name=request.tool_name,
                 function_name=request.function_name,
@@ -753,7 +755,7 @@ def test_cancelled_dedicated_worker_call_stops_at_that_worker() -> None:
         last_used_at=0.0,
         created_at=0.0,
     )
-    cancellation = sandbox_proxy_module.WorkerCallCancellation()
+    cancellation = WorkerCallCancellation()
     manager = _TrackingWorkerManager()
     last_post: dict[str, Any] = {}
     client_class = _recording_client_class(captured=last_post, captured_calls=calls, responder=responder)
@@ -1087,7 +1089,7 @@ def test_sandbox_runner_executes_wrapper_before_to_json_compatible(tmp_path: Pat
     )
 
     result = entrypoint(mindroom_output_path="runner/result.json")
-    proxy_result = sandbox_runner_module.to_json_compatible(result)
+    proxy_result = to_json_compatible(result)
 
     assert marker in (tmp_path / "runner/result.json").read_text(encoding="utf-8")
     assert marker not in str(proxy_result)
@@ -1655,7 +1657,7 @@ async def test_worker_redirect_uses_agent_workspace_not_worker_scratch(tmp_path:
     worker_key = resolve_worker_key("shared", execution_identity, agent_name="general")
     worker_paths = local_worker_state_paths_for_root(tmp_path / "worker-scratch")
     worker_paths.workspace.mkdir(parents=True, exist_ok=True)
-    prepared_worker = sandbox_runner_module.sandbox_worker_prep.PreparedWorkerRequest(
+    prepared_worker = sandbox_worker_prep.PreparedWorkerRequest(
         handle=WorkerHandle(
             worker_id="worker-1",
             worker_key=worker_key,
@@ -3873,11 +3875,24 @@ async def test_proxy_shell_extra_env_passthrough_survives_sandbox_runner_rebuild
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured_prepend", "expected_prepend"),
+    [
+        pytest.param("{worktree_bin}, /opt/worker/bin", "{worktree_bin}, /opt/worker/bin", id="unrelated"),
+        pytest.param("{primary_bin}, {worktree_bin}, /opt/worker/bin", "{worktree_bin}, /opt/worker/bin", id="mixed"),
+        pytest.param("/opt/worker/bin: {primary_bin}", "/opt/worker/bin: {primary_bin}", id="preserve-spaced-entry"),
+        pytest.param("{primary_bin}: {primary_bin}", "", id="strip-after-left-trim"),
+        pytest.param("{primary_bin} :{primary_bin}", "", id="strip-after-right-trim"),
+        pytest.param("{primary_bin}", "", id="explicit-empty"),
+    ],
+)
 async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    configured_prepend: str,
+    expected_prepend: str,
 ) -> None:
-    """Configured shell_path_prepend should survive proxy forwarding and runner rebuilds."""
+    """Forward only safe PATH prepends, without falling back to the runner's settings."""
     _configure_proxy_runtime(
         monkeypatch,
         proxy_url="http://sandbox-runner:8765",
@@ -3887,6 +3902,13 @@ async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
     )
     monkeypatch.setenv("MINDROOM_SANDBOX_RUNNER_EXECUTION_MODE", "subprocess")
     monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+    primary_bin = tmp_path / "primary-venv" / "bin"
+    primary_bin.mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(primary_bin.parent))
+    worktree_bin = tmp_path / "worktree" / ".venv" / "bin"
+    worktree_bin.mkdir(parents=True)
+    configured = configured_prepend.format(primary_bin=primary_bin, worktree_bin=worktree_bin)
+    expected = expected_prepend.format(primary_bin=primary_bin, worktree_bin=worktree_bin)
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "models:\n  default:\n    provider: openai\n    id: gpt-6-astra\nagents: {}\nrouter:\n  model: default\n",
@@ -3900,20 +3922,34 @@ async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
     credentials_manager = get_runtime_credentials_manager(runtime_paths)
     save_scoped_credentials(
         "shell",
-        {"shell_path_prepend": "/opt/custom/bin, /opt/worker/bin"},
+        {"shell_path_prepend": configured},
         credentials_manager=credentials_manager,
         worker_target=None,
     )
 
-    # The runner has its own storage, so saved settings can reach it only through the primary's lease.
+    # The primary's setting must win even when filtering leaves it empty.
     runner_runtime_paths = resolve_runtime_paths(
         config_path=config_path,
         storage_path=tmp_path / "runner-storage",
         process_env=dict(os.environ),
     )
+    save_scoped_credentials(
+        "shell",
+        {"shell_path_prepend": "/opt/runner-fallback/bin"},
+        credentials_manager=get_runtime_credentials_manager(runner_runtime_paths),
+        worker_target=None,
+    )
+    runner_responder = _runner_routes_responder(runner_runtime_paths)
+    captured_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def respond_on_runner(url: str, payload: dict[str, Any]) -> object:
+        with monkeypatch.context() as runner_process:
+            runner_process.setattr(sys, "prefix", str(tmp_path / "runner-venv"))
+            return runner_responder(url, payload)
+
     monkeypatch.setattr(
         "mindroom.tool_system.sandbox_proxy.httpx.Client",
-        _recording_client_class(responder=_runner_routes_responder(runner_runtime_paths)),
+        _recording_client_class(responder=respond_on_runner, captured_calls=captured_calls),
     )
 
     shell_tool = get_tool_by_name("shell", runtime_paths, worker_target=None, tools=builtin_tool_registry())
@@ -3926,8 +3962,144 @@ async def test_proxy_shell_path_prepend_survives_sandbox_runner_rebuild(
         ],
     )
 
-    assert result.startswith("/opt/custom/bin:/opt/worker/bin:")
-    assert result.endswith("/usr/local/bin:/usr/bin:/bin")
+    *path_entries, launcher_bin = result.split(os.pathsep)
+    assert str(primary_bin) not in path_entries
+    prepends = expected.replace(", ", os.pathsep).split(os.pathsep) if expected else []
+    assert path_entries == [*prepends, "/usr/local/bin", "/usr/bin", "/bin"]
+    assert Path(launcher_bin) == runner_runtime_paths.storage_root / "agent_cli_bin"
+
+    (lease,) = (payload for url, payload in captured_calls if url.endswith("/leases"))
+    (request,) = (payload for url, payload in captured_calls if url.endswith("/execute"))
+    assert request["execution_env"]["PATH"] == "/usr/local/bin:/usr/bin:/bin"
+    for settings in (lease["credential_overrides"], request["tool_init_overrides"]):
+        assert settings["shell_path_prepend"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_worktree_venv", [False, True])
+async def test_proxy_shell_scrubs_primary_venv_after_call_overlay(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    use_worktree_venv: bool,
+) -> None:
+    """Only the primary can identify its own venv before the request reaches a different runner."""
+    primary_venv = tmp_path / "primary-venv"
+    primary_bin = primary_venv / "bin"
+    primary_bin.mkdir(parents=True)
+    worktree_venv = str(tmp_path / "worktree" / ".venv")
+    primary_env = {"PATH": os.pathsep.join((str(primary_bin), os.defpath)), "VIRTUAL_ENV": str(primary_venv)}
+    primary = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "primary-storage",
+        process_env=primary_env,
+    )
+    cli_bin = str(tmp_path / "agent_cli_bin")
+    overlay = ToolEnvironment(
+        pass_through=("*",),
+        values={"VIRTUAL_ENV": worktree_venv, "UV_PROJECT_ENVIRONMENT": worktree_venv} if use_worktree_venv else {},
+        path_prepend=(str(primary_bin), os.pathsep.join((cli_bin, str(primary_bin))), ".venv/bin"),
+    )
+    with monkeypatch.context() as primary_process, collected_tool_environment(overlay):
+        primary_process.setattr(sys, "prefix", str(primary_venv))
+        primary_process.setattr(sys, "executable", str(primary_bin / "python"))
+        base_env = build_execution_tool_env("shell", primary, shell_process_env=primary_env)
+        assert base_env["PATH"] == os.defpath
+        request, handle, _sandbox = sandbox_proxy_module._build_execute_request(
+            sandbox_proxy_module.WorkerStandIns(
+                tool_name="shell",
+                runtime_paths=primary,
+                credentials_manager=None,
+                tools=builtin_tool_registry(),
+                execution_env=base_env,
+            ),
+            worker_manager=_TrackingWorkerManager(),
+            function_name="run_shell_command",
+            wire_args=[["/bin/sh", "-c", 'printf "%s\\n%s" "$PATH" "${VIRTUAL_ENV-unset}"']],
+            wire_kwargs={},
+        )
+    assert handle is None
+
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "runner-venv"))
+    monkeypatch.setenv("VIRTUAL_ENV", sys.prefix)
+    runner = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "runner-storage",
+        process_env={},
+    )
+    call = execute_call(runner, **request.model_dump(exclude={"protocol"}))
+    response = await sandbox_runner_module._execute_request_inprocess(call)
+
+    expected_venv = worktree_venv if use_worktree_venv else None
+    assert response.ok is True, response
+    assert isinstance(response.result, str)
+    path, venv = response.result.splitlines()
+    assert path.split(os.pathsep) == [
+        cli_bin,
+        ".venv/bin",
+        *os.defpath.split(os.pathsep),
+        str(runner.storage_root / "agent_cli_bin"),
+    ]
+    assert venv == (expected_venv or "unset")
+    assert request.execution_env["PATH"] == os.defpath
+    assert request.environment.path_prepend == [cli_bin, ".venv/bin"]
+    assert request.execution_env.get("VIRTUAL_ENV") == expected_venv
+    assert request.execution_env.get("UV_PROJECT_ENVIRONMENT") == expected_venv
+
+
+@pytest.mark.parametrize("source", ["call", "ambient"])
+def test_proxy_shell_preserves_explicit_uv_active_for_prepared_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: str,
+) -> None:
+    """The primary sends explicit UV_ACTIVE even though only the worker supplies VIRTUAL_ENV."""
+    monkeypatch.setenv("UV_ACTIVE", "1")
+    primary = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "primary",
+        process_env={"PATH": os.defpath, "UV_ACTIVE": "1"},
+    )
+    explicit = {"UV_ACTIVE": "1"} if source == "call" else {}
+    with collected_tool_environment(ToolEnvironment(values=explicit, pass_through=("*",))):
+        request, handle, _sandbox = sandbox_proxy_module._build_execute_request(
+            sandbox_proxy_module.WorkerStandIns(
+                tool_name="shell",
+                runtime_paths=primary,
+                credentials_manager=None,
+                tools=builtin_tool_registry(),
+                execution_env=build_execution_tool_env(
+                    "shell",
+                    primary,
+                    extra_env_passthrough="*",
+                    shell_process_env=primary.process_env,
+                ),
+                worker_target=_worker_target(primary, "shared", "code", _placed_identity()),
+            ),
+            worker_manager=_TrackingWorkerManager(),
+            function_name="run_shell_command",
+            wire_args=["true"],
+            wire_kwargs={},
+        )
+    assert handle is not None
+    assert "VIRTUAL_ENV" not in request.execution_env
+
+    runner = replace(primary, storage_root=tmp_path / "runner", process_env={})
+    paths = local_worker_state_paths_for_root(tmp_path / "worker")
+    paths.workspace.mkdir(parents=True)
+    call = execute_call(
+        runner,
+        prepared_worker=sandbox_worker_prep.PreparedWorkerRequest(handle, paths, paths.workspace),
+        **request.model_dump(exclude={"protocol"}),
+    )
+    launch, _ = sandbox_runner_module._shell_launch(
+        call,
+        lambda toolkit, process_environ: toolkit.command_launch(*call.request.args, process_environ=process_environ),
+    )
+
+    assert launch.env["VIRTUAL_ENV"] == str(paths.venv_dir)
+    assert launch.env.get("UV_ACTIVE") == explicit.get("UV_ACTIVE")
+    assert request.execution_env.get("UV_ACTIVE") == explicit.get("UV_ACTIVE")
+    assert request.environment.set_names == list(explicit)
 
 
 def test_dedicated_worker_runtime_config_resolves_include_tags(tmp_path: Path) -> None:
@@ -6275,7 +6447,7 @@ def _assert_no_live_config_secrets(sent: object) -> None:
     assert [secret for secret in _LIVE_CONFIG_SECRETS if secret in body] == []
 
 
-def _mind_tool_runtime_context(runtime_paths: RuntimePaths, config: Config) -> object:
+def _mind_tool_runtime_context(runtime_paths: RuntimePaths, config: Config) -> ToolRuntimeContext:
     return make_test_tool_runtime_context(
         agent_name="mind",
         target=MessageTarget.resolve(room_id="!room:example.org", thread_id=None, reply_to_event_id=None),
@@ -6397,6 +6569,134 @@ _MIND_EXECUTION_IDENTITY = ToolExecutionIdentity(
     resolved_thread_id=None,
     session_id="session-1",
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redirect", [False, True], ids=["inline", "redirected"])
+@pytest.mark.parametrize(
+    ("path", "output", "status"),
+    [
+        ("missing", "Error: File not found: missing", "failed"),
+        ("notes", "1| Error: File not found: missing", "completed"),
+    ],
+)
+async def test_worker_filesystem_read_outcomes_in_audit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    path: str,
+    output: str,
+    status: str,
+    *,
+    redirect: bool,
+) -> None:
+    """The worker's JSON response preserves the distinction between an error and an error-like read."""
+    paths, workspace, sent = _forward_proxy_to_seeded_runner(
+        monkeypatch,
+        tmp_path,
+        proxy_tools=frozenset({"filesystem"}),
+    )
+    config = Config(agents={"mind": AgentConfig(display_name="Mind", tools=["filesystem"])})
+    workspace.mkdir(parents=True)
+    (workspace / "notes").write_text("Error: File not found: missing", encoding="utf-8")
+    toolkit = get_tool_by_name(
+        "filesystem",
+        paths,
+        runtime_config=config,
+        tool_init_overrides={"base_dir": str(workspace)},
+        worker_target=_worker_target(paths, None, "mind", _MIND_EXECUTION_IDENTITY),
+        tools=builtin_tool_registry(),
+    )
+    function = toolkit_function(toolkit, "read_file", registered="filesystem")
+    assert function is not None
+    context = _mind_tool_runtime_context(paths, config)
+    arguments = {"path": path}
+    if redirect:
+        arguments[OUTPUT_PATH_ARGUMENT] = "results.txt"
+    async with recording(paths.storage_root) as recorder:
+        with tool_runtime_context(context):
+            result = await run_tool_call(
+                function,
+                arguments,
+                ToolCallContext(run_id="run", session_id="session", call_id="read", user_id=context.requester_id),
+                middleware=[build_tool_hook_middleware(context.hooks, config, paths)],
+            )
+    assert result.status == "ok", result.failure_text
+    if redirect:
+        receipt = result.value["mindroom_tool_output"]
+        assert (receipt["status"], receipt["path"]) == ("saved_to_file", "results.txt")
+        assert (workspace / "results.txt").read_text(encoding="utf-8") == output
+        [payload] = sent
+        assert payload["kwargs"][OUTPUT_PATH_ARGUMENT] == "results.txt"
+    else:
+        assert result.value == output
+    assert [payload["function_name"] for payload in sent] == ["read_file"]
+    [row] = await recorder.store.read("1", (), 2)
+    assert row.detail.status == status
+    assert row.detail.redacted_error_preview == ("Tool reported an error" if status == "failed" else None)
+    assert b"Error: File not found: missing" not in recorder.store.path.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_worker_apify_audit_distinguishes_failure_from_dataset_content(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The actual runner sends the same JSON text for both results, but only the caught error is a failure."""
+    actor_id = "example/scraper"
+    tool_name = "apify_actor_example_scraper"
+    diagnostic = "private fixture diagnostic"
+    output = [{"error": f"Error running Apify Actor {actor_id}: {diagnostic}"}]
+    client = MagicMock()
+    actor = client.actor.return_value
+    actor.get.return_value = {"id": "actor"}
+    actor.default_build.return_value.get.return_value = {
+        "actorDefinition": {"input": {"properties": {"query": {"type": "string"}}}},
+    }
+    actor.call.side_effect = [OSError(diagnostic), {"id": "run"}]
+    client.run.return_value.dataset.return_value.list_items.return_value.items = output
+    monkeypatch.setattr(apify, "_require_apify", lambda: lambda _token: client)
+    paths, _, sent = _forward_proxy_to_seeded_runner(monkeypatch, tmp_path, proxy_tools=frozenset({"apify"}))
+    config = Config(agents={"mind": AgentConfig(display_name="Mind", tools=["apify"])})
+    target = _worker_target(paths, None, "mind", _MIND_EXECUTION_IDENTITY)
+    save_scoped_credentials(
+        "apify",
+        {"apify_api_token": "fixture"},
+        credentials_manager=get_runtime_credentials_manager(paths),
+        worker_target=target,
+    )
+    toolkit = get_tool_by_name(
+        "apify",
+        paths,
+        runtime_config=config,
+        tool_config_overrides={"actors": actor_id},
+        worker_target=target,
+        tools=builtin_tool_registry(),
+    )
+    function = toolkit_function(toolkit, tool_name, registered="apify")
+    assert function is not None
+    context = _mind_tool_runtime_context(paths, config)
+    async with recording(paths.storage_root) as recorder:
+        with tool_runtime_context(context):
+            results = [
+                await run_tool_call(
+                    function,
+                    {"query": "fixture"},
+                    ToolCallContext(run_id="run", session_id="session", call_id=call_id, user_id=context.requester_id),
+                    middleware=[build_tool_hook_middleware(context.hooks, config, paths)],
+                )
+                for call_id in ("failure", "success")
+            ]
+    assert [payload["function_name"] for payload in sent if "args" in payload] == [tool_name, tool_name]
+    failed, succeeded = results
+    assert (failed.status, succeeded.status) == ("failed", "ok")
+    assert failed.failure_text == succeeded.value == json.dumps(output)
+    rows = await recorder.store.read("1", (), 3)
+    assert len(rows) == 2
+    assert {(row.detail.status, row.detail.redacted_error_preview) for row in rows} == {
+        ("failed", "Tool reported an error"),
+        ("completed", None),
+    }
+    assert diagnostic.encode() not in recorder.store.path.read_bytes()
 
 
 @pytest.mark.asyncio
@@ -6640,7 +6940,7 @@ async def test_worker_call_cancelled_before_dispatch_is_never_sent(monkeypatch: 
     release = threading.Event()
     finished = threading.Event()
     worker_route = sandbox_proxy_module._worker_route_with_sandbox
-    execute = sandbox_proxy_module.execute_worker_proxy_request
+    execute = execute_worker_proxy_request
 
     def slow_routing(**kwargs: object) -> object:
         preparing.set()
@@ -7659,6 +7959,7 @@ class TestWorkerToolsOverride:
         [
             "approved_egress",
             "attachments",
+            "boxd",
             "browserbase",
             "callback_manager",
             "chat_ui",
@@ -8551,7 +8852,7 @@ def test_open_worker_http_client_caches_default_ssl_context(
         created_contexts.append(ctx)
         return ctx
 
-    monkeypatch.setattr(worker_proxy_client_module.httpx, "create_ssl_context", _tracking_create_ssl_context)
+    monkeypatch.setattr(httpx, "create_ssl_context", _tracking_create_ssl_context)
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 

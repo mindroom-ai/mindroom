@@ -8,8 +8,10 @@ error reply see one rule with one precedence.
 
 from __future__ import annotations
 
+import json
 import re
 import ssl
+from contextlib import suppress
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, cast
@@ -27,6 +29,7 @@ from mindroom.llm.errors import (
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -42,7 +45,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "GEMINI_FILTERED_FINISH_REASONS",
+    "IMAGE_DOWNLOAD_ERROR_CODES",
     "MALFORMED_FUNCTION_CALL_FINISH_REASON",
+    "SAFEGUARD_CODES",
     "CliLoginError",
     "classify_provider_error",
     "media_ids",
@@ -50,6 +55,7 @@ __all__ = [
     "part_at",
     "path_tokens",
     "provider_failure",
+    "quota_display_error",
     "retry_after_seconds",
 ]
 
@@ -62,6 +68,8 @@ GEMINI_FILTERED_FINISH_REASONS = frozenset(
         "BLOCKLIST",
         "PROHIBITED_CONTENT",
         "SPII",
+        "MODEL_ARMOR",
+        "ESCALATION",
         "IMAGE_SAFETY",
         "IMAGE_PROHIBITED_CONTENT",
         "IMAGE_RECITATION",
@@ -70,12 +78,13 @@ GEMINI_FILTERED_FINISH_REASONS = frozenset(
 
 _RATE_LIMIT_STATUS = 429
 _UNAUTHORIZED_STATUS = 401
+_BAD_REQUEST_STATUS = 400
 # Payment Required, which OpenRouter and DeepSeek send for an account or key without credit, Gemini for used-up prepaid
 # credit, and Anthropic for a billing or payment problem: no retry passes until the account's billing changes. OpenRouter
 # also sends one with a ``Retry-After`` header when the requests it is still settling fill a low balance's in-flight
 # spending budget, which a wait can let through; that one is final too.
 _PAYMENT_REQUIRED_STATUS = 402
-_INVALID_REQUEST_STATUSES = frozenset({400, 404, 413, 422})
+_INVALID_REQUEST_STATUSES = frozenset({_BAD_REQUEST_STATUS, 404, 413, 422})
 _HTTP_CLIENT_ERROR_RANGE = range(400, 500)
 # The names providers give a throttled request: Anthropic's error type and the Responses code.
 _RATE_LIMIT_NAMES = frozenset({"rate_limit_error", "rate_limit_exceeded"})
@@ -127,12 +136,34 @@ _QUOTA_EXHAUSTED_WORDING = (
     "key limit exceeded",
     "the usage limit has been reached",
 )
+_GENERATION_BUDGET_SUFFIXES = (
+    "token_budget_exceeded",
+    "thinking_budget_exceeded",
+    "output_budget_exceeded",
+    "reasoning_budget_exceeded",
+)
+# Proxy budget denials, not per-request generation budgets.
+_BUDGET_SCOPE = "(?:monthly|daily|agent|trial|account|org(?:anization)?|project|spending|proxy)(?:['\u2019]s)?"
+_BUDGET_DENIAL = re.compile(
+    r"\bexceed(?:s|ed)? (?:the |its |your )?"
+    rf"(?:(?:{_BUDGET_SCOPE} )+budget\b"
+    r"|budget\b(?! of [\d,.]+ (?:input |output |thinking |reasoning |completion )?tokens?\b))"
+    rf"|\b{_BUDGET_SCOPE} (?:token |thinking |reasoning |output )?budget (?:has been )?exceeded\b"
+    r"|(?<!\btoken[ -])(?<!\bthinking[ -])(?<!\breasoning[ -])(?<!\boutput[ -])\bbudget (?:has been )?exceeded\b",
+)
+# Z.ai's extra usage is a resetting allowance, not depleted credit.
+_CREDIT_DENIAL = re.compile(r"\binsufficient (?:credits|balance)\b(?! for extra usage\b)")
 # The name Anthropic gives rejected credentials, with or without its 401 status.
 _AUTHENTICATION_ERROR_TYPE = "authentication_error"
 # Anthropic reports an overloaded model with this error type, with or without a 529 status.
 _OVERLOADED_ERROR_TYPE = "overloaded_error"
-# Wording providers (Anthropic, OpenAI Codex) use when overloaded without a transient status or error type.
-_OVERLOADED_WORDING = (_OVERLOADED_ERROR_TYPE, "currently overloaded")
+# Wording providers use when overloaded or when an upstream times out without a transient status or error type.
+_TRANSIENT_WORDING = (
+    _OVERLOADED_ERROR_TYPE,
+    "currently overloaded",
+    "upstream idle timeout",
+    "upstream request timeout",
+)
 # The names providers give a transient failure: Anthropic's error types, where ``timeout_error`` is a gateway
 # timeout, the types OpenAI-compatible servers send, and the Responses codes.
 _TRANSIENT_NAMES = frozenset(
@@ -143,6 +174,7 @@ _TRANSIENT_NAMES = frozenset(
         "internal_server_error",
         "api_error",
         "timeout_error",
+        "upstream_timeout",
         "vector_store_timeout",
     },
 )
@@ -164,6 +196,12 @@ _CREDENTIAL_WORDING = re.compile(
     r"[\s_-]+(?:(?:be|been)[\s_-]+)?authori[sz]ed"
     r")(?![a-z0-9])",
 )
+# A URL quoted in an error can contain auth terms without saying anything about provider credentials.
+_ERROR_HTTP_URL = re.compile(r"""https?://[^\s<>"'`]+""")
+# Codes for a rejected image fetch, including when the host of the URL needs credentials.
+IMAGE_DOWNLOAD_ERROR_CODES = frozenset({"invalid_image_url", "failed_to_download_image"})
+# An HTTP 400 or streamed error can report that failure in its message rather than its code.
+_ATTACHMENT_DOWNLOAD_WORDING = re.compile(r"\bfailed to download (?:an? |the )?(?:image|file|audio|video|attachment)\b")
 
 # How OpenAI words the 429 of a request larger than the account's tokens-per-minute limit, which it sends with the
 # ``rate_limit_exceeded`` code: "Request too large for gpt-4o in organization org-... on tokens per min (TPM): Limit
@@ -218,21 +256,61 @@ def _is_context_window_error(lowered: str, *, code: str | None) -> bool:
     return code == "context_length_exceeded" or any(marker in lowered for marker in _CONTEXT_WINDOW_MARKERS)
 
 
-def classify_provider_error(  # noqa: PLR0911 - one return per rule
+def _is_quota_exhausted(names: set[str], lowered: str) -> bool:
+    """Match billing denials, letting structured generation-budget names outrank generic budget wording."""
+    return (
+        bool(names & _QUOTA_EXHAUSTED_NAMES)
+        or any(
+            name.endswith(("budget_exceeded", "quota_exceeded", "spend_limit_exceeded"))
+            and not name.endswith(_GENERATION_BUDGET_SUFFIXES)
+            for name in names
+        )
+        or any(wording in lowered for wording in _QUOTA_EXHAUSTED_WORDING)
+        or _CREDIT_DENIAL.search(lowered) is not None
+        or (
+            _BUDGET_DENIAL.search(lowered) is not None
+            and not any(name.endswith(_GENERATION_BUDGET_SUFFIXES) for name in names)
+        )
+    )
+
+
+SAFEGUARD_CODES = frozenset(
+    {
+        "cyber_policy",
+        "content_policy_violation",
+        "content_filter",
+        "policy_violation",
+        "safety",
+        "safeguard_refusal",
+        "moderation_blocked",
+        "prohibited_content",
+        "responsible_ai_policy_violation",
+    },
+)
+_SAFEGUARD_WORDING = (
+    "blocked by content filtering policy",
+    "flagged for possible cybersecurity risk",
+    "violates our usage policy",
+    "content management policy",
+)
+
+
+def classify_provider_error(  # noqa: C901, PLR0911 - one rule per provider failure
     message: str,
     *,
     provider: str,
     status_code: int | None = None,
     code: str | None = None,
     error_type: str | None = None,
+    stream_code: str | None = None,
     retry_after_seconds: float | None = None,
 ) -> ProviderError:
     """Return the normalized error of one failed provider response; the first rule that matches decides.
 
     ``status_code`` is the HTTP status. An error event inside a stream that already succeeded has none, and a
-    numeric ``code``, as OpenAI-compatible servers send in one, counts as its status. ``code`` and ``error_type``
-    name the failure as the provider does, such as ``rate_limit_error`` or ``server_error``; the error keeps ``code``
-    as its ``provider_code``. ``retry_after_seconds`` is the response's ``Retry-After`` hint.
+    numeric ``code``, as OpenAI-compatible servers send in one, counts as its status. ``stream_code`` is that numeric
+    code when a proxy wraps separate upstream ``code`` and ``error_type`` names. The error keeps ``stream_code`` or
+    ``code`` as its ``provider_code``. ``retry_after_seconds`` is the response's ``Retry-After`` hint.
 
     1. A 429 status, or a rate-limit name on an event without a status, is ``RateLimited``, unless its wording says the
        request alone is larger than the account's tokens-per-minute limit, which makes it ``ContextWindowExceeded``
@@ -244,20 +322,27 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     3. A 401 status or Anthropic's ``authentication_error`` is ``AuthenticationFailed``.
     4. Wording or a code that names the context window, on a client error or an event without a status, is
        ``ContextWindowExceeded``: a retry cannot make the request fit. A 5xx that mentions it stays transient.
-    5. A transient name, or Anthropic's overloaded wording, is ``ProviderUnavailable``, unless the status is a client
-       error, which outranks the name a server gives it: Ollama's OpenAI-compatible endpoint names every status but
-       400 and 404 ``api_error``.
-    6. Wording that names the credentials, on a client error or an event without a status, is
-       ``AuthenticationFailed``.
-    7. An invalid-request status is ``InvalidRequest``.
-    8. Anything else, such as a 403 or an unknown status, is a final ``ProviderError``.
+    5. A transient name, or wording that reports overload or an upstream timeout, is ``ProviderUnavailable``, unless
+       the status is a client error, which outranks the name a server gives it: Ollama's OpenAI-compatible endpoint
+       names every status but 400 and 404 ``api_error``.
+    6. A failed attachment download on a 400 or an event without a status is ``InvalidRequest``.
+       Other credential wording outside URLs on a client error or an event without a status is ``AuthenticationFailed``.
+    7. A structured safeguard code or explicit safety-filter wording on a client error or streamed error is a refusal.
+    8. An invalid-request status is ``InvalidRequest``.
+    9. A generic ``upstream_error`` is ``ProviderUnavailable`` unless the status is a client error.
+    10. Anything else, such as a 403 or an unknown status, is a final ``ProviderError``.
 
     A 402 status, or a name or wording that says the account has no credit left or reached its monthly spend or usage
     limit, outranks every rule: it is a final ``ProviderError`` marked ``QUOTA_EXHAUSTED``, since only a change to the
     account's billing lets it through, except OpenRouter's in-flight-budget 402, which stays final too.
     """
-    status = status_code if status_code is not None else (int(code) if code is not None and code.isdecimal() else None)
-    names = {code, error_type}
+    provider_code = stream_code or code
+    status = (
+        status_code
+        if status_code is not None
+        else (int(provider_code) if provider_code is not None and provider_code.isdecimal() else None)
+    )
+    names = {value.casefold() for value in (code, error_type) if value}
     lowered = message.casefold()
     client_side = status is None or status in _HTTP_CLIENT_ERROR_RANGE
 
@@ -267,16 +352,12 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
             provider=provider,
             status_code=status_code,
             code=marker,
-            provider_code=code,
+            provider_code=provider_code,
             retry_after_seconds=retry_after_seconds,
             explicit_rejection=True,
         )
 
-    if (
-        status == _PAYMENT_REQUIRED_STATUS
-        or names & _QUOTA_EXHAUSTED_NAMES
-        or any(wording in lowered for wording in _QUOTA_EXHAUSTED_WORDING)
-    ):
+    if status == _PAYMENT_REQUIRED_STATUS or _is_quota_exhausted(names, lowered):
         return typed(ProviderError, marker=QUOTA_EXHAUSTED)
     over_tokens_per_minute = _REQUEST_TOO_LARGE in lowered
     if status == _RATE_LIMIT_STATUS or (names & _RATE_LIMIT_NAMES and (status is None or over_tokens_per_minute)):
@@ -289,14 +370,54 @@ def classify_provider_error(  # noqa: PLR0911 - one return per rule
     if client_side and _is_context_window_error(lowered, code=code):
         return typed(ContextWindowExceeded)
     if (
-        names & _TRANSIENT_NAMES or any(wording in lowered for wording in _OVERLOADED_WORDING)
+        names & _TRANSIENT_NAMES or any(wording in lowered for wording in _TRANSIENT_WORDING)
     ) and status not in _HTTP_CLIENT_ERROR_RANGE:
         return typed(ProviderUnavailable)
-    if client_side and _CREDENTIAL_WORDING.search(lowered):
+    rejected_download = status in {None, _BAD_REQUEST_STATUS} and bool(
+        names & IMAGE_DOWNLOAD_ERROR_CODES or _ATTACHMENT_DOWNLOAD_WORDING.search(lowered),
+    )
+    if client_side and not rejected_download and _CREDENTIAL_WORDING.search(_ERROR_HTTP_URL.sub(" ", lowered)):
         return typed(AuthenticationFailed)
-    if status in _INVALID_REQUEST_STATUSES:
+    if client_side and (names & SAFEGUARD_CODES or any(phrase in lowered for phrase in _SAFEGUARD_WORDING)):
+        # Keep the actual refusal code rather than a proxy's numeric wrapper status.
+        safeguard_code = next(
+            (value for value in (code, error_type) if value and value.casefold() in SAFEGUARD_CODES),
+            provider_code,
+        )
+        return ModelSafeguardRefusal(
+            message=message,
+            provider=provider,
+            status_code=status_code,
+            provider_code=safeguard_code,
+            explicit_rejection=True,
+        )
+    if rejected_download or status in _INVALID_REQUEST_STATUSES:
         return typed(InvalidRequest)
-    return typed(ProviderError)
+    return typed(
+        ProviderUnavailable if "upstream_error" in names and status not in _HTTP_CLIENT_ERROR_RANGE else ProviderError,
+    )
+
+
+def quota_display_error(failure: ProviderError, *, message: str | None = None, body: object = None) -> ProviderError:
+    """Keep quota classification, but use the native message or body instead of the SDK wrapper for display."""
+    if failure.code != QUOTA_EXHAUSTED:
+        return failure
+    if not isinstance(message, str) or not message.strip():
+        message = body if isinstance(body, str) else ""
+        if isinstance(body, dict | list):
+            with suppress(TypeError, ValueError):
+                message = json.dumps(body)
+    if message == str(failure):
+        return failure
+    return ProviderError(
+        message,
+        provider=failure.provider,
+        status_code=failure.status_code,
+        code=QUOTA_EXHAUSTED,
+        provider_code=failure.provider_code,
+        retry_after_seconds=failure.retry_after_seconds,
+        explicit_rejection=failure.explicit_rejection,
+    )
 
 
 def retry_after_seconds(headers: Mapping[str, str], *, now: datetime | None = None) -> float | None:

@@ -9,6 +9,14 @@ import nio
 from mindroom.logging_config import get_logger
 from mindroom.matrix.media import upload_content_uri, upload_media_bytes
 
+__all__ = [
+    "room_has_avatar",
+    "set_room_avatar_from_file",
+    "set_user_avatar_from_file",
+    "set_user_avatar_from_png",
+    "user_has_avatar",
+]
+
 logger = get_logger(__name__)
 
 

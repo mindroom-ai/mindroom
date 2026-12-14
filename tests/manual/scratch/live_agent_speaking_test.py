@@ -53,8 +53,8 @@ import nio
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 
 SRC = str(Path(__file__).resolve().parents[3] / "src")
 sys.path.insert(0, SRC)
@@ -70,13 +70,10 @@ from mindroom.config.memory import MemoryConfig  # noqa: E402
 from mindroom.config.models import ModelConfig  # noqa: E402
 from mindroom.config.voice import SpeechServiceConfig  # noqa: E402
 from mindroom.constants import resolve_runtime_paths  # noqa: E402
+from mindroom.matrix.event_types import CALL_MEMBER_EVENT_TYPE  # noqa: E402
 from mindroom.matrix.state import MatrixState  # noqa: E402
 from mindroom.matrix_rtc import call_manager as cm  # noqa: E402
-from mindroom.matrix_rtc.events import (  # noqa: E402
-    CALL_MEMBER_EVENT_TYPE,
-    build_membership_content,
-    membership_state_key,
-)
+from mindroom.matrix_rtc.events import build_membership_content, membership_state_key  # noqa: E402
 from mindroom.matrix_rtc.focus import OpenIDToken, request_sfu_grant  # noqa: E402
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision  # noqa: E402
 from mindroom.runtime_env_policy import CREDENTIALS_ENCRYPTION_KEY_ENV  # noqa: E402
@@ -530,7 +527,7 @@ async def main() -> int:  # noqa: C901, PLR0915
                         memory_backend="file",
                     ),
                 },
-                models={"default": ModelConfig(provider="openai", id="gpt-6.2-astra")},
+                models={"default": ModelConfig(provider="openai", id="gpt-6.3-astra")},
                 memory=MemoryConfig(backend="none"),
                 calls=call_config(openai_key),
             )

@@ -8,10 +8,12 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
+__all__ = ["PYTHON_CLI_NOTE", "minimal_system_message"]
 
 PYTHON_CLI_NOTE = (
     "For 3+ calls or to filter large output, use `mindroom-agent python`: "
-    "`tool()`, `foreach()`, `parallel()`, `search_tools()`, and `describe_tool()` are pre-imported. "
+    "`tool()`, `foreach(items, fn)`, `parallel([fn1, fn2])` (zero-arg callables, e.g. `lambda: tool(...)`), "
+    "`search_tools()`, and `describe_tool()` are pre-imported. "
     'Example: `mindroom-agent python -c \'print(tool("toolkit.function", arg="value"))\'`. '
     "Copy the exact toolkit and function names from discovery. See `mindroom-agent python --help` for more."
 )
@@ -19,6 +21,26 @@ PYTHON_CLI_NOTE = (
 
 def _prompt_lines(parts: Sequence[str]) -> str:
     return "\n".join(line for part in parts if (line := part.strip()))
+
+
+def _skill_index(names: Sequence[str]) -> str:
+    prefix = "Skills: "
+    read_hint = "; read one with `mindroom-agent context read skill:<name>`."
+    displayed = [f"`{name}`" for name in names]
+    full_index = prefix + ", ".join(displayed) + read_hint
+    if len(full_index) <= 2000:
+        return full_index
+    length = len(prefix) + len(read_hint)
+    best = 0
+    for count, name in enumerate(displayed, start=1):
+        length += len(name) + (2 if count > 1 else 0)
+        more = f"... (+{len(names) - count} more; use `mindroom-agent context list`)"
+        if length + 2 + len(more) <= 2000:
+            best = count
+        elif length >= 2000:
+            break
+    more = f"... (+{len(names) - best} more; use `mindroom-agent context list`)"
+    return prefix + ", ".join([*displayed[:best], more]) + read_hint
 
 
 def minimal_system_message(
@@ -63,14 +85,7 @@ def minimal_system_message(
             files = f"{len(context_files)} context files available; use mindroom-agent context list."
         guidance.append(files)
     if skill_names:
-        skills = (
-            "Skills: "
-            + ", ".join(f"`{name}`" for name in skill_names)
-            + "; read one with `mindroom-agent context read skill:<name>`."
-        )
-        if len(skills) > 2000:
-            skills = f"{len(skill_names)} skills available; use mindroom-agent context list."
-        guidance.append(skills)
+        guidance.append(_skill_index(skill_names))
     if memory_root is not None:
         guidance.append(
             f"File memory: `{(memory_root / 'MEMORY.md').as_posix()}`, `{(memory_root / 'memory').as_posix()}/`.",

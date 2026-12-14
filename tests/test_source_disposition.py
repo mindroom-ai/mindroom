@@ -21,10 +21,10 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal import EventClass, EventKind
-from mindroom.hooks import EVENT_REACTION_RECEIVED, hook
+from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_REACTION_RECEIVED
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
-from mindroom.owner_run_options import restore_owner_run
 from mindroom.reply_scope import current_span
 from mindroom.response_sources import Owned
 from mindroom.turn_origin import classify_turn_origin
@@ -34,10 +34,13 @@ from mindroom.turn_store import TurnClaim
 from mindroom.turns.dispatch import run_response_action
 from mindroom.turns.facts import source_disposition_for
 from tests.access_schema_support import with_responder_access
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, drain_coalescing, unwrap_extracted_collaborator
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
+from tests.goal_helpers import assert_completed
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _plain_request
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import drain_coalescing
 from tests.test_queued_message_notify import _bot
 from tests.test_reply_endings_characterization import _blocks, _dispatch_room_message, _turn
 from tests.test_response_payload_preparation import _held, _preparation, _request, _target
@@ -47,7 +50,7 @@ from tests.test_turn_rerun import _emit
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.hooks import ReactionReceivedContext
+    from mindroom.hooks.context import ReactionReceivedContext
     from mindroom.reply_turn.request import ResponseRequest
 
 
@@ -144,7 +147,7 @@ async def test_recovery_does_not_apply_a_goal_receipt_to_a_newer_routed_revision
         tmp_path,
         monkeypatch,
         streaming=False,
-        scripts={"default": [calls(tool_call("complete_goal", "finish")), [_blocks(reached)]]},
+        scripts={"default": [calls(tool_call("complete_goal", "finish", status="achieved")), [_blocks(reached)]]},
     )
     target = _target()
     store = turn.bot._turn_store
@@ -176,25 +179,24 @@ async def test_recovery_does_not_apply_a_goal_receipt_to_a_newer_routed_revision
     with pytest.raises(asyncio.CancelledError):
         await task
     [run] = turn.agent_runs()
-    assert request.owner_run is not None
-    assert restore_owner_run(run) == replace(request.owner_run, fulfilled=True)
+    assert_completed(run, request.owner_run_invocation, "inspect the draft")
 
     edited = _held("$first", "/goal inspect the revised report", revision="$edit")
     refreshed = await turn.bot._request_payload_preparer.refresh_route(replace(request, thread_history=[edited]))
     assert refreshed.prompt == edited.body
     assert refreshed.sources.delivery_id == request.sources.delivery_id
-    assert refreshed.owner_run is not None
+    assert refreshed.owner_run is None
     recovery = await turn.runner.deps.state_writer.recover_interrupted_turn(
         execution_identity=None,
         scope=turn.runner.deps.state_writer.history_scope(),
         session_id=target.session_id,
         event_ids={"$event"},
         natively=True,
-        owner_run=refreshed.owner_run,
+        owner_run_invocation=refreshed.owner_run_invocation,
     )
     assert recovery.attempts == [run.run_id]
-    assert not recovery.owner_run_fulfilled
-    assert refreshed.owner_run.invocation != request.owner_run.invocation
+    assert recovery.owner_run is None
+    assert refreshed.owner_run_invocation != request.owner_run_invocation
 
 
 @pytest.mark.asyncio
@@ -216,7 +218,7 @@ async def test_a_route_edited_to_fixed_branches_under_lock_before_any_model_setu
         assert reply == SourceDisposition.GOAL_USAGE.fixed_reply
 
     with (
-        patch.object(runner.locked, "refresh_model_history", side_effect=lambda request: request),
+        patch.object(runner.locked, "refresh_model_history", side_effect=lambda request, **_: request),
         patch.object(runner, "_settle_fixed_reply", side_effect=settle) as deliver,
         patch.object(bot._request_payload_preparer, "prepare") as prepare_model,
     ):
@@ -269,7 +271,7 @@ async def test_a_route_edited_from_bare_goal_installs_its_mid_turn_judge(
         show_tool_calls=False,
         scripts={
             "default": [
-                [Await(observe_active_reply), *calls(tool_call("complete_goal", "finish"))],
+                [Await(observe_active_reply), *calls(tool_call("complete_goal", "finish", status="achieved"))],
                 answer("Report checked."),
             ],
         },
@@ -384,6 +386,11 @@ async def test_unlisted_room_mention_stays_a_policy_refusal(
         {"msgtype": "m.text", "body": body, "m.mentions": {"user_ids": [bot.matrix_id.full_id]}},
     )
     await drain_coalescing(bot)
+    if follow_up == "bare-goal":
+        # An unlisted agent cannot claim a command, even one explicitly aimed at it.
+        assert turn.models["default"].requests == []
+        assert not turn.homeserver.bodies
+        return
     refusal = await turn.reply()
     assert refusal.event_id is not None
     [notice] = turn.homeserver.bodies

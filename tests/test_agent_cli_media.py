@@ -36,9 +36,9 @@ from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
-from tests.conftest import live_turn_tools_for_test
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.minimal_agent_fixtures import cli_window
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_tool_calls import _catalog, _toolkit
 
 

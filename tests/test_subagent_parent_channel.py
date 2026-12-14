@@ -31,7 +31,13 @@ from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
-from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, format_job_handle, register_background_runtime
+from mindroom.tool_jobs.runtime import (
+    BackgroundOutcome,
+    JobSpec,
+    format_job_handle,
+    parent_channel,
+    register_background_runtime,
+)
 from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.turn_restrictions import (
@@ -60,6 +66,7 @@ from tests.tool_job_helpers import (
     admit_delegation_job,
     admit_delegation_spec,
     job_coordinator,
+    start_delegation_job,
     tool_job_runtime,
     wait_for_status,
 )
@@ -71,8 +78,8 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
 
 from mindroom.delegation.parent_updates import (
-    MAX_BLOCKER_WAKES_PER_TURN,
-    MAX_RETAINED_UPDATES,
+    _MAX_BLOCKER_WAKES_PER_TURN,
+    _MAX_RETAINED_UPDATES,
     PARENT_CHANNEL_KEY,
     ParentChannelState,
     parse_parent_channel,
@@ -92,7 +99,7 @@ def test_updates_do_not_hide_an_unread_blocker() -> None:
         created_at="2026-11-28T00:00:00+00:00",
     )
     assert "secret-token-123" not in blocker.message
-    for i in range(MAX_RETAINED_UPDATES + 2):
+    for i in range(_MAX_RETAINED_UPDATES + 2):
         state, _ = record_parent_update(
             state,
             message=f"Progress {i}",
@@ -100,11 +107,11 @@ def test_updates_do_not_hide_an_unread_blocker() -> None:
             kind="update",
             created_at=blocker.created_at,
         )
-    assert len(state.updates) == MAX_RETAINED_UPDATES
+    assert len(state.updates) == _MAX_RETAINED_UPDATES
     assert undelivered_updates(state)[0] == blocker
     assert state.attachment_ids == blocker.attachment_ids == ("att_example",)
     assert parse_parent_channel(json.loads(json.dumps(serialize_parent_channel(state)))) == state
-    assert state.next_seq == MAX_RETAINED_UPDATES + 4
+    assert state.next_seq == _MAX_RETAINED_UPDATES + 4
 
 
 @pytest.mark.asyncio
@@ -175,20 +182,20 @@ async def test_inline_handoff_is_explicit(tmp_path: Path, *, failure: bool) -> N
     assert parent.runtime_attachment_ids == [inherited.attachment_id, ids[1]]
     assert parent.runtime_media_attachments == {inherited.attachment_id: inherited}
     assert ("Child failed after notifying" if failure else "Final answer") in result.text
-    assert "See report" in result.text
-    assert ids[1] in result.text
-    assert ids[0] not in result.text
+    assert "See report" in result.handoff
+    assert ids[1] in result.handoff
+    assert ids[0] not in result.handoff
 
 
 @pytest.mark.asyncio
 async def test_delegated_tool_context_inherits_denials_only(tmp_path: Path) -> None:
-    """An in-process delegate cannot exercise the caller's same-thread PR exception."""
+    """An in-process delegate inherits neither its caller's PR exception nor its visible reply."""
     paths = _runtime_paths(tmp_path)
     config, owner, child = _prepared_child(paths)
     context = turn_tool_context(config, paths, owner)
     scope = GitHubPRScope("github", context.requester_id, context.agent_name, context.room_id, "$root", "1" * 64)
     denied = frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY})
-    parent = replace(context, turn_restrictions=TurnRestrictions(denied, scope))
+    parent = replace(context, turn_restrictions=TurnRestrictions(denied, scope), _matrix_reply_available=True)
     await start_child_turn(
         child,
         parent_run_id=None,
@@ -200,6 +207,7 @@ async def test_delegated_tool_context_inherits_denials_only(tmp_path: Path) -> N
         async with child_run_context(child, config=config, runtime_paths=paths):
             rebound = child_tool_runtime_context(parent, child, config=config)
             assert rebound.turn_restrictions == TurnRestrictions(denied)
+            assert not rebound.matrix_reply_available
     assert parent.turn_restrictions.github_pr_scope == scope
 
 
@@ -277,7 +285,7 @@ async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
                 assert "parent_updates" not in json.loads(await JobTools(paths).job(action="list"))[0]
                 await coordinator._admit_follow_ups(runtime)
                 bot.admit_job_follow_up.assert_not_awaited()
-            for wake in range(MAX_BLOCKER_WAKES_PER_TURN + 1):
+            for wake in range(_MAX_BLOCKER_WAKES_PER_TURN + 1):
                 for text in ("first", "second"):
                     await runtime.record_parent_update(
                         job.job_id,
@@ -289,7 +297,7 @@ async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
                 # Two new blockers coalesce; repeating the pass cannot wake for the same sequence again.
                 await coordinator._admit_follow_ups(runtime)
                 await coordinator._admit_follow_ups(runtime)
-                assert bot.admit_job_follow_up.await_count == min(wake + 1, MAX_BLOCKER_WAKES_PER_TURN)
+                assert bot.admit_job_follow_up.await_count == min(wake + 1, _MAX_BLOCKER_WAKES_PER_TURN)
             assert bot.admit_job_follow_up.await_args.kwargs == {
                 "subagent_update": True,
                 "turn_restrictions": TurnRestrictions(),
@@ -298,6 +306,55 @@ async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
         finish.set()
         await runtime.shutdown()
         release_background_tool_jobs(paths, instance)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("idle_woke", [False, True], ids=["unnoticed", "woke-without-delivery"])
+async def test_wait_delivers_a_blocker_sent_before_it_started(tmp_path: Path, idle_woke: bool) -> None:
+    """A standalone wait releases for an unread blocker, even after a follow-up was queued for it."""
+    _, owner, child = _prepared_child(_runtime_paths(tmp_path))
+    runtime = await tool_job_runtime(tmp_path)
+    finish = asyncio.Event()
+
+    async def operation() -> BackgroundOutcome:
+        await finish.wait()
+        return BackgroundOutcome("completed", "done")
+
+    try:
+        job = await start_delegation_job(runtime, child, owner=owner, operation=operation)
+        blocker = await runtime.record_parent_update(
+            job.job_id,
+            delegation_id=child.delegation_id,
+            message="need input",
+            attachment_ids=(),
+            kind="blocker",
+        )
+        assert blocker is not None
+        if idle_woke:
+            await runtime.mark_blocker_woke(job.job_id, blocker.seq)
+        [retained] = runtime.retained_jobs()
+        state = parent_channel(retained)
+        assert state.delivered_seq == 0
+        assert state.woke_seq == (blocker.seq if idle_woke else 0)
+
+        async with asyncio.timeout(2):
+            waited = await runtime.wait(job.job_id, owner=owner, depth=0, claim=None)
+        handle = json.loads(waited.handle())
+        assert (handle["status"], waited.claim) == ("running", None)
+        assert handle["parent_updates"] == [{"seq": blocker.seq, "kind": "blocker", "message": "need input"}]
+        assert "note" not in handle
+        [retained] = runtime.retained_jobs()
+        assert parent_channel(retained).delivered_seq == blocker.seq
+
+        async with asyncio.timeout(JOB_TEST_TIMEOUT), asyncio.TaskGroup() as tasks:
+            waiting = tasks.create_task(runtime.wait(job.job_id, owner=owner, depth=0))
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(waiting), 0.02)
+            finish.set()
+        completed = waiting.result()
+        assert (completed.job.status, completed.job.result) == ("completed", "done")
+    finally:
+        await runtime.shutdown()
 
 
 def test_follow_up_source_flag_is_independent_of_event_id() -> None:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
 import threading
 import time
 from contextlib import asynccontextmanager, nullcontext
@@ -17,6 +16,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 from fastapi import FastAPI
+from fastapi.routing import iter_route_contexts
 from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
@@ -24,7 +24,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import config_lifecycle, tailnet_ssh_gateway
 from mindroom.api import main as api_main
 from mindroom.api import workers as workers_api
-from mindroom.api.app_state import ensure_app_state
+from mindroom.api.app_state import app_state, ensure_app_state
 from mindroom.api.tailnet_ssh_gateway import (
     _PORT_ENV,
     _TOKEN_ENV,
@@ -53,7 +53,8 @@ from mindroom.tailnet_ssh.store import Link, read_links, update_links
 from mindroom.worker_computer.sessions import ComputerSessionStore
 from mindroom.workers.backend import WorkerBackend
 from mindroom.workers.models import WorkerMaintenanceResult, WorkerSpec, WorkerSshEndpoint
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.listener_helpers import record_listener_sockets
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_computer_sessions import authorized_target
 
 if TYPE_CHECKING:
@@ -150,7 +151,7 @@ def _stored_link(api_app: FastAPI) -> Link:
 
 
 def _status(api_app: FastAPI) -> GatewayStatus | None:
-    return config_lifecycle.app_state(api_app).tailnet_ssh_status
+    return app_state(api_app).tailnet_ssh_status
 
 
 def _unload_config(api_app: FastAPI) -> None:
@@ -188,7 +189,11 @@ def test_listener_app_has_only_three_routes(api_app: FastAPI) -> None:
     """The listener serves the gateway's three routes: no docs, no schema, nothing of the primary API."""
     app = _gateway_app(api_app, "tok")
 
-    assert {route.path for route in app.routes} == {"/links", "/status", "/links/{link_id}/connect"}  # type: ignore[attr-defined]
+    assert {route.path for route in iter_route_contexts(app.routes)} == {
+        "/links",
+        "/status",
+        "/links/{link_id}/connect",
+    }
 
 
 def test_get_links_returns_desired_rows(
@@ -294,7 +299,7 @@ def test_connect_answers_endpoint_or_refusal_detail(
     assert (admitted.status_code, admitted.json()) == (200, {"host": "10.0.0.5", "port": 2222})
     assert (refused.status_code, refused.json()) == (409, {"detail": "x"})
     config, paths = config_lifecycle.read_app_committed_runtime_config(api_app)
-    state = config_lifecycle.app_state(api_app)
+    state = app_state(api_app)
     for read, *parameters in calls:
         assert callable(read)
         assert read() == (config, paths)
@@ -422,7 +427,7 @@ def test_an_unready_primary_answers_503_before_it_reads_a_body(
     """An invalid config blocks admission before parsing, but authenticated status still validates its body."""
     _unload_config(api_app)
     unloaded = client.post(path, headers=AUTH, content=body)
-    config_lifecycle.app_state(api_app).tailnet_ssh_status = None
+    app_state(api_app).tailnet_ssh_status = None
     off = client.post(path, headers=AUTH, content=body)
 
     expected = (
@@ -443,7 +448,7 @@ def test_routes_answer_503_once_tailnet_ssh_is_off(
     body: dict[str, object] | None,
 ) -> None:
     """An app whose listener has stopped keeps no report, so its routes serve nothing."""
-    config_lifecycle.app_state(api_app).tailnet_ssh_status = None
+    app_state(api_app).tailnet_ssh_status = None
 
     response = client.request(method, path, headers=AUTH, json=body)
 
@@ -455,10 +460,12 @@ async def test_listener_is_off_without_token_and_refuses_the_api_port(
     api_app: FastAPI,
     tmp_path: Path,
     unused_tcp_port_factory: Callable[[], int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The listener serves only while the primary has the gateway's token, and never on another listener's port."""
-    config_lifecycle.app_state(api_app).tailnet_ssh_status = None
+    app_state(api_app).tailnet_ssh_status = None
     port, api_port = unused_tcp_port_factory(), unused_tcp_port_factory()
+    created = record_listener_sockets(monkeypatch)
 
     def listener(**env: str) -> Any:  # noqa: ANN401
         return serve_tailnet_ssh_gateway_listener(
@@ -472,8 +479,7 @@ async def test_listener_is_off_without_token_and_refuses_the_api_port(
     async with listener(**{_PORT_ENV: str(port)}):
         assert _status(api_app) is None
         assert active_tailnet_ssh_worker_keys(api_app) == frozenset()
-        with pytest.raises(ConnectionRefusedError):
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    assert created == []
 
     for taken in ({_PORT_ENV: str(api_port)}, {_PORT_ENV: str(port), "MINDROOM_SCRIPT_GATEWAY_PORT": str(port)}):
         with pytest.raises(ValueError, match=_PORT_ENV):
@@ -489,7 +495,10 @@ async def test_listener_is_off_without_token_and_refuses_the_api_port(
             [row] = response.json()
             assert row["allowed_logins"] == ["alice@github"]
     assert _status(api_app) is None
-    socket.create_server(("127.0.0.1", port)).close()
+    [(sock, bound_port)] = created
+    assert bound_port == port
+    assert sock.fileno() == -1
+    assert not any(task.get_name() == "tailnet_ssh_gateway_listener" for task in asyncio.all_tasks())
 
 
 @pytest.mark.asyncio
@@ -580,7 +589,7 @@ async def test_both_maintenance_paths_keep_ssh_workers_after_failed_reload(
     computer_sessions = ComputerSessionStore()
     # A viewer whose stream is open holds its worker, which `authorized_target` names "worker".
     computer_sessions.create(authorized_target()).stream = asyncio.Event()
-    config_lifecycle.app_state(api_app).computer_sessions = computer_sessions
+    app_state(api_app).computer_sessions = computer_sessions
     held = ["touch:" + key for key in sorted(("worker", _ALICE_MINE_KEY))]
     actions: list[str] = []
     stop_event = asyncio.Event()

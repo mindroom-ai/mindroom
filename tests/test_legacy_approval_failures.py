@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.event_journal import ApprovalFailure
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.reply_lifecycle import ApprovalFailureKind
 from tests.test_legacy_approval_records import recorded_journal as _recorded_journal
 

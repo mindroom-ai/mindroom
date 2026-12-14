@@ -2,8 +2,8 @@
 
 Plugins import MindRoom's entry points and the types they annotate with from here; the modules that own them may
 change between releases.
-`GoogleCloudToolkit` and the `mindroom.memory` helpers stay in their documented modules, because those modules load
-heavier runtime dependencies at import and this one stays free of provider SDKs.
+`GoogleCloudToolkit` and the `mindroom.memory` helpers stay in their documented modules so importing this one
+does not load their heavier runtime dependencies.
 `tests/test_plugin_api.py` pins this surface's names, parameter names and kinds, and the other parts its docstring
 lists, and fails on a change to them until the change is pinned there with `PLUGIN_API_VERSION`, this surface's version.
 """
@@ -17,22 +17,75 @@ from mindroom.approval.plugin_decisions import (
     ToolApprovalDecisionStatus,
     decide_tool_approval,
 )
-from mindroom.automations import Ask, AutomationContext, Done, automation, automation_threads
+from mindroom.automations.registry import automation
+from mindroom.automations.steps import Ask, AutomationContext, Done
+from mindroom.automations.threads import automation_threads
+from mindroom.command_registry import CommandContext, command
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME, VOICE_PREFIX, RuntimePaths, resolve_config_relative_path
+from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_directory import ManagedEntity, entity_directory
 from mindroom.event_sources import (
     EventSource,
     EventSourceAccessDenial,
     EventSourceContext,
+    EventSourceDeliveryReceipt,
+    EventSourceDeliveryReceipts,
+    EventSourceDeliveryState,
     EventSourceDescriptor,
     EventSourceEmitter,
+    EventSourceFiringStatus,
     EventSourceInactiveError,
+    EventSourceNoticeError,
+    EventSourceNoticeErrorReason,
+    EventSourceNoticeReceipt,
+    EventSourceNoticeState,
+    EventSourceReceiptReadError,
     ValidatedSubscription,
 )
 from mindroom.file_access import resolve_agent_file, write_agent_file
-from mindroom.hooks import (
-    ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
+from mindroom.hooks.context import (
+    AfterResponseContext,
+    AgentLifecycleContext,
+    ApprovalDecidedContext,
+    ApprovalDecisionInfo,
+    ApprovalRequestedContext,
+    ApprovalRequestInfo,
+    BeforeResponseContext,
+    CancelledResponseContext,
+    CompactionHookContext,
+    ConfigReloadedContext,
+    ContactBeforeSendContext,
+    CustomEventContext,
+    FinalResponseDraft,
+    FinalResponseTransformContext,
+    HookBindings,
+    HookContext,
+    JudgmentCompletedContext,
+    MessageEnrichContext,
+    MessageEnvelope,
+    MessageReceivedContext,
+    ReactionReceivedContext,
+    ResponseDraft,
+    ResponseResult,
+    RoomMemberJoinedContext,
+    RoomMemberLeftContext,
+    ScheduleFiredContext,
+    SessionHookContext,
+    SystemEnrichContext,
+    ToolAfterCallContext,
+    ToolBatchCall,
+    ToolBeforeBatchContext,
+    ToolBeforeCallContext,
+    ToolEnvironmentContext,
+    ToolResultTransformContext,
+    TranscriptLine,
+    TurnLifecycleContext,
+    TurnPlanContext,
+    TurnPromptCacheEstimate,
+)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import (
     EVENT_AGENT_STARTED,
     EVENT_AGENT_STOPPED,
     EVENT_APPROVAL_DECIDED,
@@ -56,6 +109,7 @@ from mindroom.hooks import (
     EVENT_SESSION_STARTED,
     EVENT_SYSTEM_ENRICH,
     EVENT_TOOL_AFTER_CALL,
+    EVENT_TOOL_BEFORE_BATCH,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
@@ -64,78 +118,48 @@ from mindroom.hooks import (
     EVENT_TURN_RESOLVE_PLAN,
     EVENT_TURN_RESUMED,
     EVENT_TURN_STARTED,
-    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
-    AfterResponseContext,
-    AgentLifecycleContext,
-    ApprovalDecidedContext,
-    ApprovalDecisionInfo,
     ApprovalOutcome,
-    ApprovalRequestedContext,
-    ApprovalRequestInfo,
-    BeforeResponseContext,
     BoundTurnRerunner,
-    CancelledResponseContext,
-    CompactionHookContext,
-    ConfigReloadedContext,
-    ContactBeforeSendContext,
-    CustomEventContext,
     EnrichmentItem,
-    FinalResponseDraft,
-    FinalResponseTransformContext,
-    HookBindings,
-    HookContext,
     HookMatrixAdmin,
     HookMessageSender,
-    JudgmentCompletedContext,
-    JudgmentSummary,
-    MessageEnrichContext,
-    MessageEnvelope,
-    MessageReceivedContext,
+    HookRoomStateEventsQuerier,
+    HookRoomStateSnapshotQuerier,
     ModelSelectionSource,
-    ProviderCall,
-    ReactionReceivedContext,
-    ResponseDraft,
-    ResponseResult,
-    RoomMemberJoinedContext,
-    RoomMemberLeftContext,
-    RunTelemetry,
-    ScheduleFiredContext,
-    SenderKind,
-    SessionHookContext,
-    SystemEnrichContext,
-    TokenCounts,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    ToolEnvironmentContext,
-    ToolResultTransformContext,
-    TranscriptLine,
+    RoomStateEvent,
     TurnAgentMode,
-    TurnIntent,
-    TurnLifecycleContext,
-    TurnOrigin,
     TurnOutcome,
     TurnPlan,
-    TurnPlanContext,
-    TurnPromptCacheEstimate,
     TurnRerunResult,
     TurnRerunStatus,
-    TurnTrust,
     WorkflowPlan,
-    hook,
 )
+from mindroom.judgment.observation import JudgmentSummary
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.provider import ModelProvider
+from mindroom.llm.usage import ProviderCall, TokenCounts
 from mindroom.logging_config import get_logger
+from mindroom.memory.contracts import (
+    MemoryAddResult,
+    MemoryBackendUnavailableError,
+    MemoryCallContext,
+    MemoryCapabilities,
+    MemoryExposure,
+    MemoryPolicyError,
+    MemoryProvider,
+)
+from mindroom.memory.shared import MemoryEntrypointContext, MemoryNotFoundError, MemoryResult, MemorySearchOutcome
 from mindroom.message_target import MessageTarget
-from mindroom.oauth import (
+from mindroom.oauth.discovery import OAuthDiscoveryConfig, oauth_runtime_bootstrapper
+from mindroom.oauth.google import google_cloud_oauth_provider
+from mindroom.oauth.providers import (
+    OAuthAccessVerificationContext,
+    OAuthAccessVerificationResult,
+    OAuthConnectionRequired,
     OAuthConsentGroup,
-    OAuthDiscoveryConfig,
     OAuthProvider,
     OAuthProviderError,
-    oauth_runtime_bootstrapper,
 )
-from mindroom.oauth.google import google_cloud_oauth_provider
-from mindroom.oauth.providers import OAuthConnectionRequired
 from mindroom.oauth.service import build_oauth_connect_instruction, oauth_connect_url
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root, write_file_within_root
 from mindroom.plugin_context import PluginContext, current_plugin_context
@@ -150,17 +174,25 @@ from mindroom.plugin_worker_services import (
 from mindroom.providers.registry import build_model_provider
 from mindroom.public_fetch import PublicFetchError, PublicFetchResult, fetch_public_url, fetch_public_url_sync
 from mindroom.redaction import redact_sensitive_text
+from mindroom.requester_identity import (
+    canonical_human_requester_id,
+    equivalent_requester_ids,
+    is_access_checked_requester_id,
+    is_platform_administrator,
+)
 from mindroom.requester_identity import is_human_requester_id as is_human_user
-from mindroom.requester_identity import is_platform_administrator
+from mindroom.run_telemetry import RunTelemetry
 from mindroom.tool_system.atlassian_connections import (
     AtlassianConnectionConfig,
     atlassian_connection_oauth_provider,
     register_atlassian_connection_tools,
 )
-from mindroom.tool_system.authoring import CurrentCall, Toolkit, current_call, tool
+from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.context_scope import CurrentCall, current_call, get_tool_runtime_context
 from mindroom.tool_system.declarations import (
     ApprovalAlias,
     ConfigField,
+    FunctionDisableRule,
     SetupType,
     ToolCategory,
     ToolExecutionTarget,
@@ -178,17 +210,23 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugin_imports import PLUGIN_API_VERSION
 from mindroom.tool_system.plugin_room_access import resolve_accessible_room_id, shared_room_ids
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     current_execution_identity,
     emit_custom_event,
-    get_tool_runtime_context,
 )
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import toolkit_functions
-from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, dump_worker_target, load_worker_target
+from mindroom.tool_system.worker_routing import (
+    ResolvedWorkerTarget,
+    ToolExecutionIdentity,
+    dump_worker_target,
+    load_worker_target,
+)
 from mindroom.turn_model import ModelScope, resolve_turn_model
+from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 
 __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",
@@ -215,6 +253,7 @@ __all__ = [
     "EVENT_SESSION_STARTED",
     "EVENT_SYSTEM_ENRICH",
     "EVENT_TOOL_AFTER_CALL",
+    "EVENT_TOOL_BEFORE_BATCH",
     "EVENT_TOOL_BEFORE_CALL",
     "EVENT_TOOL_ENVIRONMENT",
     "EVENT_TOOL_RESULT_TRANSFORM",
@@ -242,6 +281,7 @@ __all__ = [
     "BeforeResponseContext",
     "BoundTurnRerunner",
     "CancelledResponseContext",
+    "CommandContext",
     "CompactionHookContext",
     "Config",
     "ConfigField",
@@ -254,22 +294,45 @@ __all__ = [
     "EventSource",
     "EventSourceAccessDenial",
     "EventSourceContext",
+    "EventSourceDeliveryReceipt",
+    "EventSourceDeliveryReceipts",
+    "EventSourceDeliveryState",
     "EventSourceDescriptor",
     "EventSourceEmitter",
+    "EventSourceFiringStatus",
     "EventSourceInactiveError",
+    "EventSourceNoticeError",
+    "EventSourceNoticeErrorReason",
+    "EventSourceNoticeReceipt",
+    "EventSourceNoticeState",
+    "EventSourceReceiptReadError",
     "File",
     "FinalResponseDraft",
     "FinalResponseTransformContext",
+    "FunctionDisableRule",
     "GoogleWorkspaceConfig",
     "HelperResult",
     "HookBindings",
     "HookContext",
     "HookMatrixAdmin",
     "HookMessageSender",
+    "HookRoomStateEventsQuerier",
+    "HookRoomStateSnapshotQuerier",
     "Image",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
+    "MemoryAddResult",
+    "MemoryBackendUnavailableError",
+    "MemoryCallContext",
+    "MemoryCapabilities",
+    "MemoryEntrypointContext",
+    "MemoryExposure",
+    "MemoryNotFoundError",
+    "MemoryPolicyError",
+    "MemoryProvider",
+    "MemoryResult",
+    "MemorySearchOutcome",
     "MessageEnrichContext",
     "MessageEnvelope",
     "MessageReceivedContext",
@@ -277,6 +340,8 @@ __all__ = [
     "ModelProvider",
     "ModelScope",
     "ModelSelectionSource",
+    "OAuthAccessVerificationContext",
+    "OAuthAccessVerificationResult",
     "OAuthConnectionRequired",
     "OAuthConsentGroup",
     "OAuthDiscoveryConfig",
@@ -293,6 +358,7 @@ __all__ = [
     "ResponseResult",
     "RoomMemberJoinedContext",
     "RoomMemberLeftContext",
+    "RoomStateEvent",
     "RunTelemetry",
     "RuntimePaths",
     "ScheduleFiredContext",
@@ -305,9 +371,12 @@ __all__ = [
     "ToolApprovalDecisionRefusedError",
     "ToolApprovalDecisionResult",
     "ToolApprovalDecisionStatus",
+    "ToolBatchCall",
+    "ToolBeforeBatchContext",
     "ToolBeforeCallContext",
     "ToolCategory",
     "ToolEnvironmentContext",
+    "ToolExecutionIdentity",
     "ToolExecutionTarget",
     "ToolFileAccess",
     "ToolManagedInitArg",
@@ -340,6 +409,8 @@ __all__ = [
     "automation_threads",
     "build_model_provider",
     "build_oauth_connect_instruction",
+    "canonical_human_requester_id",
+    "command",
     "complete_prompt",
     "config_plugins",
     "current_call",
@@ -350,6 +421,7 @@ __all__ = [
     "emit_custom_event",
     "ensure_worker_service",
     "entity_directory",
+    "equivalent_requester_ids",
     "fetch_public_url",
     "fetch_public_url_sync",
     "get_logger",
@@ -358,6 +430,7 @@ __all__ = [
     "google_cloud_oauth_provider",
     "google_workspace_oauth_providers",
     "hook",
+    "is_access_checked_requester_id",
     "is_human_user",
     "is_platform_administrator",
     "load_worker_target",
@@ -369,6 +442,7 @@ __all__ = [
     "register_atlassian_connection_tools",
     "register_google_workspace_tools",
     "register_tool_with_metadata",
+    "report_tool_progress",
     "resolve_accessible_room_id",
     "resolve_agent_file",
     "resolve_config_relative_path",

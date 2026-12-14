@@ -8,8 +8,9 @@ from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.approval.receipt_readers import take_unsent_receipt
-from mindroom.event_journal import ApprovalCall, ApprovalDecision
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -36,7 +37,7 @@ def _receipt_call_label(call: ApprovalCall) -> str:
     return f"{name} ({call_id})"
 
 
-def build_approval_receipt(calls: tuple[ApprovalCall, ...]) -> str:
+def _build_approval_receipt(calls: tuple[ApprovalCall, ...]) -> str:
     """Render trusted model context for decided ``calls``, as one reader sees what ``approval_receipt_context`` binds."""
     lines = [_APPROVAL_RECEIPT_HEADER]
     for call in calls:
@@ -90,7 +91,7 @@ async def approval_receipt_hook(state: LoopState) -> RequestDecision:
         state.messages.append(
             Message(
                 role="user",
-                content=build_approval_receipt(calls),
+                content=_build_approval_receipt(calls),
                 is_turn_context=True,
                 meta=MessageMeta(runtime_event="notice"),
             ),
@@ -100,5 +101,4 @@ async def approval_receipt_hook(state: LoopState) -> RequestDecision:
 
 __all__ = [
     "approval_receipt_hook",
-    "build_approval_receipt",
 ]

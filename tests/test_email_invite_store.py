@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.email_invites import store
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

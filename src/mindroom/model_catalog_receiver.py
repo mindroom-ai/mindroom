@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeIs, cast
@@ -14,10 +13,13 @@ import nio
 
 from mindroom.config.models import split_model_reference
 from mindroom.logging_config import get_logger
+from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import (
-    PinnedMatrixDevice,
-    authenticated_sender_is_current,
+    ToDeviceAdmission,
+    ToDeviceDroppedError,
     authenticated_sender_matches,
+    pinned_authenticated_sender,
+    register_admitted_to_device_callback,
     send_encrypted_to_device,
 )
 from mindroom.model_catalog import ModelCatalog
@@ -26,11 +28,12 @@ from mindroom.thread_models import resolve_thread_model_override
 from mindroom.turn_model import resolve_inherited_model
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Callable
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.matrix.olm_to_device import ToDeviceCallbackWrapper
     from mindroom.model_selection_scope import ModelPickerScope
 
 __all__ = ["register_model_catalog_receiver"]
@@ -39,8 +42,6 @@ _REQUEST_TYPE = "io.mindroom.models.request"
 _RESPONSE_TYPE = "io.mindroom.models.response"
 _DEADLINE_SECONDS = 12.0
 _MAX_IN_FLIGHT = 8
-# One Matrix account may log in any number of devices, so per-user limits keep
-# it from holding the whole shared pool.
 _MAX_USER_IN_FLIGHT = 4
 _MAX_USER_REQUESTS = 8
 _MAX_RATE_USERS = 1024
@@ -54,14 +55,6 @@ class _Request:
     request_id: str
     room_id: str
     thread_id: str | None
-
-
-class _DroppedError(Exception):
-    """A request this device declines; by design, the client receives no reply."""
-
-    def __init__(self, *, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
 
 
 def _is_request(event: object) -> TypeIs[nio.AuthenticatedToDeviceEvent]:
@@ -144,16 +137,15 @@ class _Receiver:
         self.config_getter = config_getter
         self.membership_index = membership_index
         self.catalog = ModelCatalog(client=client, runtime_paths=runtime_paths)
-        self.active: dict[tuple[str, str, _Request], tuple[float, PinnedMatrixDevice]] = {}
-        self.rates: OrderedDict[str, list[float]] = OrderedDict()
+        self.admission = ToDeviceAdmission[_Request](
+            window_seconds=_DEADLINE_SECONDS,
+            max_in_flight=_MAX_IN_FLIGHT,
+            max_user_in_flight=_MAX_USER_IN_FLIGHT,
+            max_user_requests=_MAX_USER_REQUESTS,
+            max_rate_users=_MAX_RATE_USERS,
+        )
 
-    def _target(self, event: nio.AuthenticatedToDeviceEvent) -> PinnedMatrixDevice | None:
-        if not authenticated_sender_is_current(self.client, event):
-            return None
-        identity = event.authenticated_sender
-        return PinnedMatrixDevice(identity.user_id, identity.device_id, identity.ed25519)
-
-    def admit(self, event: nio.AuthenticatedToDeviceEvent) -> bool:  # noqa: C901, PLR0911
+    def admit(self, event: nio.AuthenticatedToDeviceEvent) -> bool:
         """Reserve bounded work synchronously, before the task wrapper queues it."""
         if not _is_request(event):
             return False
@@ -163,28 +155,11 @@ class _Receiver:
         # One device answers per room, so a client sees one runtime there.
         if not self.answers_in_room(request.room_id):
             return _drop(event, request, "not_room_poster")
-        target = self._target(event)
-        if target is None:
+        if (target := pinned_authenticated_sender(self.client, event, PinnedMatrixDevice)) is None:
             return _drop(event, request, "unknown_sender_device")
         key = (event.sender, event.authenticated_sender.device_id, request)
-        if key in self.active:
-            return _drop(event, request, "duplicate_in_flight")
-        if len(self.active) >= _MAX_IN_FLIGHT:
-            return _drop(event, request, "rate_limited_global")
-        if sum(sender == event.sender for sender, _, _ in self.active) >= _MAX_USER_IN_FLIGHT:
-            return _drop(event, request, "rate_limited_user_inflight")
-        now = time.monotonic()
-        while self.rates and next(iter(self.rates.values()))[-1] <= now - _DEADLINE_SECONDS:
-            self.rates.popitem(last=False)
-        if event.sender not in self.rates and len(self.rates) >= _MAX_RATE_USERS:
-            return _drop(event, request, "rate_limited_global_users")
-        recent = [stamp for stamp in self.rates.get(event.sender, []) if stamp > now - _DEADLINE_SECONDS]
-        if len(recent) >= _MAX_USER_REQUESTS:
-            return _drop(event, request, "rate_limited_user_window")
-        self.rates[event.sender] = [*recent, now]
-        self.rates.move_to_end(event.sender)
-        self.active[key] = (now + _DEADLINE_SECONDS, target)
-        return True
+        reason = self.admission.reserve(key, target)
+        return True if reason is None else _drop(event, request, reason)
 
     async def _scope(
         self,
@@ -197,7 +172,7 @@ class _Receiver:
         thread_id = request.thread_id
         if root_first and thread_id is not None:
             if (denial := await model_picker_thread_root_denial(self.client, request.room_id, thread_id)) is not None:
-                raise _DroppedError(reason=denial)
+                raise ToDeviceDroppedError(reason=denial)
             thread_id = None
         scope = await validate_model_picker_scope(
             client=self.client,
@@ -210,7 +185,7 @@ class _Receiver:
             recheck_membership=False,
         )
         if isinstance(scope, str):
-            raise _DroppedError(reason=scope)
+            raise ToDeviceDroppedError(reason=scope)
         return scope
 
     def _selection(self, request: _Request, config: Config, scope: ModelPickerScope) -> dict[str, object]:
@@ -239,9 +214,9 @@ class _Receiver:
         """Send the catalog and return its model count, or raise why the request is dropped."""
         config = self.config_getter()
         if len(config.models) > _MAX_MODELS:
-            raise _DroppedError(reason="too_many_models")
+            raise ToDeviceDroppedError(reason="too_many_models")
         if not authenticated_sender_matches(self.client, event, target):
-            raise _DroppedError(reason="sender_device_changed")
+            raise ToDeviceDroppedError(reason="sender_device_changed")
         scope = await self._scope(event, request, config)
         entries, revision = await self.catalog.snapshot(config)
         content: dict[str, object] = {
@@ -258,18 +233,18 @@ class _Receiver:
             content["thread_id"] = request.thread_id
         # Match the transport's default JSON representation, including escapes.
         if len(json.dumps(content).encode("utf-8")) > _MAX_RESPONSE_BYTES:
-            raise _DroppedError(reason="response_too_large")
+            raise ToDeviceDroppedError(reason="response_too_large")
 
         # Authorize at the NIO handoff; NIO owns preparation and delivery retries.
         if self.config_getter() is not config:
-            raise _DroppedError(reason="config_changed")
+            raise ToDeviceDroppedError(reason="config_changed")
         # Reprove the root first so the final membership read catches departures during that lookup.
         if await self._scope(event, request, config, root_first=True) != scope:
-            raise _DroppedError(reason="scope_changed")
+            raise ToDeviceDroppedError(reason="scope_changed")
         if self.config_getter() is not config:
-            raise _DroppedError(reason="config_changed")
+            raise ToDeviceDroppedError(reason="config_changed")
         if not authenticated_sender_matches(self.client, event, target):
-            raise _DroppedError(reason="sender_device_changed")
+            raise ToDeviceDroppedError(reason="sender_device_changed")
         await send_encrypted_to_device(
             self.client,
             target,
@@ -279,44 +254,24 @@ class _Receiver:
         return len(entries)
 
     async def on_event(self, event: nio.AuthenticatedToDeviceEvent) -> None:
-        request = _parse(event)
-        if request is None:
+        if (request := _parse(event)) is None:
             return
-        key = (event.sender, event.authenticated_sender.device_id, request)
-        admitted = self.active.get(key)
-        if admitted is None:
-            return
-        deadline, target = admitted
-        received = deadline - _DEADLINE_SECONDS
-        deadline_scope = asyncio.timeout(max(0, deadline - time.monotonic()))
-        try:
-            async with deadline_scope:
-                model_count = await self._respond(event, request, target)
-        except _DroppedError as dropped:
-            _drop(event, request, dropped.reason, received)
-        except asyncio.CancelledError:
-            # Shutdown or restart cancels the task mid-request. Only the awaited
-            # body can raise it: the outcome handlers never await, so no request
-            # logs twice.
-            _drop(event, request, "cancelled", received)
-            raise
-        except Exception as exc:
-            # An inner TimeoutError, such as an upload timeout, is an error, not this deadline.
-            if isinstance(exc, TimeoutError) and deadline_scope.expired():
-                _drop(event, request, "timeout", received)
-                return
-            # Operational unavailability is a timeout to the client, never a
-            # partial catalog or a provider/configuration error disclosure.
-            logger.warning(
+        await self.admission.run_admitted(
+            (event.sender, event.authenticated_sender.device_id, request),
+            lambda target: self._respond(event, request, target),
+            on_drop=lambda reason, received: _drop(event, request, reason, received),
+            on_error=lambda exc, received: logger.warning(
                 "model_catalog_dropped",
                 reason="error",
                 error_type=type(exc).__name__,
                 **_log_context(event, request, received),
-            )
-        else:
-            logger.info("model_catalog_answered", model_count=model_count, **_log_context(event, request, received))
-        finally:
-            self.active.pop(key, None)
+            ),
+            on_answered=lambda count, received: logger.info(
+                "model_catalog_answered",
+                model_count=count,
+                **_log_context(event, request, received),
+            ),
+        )
 
 
 def register_model_catalog_receiver(
@@ -326,10 +281,7 @@ def register_model_catalog_receiver(
     config_getter: Callable[[], Config],
     membership_index: AgentReplyMembershipIndex,
     answers_in_room: Callable[[str], bool],
-    callback_wrapper: Callable[
-        [Callable[[nio.AuthenticatedToDeviceEvent], Awaitable[None]]],
-        Callable[..., Awaitable[None]],
-    ],
+    callback_wrapper: ToDeviceCallbackWrapper,
 ) -> None:
     """Register discovery on this bot's device, which answers where ``answers_in_room``, before any task is made."""
     receiver = _Receiver(
@@ -339,10 +291,9 @@ def register_model_catalog_receiver(
         membership_index=membership_index,
         answers_in_room=answers_in_room,
     )
-    wrapped = callback_wrapper(receiver.on_event)
-
-    async def on_event(event: nio.AuthenticatedToDeviceEvent) -> None:
-        if receiver.admit(event):
-            await wrapped(event)
-
-    client.add_to_device_callback(on_event, nio.AuthenticatedToDeviceEvent)
+    register_admitted_to_device_callback(
+        client,
+        admit=receiver.admit,
+        on_event=receiver.on_event,
+        callback_wrapper=callback_wrapper,
+    )

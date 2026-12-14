@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ValidationError
 
 from mindroom.api import config_lifecycle
-from mindroom.api.app_state import notify_reactive_event_loop
+from mindroom.api.app_state import app_state, notify_reactive_event_loop
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.config.triggers import (
@@ -36,6 +36,7 @@ from mindroom.external_triggers.auth import (
     verify_trigger_request,
 )
 from mindroom.external_triggers.executor import (
+    ExternalTriggerReopenPermissionError,
     execute_external_trigger,
     is_external_trigger_owner_joined_target_room,
     post_external_trigger_notice,
@@ -82,6 +83,14 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.reactive_triggers.models import TriggerEvent
+
+__all__ = [
+    "ExternalEventSourceAcceptedResponse",
+    "event_sources_router",
+    "post_external_event_source",
+    "post_external_trigger",
+    "router",
+]
 
 router = APIRouter(prefix="/api/triggers", tags=["external-triggers"])
 event_sources_router = APIRouter(prefix="/api/event-sources", tags=["external-triggers"])
@@ -137,7 +146,7 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
                 trigger_snapshot,
                 config,
                 runtime_paths,
-                config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
+                app_state(request.app).runtime.agent_reply_memberships,
             )
             await _require_external_trigger_runtime_ready(target_bot, trigger_snapshot)
             await _require_owner_joined_target_room(target_bot, trigger_snapshot, config, runtime_paths)
@@ -150,6 +159,8 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
                 runtime_paths=runtime_paths,
                 target_bot=target_bot,
             )
+    except ExternalTriggerReopenPermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ResponseAdmissionRefusedError as exc:
         raise HTTPException(status_code=503, detail="External trigger runtime is not available") from exc
 
@@ -638,7 +649,7 @@ def _require_trigger_target(
     snapshot: TriggerDeliverySnapshot,
 ) -> AgentBot:
     """Return the running bot of the trigger's target, which posts the trigger and answers it."""
-    runtime = config_lifecycle.app_state(request.app).external_trigger_runtime
+    runtime = app_state(request.app).external_trigger_runtime
     if runtime is None or runtime.config_generation != snapshot.config_generation:
         raise HTTPException(status_code=503, detail="External trigger runtime is not available")
     target_bot = runtime.target_bot(snapshot.target.agent)

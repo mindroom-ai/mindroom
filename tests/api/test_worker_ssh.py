@@ -118,11 +118,11 @@ def test_session_main_runs_the_stored_launch(tmp_path: Path, monkeypatch: pytest
     launch_path = tmp_path / "launch.json"
     launch_path.write_text(json.dumps({**_LAUNCH, "cwd": str(workspace)}), encoding="utf-8")
     monkeypatch.setattr(session, "LAUNCH_PATH", launch_path)
-    monkeypatch.setattr(session.os, "environ", {"SSH_ORIGINAL_COMMAND": "true"})
+    monkeypatch.setattr(os, "environ", {"SSH_ORIGINAL_COMMAND": "true"})
     monkeypatch.chdir(tmp_path)
     executed: list[tuple[str, list[str], dict[str, str], str]] = []
     monkeypatch.setattr(
-        session.os,
+        os,
         "execvpe",
         lambda file, argv, env: executed.append((file, argv, env, str(Path.cwd()))),
     )
@@ -180,6 +180,11 @@ async def _exited(process: asyncio.subprocess.Process) -> None:
     async with asyncio.timeout(10):
         while process.returncode is None:  # noqa: ASYNC110
             await asyncio.sleep(0.01)
+
+
+def _current_ssh_port() -> int:
+    """Read the currently patched port; the model constant is only the default."""
+    return vars(worker_ssh)["WORKER_SSH_PORT"]
 
 
 @pytest.fixture
@@ -257,7 +262,7 @@ async def client(
         real_port_accepts = worker_ssh._port_accepts
 
         async def port_accepts() -> bool:
-            if unused_ssh_port != worker_ssh.WORKER_SSH_PORT:
+            if unused_ssh_port != _current_ssh_port():
                 return await real_port_accepts()
             # Darwin can leave a connect to a bound, non-listening socket pending instead of refusing it.
             try:
@@ -518,7 +523,7 @@ async def test_start_does_not_expose_sshd_stderr_when_it_exits_at_once(
     assert response.json() == {"detail": "The worker's SSH server did not start."}
     first_port = fake.port
     assert first_port is not None
-    assert worker_ssh.WORKER_SSH_PORT == unused_ssh_port != first_port
+    assert _current_ssh_port() == unused_ssh_port != first_port
     # The next connect tries again even if the first fake's port has been taken.
     with socket.socket() as unrelated:
         try:

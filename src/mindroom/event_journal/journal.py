@@ -19,14 +19,16 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
-from mindroom.constants import ROUTE_REVISION_KEY, ROUTER_AGENT_NAME
+from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.event_journal.history_recovery import (
     HistoryRecoveryOutcome,
     HistoryRecoveryState,
     RoomHistoryRecovery,
 )
 from mindroom.logging_config import get_logger
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY
 from mindroom.matrix_identifiers import storable_matrix_id
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
 
 from . import (
@@ -49,7 +51,6 @@ from .models import (
     AdmissionFacts,
     AdmissionResult,
     DeliveryProjectionPendingError,
-    DeliveryStage,
     DepartureSource,
     EventClass,
     EventKind,
@@ -76,6 +77,38 @@ if TYPE_CHECKING:
     from mindroom.turn_record import TurnRecord
 
     from .backend import Row, Transaction
+
+__all__ = [
+    "admit_ingestion_batch",
+    "admit_snapshotting_source",
+    "admitted_membership_owner",
+    "admitted_thread_id",
+    "claim_semantic_consumer",
+    "has_pending_for_conversation",
+    "ingestion_membership_position",
+    "install_hydration_chunk",
+    "install_room_history_recovery_chunk",
+    "is_pending",
+    "is_settled",
+    "load",
+    "pending",
+    "pending_among",
+    "pending_thread_events_after",
+    "read_generation",
+    "record_follow_up_turn_restrictions",
+    "redact_for_agent",
+    "response_recovery_state",
+    "revise_pending",
+    "room_history_recovery",
+    "settle_many",
+    "settle_room_history_recovery",
+    "settle_runtime_sources_of",
+    "settle_turn_sources",
+    "store_generation",
+    "unfinished_room_history_recovery_principals",
+    "unsettled_event_ids",
+    "validate_ingestion_batch_admission",
+]
 
 logger = get_logger(__name__)
 
@@ -458,6 +491,22 @@ def room_history_recovery(
     if row is None:
         return None
     return _room_history_recovery_from_row(room_id, row, projection_generation(transaction, principal_id, room_id))
+
+
+def unfinished_room_history_recovery_principals(
+    transaction: Transaction,
+    room_ids: tuple[str, ...],
+) -> dict[str, set[str]]:
+    """Return the active recovery obligations for a nonempty batch of rooms across all principals."""
+    placeholders = ", ".join("?" for _ in room_ids)
+    unfinished: dict[str, set[str]] = {}
+    for row in transaction.fetchall(
+        f"""SELECT room_id, principal_id FROM room_history_recovery
+        WHERE room_id IN ({placeholders}) AND state <> ?""",  # noqa: S608 - only placeholders are interpolated
+        (*room_ids, _REPAIRED_RECOVERY_STATE),
+    ):
+        unfinished.setdefault(str(row["room_id"]), set()).add(str(row["principal_id"]))
+    return unfinished
 
 
 def _record_room_history_recovery(

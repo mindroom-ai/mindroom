@@ -6,6 +6,16 @@ from typing import overload
 
 from mindroom.desktop.protocol import DesktopProtocolError
 
+__all__ = [
+    "optional_bool_parameter",
+    "optional_int_parameter",
+    "optional_str_parameter",
+    "reject_unexpected_parameters",
+    "required_int_parameter",
+    "required_object_parameter",
+    "required_str_parameter",
+]
+
 _MAX_PARAMETER_IDENTIFIER_LENGTH = 256
 _MAX_PARAMETER_LENGTHS = {"text": 2_000, "value": 2_000, "path": 4_096, "cwd": 4_096, "command": 8_192}
 
@@ -85,14 +95,3 @@ def optional_str_parameter(parameters: dict[str, object], key: str, *, default: 
     if key not in parameters:
         return default
     return required_str_parameter(parameters, key)
-
-
-def optional_str_list_parameter(parameters: dict[str, object], key: str) -> list[str] | None:
-    """Return a list of strings for ``key``, or ``None`` when ``key`` is absent."""
-    if key not in parameters:
-        return None
-    value = parameters[key]
-    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
-        msg = f"Desktop parameter {key} must be a list of strings."
-        raise DesktopProtocolError(msg)
-    return list(value)

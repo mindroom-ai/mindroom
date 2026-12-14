@@ -25,7 +25,7 @@ from mindroom.config.voice import SpeechServiceConfig, VoiceSTTConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix.state import update_matrix_state
 from mindroom.orchestration.config_warnings import warn_about_config_risks
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

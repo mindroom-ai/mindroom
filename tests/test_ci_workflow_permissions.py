@@ -22,6 +22,7 @@ _CODE_RUNNING_JOBS = (
     ("dashboard-tests.yml", "dashboard"),
     ("docs.yml", "build"),
     ("logo.yml", "verify"),
+    ("macos-tests.yml", "desktop-macos-tests"),
     ("macos-tests.yml", "packaging"),
     ("macos-tests.yml", "swift-tests"),
     ("markdown-code-runner.yml", "markdown-code-runner"),
@@ -29,7 +30,10 @@ _CODE_RUNNING_JOBS = (
     ("platform-backend-tests.yml", "frontend"),
     ("plugin-ci.yml", "check"),
     ("pre-commit.yml", "pre-commit"),
+    ("pytest.yml", "plan"),
     ("pytest.yml", "test"),
+    ("pytest.yml", "test-314"),
+    ("pytest.yml", "save-tia-map"),
     ("release.yml", "build"),
     ("release.yml", "build_macos_helper"),
     ("security-scan.yml", "scan"),
@@ -52,6 +56,12 @@ def _job_permissions(workflow: dict[str, Any], job: str) -> dict[str, str]:
     permissions = workflow["jobs"][job].get("permissions", workflow.get("permissions"))
     assert isinstance(permissions, dict), "the job must not inherit the repository-default token scope"
     return permissions
+
+
+def _aws_labels(tier: int, *, spot: bool) -> str:
+    """Return the full label set the AWS fleet uses for exact matching."""
+    label = f"aws-{tier}vcpu" + ("-spot" if spot else "")
+    return f"""fromJSON('["self-hosted", "linux", "x64", "{label}"]')"""
 
 
 def test_headscale_e2e_triggers_on_shell_admission_and_worker_changes() -> None:
@@ -106,36 +116,81 @@ def test_self_hosted_runner_routing_checks_the_pull_request_repository(workflow_
     )
     guards = rf"{repo_guard} && {pr_guard}"
     hosted_runner = r"(?:ubuntu|macos|windows)-(?:latest|\d+(?:\.\d+)?(?:-arm)?)"
+    blacksmith_runner = r"blacksmith-[\w-]+"
+    aws_single_tier_jobs = {
+        ("pytest.yml", "test-314"): (4, "ubuntu-latest"),
+        ("smoke-stacks.yml", "smoke"): (8, "ubuntu-latest"),
+        ("pre-commit.yml", "pre-commit"): (8, "ubuntu-24.04"),
+    }
     matrix_gate = r"(?:matrix\.[\w-]+ == '[\w.-]+' && )?"
     label_array = r"""fromJSON\('\[[\w.", -]+\]'\)"""
     labels = rf"(?:'[\w.-]+'|{label_array})"
 
     for job_name, job in _load_workflow(workflow_path.name)["jobs"].items():
+        if "uses" in job and "runs-on" not in job:
+            # Reusable workflow calls delegate runner selection to the called workflow.
+            continue
         runs_on = job.get("runs-on")
         job_key = (workflow_path.name, job_name)
         if job_key == ("pytest.yml", "test"):
-            pools = rf"\(matrix\.python-version == '3\.13' && {label_array} \|\| {label_array}\)"
+            spot_pool, on_demand_pool = (
+                f"( matrix.tier == '4vcpu' && {_aws_labels(4, spot=spot)} "
+                f"|| matrix.tier == '8vcpu' && {_aws_labels(8, spot=spot)} || {_aws_labels(16, spot=spot)} )"
+                for spot in (True, False)
+            )
+            pools = re.escape(f"( github.run_attempt == '1' && {spot_pool} || {on_demand_pool} )")
             route = rf"{guards} && {pools} \|\| 'ubuntu-latest'"
+        elif job_key in aws_single_tier_jobs:
+            tier, fallback = aws_single_tier_jobs[job_key]
+            spot_pool, on_demand_pool = _aws_labels(tier, spot=True), _aws_labels(tier, spot=False)
+            pools = re.escape(f"( github.run_attempt == '1' && {spot_pool} || {on_demand_pool} )")
+            route = rf"{guards} && {pools} \|\| '{fallback}'"
         elif job_key == ("build-mindroom.yml", "build"):
-            route = rf"matrix\.platform_suffix == 'amd64' && {guards} && {label_array} \|\| matrix\.runner"
-            # Literal include entries must be the only source of matrix.runner.
+            route = rf"{guards} && matrix\.blacksmith_runner \|\| matrix\.runner"
+            # Literal include entries must be the only source of either runner value.
             matrix = job["strategy"]["matrix"]
             assert isinstance(matrix, dict), (job_name, matrix)
-            assert all(key == "include" or key.casefold() not in {"include", "runner"} for key in matrix), matrix
+            runner_patterns = {"runner": hosted_runner, "blacksmith_runner": blacksmith_runner}
+            reserved_keys = {"include", *runner_patterns}
+            assert all(key == "include" or key.casefold() not in reserved_keys for key in matrix), matrix
             include = matrix.get("include")
             assert isinstance(include, list), (job_name, matrix)
             assert include, (job_name, matrix)
             for entry in include:
-                assert [key for key in entry if key.casefold() == "runner"] == ["runner"], (job_name, entry)
-                runner = entry["runner"]
-                assert isinstance(runner, str), (job_name, entry)
-                assert re.fullmatch(hosted_runner, runner), (job_name, entry)
-        elif "self-hosted" in str(runs_on).lower():
-            route = rf"{matrix_gate}{guards} && {labels} \|\| '{hosted_runner}'"
-        else:
+                assert isinstance(entry, dict), (job_name, entry)
+                for field, pattern in runner_patterns.items():
+                    assert [key for key in entry if key.casefold() == field] == [field], (job_name, entry)
+                    runner = entry[field]
+                    assert isinstance(runner, str), (job_name, entry)
+                    assert re.fullmatch(pattern, runner), (job_name, entry)
+        elif isinstance(runs_on, str) and re.fullmatch(hosted_runner, runs_on):
             continue
+        else:
+            if isinstance(runs_on, str):
+                assert "aws-" not in runs_on.casefold(), "AWS runner routes must check the exact label set"
+            route = rf"{matrix_gate}{guards} && {labels} \|\| '{hosted_runner}'"
         assert isinstance(runs_on, str), (job_name, runs_on)
         assert re.fullmatch(rf"\$\{{\{{ {route} \}}\}}", " ".join(runs_on.split())), (job_name, runs_on)
+
+
+def test_smoke_stacks_builds_images_locally() -> None:
+    """AWS runners cannot use Blacksmith's Docker builder and already have enough disk space."""
+    workflow = _load_workflow("smoke-stacks.yml")
+    job = workflow["jobs"]["smoke"]
+    assert "useblacksmith" not in (WORKFLOW_DIR / "smoke-stacks.yml").read_text(encoding="utf-8")
+    for scope in (workflow, job, *job["steps"]):
+        assert scope.get("env", {}).get("USE_DOCKER_BUILDX", "0") == "0"
+    cleanup = next(step for step in job["steps"] if step.get("name") == "Free runner disk space")
+    assert cleanup["if"] == "runner.environment != 'self-hosted'"
+
+
+def test_smoke_stacks_imports_registry_cache_with_read_only_token() -> None:
+    """Smoke imports the release cache without a GHCR write token."""
+    workflow = _load_workflow("smoke-stacks.yml")
+    build = next(step for step in workflow["jobs"]["smoke"]["steps"] if step.get("name") == "Build and load images")
+
+    assert _job_permissions(workflow, "smoke") == {"contents": "read", "packages": "read"}
+    assert build["env"]["DOCKER_BUILD_CACHE_REGISTRY_TAG"] == "buildcache-amd64"
 
 
 @pytest.mark.parametrize(("workflow_name", "job"), _CODE_RUNNING_JOBS)
@@ -282,6 +337,94 @@ def test_pull_request_workflows_cancel_only_superseded_pull_request_runs(name: s
     assert _load_workflow(name).get("concurrency") == PULL_REQUEST_CONCURRENCY
 
 
+def test_pytest_uses_default_pull_request_events_and_always_plans() -> None:
+    """A skipped label-only run must not mask a previous failure of the required check."""
+    workflow = _load_workflow("pytest.yml")
+    assert "types" not in workflow["on"]["pull_request"]
+    assert "if" not in workflow["jobs"]["plan"]
+
+
+def test_pytest_provisions_node_and_x11_test_tools() -> None:
+    """Desktop and Playwright tests must not skip when the runner image lacks their tools."""
+    steps = _load_workflow("pytest.yml")["jobs"]["test"]["steps"]
+    node = next(step for step in steps if step.get("name") == "Set up Node")
+    assert node["uses"] == "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
+    assert node["with"]["node-version"] == "24"
+    assert "if" not in node
+
+    detect = next(step["run"] for step in steps if step.get("id") == "missing_tools")
+    assert "command -v Xvfb >/dev/null || packages+=(xvfb)" in detect
+    assert "! command -v xkbcomp >/dev/null || ! command -v setxkbmap >/dev/null" in detect
+    assert "packages+=(x11-xkb-utils)" in detect
+
+    install = next(step["run"] for step in steps if step.get("name") == "Install missing system tools for tests")
+    assert "xvfb) tool=Xvfb ;;" in install
+    assert "x11-xkb-utils) command -v xkbcomp >/dev/null && command -v setxkbmap >/dev/null || return 1" in " ".join(
+        install.split(),
+    )
+
+
+@pytest.mark.parametrize("browser", ["executable", "not-executable", "missing", "probe-error"])
+def test_pytest_uses_baked_chromium_only_if_executable(tmp_path: Path, browser: str) -> None:
+    """Use the matching baked browser or fall back to a versioned runner-temp cache and installer."""
+    steps = _load_workflow("pytest.yml")["jobs"]["test"]["steps"]
+    config = next(step for step in steps if step.get("id") == "playwright_config")
+    cache = next(step for step in steps if step.get("id") == "playwright_cache")
+    install = next(
+        step for step in steps if step.get("name") == "Install Playwright Chromium for unpacked extension tests"
+    )
+    home = tmp_path / "runner home"
+    runner_temp = tmp_path / "runner-temp"
+    baked_dir = home / ".cache" / "ms-playwright"
+    exe = baked_dir / "chromium-current" / "chrome"
+    if browser != "missing":
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        exe.chmod(0o644 if browser == "not-executable" else 0o755)
+    uv = tmp_path / "uv"
+    # A failing probe can print a valid path before returning a nonzero status.
+    uv.write_text(
+        '#!/bin/sh\ncase "$*" in\n'
+        "  *chromium.executable_path*)\n"
+        '    printf "%s/chromium-current/chrome\\n" "$PLAYWRIGHT_BROWSERS_PATH"\n'
+        '    exit "$PLAYWRIGHT_PROBE_EXIT" ;;\n'
+        '  *) printf "1.2.3\\n" ;;\nesac\n',
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+    github_env = tmp_path / "github-env"
+    github_output = tmp_path / "github-output"
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    subprocess.run(
+        [bash, "-e", "-o", "pipefail", "-c", config["run"]],
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(home),
+            "RUNNER_TEMP": str(runner_temp),
+            "PLAYWRIGHT_PROBE_EXIT": "1" if browser == "probe-error" else "0",
+            "GITHUB_ENV": str(github_env),
+            "GITHUB_OUTPUT": str(github_output),
+        },
+        check=True,
+        timeout=10,
+    )
+
+    if browser == "executable":
+        assert github_env.read_text() == f"PLAYWRIGHT_BROWSERS_PATH={baked_dir}\n"
+        assert github_output.read_text().splitlines() == ["baked=true"]
+    else:
+        assert github_env.read_text() == f"PLAYWRIGHT_BROWSERS_PATH={runner_temp}/playwright-browsers\n"
+        assert github_output.read_text().splitlines() == ["baked=false", "version=1.2.3"]
+    unbaked = "steps.playwright_config.outputs.baked != 'true'"
+    assert cache["if"] == unbaked
+    assert cache["with"]["path"] == "${{ env.PLAYWRIGHT_BROWSERS_PATH }}"
+    assert cache["with"]["key"].endswith("-${{ steps.playwright_config.outputs.version }}")
+    assert install["if"] == f"{unbaked} && steps.playwright_cache.outputs.cache-hit != 'true'"
+
+
 @pytest.mark.parametrize("name", sorted(_OWN_CONCURRENCY_POLICY))
 def test_serialized_workflows_cancel_only_superseded_pull_request_runs(name: str) -> None:
     """A cancelled in-progress run marks its main commit failed, so only pull request runs may be cancelled."""
@@ -299,3 +442,83 @@ def test_workflow_steps_name_only_test_files_that_exist() -> None:
                 named += [(path.name, base / test) for test in _TEST_PATH.findall(step.get("run", ""))]
     assert named
     assert [(name, str(test.relative_to(ROOT))) for name, test in named if not test.is_file()] == []
+
+
+@pytest.mark.parametrize(
+    ("job", "command"),
+    [
+        ("plan", "scripts/testing/pytest_plan.py"),
+        ("save-tia-map", "scripts.testing.pytest_probe merge"),
+    ],
+)
+def test_pytest_static_analysis_uses_the_suite_python_version(job: str, command: str) -> None:
+    """Live and cached static analysis must both run with the suite's Python syntax and constant folding."""
+    steps = _load_workflow("pytest.yml")["jobs"][job]["steps"]
+    run_analysis = next(index for index, step in enumerate(steps) if command in step.get("run", ""))
+    [setup] = [step for step in steps[:run_analysis] if step.get("uses", "").startswith("actions/setup-python@")]
+    assert re.fullmatch(r"actions/setup-python@[0-9a-f]{40}", setup["uses"])
+    assert setup["with"]["python-version"] == "3.13"
+
+
+def test_pytest_restores_only_base_cache_keys_after_blobless_checkout() -> None:
+    """The plan restores computed ancestor keys from the same namespace as saved maps."""
+    jobs = _load_workflow("pytest.yml")["jobs"]
+    plan = jobs["plan"]["steps"]
+    checkout = next(step for step in plan if step.get("uses") == "actions/checkout@v5")
+    keys = next(step for step in plan if step.get("id") == "tia_keys")
+    restore, fallback = [step for step in plan if step.get("uses") == "actions/cache/restore@v5"]
+    save = next(step for step in jobs["save-tia-map"]["steps"] if step.get("uses") == "actions/cache/save@v5")
+    assert checkout["with"] == {"persist-credentials": False, "fetch-depth": 0, "filter": "blob:none"}
+    assert plan.index(checkout) < plan.index(keys) < plan.index(restore) < plan.index(fallback)
+    assert restore["with"]["key"] == "${{ steps.tia_keys.outputs.key }}"
+    assert restore["with"]["restore-keys"] == "${{ steps.tia_keys.outputs.restore_keys }}"
+    assert (
+        fallback["if"]
+        == f"steps.tia_keys.outputs.fallback_key != '' && steps.{restore['id']}.outputs.cache-matched-key == ''"
+    )
+    assert fallback["with"]["key"] == "${{ steps.tia_keys.outputs.fallback_key }}"
+    assert fallback["with"]["restore-keys"] == "${{ steps.tia_keys.outputs.fallback_restore_keys }}"
+    assert save["with"]["key"] == "tia-map-v3-${{ github.sha }}"
+    assert restore["with"]["path"] == fallback["with"]["path"] == save["with"]["path"]
+
+
+def test_pytest_gate_allows_only_success_and_explicit_skips() -> None:
+    """The stable required check must reject failed plans, cancelled shards and accidental skips."""
+    gate = _load_workflow("pytest.yml")["jobs"]["pytest"]
+    assert gate["if"] == "always()"
+    assert gate["needs"] == ["plan", "test", "test-314"]
+    [step] = gate["steps"]
+    assert step["env"] == {
+        "PLAN_RESULT": "${{ needs.plan.result }}",
+        "TEST_313_RESULT": "${{ needs.test.result }}",
+        "TEST_314_RESULT": "${{ needs.test-314.result }}",
+        "RUN_313": "${{ needs.plan.outputs.run_313 }}",
+        "RUN_314": "${{ needs.plan.outputs.run_314 }}",
+    }
+    bash = shutil.which("bash")
+    assert bash is not None
+    for plan, py313, py314, run313, run314, expected in (
+        ("success", "success", "success", "true", "true", 0),
+        ("success", "skipped", "skipped", "false", "false", 0),
+        ("failure", "skipped", "skipped", "false", "false", 1),
+        ("cancelled", "skipped", "skipped", "", "", 1),
+        ("success", "cancelled", "success", "true", "true", 1),
+        ("success", "success", "failure", "true", "true", 1),
+        ("success", "skipped", "success", "true", "true", 1),
+        ("success", "success", "skipped", "true", "", 1),
+    ):
+        result = subprocess.run(
+            [bash, "-c", step["run"]],
+            env={
+                **os.environ,
+                "PLAN_RESULT": plan,
+                "TEST_313_RESULT": py313,
+                "TEST_314_RESULT": py314,
+                "RUN_313": run313,
+                "RUN_314": run314,
+            },
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        assert result.returncode == expected, result.stdout

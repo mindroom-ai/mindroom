@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     import httpx
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+__all__ = ["keygen", "send", "trigger_app"]
+
 _DEFAULT_KEY_ID = "default"
 _DEFAULT_TIMEOUT = 10.0
 _ED25519_PRIVATE_KEY_BYTES = 32

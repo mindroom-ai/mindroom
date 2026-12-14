@@ -1,4 +1,24 @@
-"""Provider name spelling shared by config validation, model dispatch, pricing, and the wire adapters; imports nothing."""
+"""Provider and model naming shared by config validation, model dispatch, pricing, and the wire adapters."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+__all__ = [
+    "ENDPOINT_VARIABLES",
+    "PROVIDER_ROUTES",
+    "ROUTE_PROVIDERS",
+    "display_provider_name",
+    "is_openrouter_anthropic_model",
+    "is_openrouter_gemini_model",
+    "is_unpinned_openrouter_route",
+    "normalized_provider_name",
+    "provider_route",
+    "serving_model_key",
+]
 
 # ``provider`` values that select the same route as the value they map to.
 _PROVIDER_ALIASES = {"copilot": "github_copilot", "gemini": "google", "openai_codex": "codex", "kimi_code": "kimi"}
@@ -55,11 +75,36 @@ def provider_route(provider: str) -> str:
     return _PROVIDER_ALIASES.get(canonical, canonical)
 
 
-def is_openrouter_anthropic_model(model_id: str) -> bool:
-    """Whether OpenRouter routes the named model to an Anthropic-family upstream."""
-    return model_id.startswith(("anthropic/", "~anthropic/"))
+_ROUTES_BY_LABEL = {provider_route(label): route for route, label in ROUTE_PROVIDERS.items()}
+
+
+def serving_model_key(provider: str, model_id: str) -> tuple[str, str]:
+    """Key a serving model by route and effective ID, accepting provider labels and configured route names."""
+    route = provider_route(provider)
+    return _ROUTES_BY_LABEL.get(route, route), model_id
+
+
+def display_provider_name(provider: str | None) -> str | None:
+    """Return a provider's display name, preserving the spelling of unknown providers."""
+    stripped = (provider or "").strip()
+    return ROUTE_PROVIDERS.get(provider_route(stripped), stripped) if stripped else None
+
+
+def is_openrouter_anthropic_model(model: str) -> bool:
+    """Return whether the model ID names an Anthropic route on OpenRouter."""
+    return model.startswith(("anthropic/", "~anthropic/"))
 
 
 def is_openrouter_gemini_model(model: str) -> bool:
     """Return whether OpenRouter routes the ``model`` a request names through its Gemini request translator."""
     return model.casefold().startswith(_OPENROUTER_GEMINI_MODEL_PREFIXES)
+
+
+def is_unpinned_openrouter_route(model: str, body: Mapping[str, object]) -> bool:
+    """Return whether the model ID or authored routing fields leave the OpenRouter model selection unpinned."""
+    normalized = model.casefold()
+    return (
+        normalized.startswith("openrouter/")
+        or "@preset/" in normalized
+        or any(key in body for key in ("models", "fallbacks", "route", "preset"))
+    )

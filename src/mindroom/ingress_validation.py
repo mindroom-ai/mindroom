@@ -8,24 +8,27 @@ from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
+import nio
+
 from mindroom.authorization import ReplyMembershipPendingError
+from mindroom.commands.desktop_commands import admits_desktop_revocation
+from mindroom.commands.parsing import CommandType
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
-    ROUTE_EVENT_TYPE,
     ROUTER_AGENT_NAME,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_KEY,
 )
 from mindroom.contacts.turns import contact_admission, contact_room
+from mindroom.dispatch_handoff import dispatch_prompt_for_event
 from mindroom.dispatch_source import (
     MESSAGE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     automation_origin_from_content,
     content_owns_per_fire_thread_root,
     is_automation_source_kind,
+    is_silent_wake_content,
     per_fire_thread_root_event_id_from_content,
     source_kind_allows_self_authored_ingress,
     source_kind_allows_trusted_original_sender,
@@ -35,35 +38,39 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
 from mindroom.matrix.guarded_rooms import guarded_room
-from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY
 from mindroom.requester_identity import (
     is_access_checked_requester_id,
+    is_historical_managed_entity_id,
     is_human_requester_id,
     resolve_human_requester_alias,
 )
-from mindroom.thread_utils import explicit_mentioned_user_ids, mentions_owner_alone
+from mindroom.thread_utils import command_mention_names, mentions_owner_alone
+from mindroom.tool_system.plugins import config_plugins
 from mindroom.turn_origin import requester_id_from_trusted_original_sender
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import (
     UNATTENDED_TURN_RESTRICTIONS,
     TurnRestrictions,
+    authenticated_content_denials,
     turn_restrictions_from_trusted_content,
 )
-from mindroom.turns.facts import IngressFacts
+from mindroom.turns.facts import IngressFacts, command_for
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
     from contextlib import AbstractContextManager
 
-    import nio
-
     from mindroom.bot_runtime_view import BotRuntimeView
+    from mindroom.commands.parsing import Command
     from mindroom.constants import RuntimePaths
     from mindroom.dispatch_handoff import DispatchEvent
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.turn_policy import TurnPolicy
     from mindroom.turn_store import TurnStore
+
+__all__ = ["IngressValidator", "IngressValidatorDeps"]
 
 logger = get_logger(__name__)
 
@@ -178,10 +185,12 @@ class IngressValidator:
                 and not source_kind_allows_self_authored_ingress(resolved_source_kind)
             ),
         )
+        contact_owner_substituted = False
         if contact is not None and contact.requester_id is not None:
             # Every turn of an agent party in its contact room runs as its owner; anyone else stays the speaker.
             lane_requester_id = contact.requester_id
-            acting_requester_id = None if self._resolve_alias(sender) == contact.requester_id else contact.requester_id
+            contact_owner_substituted = self._resolve_alias(sender) != contact.requester_id
+            acting_requester_id = contact.requester_id if contact_owner_substituted else None
         original_sender_is_human = original_sender is not None and is_human_requester_id(
             original_sender,
             self.deps.runtime.config,
@@ -205,7 +214,17 @@ class IngressValidator:
             if is_automation_source_kind(resolved_source_kind)
             else automation_origin_from_content(trusted_content)
         )
-        restrictions = _trusted_turn_restrictions(trusted_content, source_dict, event_id=event_id)
+        if sender_entity_name is not None:
+            restrictions = _trusted_turn_restrictions(trusted_content, source_dict, event_id=event_id)
+        else:
+            restrictions = authenticated_content_denials(
+                sender,
+                content,
+                lambda user_id: (
+                    (contact is not None and contact.remote_agent_id == user_id)
+                    or is_historical_managed_entity_id(user_id, self.deps.runtime.config, self.deps.runtime_paths)
+                ),
+            )
         if automation_origin is not None:
             restrictions = TurnRestrictions.combine((restrictions, UNATTENDED_TURN_RESTRICTIONS))
         return IngressFacts(
@@ -219,6 +238,7 @@ class IngressValidator:
             acting_requester_id=acting_requester_id,
             hook_source=_trusted_hook_source(trusted_content),
             automation_origin=automation_origin,
+            silent=resolved_source_kind == content_source_kind and is_silent_wake_content(trusted_content),
             message_received_depth=_trusted_message_received_depth(trusted_content),
             routed_event_ids=routed_event_ids,
             discovery_event_id=(routed_event_ids[-1] if routed_event_ids else None)
@@ -229,20 +249,17 @@ class IngressValidator:
             mention_names=self._mention_names(content),
             aimed_at_owner=mentions_owner_alone(content, self.deps.runtime.config, self.deps.runtime_paths),
             contact_refused=contact is not None and contact.requester_id is None,
+            contact_owner_substituted=contact_owner_substituted,
             restrictions=restrictions,
+            command_plugins=(
+                config_plugins(self.deps.runtime.config, self.deps.runtime_paths)
+                if resolved_source_kind == MESSAGE_SOURCE_KIND
+                else None
+            ),
         )
 
     def _mention_names(self, content: Mapping[str, object]) -> tuple[str, ...]:
-        """Return the display name, entity name and Matrix ID of each agent and team an event's pills mention."""
-        config = self.deps.runtime.config
-        user_ids = explicit_mentioned_user_ids(visible_content_from_content(content)) or ()
-        registry = entity_identity_registry(config, self.deps.runtime_paths)
-        return tuple(
-            name
-            for user_id in user_ids
-            if (entity := registry.current_entity_name_for_user_id(user_id, include_router=False)) is not None
-            for name in (config.entity_display_name(entity), entity, user_id[1:], user_id[1:].partition(":")[0])
-        )
+        return command_mention_names(content, self.deps.runtime.config, self.deps.runtime_paths)
 
     def _is_access_checked(self, user_id: str) -> bool:
         return is_access_checked_requester_id(user_id, self.deps.runtime.config, self.deps.runtime_paths)
@@ -337,11 +354,43 @@ class IngressValidator:
 
         # The first gate is where a newcomer's first message meets an observer that has not seen the join yet.
         # A steward takes a message it may not answer itself, to route it.
-        if not await self._admits_once_membership_resolves(facts.run_requester_id, room):
-            await self.deps.turn_store.record_turn(TurnRecord.create([event.event_id]), room_id=room.room_id)
-            return False
+        if await self._admits_once_membership_resolves(facts.run_requester_id, room):
+            return True
+        if (
+            not is_edit
+            and isinstance(event, nio.RoomMessageText)
+            and await self.can_disconnect_own_desktop(room, facts, command_for(facts, dispatch_prompt_for_event(event)))
+        ):
+            return True
+        await self.deps.turn_store.record_turn(TurnRecord.create([event.event_id]), room_id=room.room_id)
+        return False
 
-        return True
+    async def can_disconnect_own_desktop(
+        self,
+        room: nio.MatrixRoom,
+        facts: IngressFacts,
+        command: Command | None,
+    ) -> bool:
+        """Authorize a direct human sender's own Desktop revocation, not chat or delegated commands."""
+        if (
+            command is None
+            or command.type is not CommandType.DESKTOP
+            or facts.source_kind != MESSAGE_SOURCE_KIND
+            or not facts.physical_sender_is_human
+            or facts.acts_for_requester
+            or facts.run_requester_id != facts.physical_sender
+            or facts.contact_refused
+        ):
+            return False
+        return await admits_desktop_revocation(
+            self.deps.runtime.config,
+            self.deps.runtime_paths,
+            room,
+            client=self.deps.runtime.client,
+            agent_name=self.deps.agent_name,
+            requester_id=facts.physical_sender,
+            args_text=command.args.get("args_text", ""),
+        )
 
     def room_send_guard(self, room_id: str) -> AbstractContextManager[None]:
         """Keep sends into this agent's current or former contact room behind its message policy."""
@@ -356,10 +405,12 @@ class IngressValidator:
         *,
         unanswered: tuple[str, ...],
         or_routed: bool = False,
+        or_desktop_disconnect: Callable[[], Awaitable[bool]] | None = None,
     ) -> AsyncIterator[bool]:
         """Hold the admission fence for one decision, and yield whether the requester may still be answered here.
 
         ``or_routed`` also admits a requester whose messages this agent only routes, as the room's steward.
+        ``or_desktop_disconnect`` rechecks the narrow sender-scoped Desktop exemption for a parsed command only.
 
         Authorization is current, never frozen at precheck, so it is checked again
         under the fence a configuration change waits at. A denied decision settles
@@ -371,8 +422,10 @@ class IngressValidator:
         reaches that room only through a send the contact's message policy approved.
         """
         async with self.deps.runtime.admission_fence():
-            if self.deps.turn_policy.can_reply_to_sender_in_room(requester_id, room_id) or (
-                or_routed and self.deps.turn_policy.routes_for_sender_in_room(requester_id, room_id)
+            if (
+                self.deps.turn_policy.can_reply_to_sender_in_room(requester_id, room_id)
+                or (or_routed and self.deps.turn_policy.routes_for_sender_in_room(requester_id, room_id))
+                or (or_desktop_disconnect is not None and await or_desktop_disconnect())
             ):
                 with self.room_send_guard(room_id):
                     yield True
@@ -438,8 +491,8 @@ def _trusted_turn_restrictions(
     thread_id = info.thread_id
     if content_owns_per_fire_thread_root(trusted_content):
         thread_id = per_fire_thread_root_event_id_from_content(trusted_content) or thread_id
-    if thread_id is None:
-        # An unthreaded GitHub wake can become the implicit root for a thread-mode responder.
+    if thread_id is None and not is_silent_wake_content(trusted_content):
+        # A visible unthreaded GitHub wake can become the implicit root for a thread-mode responder.
         root = event_id or event_source.get("event_id")
         thread_id = root if isinstance(root, str) else None
     return restrictions.bind_thread_if_unbound(thread_id)

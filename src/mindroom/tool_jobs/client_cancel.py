@@ -6,13 +6,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.requester_identity import is_managed_entity_id
-from mindroom.tool_jobs.runtime import (
-    TERMINAL_STATUSES,
-    describe_job,
-    get_background_runtime,
-    is_workflow_node_job,
-)
+from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_jobs.runtime import describe_job, is_workflow_node_job
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -23,6 +20,17 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.runtime_protocols import SupportsConfig
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
+
+__all__ = [
+    "JobCancelRequest",
+    "cancel_jobs_command",
+    "cancel_room_jobs",
+    "cancel_stopped_reply_jobs",
+    "conversation_jobs",
+    "handle_job_cancel_event",
+    "jobs_listing",
+    "person_may_cancel",
+]
 
 
 @dataclass(frozen=True)
@@ -142,7 +150,9 @@ def jobs_listing(jobs: list[BackgroundJob]) -> str:
     if not jobs:
         return "No background jobs are running here."
     lines = [
-        f"- {describe_job(job, short=True)} {_LIVE_STATUS_TEXT[job.status]}, by {job.owner.recipient}" for job in jobs
+        f"- {describe_job(job, short=True)} {_LIVE_STATUS_TEXT[job.status]}"
+        f"{' [service]' if job.is_service else ''}, by {job.owner.recipient}"
+        for job in jobs
     ]
     stop = "Stop one with `/cancel_job <id>`, or all of them with `/cancel_job all`."
     return "Background jobs running here:\n" + "\n".join(lines) + "\n\n" + stop

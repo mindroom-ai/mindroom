@@ -14,7 +14,7 @@ from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.agent_tools import AgentTools, turn_keeps_room_tools
 from mindroom.tool_system.placement import tool_placement
-from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import live_plugins
 from mindroom.tool_system.worker_routing import subagent_worker_key, worker_log_id
 from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
@@ -41,19 +41,15 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 __all__ = [
-    "SANDBOX_ALLOWED_TOOLKITS",
-    "SandboxedSubagentUnavailableError",
     "child_placement",
     "dedicated_worker_refusal",
     "parse_delegation_sandbox",
     "resource_profiles_available",
-    "retire_subagent_worker",
     "sandbox_persona_refusal",
     "sandbox_workers_available",
     "schedule_subagent_worker_retirement",
     "subagent_sandbox_worker_key",
     "validate_sandbox_child",
-    "validate_sandbox_execution",
     "validate_sandbox_target",
 ]
 
@@ -62,7 +58,7 @@ _MINIMAL_SANDBOX_TOOLKITS = frozenset({"shell"})
 _INVALID_RESOURCE_PROFILE = "Cannot delegate: resource_profile must be small, standard, or large."
 
 
-class SandboxedSubagentUnavailableError(RuntimeError):
+class _SandboxedSubagentUnavailableError(RuntimeError):
     """Raised when a sandboxed subagent can no longer run in a valid Kubernetes sandbox."""
 
 
@@ -179,7 +175,7 @@ def dedicated_worker_refusal(  # noqa: PLR0911
     return None
 
 
-def validate_sandbox_execution(  # noqa: PLR0911
+def _validate_sandbox_execution(  # noqa: PLR0911
     *,
     caller_name: str,
     child_name: str,
@@ -215,7 +211,7 @@ def validate_sandbox_execution(  # noqa: PLR0911
     worker_target = execution.worker_target
     if execution.execution_scope is None or worker_target.worker_key is None:
         return "Cannot delegate: sandboxed subagents require an agent with a worker execution scope."
-    tools = config_plugins(config, runtime_paths).tools
+    tools = live_plugins(config, runtime_paths).tools
     agent_tools = AgentTools(config=config, facts=config.resolve_agent(child_name).tools, tools=tools)
     placement = tool_placement(runtime_paths, tools)
     minimal = agent_mode == "minimal"
@@ -264,7 +260,7 @@ def validate_sandbox_child(
         return None
     if not child.dedicated_worker:
         return "Cannot run sandboxed subagent without dedicated_worker placement."
-    return validate_sandbox_execution(
+    return _validate_sandbox_execution(
         caller_name=caller_name or child.caller_agent_name,
         child_name=child.child_agent_name,
         config=config,
@@ -294,7 +290,7 @@ def validate_sandbox_target(
         return validate_sandbox_child(previous_child, config, runtime_paths, caller_name=caller_name)
     if (sandbox := target.sandbox) is None:
         return None
-    return validate_sandbox_execution(
+    return _validate_sandbox_execution(
         caller_name=caller_name,
         child_name=target.agent_name,
         config=config,
@@ -317,11 +313,11 @@ def child_placement(
 
     Non-sandboxed dedicated children recheck caller permission and backend and fall back to their normal worker when
     no longer eligible. Sandboxed children NEVER fall back: any missing requirement raises
-    ``SandboxedSubagentUnavailableError``.
+    ``_SandboxedSubagentUnavailableError``.
     """
     if child.worker_sandbox is not None:
         if (refusal := validate_sandbox_child(child, config, runtime_paths)) is not None:
-            raise SandboxedSubagentUnavailableError(refusal)
+            raise _SandboxedSubagentUnavailableError(refusal)
     elif (
         not child.dedicated_worker
         or dedicated_worker_refusal(
@@ -357,7 +353,7 @@ def subagent_sandbox_worker_key(
     return None if normal_key is None else subagent_worker_key(normal_key, child.subagent_id)
 
 
-def retire_subagent_worker(runtime_paths: RuntimePaths, worker_key: str) -> None:
+def _retire_subagent_worker(runtime_paths: RuntimePaths, worker_key: str) -> None:
     """Retire one exact subagent worker on the configured primary backend; failures are logged."""
     lease = lease_configured_primary_worker_manager(runtime_paths)
     if lease is None:
@@ -374,6 +370,6 @@ def retire_subagent_worker(runtime_paths: RuntimePaths, worker_key: str) -> None
 def schedule_subagent_worker_retirement(runtime_paths: RuntimePaths, worker_key: str) -> asyncio.Task[None]:
     """Retire ``worker_key`` in a background thread without blocking workflow settlement."""
     return create_background_task(
-        asyncio.to_thread(retire_subagent_worker, runtime_paths, worker_key),
+        asyncio.to_thread(_retire_subagent_worker, runtime_paths, worker_key),
         name="subagent_worker_retire",
     )

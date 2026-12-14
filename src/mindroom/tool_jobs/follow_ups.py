@@ -7,8 +7,8 @@ import re
 from typing import TYPE_CHECKING
 
 from mindroom.delegation.parent_updates import latest_blocker_seq
-from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -19,8 +19,21 @@ from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS, TurnRestric
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
-    from mindroom.event_journal import JournalEvent
+    from mindroom.event_journal.models import JournalEvent
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
+
+__all__ = [
+    "follow_up_envelope",
+    "follow_up_event",
+    "follow_up_jobs",
+    "follow_up_key",
+    "follow_up_turn_restrictions",
+    "has_working_jobs_for_reply",
+    "held_jobs",
+    "held_notice",
+    "next_blocker_follow_up_id",
+    "next_follow_up_id",
+]
 
 # How many follow-ups run in a row in a conversation without a human message; after that, results wait for one.
 _FOLLOW_UP_LIMIT = 20
@@ -141,11 +154,13 @@ def follow_up_envelope(
             sender_kind=SenderKind.MANAGED_ENTITY,
             requester_kind=SenderKind.MANAGED_ENTITY if requester_entity_name is not None else SenderKind.USER,
             intent=TurnIntent.JOB_FOLLOW_UP,
-            source_kind=SILENT_SCHEDULE_SOURCE_KIND if key.silent else MESSAGE_SOURCE_KIND,
+            # A follow-up can collect jobs from different wakes; silence is a property of the bucket.
+            source_kind=MESSAGE_SOURCE_KIND,
+            silent=key.silent,
             trust=TurnTrust.TRUSTED_INTERNAL,
+            automation_origin=TurnIntent.JOB_FOLLOW_UP.value,
             # The runner adds the admitted and live jobs' denials before the turn can read those jobs.
             restrictions=UNATTENDED_TURN_RESTRICTIONS,
-            automation_origin=SILENT_SCHEDULE_SOURCE_KIND if key.silent else TurnIntent.JOB_FOLLOW_UP.value,
         ),
     )
 
@@ -204,7 +219,7 @@ async def has_working_jobs_for_reply(
         room_id=target.room_id,
         thread_id=target.resolved_thread_id,
         requester_id=envelope.requester_id,
-        silent=envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND,
+        silent=envelope.origin.silent,
     )
     current_follow_up_id = envelope.source_event_id if envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP else None
     return await _has_working_jobs_for_conversation(

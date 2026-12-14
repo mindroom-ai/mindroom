@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
 
+__all__ = ["bot_ingestion_config", "subscribe_sliding_rooms"]
 
 _SLIDING_SYNC_REQUIRED_STATE: tuple[tuple[str, str], ...] = (
     ("m.room.create", ""),

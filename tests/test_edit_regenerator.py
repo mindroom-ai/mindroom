@@ -16,7 +16,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.coalescing.batch import tagged_coalesced_prompt
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.constants import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.conversation_resolver import ConversationResolver, MessageContext
 from mindroom.dispatch_source import EDIT_SOURCE_KIND
 from mindroom.edit_regenerator import EditRegenerator, EditRegeneratorDeps
@@ -28,6 +28,7 @@ from mindroom.matrix.event_info import EventInfo
 from mindroom.message_target import MessageTarget
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Owned, Unclaimed, UnclaimedReason
+from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome, TeamResolution, TeamResolutionMember
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_utils import analyze_message_mentions
@@ -41,9 +42,11 @@ from mindroom.turn_record import (
     canonicalize_turn_record,
 )
 from mindroom.turn_store import TurnStore
-from tests.conftest import make_ingress_facts, make_visible_message, request_envelope, unwrap_extracted_collaborator
 from tests.identity_helpers import entity_ids
 from tests.response_runner_helpers import _bot
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import make_ingress_facts, request_envelope
+from tests.support.turn_mocks import make_visible_message
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
@@ -1509,3 +1512,21 @@ async def test_an_empty_edit_finalizes_its_reply_before_any_team_decision(tmp_pa
     harness.runner.rejection_entry.assert_not_awaited()
     harness.runner.team_entry.assert_not_awaited()
     harness.generate_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_direct_edit_preserves_verified_goal_address(tmp_path: Path) -> None:
+    """The same verified pill must be stripped at ingress and when admitting the regenerated request."""
+    body = "@Agent /goal inspect"
+    harness = _harness(tmp_path, turn_record=_turn_record())
+    event, info = _edit_event(new_body=body)
+    facts = replace(
+        make_ingress_facts(USER_ID, source_kind=EDIT_SOURCE_KIND),
+        physical_sender_is_human=True,
+        mention_names=("Agent",),
+    )
+    assert await harness.regenerator.handle_message_edit(harness.room, event, info, facts)
+    await asyncio.gather(*harness.regenerations)
+    request = harness.generate_response.await_args.args[0]
+    assert request.mention_names == ("Agent",)
+    assert request.disposition is SourceDisposition.GOAL

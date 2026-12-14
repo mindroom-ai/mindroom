@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__all__ = ["main", "parse_arguments", "read_call_arguments"]
+__all__ = ["main"]
 
 import argparse
 import base64
@@ -21,13 +21,8 @@ from uuid import UUID, uuid4
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
 
-from mindroom.agent_cli.client import (
-    MAX_LONG_POLL_SECONDS,
-    AgentCliClient,
-    AgentCliRefusedError,
-    AgentCliUnavailableError,
-)
-from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, canonical_json, read_json
+from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError, AgentCliUnavailableError
+from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, MAX_LONG_POLL_SECONDS, canonical_json, read_json
 from mindroom.agent_cli.ptc_runner import run_python
 from mindroom.script_runs.launch_contract import RUN_ID_ENV
 from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
@@ -57,7 +52,7 @@ _LOCAL_ARGUMENTS = frozenset(
 )
 
 
-def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
+def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse only fixed operations; runtime configuration is unnecessary for help."""
     argv, worker_command = _split_worker_command(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="mindroom-agent")
@@ -67,6 +62,8 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="list, search QUERY, describe TOOLKIT [FUNCTION], call TOOLKIT [FUNCTION] (or TOOLKIT.FUNCTION)",
     ).add_subparsers(dest="action", required=True)
     listing = tools.add_parser("list")
+    listing.add_argument("toolkit_name", nargs="?", metavar="TOOLKIT", help="list only this toolkit")
+    listing.add_argument("--toolkit", help="list only this toolkit")
     listing.add_argument("--cursor")
     listing.add_argument("--limit", type=int, default=100)
     search = tools.add_parser("search")
@@ -130,11 +127,22 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.group == "workers":
         _select_worker_command(parser, args, worker_command)
-    if args.group == "tools" and args.action in {"describe", "call"}:
-        _select_tool(parser, args)
+    if args.group == "tools":
+        if args.action in {"describe", "call"}:
+            _select_tool(parser, args)
+        elif args.action == "list":
+            _select_list_toolkit(parser, args)
     if (args.group, args.action) in {("calls", "wait"), ("tools", "call")} and (args.timeout or 0) < 0:
         parser.error("--timeout must be nonnegative")
     return args
+
+
+def _select_list_toolkit(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.toolkit is None:
+        args.toolkit = args.toolkit_name
+    elif args.toolkit_name is not None and args.toolkit_name != args.toolkit:
+        parser.error("positional TOOLKIT and --toolkit must match")
+    del args.toolkit_name
 
 
 def _split_worker_command(argv: list[str]) -> tuple[list[str], list[str]]:
@@ -217,7 +225,7 @@ def _select_tool(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
         args.json = args.json_argument
 
 
-def read_call_arguments(namespace: argparse.Namespace) -> dict[str, object]:
+def _read_call_arguments(namespace: argparse.Namespace) -> dict[str, object]:
     """Read one selected bounded argument source, requiring a strict object."""
     if namespace.json_file is not None:
         with namespace.json_file.open("rb") as stream:
@@ -710,7 +718,7 @@ def _script_tool_call(args: argparse.Namespace) -> dict[str, object]:
         raise ValueError(msg)
     receipt: dict[str, object] = {"toolkit": args.toolkit, "function": args.function}
     try:
-        outcome = MindRoomTools().call(args.toolkit, args.function, **read_call_arguments(args))
+        outcome = MindRoomTools().call(args.toolkit, args.function, **_read_call_arguments(args))
     except MindRoomToolCallError as exc:
         error = {"error": str(exc), "kind": exc.kind}
         # A failed receipt or a refused submission settles the call; any other error leaves whether the tool ran unknown.
@@ -723,7 +731,7 @@ def _script_tool_call(args: argparse.Namespace) -> dict[str, object]:
 
 def _resolve_single_function(client: AgentCliClient, toolkit: str) -> tuple[str, str]:
     """Resolve one single-function toolkit via ``tools.describe`` before claiming a call ID."""
-    described = client.operation({"operation": "tools.describe", "toolkit": toolkit})
+    described = client.operation({"operation": "tools.describe", "toolkit": toolkit, "require_single": True})
     resolved_toolkit = described.get("toolkit")
     resolved_function = described.get("function")
     if (
@@ -743,7 +751,7 @@ def _submit_tool_call(
     remember_call_id: Callable[[str], None],
 ) -> dict[str, object]:
     """Validate arguments, resolve single-function toolkits, submit ``tools.call``, and wait."""
-    arguments = read_call_arguments(args)
+    arguments = _read_call_arguments(args)
     call_id = str(args.call_id or uuid4())
     # Explicit calls retain their call ID if authority setup fails; shorthand waits until describe succeeds.
     if args.function is not None:
@@ -763,7 +771,7 @@ def _submit_tool_call(
 def _parsed_or_exit_code(argv: list[str]) -> argparse.Namespace | int:
     """Return the parsed arguments, or the exit code of a command line that asked for help or is invalid."""
     try:
-        return parse_arguments(argv)
+        return _parse_arguments(argv)
     except SystemExit as exc:
         if exc.code and argv[:1] != ["workers"]:
             print(canonical_json({"error": "Invalid CLI arguments"}))

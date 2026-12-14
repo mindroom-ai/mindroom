@@ -12,6 +12,14 @@ from mindroom.tool_system.tool_function import ToolOutcome
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
 
+__all__ = [
+    "record_call",
+    "recording_tool_call_summaries",
+    "recording_tool_calls",
+    "tool_call_summary",
+    "tool_call_summary_only",
+]
+
 
 class _ToolCallRecorder(Protocol):
     """Records tool calls where the work that made them keeps its durable state."""

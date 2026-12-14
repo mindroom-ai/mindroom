@@ -257,7 +257,7 @@ Authoring errors:
 
 Each child turn writes `run.json`, `events.jsonl`, and `transcript.md` to `.mindroom/delegations/YYYY-MM-DD/<delegation-id>/` in the child's workspace, dated by the delegation's start in UTC.
 `events.jsonl` gets each event as the child runs, `run.json` and the caller's receipt catch up on each status change and at least every 32 events, and when the turn finishes both are rewritten and `transcript.md` is written.
-The `usage` in `run.json` reports the child turn's token counts (`input_tokens`, `output_tokens`, `total_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`, and the audio counts), `uncached_input_tokens` (input not read from the provider's cache), and `time_to_first_token` and `duration` in seconds.
+The `usage` in `run.json` reports the child turn's token counts (`input_tokens`, `output_tokens`, `total_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`, and the audio counts), `uncached_input_tokens` (input not read from the provider's cache), `time_to_first_token` and `duration` in seconds, and `output_tokens_per_second` when decode speed can be measured.
 It covers every model run of the turn, also across an approval pause.
 Each `usage` event of `events.jsonl` reports the same values for one model run as it stood when the event was written, so a run's last `usage` event is that run's total.
 Fractional values are decimal strings; a token count of zero and an unreported value are left out, while `uncached_input_tokens` and a reported timing appear even when zero once the turn reported any usage.
@@ -301,7 +301,6 @@ Adding `delegate` excludes both fresh subagent calls and follow-up turns, while 
 
 A shell command that runs as a top-level job has no time limit unless the call sets `kill_after`: `background_after` decides how long the reply waits, 120 seconds when the call leaves it unset, the command appears in the jobs bar and `!jobs`, and cancelling its job stops the command as its `kill_after` would.
 For shell calls in subagent or minimal-mode replies, with `shell` excluded, or with jobs off, see [turn-scoped shell commands](execution-and-coding.md#shell).
-A command that never exits, such as a server, keeps its job running until it is cancelled; start it detached (`nohup cmd > server.log 2>&1 &`) to keep it running after its call.
 Tools that run long in a [worker](../deployment/sandbox-proxy.md) are not limited by the worker's request timeouts while they run as a job, except browser calls: a `browser` call stops after its own 120-second limit, and a `browser_mcp` call after the worker's request timeouts, 120 seconds by default.
 
 ### When a call becomes a job
@@ -317,6 +316,18 @@ A newer human message in the conversation releases the wait without pausing or c
 For an agent with [`mid_turn`](../configuration/threads.md#mid-turn-coalescing), only a message its judge says cannot wait releases the wait; one that can wait gets the `defer_reaction` and the call keeps waiting.
 A `job` wait with no other call of the reply running is the exception: any newer message releases it at once, without a judgment, so the agent answers while the jobs run on.
 Scheduled turns and other agents' messages queued behind the reply wait for it instead.
+
+### Keeping a service running
+
+Use `service=True` on managed `run_shell_command` only when the running process itself is the deliverable, such as a preview or development server.
+Leave it false for tests, builds, migrations, and scripts whose output or exit is the deliverable, even if you set `background_after=0`.
+Run the server in the foreground of the managed call, without `nohup` or `&`; for [Computer previews](worker-computer.md#preview-a-local-web-app), use the default worker rather than a named worker.
+Omitting `background_after` (or passing `null`) returns a service handle immediately unless the command has already finished. An explicit wait budget still applies.
+The handle confirms acceptance, not readiness: check that the server responds with the browser or curl and that `job(action="wait", job_id=..., wait_timeout=0)` still shows it running before reporting it ready.
+
+Services stay visible and cancellable in the jobs bar and `!jobs`, and follow the normal approval, timeout, and cancellation rules.
+They do not keep a thread in Working or suppress the final reply's push, and they do not trigger a follow-up or a `collect` notice on exit.
+An approval wait still shows up and notifies as usual. To check or stop a service, use `job` with its ID.
 
 ### Seeing and cancelling jobs
 
@@ -353,20 +364,20 @@ Cancelled jobs get no follow-up, so a cancel never makes the agent speak; the ne
 Work that follow-ups start can chain at most 20 follow-ups without a human message; after that, its results wait for the next human message, whose reply hears of them (a silent schedule's wait for its next silent run instead).
 For non-silent jobs, the agent then posts one notice in the conversation naming each waiting job (its subagent title or tool name and 8-character job ID, up to 5) and explaining that it paused after 20 automatic follow-ups in a row without a human message; outside contact rooms it mentions a human requester so they are notified, and starts no turn of its own.
 Another requester's reply in a shared room never hears of these results.
-A tool's job a restart interrupted is reported as interrupted, with a warning that it may have partly run, and is never run again on its own; a subagent's job [continues instead](#running-subagents).
+A work job a restart interrupted is reported as interrupted, with a warning that it may have partly run, and is never run again on its own; a subagent's job [continues instead](#running-subagents).
 
 ### The `job` function
 
-The automatically added `job(action, job_id=None, limit=20, offset=0, wait_timeout=None, mindroom_output_path=None)` function manages ordinary tools and native delegation.
+The automatically added `job(action, job_id=None, limit=20, offset=0, wait_timeout=None, after_revision=None, mindroom_output_path=None)` function manages ordinary tools and native delegation.
 The management function never asks for approval, since it acts only on the caller's own jobs.
 Enabling background jobs reserves the function name `job`; custom and plugin tools must use another function name.
 
 | Action | Behavior |
 | --- | --- |
 | `list` | Discover accessible jobs, active first, with their status, saved summaries, the latest progress of running jobs, bounded pagination, and retained terminal outcomes, including collected ones. A call that returned its result before its wait ended never became a job and is not listed, unless its reply could not be saved. |
-| `wait` | Retrieve one job's original result, including supported structured data and media; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. A finite `wait_timeout` returns the job's latest progress if the budget expires. |
-| `cancel` | Ask one job to stop and return at once; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. The next notice reports how it ended. |
-| `collect` | Return and acknowledge every ended job of the conversation that the caller may see. |
+| `wait` | Retrieve one job's original result, including supported structured data and media; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. A finite `wait_timeout` returns the job's latest progress if the budget expires. For workflow jobs, `after_revision` also wakes the wait when the job publishes a newer `progress_revision`. |
+| `cancel` | Ask one job to stop and return at once; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. The next notice reports how a work job ended; use `wait` for a service. |
+| `collect` | Return and acknowledge ended work jobs of the conversation that the caller may see, excluding services. |
 
 Omit `wait_timeout` to wait until completion instead of polling: MindRoom automatically wakes the caller on a newer user message or blocker.
 `job(action="wait")` and the default job handle withhold output and mark `"access": "pending"` while MindRoom is still verifying access.
@@ -602,7 +613,7 @@ Which functions an agent gets depends on what it is:
 
 | Function | Offered to | What it does |
 | --- | --- | --- |
-| `agent_settings()` | Every generated agent | Shows the agent's editable settings, its owners if it was created, and the toolkit names `tools` may use as `allowed_tools` |
+| `agent_settings()` | Every generated agent | Shows the agent's editable settings, its owners if it was created, its current tools, and the toolkit names `add_tools` may use (`allowed_tools`) |
 | `agent_manager_write(action, ...)` | Creators and generated agents (schema narrowed to enabled actions) | Runs an enabled write action: `create` (for agents with `created_agents_per_owner` above 0), `update` and `set_avatar` (for every generated agent), and `delete` (for created agents) |
 
 Only an agent's owners may read or change it, and only a created agent's owner may delete it or change its co-owners.
@@ -619,11 +630,11 @@ agent_manager_write(
 )
 agent_manager_write(
     action="update",
-    changes={"role": "Answer in two sentences.", "instructions": None},
+    changes={"role": "Answer in two sentences.", "remove_tools": ["wikipedia"]},
 )
 ```
 
-`tools` are toolkit names such as `duckduckgo`, never function names, and each value in `changes` replaces the whole field, with `None` restoring the base agent's value.
+`create` takes a full `tools` list, while `update` takes `add_tools` and `remove_tools` in `changes`; use toolkit names such as `duckduckgo`, never function names.
 [Created Agents and Self-Updates](../personal-agents.md#created-agents-and-self-updates) covers naming, the cap, owners and co-owners, and what happens when the creator changes.
 
 ## [`claude_agent`]

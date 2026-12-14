@@ -26,7 +26,7 @@ from mindroom.commands.handler import CommandHandlerContext, handle_command
 from mindroom.commands.parsing import Command, CommandType, command_parser, get_command_help
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, RoomConfig, TeamConfig
 from mindroom.config.main import Config
-from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTE_EVENT_TYPE, ROUTER_AGENT_NAME, SOURCE_KIND_KEY, tracking_dir
+from mindroom.constants import MID_TURN_MODE_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY, tracking_dir
 from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -36,15 +36,16 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
 )
 from mindroom.entity_resolution import current_entity_id
-from mindroom.event_journal import EventClass, EventKind, RoomMembershipPosition
+from mindroom.event_journal.models import EventClass, EventKind, RoomMembershipPosition
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.llm.media import Audio
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.message_target import MessageTarget
-from mindroom.mid_turn import MID_TURN_MODE_KEY, MidTurnGate, MidTurnMode
+from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.room_settings import (
     REPLY_MODE,
@@ -60,24 +61,22 @@ from mindroom.room_settings import (
 )
 from tests.authorization_helpers import make_test_command_handler_context
 from tests.bot_helpers import _room_file_event, make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    drain_coalescing,
-    install_generate_response_mock,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    make_visible_message,
-    message_origin,
-    parsed_route,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.journal_helpers import admit_dispatch_event
 from tests.matrix_state_helpers import save_matrix_state
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.room_settings_helpers import RoomStateHomeserver as _Homeserver
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_matrix_client_mock,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import parsed_route
+from tests.support.turn_deps import install_runtime_journal_support
+from tests.support.turn_inputs import drain_coalescing, message_origin
+from tests.support.turn_mocks import install_generate_response_mock, make_visible_message
 from tests.test_turn_policy import _context, _dispatch, _entity_id, _policy_for, _room_with_members
 
 if TYPE_CHECKING:
@@ -1640,7 +1639,7 @@ async def _queued(bot: AgentBot, event_id: str) -> None:
         while not any(  # noqa: ASYNC110
             pending.event.event_id == event_id
             for key in keys
-            for pending in bot._coalescing_gate.queued_pending_events(key)
+            for pending in bot._coalescing_gate._queued_pending_events(key)
         ):
             await asyncio.sleep(0.001)
 
@@ -1736,7 +1735,7 @@ async def test_edit_keeps_original_queued_mode_when_notice_is_renewed(tmp_path: 
             (pending,) = [
                 pending
                 for key in keys
-                for pending in bot._coalescing_gate.queued_pending_events(key)
+                for pending in bot._coalescing_gate._queued_pending_events(key)
                 if pending.event.event_id == "$follow-up"
             ]
             assert pending.event.source["content"][MID_TURN_MODE_KEY] == "queue"
@@ -1809,7 +1808,7 @@ async def test_editing_a_waiting_message_handed_to_a_later_turn_asks_the_running
         (pending,) = [
             pending
             for key in keys
-            for pending in bot._coalescing_gate.queued_pending_events(key)
+            for pending in bot._coalescing_gate._queued_pending_events(key)
             if pending.event.event_id == "$follow-up"
         ]
         assert pending.notice is not None
@@ -1832,7 +1831,7 @@ async def test_waiting_badges_follow_admission_order_across_hold_back_and_edits(
         running.add_waiting_human_message("$first-lock-waiter")
         await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$held", "look here", "general"))
         await _queued(bot, "$held")
-        (held,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        (held,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         assert held.notice is not None
         held.notice.disarm()
 
@@ -1894,7 +1893,7 @@ async def test_a_routed_waiting_message_shows_live_under_its_visible_sources(tmp
         assert snapshot() == ({"event_id": "$human", "state": "steering"}, visible[1])
         running.consume_waiting_human_message("$human")
 
-        (pending,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        (pending,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         assert pending.notice is not None
         pending.notice.disarm()
         assert running.pending_message_snapshot() == ()
@@ -1918,7 +1917,7 @@ async def test_editing_a_waiting_message_away_from_general_and_back_does_not_rea
         running.bind_active_requester(SENDER)
         await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$follow-up", "look at this", "general"))
         await _queued(bot, "$follow-up")
-        (pending,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        (pending,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         notice = pending.notice
         assert notice is not None
         if disarmed_by_split:
@@ -2033,7 +2032,7 @@ async def test_a_voice_message_waits_for_generals_running_response_once_transcri
         expected = () if mentions_nobody else ({"event_id": "$voice", "state": "queued"},)
         assert snapshot() == expected
 
-        (pending,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        (pending,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         assert pending.notice is not None
         pending.notice.disarm()
         running.bind_active_requester(ADMIN)
@@ -2059,7 +2058,7 @@ async def test_editing_a_waiting_answer_to_a_question_asks_for_no_wrap_up(tmp_pa
         (pending,) = [
             pending
             for key in keys
-            for pending in bot._coalescing_gate.queued_pending_events(key)
+            for pending in bot._coalescing_gate._queued_pending_events(key)
             if pending.event.event_id == "$answer"
         ]
         pending.selection = MagicMock()

@@ -21,7 +21,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.delegation.state import DELEGATION_STATE_KEY
-from mindroom.event_journal import ApprovalCall, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history import session_context
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.session_storage import summary_rows
@@ -31,10 +31,10 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.access_schema_support import with_responder_access
-from tests.conftest import seed_session
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths, pause_parent, respond
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
+from tests.support.sessions import seed_session
 from tests.team_turn_helpers import (
     REQUESTER_ID,
     SESSION_ID,
@@ -466,13 +466,20 @@ async def test_a_delegating_turns_last_state_save_patches_a_parent_a_summary_cov
         stored = self.get_run(run_id)
         if stored is not None and stored.status is RunStatus.completed and DELEGATION_STATE_KEY in changes:
             # Stands in for a compaction that summarized the finished parent just before the driver's state save.
-            covered = summary_rows.covered_runs(self, session_id=session_id, run_ids=["run-0", run_id])
+            run0 = self.get_run("run-0")
+            assert run0 is not None
+            proof = summary_rows.read_prefix_proof(
+                self,
+                session=ConversationSession(session_id=session_id, kind="agent", owner_id="leader"),
+                runs=[run0, stored],
+                previous_summary=None,
+            )
+            assert proof is not None
             assert summary_rows.append_summary(
                 self,
                 session_id=session_id,
                 scope_key="agent:leader",
-                based_on=None,
-                covered=covered,
+                proof=proof,
                 summary="Summary.",
             )
             # Marks the patch, so its write shows in the stored row and in the session's copy.

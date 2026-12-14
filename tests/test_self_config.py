@@ -34,17 +34,14 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from tests.agent_tool_helpers import offered_function, source_toolkit
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.config_reload import (
     assert_refused_for_concurrent_edit,
     load_config_yaml,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    publish_test_plugins,
     write_concurrent_edit_while_validating,
-    write_config_yaml,
-    write_demo_tool_plugin,
 )
-from tests.identity_helpers import persist_entity_accounts
+from tests.support.plugins import publish_test_plugins, write_config_yaml, write_demo_tool_plugin
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:

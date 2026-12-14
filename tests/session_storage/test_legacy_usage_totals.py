@@ -24,11 +24,11 @@ from mindroom.session_storage.agent_storage import prepare_conversation_database
 from mindroom.session_storage.legacy_agno3_conversion import convert_conversation_database
 from mindroom.session_storage.legacy_usage_totals import add_pre_ledger_baselines
 from mindroom.session_storage.schema import LOG_VERSION, TableNames, meta_version
-from mindroom.session_storage.store import ConversationStore, connect_by_name
+from mindroom.session_storage.store import ConversationStore, connect_conversation_database
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage.stats import collect_admin_usage
-from tests.conftest import persist_runs
 from tests.session_storage.agno_layout import write_agno_database
+from tests.support.sessions import persist_runs
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -165,7 +165,7 @@ def _version(store: ConversationStore) -> int:
 def test_a_baseline_keeps_the_report_of_a_compacted_session(tmp_path: Path) -> None:
     """Totals that counted compacted history report as before: the stored totals plus helper usage."""
     paths = _paths(tmp_path)
-    root = paths.storage_root / "agents" / "code"
+    root = paths.storage_root / "agent_state" / "agents" / "code"
     store = _store(root)
     persist_runs(store, _session(), _run("r1", 5), _run("r2", 3))
     _helper(store, 3)
@@ -207,7 +207,7 @@ def test_a_baseline_keeps_the_report_of_a_compacted_session(tmp_path: Path) -> N
 def test_a_baseline_holds_each_counter_above_the_run_rows(tmp_path: Path) -> None:
     """A counter stored below what the runs count adds nothing, and then reports the runs' larger count."""
     paths = _paths(tmp_path)
-    root = paths.storage_root / "agents" / "code"
+    root = paths.storage_root / "agent_state" / "agents" / "code"
     store = _store(root)
     persist_runs(store, _session(), _run("r1", 8, 2))
     _as_released(store, _totals(6, 6))
@@ -401,7 +401,7 @@ def test_converting_an_agno_database_adds_its_baselines(tmp_path: Path) -> None:
     with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("UPDATE code_sessions SET session_data = ?", (json.dumps({"session_metrics": _totals(10)}),))
 
-    with ExitStack() as descriptors, closing(connect_by_name(database)) as connection:
+    with ExitStack() as descriptors, closing(connect_conversation_database(database)) as connection:
         convert_conversation_database(connection, database, names, descriptors, owner=_AGENT)
 
     store = _store(tmp_path)

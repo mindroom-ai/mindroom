@@ -26,7 +26,7 @@ from google.genai.types import (
     ToolConfig,
 )
 
-from mindroom.llm.errors import MALFORMED_TOOL_CALL, InvalidRequest, ProviderError
+from mindroom.llm.errors import MALFORMED_TOOL_CALL, InvalidRequest, ProviderError, ToolFreeRequestUnsupported
 from mindroom.llm.media import canonical_mime_type, file_text, image_mime_type, is_text_mime_type, rendered_label
 from mindroom.llm.messages import stored_tool_call, system_text, tool_result_view
 from mindroom.llm.provider import ReasoningDelta, TextDelta, ToolCallReady, UsageReported, hosted_tool_started
@@ -58,6 +58,8 @@ _ROLE_MAP = {"assistant": "model", "tool": "user"}
 _INLINE_MEDIA_LIMIT_BYTES = 20 * 1024 * 1024
 # ``Message.provider_data`` key of a Gemini reply's parts in arrival order (``reply_provider_data``).
 _GEMINI_PARTS_KEY = "gemini_parts"
+# Google's documented sentinel works on Vertex AI and the Gemini API; google-genai needs it as bytes.
+_SKIP_THOUGHT_SIGNATURE = b"skip_thought_signature_validator"
 # The part fields of a server-side tool's call and result, such as a Google Search the model ran.
 _SERVER_TOOL_FIELDS = frozenset({"tool_call", "tool_response"})
 _FORMAT_TO_MIME = {
@@ -111,8 +113,9 @@ async def format_contents(
     route: MediaRoute,
     *,
     server_tool_parts: bool,
-) -> tuple[list[dict[str, Any]], str | None]:
-    """Return the request contents and the system instruction for ``messages``, their system prompt as one text.
+    fallback_model: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return the request contents for ``messages``, excluding the separately sent system instruction.
 
     Local media is read off the event loop; a file or video URL goes for Gemini to fetch, and the pipeline downloaded
     every other URL (``Capabilities.url_media``). Media that cannot be sent raises ``InvalidRequest``, so the media
@@ -140,7 +143,7 @@ async def format_contents(
         if message.role == "tool" and message.tool_name is None and message.tool_call_id in call_names:
             message = replace(message, tool_name=call_names[message.tool_call_id])  # noqa: PLW2901
         role = _ROLE_MAP.get(message.role, message.role)
-        parts = _message_parts(message, role, server_tool_parts=server_tool_parts)
+        parts = _message_parts(message, role, server_tool_parts=server_tool_parts, fallback_model=fallback_model)
         if role == "user" and message.tool_calls is None and not _is_tool_result(message):
             parts = await _with_media(message, parts, route)
         # Gemini rejects consecutive contents with the same role.
@@ -149,10 +152,13 @@ async def format_contents(
         elif parts:
             contents.append({"role": role, "parts": parts})
     for content in contents:
+        if content["role"] == "model":
+            # Only add this on the wire; it doesn't carry reasoning for gemini_request_parts to count.
+            _sign_unsigned_function_calls(content["parts"])
         # Gemini 4 rejects a last user turn that ends with anything but its function responses, as a request ending
         # with a model turn, so the text and media that follow tool results go before them.
         content["parts"].sort(key=lambda part: "function_response" in part)
-    return contents, system_text(messages) or None
+    return contents
 
 
 def gemini_request_parts(
@@ -162,13 +168,14 @@ def gemini_request_parts(
     tools: Sequence[Mapping[str, Any]],
     server_tool_parts: bool,
     static: bool,
+    fallback_model: str | None = None,
 ) -> None:
     """Add what the contents a request sends for ``messages`` give the model, and with ``static`` its system and tools.
 
     The system instruction and text parts count as the model reads them, without the escaping JSON adds; function
     calls, function responses, and the server-side tool parts it replays with ``server_tool_parts`` count as
     serialized. Gemini bills a replayed thought signature about as the reasoning its reply reported, so each reply that
-    replays one adds its reasoning tokens.
+    replays one adds its reasoning tokens. Only the wire formatter adds the synthetic skip signature.
     """
     if static:
         parts.text(system_text(messages))
@@ -176,7 +183,12 @@ def gemini_request_parts(
         if message.role == "system":
             continue
         role = _ROLE_MAP.get(message.role, message.role)
-        message_parts = _message_parts(message, role, server_tool_parts=server_tool_parts)
+        message_parts = _message_parts(
+            message,
+            role,
+            server_tool_parts=server_tool_parts,
+            fallback_model=fallback_model,
+        )
         if any("thought_signature" in part for part in message_parts):
             parts.cost(message.metrics.tokens.reasoning_tokens)
         for part in message_parts:
@@ -193,23 +205,45 @@ def _is_tool_result(message: Message) -> bool:
     return message.role == "tool" and message.tool_name is not None
 
 
-def _message_parts(message: Message, role: str, *, server_tool_parts: bool) -> list[dict[str, Any]]:
+def _sign_unsigned_function_calls(parts: Sequence[dict[str, Any]]) -> None:
+    """Sign the first function call if needed, regardless of signatures on other parts."""
+    for part in parts:
+        if "function_call" in part:
+            if not part.get("thought_signature"):
+                part["thought_signature"] = _SKIP_THOUGHT_SIGNATURE
+            return
+
+
+def _message_parts(
+    message: Message,
+    role: str,
+    *,
+    server_tool_parts: bool,
+    fallback_model: str | None,
+) -> list[dict[str, Any]]:
     """Return the text, function call, and function response parts of one message.
 
     A model message that stored its parts (``reply_provider_data``) replays them in their order, each text part with
-    its own signature, and its server-side tool parts when ``server_tool_parts`` is set.
+    its own signature, and its server-side tool parts when ``server_tool_parts`` is set, if replaying on its own route.
     """
     content = message.content
+    keep_signatures = message.meta.fallback_model == fallback_model
     stored = (message.provider_data or {}).get(_GEMINI_PARTS_KEY) if role == "model" else None
     if isinstance(stored, list):
-        return _stored_parts(stored, message.tool_calls or [], server_tool_parts=server_tool_parts)
+        return _stored_parts(
+            stored,
+            message.tool_calls or [],
+            server_tool_parts=server_tool_parts,
+            keep_signatures=keep_signatures,
+        )
+    provider_data = message.provider_data if keep_signatures else None
     if role == "model" and message.tool_calls:
-        parts = [] if content is None else [_text_part(str(content), message.provider_data)]
-        parts.extend(_function_call_part(call) for call in message.tool_calls)
+        parts = [] if content is None else [_text_part(str(content), provider_data)]
+        parts.extend(_function_call_part(call, keep_signatures=keep_signatures) for call in message.tool_calls)
         return parts
     if _is_tool_result(message):
         return [{"function_response": _function_response(tool_result_view(message))}]
-    return [_text_part(content, message.provider_data)] if isinstance(content, str) else []
+    return [_text_part(content, provider_data)] if isinstance(content, str) else []
 
 
 def _function_response(result: ToolResultView) -> dict[str, Any]:
@@ -232,6 +266,7 @@ def _stored_parts(
     tool_calls: Sequence[Mapping[str, Any]],
     *,
     server_tool_parts: bool,
+    keep_signatures: bool,
 ) -> list[dict[str, Any]]:
     """Return a stored reply's parts in order; a call the parts do not name follows them.
 
@@ -242,12 +277,19 @@ def _stored_parts(
     parts: list[dict[str, Any]] = []
     for entry in stored:
         if isinstance(entry, dict) and isinstance(entry.get("text"), str):
-            parts.append(_text_part(entry["text"], entry))
+            part = _text_part(entry["text"], entry if keep_signatures else None)
+            if part["text"] or "thought_signature" in part:
+                parts.append(part)
         elif isinstance(entry, dict) and (call := calls.pop(entry.get("function_call_id"), None)) is not None:
-            parts.append(_function_call_part(call))
-        elif isinstance(entry, dict) and server_tool_parts and entry.keys() & _SERVER_TOOL_FIELDS:
+            parts.append(_function_call_part(call, keep_signatures=keep_signatures))
+        elif isinstance(entry, dict) and server_tool_parts and keep_signatures and entry.keys() & _SERVER_TOOL_FIELDS:
             parts.append(_server_tool_part(entry))
-    return [*parts, *(_function_call_part(call) for call in calls.values())]
+    parts.extend(_function_call_part(call, keep_signatures=keep_signatures) for call in calls.values())
+    return parts
+
+
+def _decode_signature(value: object) -> bytes | None:
+    return (base64.b64decode(value) or None) if isinstance(value, str) and value else None
 
 
 # LEGACY_COMPAT: Gemini replies stored with one message-level thought signature.
@@ -257,26 +299,21 @@ def _stored_parts(
 # Handling: such a message replays as one text part carrying that signature, then its calls, as it did.
 # Coverage: tests/providers/test_gemini_ollama_synthetic_adapters.py::test_gemini_replays_a_reply_in_the_order_its_parts_arrived
 def _text_part(text: str, provider_data: Mapping[str, Any] | None) -> dict[str, Any]:
-    part: dict[str, Any] = {"text": text}
-    if provider_data and "thought_signature" in provider_data:
-        part["thought_signature"] = base64.b64decode(provider_data["thought_signature"])
-    return part
+    return _without_none(text=text, thought_signature=_decode_signature((provider_data or {}).get("thought_signature")))
 
 
 def _server_tool_part(entry: Mapping[str, Any]) -> dict[str, Any]:
     part = {key: value for key, value in entry.items() if key in _SERVER_TOOL_FIELDS}
-    if "thought_signature" in entry:
-        part["thought_signature"] = base64.b64decode(entry["thought_signature"])
+    if signature := _decode_signature(entry.get("thought_signature")):
+        part["thought_signature"] = signature
     return part
 
 
-def _function_call_part(call: Mapping[str, Any]) -> dict[str, Any]:
+def _function_call_part(call: Mapping[str, Any], *, keep_signatures: bool) -> dict[str, Any]:
     function = call["function"]
     function_call = _without_none(name=function["name"], args=call_arguments(function), id=call.get("id"))
-    part: dict[str, Any] = {"function_call": function_call}
-    if "thought_signature" in call:
-        part["thought_signature"] = base64.b64decode(call["thought_signature"])
-    return part
+    signature = _decode_signature(call.get("thought_signature")) if keep_signatures else None
+    return _without_none(function_call=function_call, thought_signature=signature)
 
 
 def _inline(data: bytes, mime_type: str) -> dict[str, Any]:
@@ -454,25 +491,29 @@ def function_declarations(tools: Sequence[ToolSpec]) -> dict[str, Any] | None:
     return {"function_declarations": declarations} if declarations else None
 
 
-def without_tool_selection(config: Mapping[str, Any], *, vertexai: bool) -> GenerateContentConfig:
-    """Return the config of a decision request: function schemas kept, native tools gone, JSON output requested.
+def without_tool_selection(
+    config: Mapping[str, Any],
+    *,
+    vertexai: bool,
+    provider: str,
+    text_reply: bool,
+    plain_text: bool,
+) -> GenerateContentConfig:
+    """Remove native tools when selection is disabled; a text reply also drops function schemas and JSON mode.
 
-    ``config`` is the request dict this adapter builds. JSON output is requested except on Vertex AI when the
-    request keeps function declarations.
+    A decision keeps function schemas uncallable and requests JSON, except on Vertex AI with function declarations
+    or when the caller explicitly requests plain text.
     """
     generation_config = GenerateContentConfig.model_validate(config)
     if generation_config.cached_content:
         # Cached content may contain native tools that this request cannot inspect.
-        msg = "Participation decisions cannot inspect tools in Gemini cached content"
-        raise ValueError(msg)
-    if generation_config.http_options is not None and generation_config.http_options.extra_body:
-        msg = "Participation decisions cannot safely apply Gemini body overrides"
-        raise ValueError(msg)
+        msg = "Cannot disable tools in Gemini cached content. Configure a tool-free model or fallback."
+        raise ToolFreeRequestUnsupported(msg, provider=provider)
     # Function-calling NONE does not disable grounding or other native tools.
     declaration_tools: list[Tool] = [
         Tool(function_declarations=tool.function_declarations)
         for tool in generation_config.tools or []
-        if isinstance(tool, Tool) and tool.function_declarations
+        if not text_reply and isinstance(tool, Tool) and tool.function_declarations
     ]
     # Without declarations, function-calling settings govern nothing and are dropped.
     function_calling = FunctionCallingConfig(mode=FunctionCallingConfigMode.NONE)
@@ -483,8 +524,8 @@ def without_tool_selection(config: Mapping[str, Any], *, vertexai: bool) -> Gene
     # Accepted risk: models that reject JSON output with declarations, or JSON output at all (reportedly
     # older Gemini models and Gemma), fail every check closed, the same outcome as a leaked function call.
     # Vertex AI acceptance beside declarations is unverified, so Vertex gets JSON only without them.
-    json_output = not (vertexai and declaration_tools)
-    # The reply's authored output schema never shapes a decision.
+    json_output = not (text_reply or plain_text or (vertexai and declaration_tools))
+    # The authored output schema does not shape a text reply or a decision.
     return generation_config.model_copy(
         update={
             "tools": declaration_tools or None,
@@ -519,12 +560,12 @@ class GeminiReply:
     parts: list[dict[str, Any]] = field(default_factory=list)
     usage: MessageMetrics | None = None
     finish_reason: str | None = None
-    prompt_blocked: bool = False
+    prompt_block_reason: str | None = None
 
     @property
     def finished(self) -> bool:
         """Whether Gemini ended the reply: a candidate carried its finish reason, or the prompt was blocked."""
-        return self.finish_reason is not None or self.prompt_blocked
+        return self.finish_reason is not None or self.prompt_block_reason is not None
 
 
 def read_chunk(reply: GeminiReply, chunk: GenerateContentResponse) -> list[StreamEvent]:
@@ -533,33 +574,35 @@ def read_chunk(reply: GeminiReply, chunk: GenerateContentResponse) -> list[Strea
     Gemini repeats the reply's cumulative usage on every chunk, so each chunk that carries usage reports it first, as
     a partial report that replaces the one before. Only the usage of a finished candidate or of a blocked prompt, the
     reply's total, counts toward the reply's own usage. A candidate that ended in a malformed tool call reports its
-    usage and nothing else; ``malformed_tool_call_error`` then ends the reply. A chunk that shows Google Search
-    grounding or code execution at work reports that hosted tool's start.
+    usage and nothing else; ``malformed_tool_call_error`` then ends the reply. Google Search grounding, URL Context,
+    tool prompt usage, code execution, and other server-side tool parts mark hosted work and commit the attempt.
     """
+    usage_metadata = chunk.usage_metadata
+    has_tool_prompt = usage_metadata is not None and (usage_metadata.tool_use_prompt_token_count or 0) > 0
     if not chunk.candidates:
         if chunk.prompt_feedback is None or chunk.prompt_feedback.block_reason is None:
-            return []
+            return [hosted_tool_started("tool_use_prompt")] if has_tool_prompt else []
         # A blocked prompt gets feedback instead of a candidate, which ends the reply.
-        reply.prompt_blocked = True
-        if chunk.usage_metadata is None:
+        reply.prompt_block_reason = chunk.prompt_feedback.block_reason.value
+        if usage_metadata is None:
             return []
-        reply.usage = _usage_metrics(chunk.usage_metadata)
+        reply.usage = _usage_metrics(usage_metadata)
         return [UsageReported(reply.usage, final=False)]
     candidate = chunk.candidates[0]
     events: list[StreamEvent] = []
     finish_reason = None if candidate.finish_reason is None else candidate.finish_reason.value
     if finish_reason is not None:
         reply.finish_reason = finish_reason
-    if chunk.usage_metadata is not None:
-        usage = _usage_metrics(chunk.usage_metadata)
+    if usage_metadata is not None:
+        usage = _usage_metrics(usage_metadata)
         so_far = usage if reply.usage is None else reply.usage + usage
         if finish_reason is not None:
             reply.usage = so_far
         events.append(UsageReported(so_far, final=False))
     if finish_reason != MALFORMED_FUNCTION_CALL_FINISH_REASON:
         parts = candidate.content.parts if candidate.content is not None else None
-        if candidate.grounding_metadata is not None:
-            events.append(hosted_tool_started("google_search"))
+        if candidate.grounding_metadata is not None or candidate.url_context_metadata is not None or has_tool_prompt:
+            events.append(hosted_tool_started("server_tool"))
         if any(part.executable_code is not None or part.code_execution_result is not None for part in parts or ()):
             events.append(hosted_tool_started("code_execution"))
         events.extend(event for part in parts or () for event in _read_part(reply, part))
@@ -600,6 +643,7 @@ def _read_part(reply: GeminiReply, part: Part) -> list[StreamEvent]:
         events.append(ToolCallReady(call))
     if server_tool := part.model_dump(mode="json", include=set(_SERVER_TOOL_FIELDS), exclude_none=True):
         reply.parts.append(server_tool if signature is None else {**server_tool, "thought_signature": signature})
+        events.append(hosted_tool_started("server_tool"))
     return events
 
 
@@ -636,7 +680,9 @@ def _usage_metrics(usage: GenerateContentResponseUsageMetadata) -> MessageMetric
 
 
 def stop_reason(reply: GeminiReply) -> StopReason | None:
-    """Return the normalized reason the reply stopped, or None when the stream never finished a candidate."""
+    """Return the normalized reason the reply stopped, or None when neither a candidate nor prompt feedback ended it."""
+    if reply.prompt_block_reason is not None:
+        return "content_filter"
     if reply.finish_reason is None:
         return None
     if reply.finish_reason == "MAX_TOKENS":

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.cli.doctor import _check_providers
+from mindroom.cli.doctor import _check_github_copilot, _check_providers
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
@@ -20,6 +20,7 @@ from mindroom.providers.credentials import missing_model_api_key_provider
 from mindroom.providers.github_copilot.adapter import GitHubCopilotProvider
 from mindroom.providers.github_copilot.builder import build_provider
 from mindroom.providers.registry import build_model_provider
+from mindroom.tool_system import dependencies
 from tests.providers.bare_adapter import bare_adapter
 from tests.providers.github_copilot.fake_copilot import MODEL_ID, TOKEN, auto_metadata
 from tests.providers.github_copilot.support import fake_cli
@@ -203,6 +204,92 @@ def test_doctor_checks_model_access_with_the_dashboard_credential_and_without_pr
     assert [entry["sdk_token_matches"] for entry in cli.entries("spawn")] == [True, False]
     assert not cli.rpc("session.create")
     assert not cli.rpc("session.send")
+
+
+@pytest.mark.parametrize("auto_install", [True, False], ids=["enabled", "disabled"])
+def test_doctor_handles_a_missing_copilot_sdk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    auto_install: bool,
+) -> None:
+    cli = fake_cli(tmp_path)
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=cli.storage,
+        process_env={} if auto_install else {"MINDROOM_NO_AUTO_INSTALL_TOOLS": "1"},
+    )
+    model = ModelConfig(provider="github_copilot", id=MODEL_ID, extra_kwargs={"cli_path": str(cli.root / "copilot")})
+    config = Config(
+        models={"default": model, "other": model, "unset": model.model_copy(update={"api_key": "${UNSET}"})},
+    )
+    installs: list[list[str]] = []
+    monkeypatch.setattr(dependencies, "check_deps_installed", lambda _: bool(installs))
+    monkeypatch.setattr(dependencies, "_install_optional_extras", lambda extras: installs.append(extras) or True)
+
+    assert _check_github_copilot(config, paths, config.models.keys()) == ((2, 1, 0) if auto_install else (0, 2, 0))
+
+    output = capsys.readouterr().out
+    assert "github_copilot (unset): GitHub Copilot cannot answer (UNSET not set)" in output
+    assert installs == ([["github_copilot"]] if auto_install else [])
+    if not auto_install:
+        assert output.count("Missing dependencies:") == 1
+        assert "github_copilot (default): GitHub Copilot cannot answer (Missing dependencies:" in output
+        assert "mindroom[github_copilot]" in output
+        assert not cli.entries()
+
+
+def test_doctor_reports_invalid_model_config_after_a_missing_copilot_sdk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    model = ModelConfig(provider="github_copilot", id=MODEL_ID)
+    config = Config(
+        models={
+            "default": model,
+            "invalid": model.model_copy(update={"extra_kwargs": {"cli_path": " "}}),
+            "other": model,
+        },
+    )
+    installs: list[list[str]] = []
+    monkeypatch.setattr(dependencies, "check_deps_installed", lambda _: False)
+    monkeypatch.setattr(dependencies, "_install_optional_extras", lambda extras: installs.append(extras) or False)
+
+    assert _check_github_copilot(config, paths, config.models.keys()) == (0, 2, 0)
+
+    output = capsys.readouterr().out
+    assert output.count("Missing dependencies:") == 1
+    assert "github_copilot (default): GitHub Copilot cannot answer (Missing dependencies:" in output
+    assert "github_copilot (invalid): GitHub Copilot cannot answer (cli_path must be a non-blank string)" in output
+    assert installs == [["github_copilot"]]
+
+
+def test_doctor_checks_other_models_after_a_preflight_import_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    config = Config(
+        models={
+            "broken": ModelConfig(provider="github_copilot", id="broken"),
+            "eligible": ModelConfig(provider="github_copilot", id=MODEL_ID),
+        },
+    )
+
+    async def preflight(provider: GitHubCopilotProvider) -> None:
+        if provider.identity.id == "broken":
+            msg = "Cannot import a preflight helper"
+            raise ImportError(msg)
+
+    monkeypatch.setattr(GitHubCopilotProvider, "preflight", preflight)
+
+    assert _check_github_copilot(config, paths, config.models.keys()) == (1, 1, 0)
+    output = capsys.readouterr().out
+    assert "github_copilot (broken): GitHub Copilot cannot answer (Cannot import a preflight helper)" in output
+    assert "github_copilot (eligible): sign-in and model access verified" in output
 
 
 def test_auto_with_reasoning_effort_fails_preflight_stream_and_doctor(

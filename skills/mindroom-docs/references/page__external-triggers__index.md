@@ -16,6 +16,24 @@ Triggers are created and managed by tool calls in a live Matrix conversation, no
 Trigger records are stored in the primary runtime's [control state](https://docs.mindroom.chat/deployment/storage/#data-persistence) (`reactive_triggers.db` for reactive triggers, alongside direct trigger records and replay claims).
 Agent workers and sandbox runners do not receive the control state path.
 
+## Silent Wakes
+
+Pass `silent=True` when creating a reactive or direct signed trigger, or toggle it with `triggers_write(action="update", trigger_id=..., silent=...)`.
+A silent wake posts no chat message and shows no typing or streaming progress.
+As with [silent scheduled delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), a successful run suppresses its reply if the final response is empty or whitespace-only, or ends with `NO_REPLY` in any case alone on its last non-blank line.
+The run instead leaves a collapsed Matrix audit card readable by room members, except in contact rooms.
+Findings, approval prompts, and explicit tool output (for example, from `matrix_message`) still post normally.
+For a visible reactive or direct trigger (including a callback), the wake stays in the conversation, but a successful response consisting solely of `NO_REPLY` (any case) leaves the same audit instead of a reply.
+If the wake paused for [tool approval](https://docs.mindroom.chat/tool-approval/), a no-report response instead finishes the approval message in place.
+For those wakes, the agent still shows typing and approval prompts, but normal reports arrive whole rather than streaming.
+There is no per-reply Stop button before an approval prompt or report appears.
+
+`silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default. Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread. The wake itself does not reopen an existing thread; a visible report or approval can reopen it. A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
+
+## Draft-only delivery
+
+Pass `draft_only=True` on a reactive or direct trigger to keep the wake visible and let the agent draft a reply without tools, including provider-hosted tools. Draft-only triggers reject `silent=True` and `reopen_on_fire=False`. If you omit `reopen_on_fire` when enabling draft-only mode, it defaults to `True`. If an existing target thread cannot be reopened, the trigger does not post the wake.
+
 ## Configuration
 
 The `mindroom config init` starter and new hosted instances give Mind the `triggers` tool with `defer: true`.
@@ -53,6 +71,7 @@ triggers:
         - issue_comment
         - check_run
         - check_suite
+        - workflow_run
         - release
         - issues
         - push
@@ -72,14 +91,14 @@ triggers:
 | `max_body_bytes` | int | `262144` | 1024 to 262144 | Cap on any direct trigger's body limit. |
 | `max_triggers_per_owner` | int | `20` | 1 to 1000 | Direct trigger records one owner may hold, including unused, unexpired callbacks. |
 | `callback_ttl_seconds` | int | `86400` (24 hours) | 60 to 2592000 | Lifetime of a newly minted callback, in seconds. |
-| `max_reactive_triggers_per_owner` | int | `50` | 1 to 1000 | Reactive trigger rules one owner may hold. |
+| `max_reactive_triggers_per_owner` | int | `50` | 1 to 1000 | Maximum active (enabled, unexpired) reactive triggers per owner. |
 | `max_fires_per_hour` | int | `60` | 1 to 600 | Cap on the per-rule `max_fires_per_hour` rate limit for reactive triggers. |
 | `admin_users` | list of Matrix IDs | `[]` | | Trigger-only administrators. |
 | `event_sources` | mapping | `{}` | Keys matching `^[A-Za-z0-9_-]{1,64}$` | Named [shared external event sources](#shared-external-event-sources) served at `POST /api/event-sources/{source_id}`. |
 | `script_check_enabled` | bool | `true` | | Enables or disables scheduled `script_check` triggers (`watch_script`). |
 | `min_script_check_poll_interval_seconds` | int | `60` | 30 to 3600 | Minimum allowed `poll_interval_seconds` for `script_check` triggers. |
 | `max_script_checks_per_owner` | int | `10` | 1 to 200 | Maximum active `script_check` triggers one owner may hold (within `max_reactive_triggers_per_owner`). |
-| `script_check_runtime` | str | `auto` | `auto`, `monty`, `worker` | Runtime for newly created `watch_script` rules. |
+| `script_check_runtime` | str | `auto` | `auto`, `monty`, `worker` | Runtime for new or replaced `watch_script` code. |
 | `script_check_timeout_seconds` | int | `30` | 5 to 120 | Maximum wall-clock runtime per `script_check` tick. |
 | `script_check_allowed_tools` | list of str or null | `null` | Non-empty toolkit names when set | Optional toolkit allowlist restricting which toolkits `script_check` ticks may call (in addition to the built-in restricted toolkit blocklist). |
 
@@ -93,7 +112,7 @@ Both lists match canonical identities after `authorization.aliases` resolution.
 Every trigger function needs a human requester, so agents and bot accounts get no trigger authority, even when listed.
 
 To stop users from creating or modifying triggers without review, add a [tool approval](https://docs.mindroom.chat/tool-approval/) rule for `triggers_write` (and `triggers_read` if inspection should also require approval).
-`watch_script` calls on `triggers_write` are also judged under `script_write` approval rules via `ApprovalAlias(judged_as="script_write", allow_non_resumable_passthrough=True)`, without prompting for or blocking other `triggers_write` actions (including in voice calls and other non-resumable surfaces).
+`watch_script` and `update` with `source` or `path` also follow `script_write` approval rules and cannot use timed auto-approval grants.
 
 ## Reactive Triggers
 
@@ -198,23 +217,23 @@ For a continuous stream or socket connection, use a [background script](https://
 When `check()` returns `None`, updated `state` is saved and **zero LLM tokens** are spent; when `check()` returns a `dict`, it enters the reactive trigger pipeline (optional cheap triage, deduplication, rate limits, cooldown, expiry, `once`, and `reopen_on_fire`).
 See [Code Mode](https://docs.mindroom.chat/tools/code-mode/#choose-the-right-python-mode) for a comparison of all Python execution modes.
 
-Set `triggers.script_check_runtime` to choose how new checks run.
+Set `triggers.script_check_runtime` to choose how new or replaced checks run.
 
 - `auto`: keeps CPython on dedicated Docker or Kubernetes workers; otherwise tries Monty and uses CPython only if the source cannot load in Monty and existing placement permits CPython.
 - `monty`: uses the Python subset from the `python-sandbox` extra on Linux and macOS, without a dedicated worker for the check itself.
 - `worker`: uses CPython on a supported dedicated worker, or in Linux local mode when `defaults.allow_shell_without_worker: true` or explicit local mode permits it.
 
 Monty checks cannot access the host filesystem or network directly; use permitted `tool()` calls instead.
-The runtime is saved when the watch is created and never changed during a tick; existing watches without a saved runtime keep using CPython.
+The runtime is saved when the watch is created or its code is replaced and never changed during a tick; existing watches without a saved runtime keep using CPython.
 
-`watch_script` and [`watch_pr`](#watching-github-pull-requests-actionwatch_pr) post one passive notice on the first poll failure in a streak and one on the next successful poll.
-Failure details are redacted. Notices go to the configured thread or, with `new_thread=True`, the room timeline.
-They don't wake agents, reopen threads, or count as firings. Deferred checks, access denials, and GitHub rate limits don't start or end a failure streak.
+`watch_script` reports the second consecutive poll failure; [`watch_pr`](#watching-github-pull-requests-actionwatch_pr) posts a passive notice on the first.
+For a deterministic script failure, MindRoom can wake the executing agent if it is also the target, the rooms match, and the target is not draft-only.
+The agent may diagnose the redacted error and propose a fix or disablement, but cannot edit the trigger; confirm the proposal in a human reply.
+After two such wakes without a successful tick (including across edits and re-enables), further failures produce passive notices.
+Transient failures are always passive, and the next successful poll reports recovery and restores the wake budget.
+Health messages don't reopen threads or count as firings, and deferred checks, access denials, and GitHub rate limits don't start or end a failure streak.
 
 ```python
-import json
-
-
 def check():
     page = json.loads(tool("gmail", "gmail_read", action="search_emails", query="from:alice is:unread"))
     msgs = page["emails"]
@@ -238,7 +257,7 @@ def check():
 | `target_thread_id` | current thread in current room, else timeline | Fixed thread root ID, `"room"` for the current room timeline, or omitted (mutually exclusive with `new_thread`). |
 | `new_thread` | `false` | Open a fresh thread per firing (or per `thread_key`). |
 | `thread_key` | none | Optional grouping key (requires `new_thread=True`). |
-| `reopen_on_fire` | `false` | When `true`, removes the `resolved` thread tag before delivering the wake message. |
+| `reopen_on_fire` | `false` | When `true`, removes the `resolved` thread tag before delivering the wake message; ignored on silent wakes. |
 | `once` | `false` | Disable automatically after one firing. |
 | `max_fires_per_hour` | `10` | Per-rule hourly cap, bounded by `triggers.max_fires_per_hour`. |
 | `cooldown_seconds` | `0` | Minimum seconds between consecutive firings. |
@@ -256,7 +275,6 @@ Users normally describe what they want in plain language in chat and let the age
 
   ```python
   from datetime import datetime, timezone
-  import json
 
 
   def check():
@@ -277,23 +295,35 @@ Users normally describe what they want in plain language in chat and let the age
 
 #### `check()` authoring contract
 
-- **Entry point:** Provide exactly one of `source` or `path` (`<= 64 KiB` UTF-8). The module must parse cleanly and define a top-level synchronous `def check():` taking no required or positional arguments (`async def check()` is rejected).
+- **Entry point:** Provide exactly one of `source` or `path` (`<= 64 KiB` UTF-8). The module must parse cleanly and define a top-level synchronous `def check():` taking no required or positional arguments (`async def check()` is rejected). Creation and code replacement catch undefined names such as misspelled variables or missing imports.
 - **Pre-bound globals:**
   - `tool(toolkit_name, function_name, **arguments)` or `tool("toolkit.function", **arguments)` invokes an owner-scoped MindRoom tool through the normal tool policy.
     Calls during module import/load outside `check()` are rejected.
-  - `state` persists a strict finite-JSON object (`<= 32 KiB` UTF-8, string keys) across ticks via `state.get(key, default=None)`, `state.set(key, value)`, `state.delete(key)`, `state.pop(key, default=...)`, `state.clear()`, and `state.keys()`. Mutations during module load outside `check()` are rejected.
+  - `json` is pre-imported; use `json.loads(...)` for tools that return JSON strings, as in Code Mode.
+  - `state` is dict-like and persists a strict finite-JSON object (`<= 32 KiB` UTF-8, string keys) across ticks.
+    Inside `check()`, use `state[key] = value`, `state.update(...)`, or `state.setdefault("seen", []).append(item)`; edits to nested lists and dicts also persist.
+    Module-load writes are rejected, and nested values read during module load are copies.
+    Iterate over `state.keys()` in either runtime.
+    In Monty, use `len(state.keys())` for size and `if state.keys():` to check for a non-empty state.
+    Use `state.copy()` instead of `dict(state)`, and `state.pop(key)` or `state.delete(key)` instead of `del state[key]`.
   - `agent(...)` is blocked and raises `RuntimeError`; return a `dict` from `check()` to wake the target agent (or attach optional cheap triage).
 - **Return values:**
   - `None` — quiet tick (**0 LLM tokens**); commits any updated `state`.
-  - `dict` — emits one event with fixed `kind="script_check.match"` (strict finite JSON, `<= 64 KiB` serialized) and commits updated `state`. Optional envelope keys are `title` (`<= 500` chars), `summary` (`<= 2,000` chars), `text` (`<= 8,000` chars), `actor` (`<= 256` chars), `dedupe_key` (`<= 256` chars; hashed into a stable deduplication ID across ticks), and `data` (`dict`). Plain dicts become `event.data`; combining an explicit `data` key with extra non-envelope keys is rejected.
+  - `dict` — emits one event with fixed `kind="script_check.match"` (strict finite JSON, `<= 64 KiB` serialized) and commits updated `state`.
+    Five optional envelope keys are reserved in every returned dict and must be strings or `None`: `title` (`<= 500` chars), `summary` (`<= 2,000` chars), `text` (`<= 8,000` chars), `actor` (`<= 256` chars), and `dedupe_key` (`<= 256` chars).
+    If `dedupe_key` is a string, it must be non-blank and is hashed into a stable deduplication ID across ticks.
+    Without extra keys, optional `data` supplies `event.data` and must be a dict (or `None` for empty data); with extra keys, `event.data` keeps those keys and `data` (if present) as-is.
   - Any other return type (`bool`, `int`, `str`, `list`) or uncaught exception fails the tick without committing `state` and applies exponential backoff (capped at 1 hour).
 
 #### Guardrails and security
 
-- **Authoring authority:** `triggers` stays `executes_code=False`. Creating a `watch_script` trigger requires `triggers.enabled`, `reactive_enabled`, and `script_check_enabled`, an agent configured with `triggers` plus `script` or `workflow`, a direct-agent Matrix room turn (refusing team-transport authoring, unattended automation including router-relayed scheduled turns, event-source watch turns, tool-filtered turns, and personas without `script`/`workflow`; targeting a team via `target_agent` is still supported), and supported placement for the chosen runtime. `watch_script` is evaluated under `script_write` approval rules via `ApprovalAlias(judged_as="script_write", allow_non_resumable_passthrough=True)`. An agent relying on `workflow` without `script` is refused (`workflow_approval_required`) whenever `workflow_write(action="start")` may require approval (grant `script` or allow unapproved `workflow_write` launch).
+- **Authoring authority:** `triggers` stays `executes_code=False`. Creating a `watch_script` trigger requires `triggers.enabled`, `reactive_enabled`, and `script_check_enabled`, an agent configured with `triggers` plus `script` or `workflow`, a direct-agent Matrix room turn (refusing team-transport authoring, unattended automation including router-relayed scheduled turns, event-source watch turns, tool-filtered turns, and personas without `script`/`workflow`; targeting a team via `target_agent` is still supported), and supported placement for the chosen runtime. An agent relying on `workflow` without `script` is refused (`workflow_approval_required`) whenever `workflow_write(action="start")` may require approval (grant `script` or allow unapproved `workflow_write` launch).
 - **Non-interactive fail-closed tick execution:** Each tick rechecks policy, placement, executing-agent capability, and owner authorization in the source room. Ticks are bounded by `script_check_timeout_seconds`, with at most 4 concurrent ticks globally, 1 per owner, and 1 per trigger.
-  Both runtimes enforce a restricted-toolkit blocklist (blocking `triggers`, `script`, `workflow`, `delegate`, `terminal`, `desktop`, `scheduler`, `browser`, `browser_mcp`, `config_manager`, `oauth_connections`, `callback_manager`, `shared_directories`, and other sensitive toolkits) plus optional `triggers.script_check_allowed_tools`. Any tool call requiring live `tool_approval` or `ToolGate.CONFIRM` is denied immediately without posting Matrix approval cards or honoring transient `!auto_approve` windows. Any policy-, hook-, or approval-denied tool call (including an approval-script evaluation failure) fails the tick (`tool_denied` / `approval_required`) without committing `state` or firing even if caught inside `check()`.
-- **Private checkpoint storage and redaction:** Snapshotted source (`source_utf8`), captured execution identity (`identity_json`), and persisted `state_json` are stored only in the primary-only `script_check_checkpoints` table inside `<control_state>/reactive_triggers.db` and never returned by `triggers_read(action="list")`, `/api/rooms/{room_id}/triggers`, or `GET /api/client/triggers`. `action="update"` is metadata-only for `script_check` triggers (updating `poll_interval_seconds` bumps the checkpoint revision atomically so in-flight ticks cannot overwrite the new schedule; delete and re-create with `watch_script` to replace script code). Disabling and re-enabling preserves `state`, resets error counters, bumps the revision, and rechecks policy, capability, placement, and quota.
+  Both runtimes enforce a restricted-toolkit blocklist (blocking `triggers`, `script`, `workflow`, `delegate`, `terminal`, `desktop`, `scheduler`, `browser`, `browser_mcp`, `config_manager`, `oauth_connections`, `callback_manager`, `shared_directories`, and other sensitive toolkits) plus optional `triggers.script_check_allowed_tools`.
+  Any tool call requiring live `tool_approval` or `ToolGate.CONFIRM` is denied immediately without posting Matrix approval cards or honoring transient `!auto_approve` windows.
+  Any policy-, hook-, or approval-denied tool call fails the tick (`tool_denied` / `approval_required`) without committing `state` or firing even if caught inside `check()`.
+  If an approval script fails to evaluate, the tick also fails closed without committing `state` or firing, but records `approval_evaluation_failed` without automatically waking the agent.
+- **Private checkpoint storage and redaction:** Snapshotted source (`source_utf8`), captured execution identity (`identity_json`), and persisted `state_json` are stored only in the primary-only `script_check_checkpoints` table inside `<control_state>/reactive_triggers.db` and never returned by `triggers_read(action="list")`, `/api/rooms/{room_id}/triggers`, or `GET /api/client/triggers`. Replacing code or disabling and re-enabling preserves `state` and the auto-wake budget but clears the active error streak.
 - **Worker requirements:** CPython on Docker needs `MINDROOM_SCRIPT_GATEWAY_URL` or `MINDROOM_PUBLIC_URL`; Kubernetes needs an isolated gateway (`MINDROOM_SCRIPT_GATEWAY_ISOLATED=true` plus `MINDROOM_SCRIPT_GATEWAY_URL`).
   CPython on workers does not support the shared `static_runner` backend or `private.per: user` agents.
 - **Tick health:** Only the owner can see the last run time, consecutive errors, `last_error_code`, and the bounded, redacted `last_error_message` (when available) in `triggers_read` (`list` or `test`) and the room/client trigger listings.
@@ -315,7 +345,10 @@ If the selected alias is removed, including `default` for a rule that inherits i
 - **`max_fires_per_hour`**: counts `claimed` and `delivered` firings over the trailing hour; capped by `triggers.max_fires_per_hour`.
 - **`cooldown_seconds`**: minimum elapsed time since `last_fired_at` before the next claim succeeds.
 - **`expires_in_hours`**: sets an absolute Unix expiry timestamp after which the rule stops matching and firing.
+- Disabled and expired rules do not count toward the active trigger cap, but making them active again requires a free slot.
 - Finished firing records older than 30 days are pruned periodically.
+- Consumed one-shot rules, closed PR watches, and expired rules are eligible for periodic pruning after 30 days of retirement, once their firing history has aged out.
+- Manually disabled rules are kept.
 
 ## Shared External Event Sources
 
@@ -362,6 +395,7 @@ triggers:
         - issue_comment
         - check_run
         - check_suite
+        - workflow_run
         - release
         - issues
         - push
@@ -377,7 +411,7 @@ Subscribe to the same events in GitHub's webhook delivery settings; `allowed_eve
 | `kind` | `"github"` | `"github"` | Selects GitHub HMAC-SHA256 webhook verification and normalization. |
 | `secret_env` | required | `^[A-Z_][A-Z0-9_]*$` | Environment variable name holding the GitHub webhook secret. |
 | `allowed_repos` | required | Non-empty list of `owner/repo` | Fail-closed allowlist of repositories accepted by this source. |
-| `allowed_events` | `["pull_request", "pull_request_review", "pull_request_review_comment", "issue_comment", "check_run", "check_suite", "release", "issues", "push"]` | Non-empty GitHub `X-GitHub-Event` names | Allowlisted GitHub webhook event types. |
+| `allowed_events` | `["pull_request", "pull_request_review", "pull_request_review_comment", "issue_comment", "check_run", "check_suite", "workflow_run", "release", "issues", "push"]` | Non-empty GitHub `X-GitHub-Event` names | Allowlisted GitHub webhook event types. |
 | `subscribers` | `[]` | Matrix user IDs | Non-admin users allowed to subscribe rules to this source. |
 | `max_body_bytes` | `262144` | 1024 to 1048576 | Maximum accepted webhook body size in bytes. |
 
@@ -387,6 +421,14 @@ Normalized GitHub events:
 
 - **`pull_request`**: `kind = "pull_request.merged"` when `action == "closed"` and `pull_request.merged` is `true`, otherwise `pull_request.<action>`. Structured `data`: `repo`, `number`, `action`, `merged`, `branch`, `base_branch`, `author`, `sha`, `url`.
 - **`pull_request_review`**, **`issues`**, **`release`**, **`check_suite`**: `kind = "<event>.<action>"` with structured `repo`, identifiers (`number`/`tag`/`id`), `action`, `author`, `state`/`conclusion`, and `url`.
+- **`issue_comment`**: `kind = "issue_comment.<action>"` with structured `repo`, `number`, `action`, `author`, `comment_id`, `is_pull_request` (a boolean distinguishing PR conversation comments from issue comments), and `url`.
+- **`pull_request_review_comment`**: `kind = "pull_request_review_comment.<action>"` with structured `repo`, `number`, `action`, `author`, `comment_id`, `review_id` (if present), `path` (the file under review), and `url`.
+- **`check_run`**: `kind = "check_run.<action>"` with structured `repo`, `id`, `action`, `status`, `conclusion`, `branch`, `sha`, `check_suite_id`, `number`, and `url`.
+  The `number` is the first associated PR number listed in the delivery, if any; GitHub may leave `pull_requests` empty for fork PRs.
+  The untrusted `title` carries the check name, falling back to `output.title`.
+  The untrusted `summary` carries `output.summary`, falling back to `output.title` when a check name is present.
+  To wake only on specific check names, put that condition in `triage_instructions`.
+- **`workflow_run`**: `kind = "workflow_run.<action>"` with structured `repo`, `id`, `action`, `workflow` (the workflow file path, such as `.github/workflows/deploy.yml`), `event` (what started the run, such as `workflow_dispatch` or `push`), `status`, `conclusion`, `branch`, `sha`, `run_number`, `actor`, and `url`. The run name is free text that a commit message or PR title can set, so it is the event's `title`; to wake only on some runs of one workflow by their name, such as one service's deploys, put that condition in `triage_instructions`.
 - **`push`**: `kind = "push"` with structured `repo`, `ref`, `branch`, `after`, `pusher`, `url`.
 
 Attacker-controlled free text (such as PR titles and bodies) is isolated in `title` and `summary` as untrusted data and is never placed into structured `match` keys.
@@ -525,7 +567,7 @@ For a dedicated single-target watcher that posts directly to `/api/triggers/<tri
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `trigger_id` | required | Endpoint name; ASCII letters, digits, `_`, and `-` only. |
+| `trigger_id` | required outside shared rooms | Endpoint name; ASCII letters, digits, `_`, and `-` only. Omit in shared rooms to let the server generate it. |
 | `public_key` | required | Ed25519 public key as raw base64, an OpenSSH `ssh-ed25519 ...` line, or PEM. |
 | `key_id` | `default` | Key ID the sender must present. |
 | `description` | `""` | Human-readable purpose. |
@@ -533,7 +575,7 @@ For a dedicated single-target watcher that posts directly to `/api/triggers/<tri
 | `target_room_id` | current room | Room to post in; only administrators can choose another. |
 | `target_thread_id` | current thread (in current room) | Post every delivery into this existing thread, or pass `"room"` to explicitly post to the room's main timeline. |
 | `new_thread` | `false` | Post each delivery as a new room-level message so the agent answers in a fresh thread with a fresh session. |
-| `reopen_on_fire` | `false` | Automatically clear the `resolved` tag on a fixed target thread before delivering a trigger firing. |
+| `reopen_on_fire` | `false` | Automatically clear the `resolved` tag on a fixed target thread before delivering a trigger firing; ignored on silent wakes. |
 | `allowed_kinds` | any | Accepted `kind` values; others are rejected. |
 | `replay_window_seconds` | policy default | Maximum signature age, capped by policy. |
 | `max_body_bytes` | policy default | Request body limit, capped by policy. |
@@ -551,10 +593,14 @@ Triggers never create rooms or make agents join rooms.
 
 ### Managing, inspecting, and testing triggers
 
-`triggers_read(action=...)` and `triggers_write(action=...)` provide lifecycle, observability, and testing actions available to the trigger owner (and administrators where noted below; `update` is owner-only):
+`triggers_read(action=...)` and `triggers_write(action=...)` provide lifecycle, observability, and testing actions available to the trigger owner (and administrators where noted below; `update` is owner-only).
 
-- `triggers_read(action="list", include_disabled=True)` lists the requester's direct and reactive triggers (or every trigger for administrators) along with `event_sources` metadata for configured sources the requester may subscribe to (never exposing secrets or keys).
-- `triggers_write(action="update", trigger_id=..., ...)` is **owner-only** and updates a reactive trigger in place (`prompt`, `description`, `pattern`, `senders`, `include_bots`, `match`, `poll_interval_seconds`, `triage_*`, `cooldown_seconds`, `max_fires_per_hour`, `expires_in_hours`, `reopen_on_fire`, `once`, `enabled`) while preserving `rule_uid`, `fire_count`, `last_fired_at`, room cursors, thread checkpoints, and thread-key bindings. For `script_check` triggers, `update` is metadata-only (delete and call `watch_script` to replace code) and bumps the checkpoint revision atomically when `poll_interval_seconds` changes. Administrators can use `set_enabled` or `delete`, not edit another owner's rule. Pass `pattern=""` to clear the pattern, `senders=[]` to clear sender filtering, or omit (`None`) to keep existing values.
+Both tools apply shared-room scoping in multi-user rooms. It also applies on shared-scope workers and in public, world-readable, or Space-joinable (`restricted` or `knock_restricted`) rooms, even with only one human present. Callers (including administrators) are limited to their own triggers in the current room and agent. `list` omits the global event-source catalog. Omit `trigger_id` on creation; the server generates it.
+
+Private event watches that pause when their target room stops being private can still be managed by their owner from an unscoped DM or through the room-triggers API (`/api/rooms/{room_id}/triggers`).
+
+- `triggers_read(action="list", include_disabled=True)` lists direct and reactive triggers. Outside scoped contexts, administrators can also list other owners' non-private triggers, but never their saved-private rules. `event_sources` shows metadata for sources the requester may subscribe to (never secrets or keys).
+- `triggers_write(action="update", trigger_id=..., ...)` is **owner-only** and updates a reactive trigger in place (`prompt`, `description`, `pattern`, `senders`, `include_bots`, `match`, `poll_interval_seconds`, `triage_*`, `cooldown_seconds`, `max_fires_per_hour`, `expires_in_hours`, `reopen_on_fire`, `once`, `enabled`) while preserving `rule_uid`, `fire_count`, `last_fired_at`, room cursors, thread checkpoints, and thread-key bindings. For `watch_script` triggers, pass either `source` or `path` to replace the script in place during a direct human turn with the executing agent in the source room. Administrators can use `set_enabled` or `delete`, not edit another owner's rule. Pass `pattern=""` to clear the pattern, `senders=[]` to clear sender filtering, or omit (`None`) to keep existing values.
   Pass `triage_judgment=""` to use `judgments.default` again, or `triage_instructions=""` by itself to turn off triage.
 - On a direct trigger, its owner can use `triggers_write(action="update", trigger_id=..., heartbeat_interval_seconds=...)` to change the interval or pass `0` to turn off monitoring.
 - `triggers_write(action="set_enabled", trigger_id=..., enabled=False)` disables a direct or reactive trigger; pass `enabled=True` to re-enable it.
@@ -570,12 +616,20 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
 - **Delivery modes (`delivery_mode`):**
   - **`"webhook"`:** Selected automatically at creation when an authorized shared `github` webhook event source covers `repo` **and** its `allowed_events` covers every requested category (`"pull_request"` always; `"issue_comment"`, `"pull_request_review"`, and `"pull_request_review_comment"` when `"activity"` is watched; at least one of `"check_run"` or `"check_suite"` when `"ci"` is watched).
     Webhook-backed watches do not poll while idle and check the PR immediately when an in-scope webhook other than `ping` arrives for `repo`.
-    On service startup or restart, idle webhook-backed watches make one ETag catch-up check to recover changes from webhooks missed during downtime; config hot reload does not trigger this check.
+    On startup or restart, webhook-backed watches that are idle or waiting for CI to settle make one catch-up check for missed webhooks; watches in error or rate-limit backoff keep their schedule.
+    Config hot reload does not trigger this check.
     Later revocation fails closed without falling back to periodic polling.
   - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
-    If an authorized source covers the repository but lacks required events, the success result includes `webhook_fallback_hint`; when polling is disabled, the error includes the same hint.
-- **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when every Check Run passes); legacy GitHub Commit Statuses are not tracked.
+    Outside shared rooms, if an authorized source covers the repository but lacks required events, the success result includes `webhook_fallback_hint`; when polling is disabled, the error includes the same hint.
+- **Draft-only default:** New polled watches default to `draft_only=True`; watches backed by a configured webhook default to `False`. Both accept an explicit override. To use `silent=True` on a polled watch, pass `draft_only=False`. The default prompt asks for a summary and either a draft for human review or confirmation before any action not already explicitly authorized.
+- **Existing watches:** Watches keep their saved settings until updated. To enable draft-only mode on an existing watch, run `triggers_write(action="update", trigger_id=..., draft_only=True)`, pass `silent=False` if the watch is silent, and update any action-oriented saved prompt.
+- **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one `ci_passing` notification when all runs conclude with success, neutral, or skipped and no active Check Suite is pending); legacy GitHub Commit Statuses are not tracked.
   Creating a watch returns the seeded baseline in `ci`, plus an actionable `note` when checks already failed, passed, or completed without all passing, when the check list was truncated, or when `head_sha` was unavailable.
+  During a rerun, an active Check Suite can keep `ci.status` at `"pending"` even when `pending_checks` is `0`, because that count measures Check Runs, not suites.
+  A queued GitHub Actions Check Suite blocks `ci_passing` even with zero runs; an untouched queued third-party suite with no runs seen for that SHA does not.
+  After first seeing a new head SHA, the watch waits at least `min_github_pr_poll_interval_seconds` before reporting `ci_passing`, giving GitHub Actions time to register checks.
+  A new `ci_passing` notification is suppressed while the PR has merge conflicts or GitHub is still computing mergeability.
+  Webhook-backed watches schedule follow-up checks while an otherwise passing result is waiting for mergeability to resolve, a new head to settle, or an active suite to finish.
   CI notifications fire only for subsequent transitions, not for the seeded baseline.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.
 - **Health notices:** Both delivery modes post passive failure and recovery notices for GitHub poll errors, even when the successful poll closes the watch.

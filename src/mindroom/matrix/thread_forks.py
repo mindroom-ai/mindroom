@@ -18,6 +18,21 @@ if TYPE_CHECKING:
 
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = [
+    "CrossRoomForkAuthorization",
+    "CrossRoomForkDecision",
+    "CrossRoomForkHop",
+    "fork_parent_scopes",
+    "fork_parent_thread_id",
+    "fork_reference",
+    "fork_root_message",
+    "has_deferred_cross_room_fork",
+    "is_thread_fork_root",
+    "thread_fork_reference",
+    "with_fork_prefix",
+]
+
+_CROSS_ROOM_FORK_DEFERRED_DIAGNOSTIC = "cross_room_fork_deferred"
 _MAX_FORK_DEPTH = 8
 
 
@@ -150,14 +165,9 @@ def fork_reference(
     return None if root is None else thread_fork_reference(root.content)
 
 
-def fork_parent_thread_id(
-    history: Sequence[ResolvedVisibleMessage],
-    thread_id: str,
-    *,
-    room_id: str | None = None,
-) -> str | None:
+def fork_parent_thread_id(history: Sequence[ResolvedVisibleMessage], thread_id: str) -> str | None:
     """Return the thread a thread was forked from, read from its root in ``history``, or None for a plain thread."""
-    reference = fork_reference(history, thread_id, room_id=room_id)
+    reference = fork_reference(history, thread_id)
     return None if reference is None else reference.thread_id
 
 
@@ -188,6 +198,14 @@ def fork_parent_scopes(
         current_room_id = parent_room_id
         reference = fork_reference(parent_messages, reference.thread_id)
     return frozenset(scopes - {(room_id, thread_id)})
+
+
+def has_deferred_cross_room_fork(history: Sequence[ResolvedVisibleMessage] | None) -> bool:
+    """Return whether a local-only read left cross-room fork history for a later strict read."""
+    return (
+        isinstance(history, ThreadHistoryResult)
+        and history.diagnostics.get(_CROSS_ROOM_FORK_DEFERRED_DIAGNOSTIC) is True
+    )
 
 
 def _log_cross_room_denied(
@@ -279,9 +297,10 @@ async def with_fork_prefix(
         Awaitable[CrossRoomForkDecision | CrossRoomForkAuthorization],
     ]
     | None = None,
+    include_cross_room_forks: bool = True,
     logger: BoundLogger,
 ) -> ThreadHistoryResult:
-    """Return the history with the parent chain's messages up to each fork point in front."""
+    """Prepend the parent chain up to each fork point, stopping at the first room boundary for local-only reads."""
     root = fork_root_message(history, thread_id, room_id=room_id)
     reference = None if root is None else thread_fork_reference(root.content)
     if reference is None or root is None:
@@ -291,10 +310,14 @@ async def with_fork_prefix(
     visited: set[tuple[str, str]] = {(room_id, thread_id)}
     is_full_history = history.is_full_history
     degraded = False
+    deferred_cross_room_fork = False
     current_room_id = room_id
     current_root = root
     while reference is not None:
         parent_room_id = reference.resolved_room_id(current_room_id)
+        if not include_cross_room_forks and parent_room_id != current_room_id:
+            deferred_cross_room_fork = True
+            break
         if len(segments) >= _MAX_FORK_DEPTH or (parent_room_id, reference.thread_id) in visited:
             logger.warning(
                 "Thread fork chain stopped",
@@ -347,4 +370,6 @@ async def with_fork_prefix(
     diagnostics = dict(history.diagnostics)
     if degraded:
         diagnostics[THREAD_HISTORY_DEGRADED_DIAGNOSTIC] = True
+    if deferred_cross_room_fork:
+        diagnostics[_CROSS_ROOM_FORK_DEFERRED_DIAGNOSTIC] = True
     return thread_history_result([*prefix, *history], is_full_history=is_full_history, diagnostics=diagnostics)

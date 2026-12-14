@@ -21,16 +21,15 @@ from mindroom.constants import runtime_env_path
 from mindroom.oauth.credential_lifecycle import (
     OAuthCredentialConflictError,
     OAuthCredentialContext,
-    OAuthCredentialUnreadableError,
     load_oauth_credentials_snapshot_sync,
     oauth_credential_generation,
     oauth_credentials_have_required_scopes,
     oauth_credentials_have_scopes,
-    oauth_credentials_match_client_id,
     oauth_credentials_satisfy_identity_policy,
     refresh_oauth_credentials_sync,
     resolve_oauth_credential_context,
 )
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.providers import (
     OAuthConnectionRequired,
     OAuthProvider,
@@ -46,8 +45,9 @@ from mindroom.oauth.service import (
     OAUTH_RESET_REQUIRED_REASON,
     oauth_connection_required,
 )
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.dependencies import optional_dependency_environment
-from mindroom.tool_system.runtime_context import current_execution_identity, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import current_execution_identity
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -59,6 +59,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+__all__ = ["ScopedOAuthClientMixin", "active_oauth_credential_context"]
 
 _GOOGLE_REFRESH_TIMEOUT_SECONDS = 20.0
 _SANITIZED_GOOGLE_REFRESH_ERROR_MESSAGE = "OAuth credential refresh failed"
@@ -409,7 +411,7 @@ class ScopedOAuthClientMixin:
         if client_config is None:
             msg = f"{self._oauth_provider.display_name} OAuth client config is missing."
             raise RuntimeError(msg)
-        if not oauth_credentials_match_client_id(client_config, token_data):
+        if not client_config.matches_credentials(token_data):
             msg = f"{self._oauth_provider.display_name} OAuth token was issued for a different client ID."
             raise RuntimeError(msg)
         scopes = token_data.get("scopes")

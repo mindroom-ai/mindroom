@@ -24,6 +24,15 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "KnowledgeCandidateStatus",
+    "KnowledgeIndexStatus",
+    "get_knowledge_index_status",
+    "knowledge_base_refreshing",
+    "mark_knowledge_source_changed_async",
+    "reconcile_knowledge_mode_transition_states",
+]
+
 
 @dataclass(frozen=True)
 class KnowledgeCandidateStatus:

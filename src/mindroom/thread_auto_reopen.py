@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast
 
-from mindroom.constants import (
+from mindroom.constants import VISIBLE_ROUTER_VOICE_ECHO_KEY
+from mindroom.event_journal.projection import replacement_target, thread_root
+from mindroom.matrix_content_keys import (
     NONTERMINAL_STREAM_STATUSES,
     RESOLVED_IN_TURN_KEY,
     STREAM_STATUS_KEY,
-    VISIBLE_ROUTER_VOICE_ECHO_KEY,
+    is_member_notification,
 )
-from mindroom.event_journal import replacement_target, thread_root
 from mindroom.thread_snooze import THREAD_SNOOZE_CONTENT_KEY
 
 if TYPE_CHECKING:
@@ -24,10 +25,10 @@ _ACTIONABLE_NOTICE_CARD_STATUSES = (
 )
 _QUALIFYING_MESSAGE_TYPES = frozenset({"m.text", "m.emote", "m.image", "m.audio", "m.video", "m.file", "m.location"})
 
-__all__ = ["event_origin_server_ts", "extract_auto_reopen_reply"]
+__all__ = ["extract_auto_reopen_reply"]
 
 
-def event_origin_server_ts(source: Mapping[str, object]) -> int | None:
+def _event_origin_server_ts(source: Mapping[str, object]) -> int | None:
     """Return an event's integer ``origin_server_ts`` in ms, rejecting booleans and non-integers."""
     ts = source.get("origin_server_ts")
     return ts if type(ts) is int else None
@@ -58,7 +59,7 @@ def extract_auto_reopen_reply(
 ) -> tuple[str, str, int] | None:
     """Return ``(thread_root_id, event_id, origin_server_ts)`` when cleartext ``source`` is a qualifying new reply."""
     event_id, sender, raw_content = source.get("event_id"), source.get("sender"), source.get("content")
-    origin_server_ts = event_origin_server_ts(source)
+    origin_server_ts = _event_origin_server_ts(source)
     if (
         "state_key" in source
         or not isinstance(event_id, str)
@@ -72,7 +73,7 @@ def extract_auto_reopen_reply(
 
     content = cast("Mapping[str, object]", raw_content)
     thread_root_id = thread_root(content) if replacement_target(content) is None else None
-    if not thread_root_id or thread_root_id == event_id:
+    if not thread_root_id or thread_root_id == event_id or is_member_notification(content):
         return None
 
     managed: bool | None = None

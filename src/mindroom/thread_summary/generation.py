@@ -33,6 +33,14 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = [
+    "GeneratedSummary",
+    "generate_summary",
+    "resolve_thread_summary_model_name",
+    "room_title_settings",
+    "title_error",
+]
+
 _MAX_INITIAL_TAGS = 3
 _MAX_MESSAGES_BEFORE_TRUNCATION = 50
 _TRUNCATION_EDGE_COUNT = 5
@@ -280,7 +288,7 @@ async def generate_summary(
     ``current_title`` is shown after the thread, and the system rules let the model keep it unless the topic changed.
     ``allow_fallback`` keeps the shortest intact ``<= 80``-char candidate if every attempt exceeds the word limit.
     """
-    provider = _summary_provider(config, runtime_paths, model_name)
+    provider = await asyncio.to_thread(_summary_provider, config, runtime_paths, model_name)
     prompt = config.render_prompt(
         "THREAD_SUMMARY_USER_PROMPT_TEMPLATE",
         conversation=escape(_conversation_text(messages)),

@@ -24,6 +24,8 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.settings import offered_functions
 from mindroom.turn_model import resolve_inherited_model
 
+__all__ = ["AgentProfile", "read_profile", "router"]
+
 router = APIRouter(prefix="/api/rooms/{room_id}", tags=["agent-profiles"])
 
 _Room = Annotated[RoomReader, Depends(require_room_reader)]

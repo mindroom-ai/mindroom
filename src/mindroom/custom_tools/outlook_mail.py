@@ -46,6 +46,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["OutlookMailTools"]
+
 # Message bodies come back into the conversation, so one read stays small.
 _MAX_BODY_CHARS = 20_000
 # Downloads land on the primary's storage volume, so one attachment must not fill it.

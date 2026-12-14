@@ -17,19 +17,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, replace
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from mindroom.legacy_streaming import has_legacy_terminal_suffix, strip_legacy_terminal_suffixes
 from mindroom.reply_lifecycle import NoteKind
-from mindroom.streaming import (
-    CANCELLED_RESPONSE_NOTE,
-    CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
-    INTERRUPTED_RESPONSE_NOTE,
-    PROGRESS_PLACEHOLDER,
-    RESTART_INTERRUPTED_RESPONSE_NOTE,
-    TEAM_PROGRESS_PLACEHOLDER,
-    clean_partial_reply_text,
-    format_stream_error_note,
-)
 from mindroom.tool_system.events import (
     ToolTraceEntry,
     complete_pending_tool_block,
@@ -42,6 +34,103 @@ from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, parse_tur
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+__all__ = [
+    "AGENT_PLACEHOLDER",
+    "INTERRUPTED_RESPONSE_NOTE",
+    "PROGRESS_PLACEHOLDER",
+    "STREAM_ERROR_RESPONSE_NOTE",
+    "TEAM_PLACEHOLDER",
+    "TEAM_PROGRESS_PLACEHOLDER",
+    "Presentation",
+    "ProgressPermission",
+    "RenderedReply",
+    "Segment",
+    "after_restart",
+    "clean_partial_reply_text",
+    "continued_by",
+    "current_answer",
+    "decode_presentation",
+    "encode_presentation",
+    "format_error_note",
+    "is_interrupted_partial_reply",
+    "note_segment",
+    "render",
+    "render_body",
+    "render_stream_body",
+    "restart_note",
+    "with_answer",
+    "with_display_body",
+    "with_trailing_note",
+]
+
+PROGRESS_PLACEHOLDER = "Thinking..."
+TEAM_PROGRESS_PLACEHOLDER = "🤝 Team Response: Thinking..."
+_CANCELLED_RESPONSE_NOTE = "**[Response cancelled by user]**"
+INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted]**"
+_RESTART_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted by service restart]**"
+_CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted: agent restarted to apply a config change]**"
+STREAM_ERROR_RESPONSE_NOTE = "**[Response interrupted by an error"
+
+
+def _format_stream_error_note(error: Exception | str) -> str:
+    """Return a concise user-facing note for stream-time exceptions."""
+    normalized_error = " ".join(str(error).split())
+    if not normalized_error:
+        return f"{STREAM_ERROR_RESPONSE_NOTE}. Please retry.]**"
+    if len(normalized_error) > 220:
+        normalized_error = f"{normalized_error[:219]}…"
+    return f"{STREAM_ERROR_RESPONSE_NOTE}: {normalized_error}]**"
+
+
+# The notes that end a reply a Stop, a restart, or an interruption cut short, in the order their stripping checks them.
+_PARTIAL_REPLY_NOTES = (
+    _CANCELLED_RESPONSE_NOTE,
+    INTERRUPTED_RESPONSE_NOTE,
+    _RESTART_INTERRUPTED_RESPONSE_NOTE,
+    _CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
+)
+
+
+def is_interrupted_partial_reply(text: object) -> bool:
+    """Return True when text carries a terminal interrupted partial-reply marker."""
+    if not isinstance(text, str):
+        return False
+    trimmed_text = text.rstrip()
+    return (
+        has_legacy_terminal_suffix(trimmed_text)
+        or trimmed_text.endswith(_PARTIAL_REPLY_NOTES)
+        or (STREAM_ERROR_RESPONSE_NOTE in trimmed_text)
+    )
+
+
+def clean_partial_reply_text(text: str) -> str:
+    """Strip partial-reply status notes from persisted text."""
+    cleaned = strip_legacy_terminal_suffixes(text.rstrip())
+
+    while True:
+        matched = next((marker for marker in _PARTIAL_REPLY_NOTES if cleaned.endswith(marker)), None)
+        if matched is None:
+            break
+        cleaned = cleaned[: -len(matched)].rstrip()
+
+    if STREAM_ERROR_RESPONSE_NOTE in cleaned:
+        cleaned = cleaned.split(STREAM_ERROR_RESPONSE_NOTE, 1)[0].rstrip()
+
+    if cleaned in {PROGRESS_PLACEHOLDER, TEAM_PROGRESS_PLACEHOLDER} or not any(char.isalnum() for char in cleaned):
+        return ""
+    return cleaned
+
+
+class ProgressPermission(Enum):
+    """What a reply's records allow for one direct progress edit."""
+
+    SEND = "send"
+    # An earlier durable write of the reply is unresolved, and a later edit shows this progress; or a Stop is
+    # recorded, and its note is the only write left.
+    DEFER = "defer"
+    REFUSE = "refuse"
+
+
 _PRESENTATION_VERSION = 1
 AGENT_PLACEHOLDER = PROGRESS_PLACEHOLDER
 TEAM_PLACEHOLDER = TEAM_PROGRESS_PLACEHOLDER
@@ -53,12 +142,12 @@ _NOTHING_TO_SHOW_NOTE = "Done."
 
 def format_error_note(error: object) -> str:
     """Return the note a stream ended by an exception shows."""
-    return format_stream_error_note(str(error))
+    return _format_stream_error_note(str(error))
 
 
 _FIXED_NOTE_TEXTS = {
-    NoteKind.RESTART: RESTART_INTERRUPTED_RESPONSE_NOTE,
-    NoteKind.CANCELLED: CANCELLED_RESPONSE_NOTE,
+    NoteKind.RESTART: _RESTART_INTERRUPTED_RESPONSE_NOTE,
+    NoteKind.CANCELLED: _CANCELLED_RESPONSE_NOTE,
     NoteKind.INTERRUPTED: INTERRUPTED_RESPONSE_NOTE,
     NoteKind.DELIVERY_FAILED: _DELIVERY_FAILED_NOTE,
     NoteKind.APPROVAL_FAILED: _APPROVAL_START_FAILED_NOTE,
@@ -97,7 +186,7 @@ def note_segment(kind: NoteKind, text: str | None = None) -> Segment:
 
 def restart_note(*, config_change: bool = False) -> Segment:
     """Return the note of a reply a restart cut short, which names a config reload that replaced only its agent."""
-    return note_segment(NoteKind.RESTART, CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE if config_change else None)
+    return note_segment(NoteKind.RESTART, _CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE if config_change else None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +200,8 @@ class Presentation:
     # Frozen provisional, status-less io.mindroom.ai_run payload last shown on this reply.
     ai_run: Mapping[str, Any] | None = None
     turn_restrictions: TurnRestrictions = UNRESTRICTED
+    # The original command's mention pills, not the names displayed when a reaction reruns the reply.
+    mention_names: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Keep the trailing note a note and never carry the turn's allowance into its output."""
@@ -167,6 +258,33 @@ def render_body(presentation: Presentation) -> tuple[str, tuple[ToolTraceEntry, 
         # when there is nothing else to show.
         body = f"{body}\n\n{note.text}" if body else note.text
     return (body or presentation.placeholder), trace
+
+
+def with_display_body(presentation: Presentation, body: str, trace: tuple[ToolTraceEntry, ...]) -> Presentation:
+    """Freeze a whole display body separately from the canonical segments that produced it."""
+    return replace(presentation, segments=(Segment(kind="answer", text=body, tool_trace=trace),), trailing_note=None)
+
+
+def render_stream_body(
+    presentation: Presentation,
+    span: Segment,
+    *,
+    has_base: bool,
+) -> tuple[str, tuple[ToolTraceEntry, ...]]:
+    """Render the entire streamed answer without trimming the active span's open end."""
+    if not has_base:
+        return span.text, span.tool_trace
+    body, trace = render_body(presentation)
+    stripped = span.text.rstrip()
+    if (
+        presentation.trailing_note is None
+        and presentation.segments
+        and presentation.segments[-1] is span
+        and stripped
+        and stripped != presentation.placeholder
+    ):
+        body += span.text[len(stripped) :]
+    return body, trace
 
 
 def _terminal_status(state: str) -> Literal["completed", "cancelled", "error"]:
@@ -244,10 +362,15 @@ def after_restart(possibly_shown: Presentation, *, config_change: bool = False) 
 
 
 def with_answer(presentation: Presentation, answer: Segment) -> Presentation:
-    """Return the presentation with this span's answer segment set, appended after older ones."""
+    """Set this span's answer, preserving a continued answer during approval resume until there is output.
+
+    Blank text without trace or team state is not output. An empty team state still counts.
+    """
     if answer.kind != "answer":
         msg = "Only an answer segment can be a span's answer"
         raise ValueError(msg)
+    if not answer.text.strip() and not answer.tool_trace and answer.team_state is None:
+        return presentation
     segments = list(presentation.segments)
     if segments and segments[-1].kind == "answer" and segments[-1].span_id == answer.span_id:
         segments[-1] = answer
@@ -337,6 +460,8 @@ def encode_presentation(presentation: Presentation) -> str:
         encoded["trailing_note"] = _encode_segment(presentation.trailing_note)
     if presentation.ai_run is not None:
         encoded["ai_run"] = dict(presentation.ai_run)
+    if presentation.mention_names:
+        encoded["mention_names"] = presentation.mention_names
     if (restrictions := presentation.turn_restrictions.to_dict()) is not None:
         encoded["turn_restrictions"] = restrictions
     return json.dumps(encoded, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
@@ -357,10 +482,13 @@ def decode_presentation(stored: str) -> Presentation:
     show_tool_calls = data.get("show_tool_calls")
     trailing = data.get("trailing_note")
     ai_run = data.get("ai_run")
+    mention_names = data.get("mention_names", [])
     if (
         not isinstance(segments, list)
         or not isinstance(placeholder, str)
         or not isinstance(show_tool_calls, bool)
+        or not isinstance(mention_names, list)
+        or not all(isinstance(name, str) for name in mention_names)
         or (ai_run is not None and not isinstance(ai_run, dict))
     ):
         msg = "Stored reply presentation is malformed"
@@ -370,6 +498,7 @@ def decode_presentation(stored: str) -> Presentation:
         trailing_note=_decode_segment(trailing) if trailing is not None else None,
         placeholder=placeholder,
         show_tool_calls=show_tool_calls,
+        mention_names=tuple(mention_names),
         ai_run=cast("dict[str, Any] | None", ai_run),
         # An absent field has no denials; a present null is malformed just like any other invalid payload.
         turn_restrictions=(

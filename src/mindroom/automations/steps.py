@@ -15,6 +15,15 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "AUTOMATION_HOOK_PREFIX",
+    "Ask",
+    "AutomationContext",
+    "Done",
+    "is_automation_hook_source",
+    "workspace_context_files",
+]
+
 
 def workspace_context_files(config: Config, agent_name: str) -> list[str]:
     """Return the always-loaded context files in the workspace an automation maintains, as workspace-relative paths.

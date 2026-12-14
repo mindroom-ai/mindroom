@@ -12,9 +12,11 @@ from mindroom.background_tasks import create_background_task
 if TYPE_CHECKING:
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.delivery_gateway import DeliveryGateway
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.message_target import MessageTarget
     from mindroom.response_runner import ResponseRunner
+
+__all__ = ["mark_waiting_for_approval"]
 
 
 class _ApprovalWaitSupport(Protocol):

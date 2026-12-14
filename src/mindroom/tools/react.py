@@ -10,6 +10,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.react import ReactTools
 
+__all__ = ["react_tools"]
+
 
 @register_tool_with_metadata(
     name="react",

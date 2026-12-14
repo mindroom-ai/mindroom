@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from mindroom import constants
     from mindroom.config.main import Config
 
+__all__ = ["run_avatar_generation", "set_room_avatars_in_matrix"]
 
 logger = get_logger(__name__)
 

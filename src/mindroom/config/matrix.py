@@ -13,6 +13,16 @@ from mindroom.runtime_env_policy import is_runtime_database_url_env_name
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "EventJournalConfig",
+    "MatrixSpaceConfig",
+    "MatrixSyncConfig",
+    "MindRoomUserConfig",
+    "RoomDirectoryVisibility",
+    "RoomJoinRule",
+    "ServerEmojiConfig",
+]
+
 _MatrixSyncMode = Literal["sliding", "classic"]
 RoomJoinRule = Literal["invite", "public", "knock"]
 RoomDirectoryVisibility = Literal["public", "private"]
@@ -97,6 +107,12 @@ class MatrixSpaceConfig(BaseModel):
     name: str = Field(
         default="MindRoom",
         description="Display name for the root Matrix Space when enabled",
+    )
+    include_personal_rooms: bool = Field(
+        default=False,
+        description=(
+            "Show eligible personal rooms in the root Space. Space members can see room IDs but gain no access to messages."
+        ),
     )
 
     @field_validator("name")

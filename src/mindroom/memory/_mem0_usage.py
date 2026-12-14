@@ -12,12 +12,14 @@ from time import time
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from mindroom.llm.messages import ModelProvenance
+from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.providers.names import ROUTE_PROVIDERS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+
+__all__ = ["counted_mem0_usage", "install_mem0_usage_capture", "mem0_usage"]
 
 # The usage of each extraction call of the memory write in progress, so each call is its own request in usage
 # reports; Mem0 runs its prompts in worker threads, which inherit this context.

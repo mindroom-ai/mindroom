@@ -18,8 +18,8 @@ import nio
 
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.logging_config import get_logger
+from mindroom.matrix.event_types import CALL_MEMBER_EVENT_TYPE
 from mindroom.matrix_rtc.events import (
-    CALL_MEMBER_EVENT_TYPE,
     DEFAULT_MEMBERSHIP_EXPIRES_MS,
     CallMember,
     ReceivedFrameKey,
@@ -33,6 +33,15 @@ if TYPE_CHECKING:
 
     from mindroom.matrix_rtc.focus import SfuGrant
     from mindroom.matrix_rtc.voice_agent import CallVoiceAgentOptions
+
+__all__ = [
+    "CallJoinError",
+    "CallSession",
+    "CallSessionDeps",
+    "CallStartRevokedError",
+    "VoiceBridgeLike",
+    "required_device_id",
+]
 
 logger = get_logger(__name__)
 

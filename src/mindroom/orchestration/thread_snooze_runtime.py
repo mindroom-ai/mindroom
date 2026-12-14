@@ -10,6 +10,9 @@ import nio
 
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.logging_config import get_logger
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.room_settings import seed_room_settings
 from mindroom.room_steward import room_poster, room_steward
@@ -26,6 +29,7 @@ from mindroom.thread_snooze import (
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     SNOOZED_THREAD_TAG,
+    THREAD_TAGS_EVENT_TYPE,
     ThreadTagsPermissionError,
     get_thread_tag_content,
     get_thread_tags,
@@ -33,6 +37,7 @@ from mindroom.thread_tags import (
     remove_thread_tag,
     snooze_until,
 )
+from mindroom.turn_restrictions import DENY_ALL
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
@@ -43,6 +48,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["ThreadSnoozeRuntimeCoordinator"]
 
 logger = get_logger(__name__)
 
@@ -127,7 +133,11 @@ class ThreadSnoozeRuntimeCoordinator:
             self._restored_rooms.discard(room_id)
             live_roots = self._live_during_restore[room_id] = set()
             try:
-                response = await client.room_get_state(room_id)
+                response = await read_filtered_room_state(
+                    client,
+                    room_id,
+                    (THREAD_TAGS_EVENT_TYPE, ROOM_SETTINGS_EVENT_TYPE),
+                )
                 if not isinstance(response, nio.RoomGetStateResponse):
                     logger.warning("thread_snooze_room_state_unread", room_id=room_id, error=str(response))
                     self._retry_restore_later(room_id)
@@ -214,7 +224,8 @@ class ThreadSnoozeRuntimeCoordinator:
 
     async def is_resolved(self, room_id: str, thread_root_id: str) -> bool:
         """Return whether the thread carries the resolved tag."""
-        return await self._read_tag(room_id, thread_root_id, RESOLVED_THREAD_TAG) is not None
+        content = await self._read_tag(room_id, thread_root_id, RESOLVED_THREAD_TAG)
+        return parse_thread_tag_record(RESOLVED_THREAD_TAG, content) is not None
 
     async def clear(self, room_id: str, thread_root_id: str, until: datetime) -> SnoozeClear:
         """Remove the snooze waking at ``until`` through the first joined bot allowed to, leaving any other snooze.
@@ -266,6 +277,7 @@ class ThreadSnoozeRuntimeCoordinator:
                 trigger_dispatch=False,
                 mentions=[snooze.mention] if snooze.mention is not None else [],
                 wake_mentioned=False,
+                provenance=TurnOutput(DENY_ALL),
             )
         except asyncio.CancelledError:
             raise

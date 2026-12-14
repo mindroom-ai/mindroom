@@ -9,6 +9,8 @@ from pathlib import Path
 
 from mindroom.background_tasks import run_coroutine_until_complete
 
+__all__ = ["WorkerDisplay"]
+
 # Openbox silently falls back to the stock rc.xml, root menu included, if this file fails to load.
 _OPENBOX_CONFIG = Path(__file__).with_name("openbox_rc.xml")
 

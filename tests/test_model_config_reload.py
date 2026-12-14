@@ -28,15 +28,13 @@ from mindroom.teams.members import BuiltTeam, build_team_spec, resolve_exact_tea
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.turn_model import ModelScope, resolve_turn_model
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    orchestrator_runtime_paths,
-    unstored_team_scope_context,
-    write_config_yaml,
-)
 from tests.identity_helpers import entity_ids
 from tests.providers.bare_adapter import bare_adapter
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.config_reload import orchestrator_runtime_paths
+from tests.support.plugins import write_config_yaml
+from tests.support.sessions import unstored_team_scope_context
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -105,7 +103,7 @@ async def _reload(runtime: _MultiAgentOrchestrator, config: Config) -> None:
         assert bot.config is runtime.config
 
 
-def _materialize(runtime: _MultiAgentOrchestrator) -> tuple[AgentBuild, AgentBuild, BuiltTeam, ModelProvider]:
+async def _materialize(runtime: _MultiAgentOrchestrator) -> tuple[AgentBuild, AgentBuild, BuiltTeam, ModelProvider]:
     """Build the next standalone agent, team member, team, and router model."""
     config = runtime.config
     assert config is not None
@@ -118,7 +116,7 @@ def _materialize(runtime: _MultiAgentOrchestrator) -> tuple[AgentBuild, AgentBui
         model=turn_model(config, runtime.runtime_paths, "general"),
         plugins=config_plugins(config, runtime.runtime_paths),
     )
-    members = resolve_exact_team_members(
+    members = await resolve_exact_team_members(
         ["general"],
         config=config,
         runtime_paths=runtime.runtime_paths,
@@ -169,7 +167,7 @@ async def test_model_reload_updates_next_response_without_restarting_bots(
     """Model fields and replay budgets propagate through real YAML reloads and model factories."""
     old = runtime.config
     assert old is not None
-    old_agent, old_member, old_team, old_router = _materialize(runtime)
+    old_agent, old_member, old_team, old_router = await _materialize(runtime)
     assert old_agent.spec.model.identity.id == "default-model"
     before = resolve_history_preparation_inputs(
         history_settings=old_agent.history_settings,
@@ -188,7 +186,7 @@ async def test_model_reload_updates_next_response_without_restarting_bots(
     await _reload(runtime, new)
 
     assert runtime.config is not None
-    agent, member, team, router = _materialize(runtime)
+    agent, member, team, router = await _materialize(runtime)
     assert agent is not old_agent
     assert member is not old_member
     assert team is not old_team
@@ -212,25 +210,25 @@ async def test_model_reload_updates_next_response_without_restarting_bots(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_field", ["model", "fallback_model"])
+@pytest.mark.parametrize("model_name", ["summary", "fallback"])
 @pytest.mark.parametrize("inherited", [True, False])
 async def test_compaction_model_reload_updates_effective_budgets(
     runtime: _MultiAgentOrchestrator,
-    model_field: str,
+    model_name: str,
     *,
     inherited: bool,
 ) -> None:
     """Explicit and inherited summary/fallback definitions update both agent and team scopes."""
     old = runtime.config
     assert old is not None
-    compaction = {"model": "summary", "fallback_model": "fallback"}
+    compaction = {"model": "summary"}
+    old.models["summary"].fallbacks = ["fallback"]
     if inherited:
         old.defaults.compaction = CompactionConfig.model_validate(compaction)
     else:
         old.agents["general"].compaction = CompactionOverrideConfig.model_validate(compaction)
         old.teams["team"].compaction = CompactionOverrideConfig.model_validate(compaction)
     before = {name: _history_plan(old, runtime.runtime_paths, name) for name in ("general", "team")}
-    model_name = compaction[model_field]
     new = old.model_copy(deep=True)
     new.models[model_name].context_window = 96000
     new.models[model_name].id = "updated-summary-model"
@@ -243,7 +241,7 @@ async def test_compaction_model_reload_updates_effective_budgets(
     for name in ("general", "team"):
         after = _history_plan(runtime.config, runtime.runtime_paths, name)
         assert after.replay_window_tokens == before[name].replay_window_tokens
-        if model_field == "model":
+        if model_name == "summary":
             assert after.summary_input_budget_tokens == _compaction_input_budget(
                 96000,
                 reserve_tokens=after.reserve_tokens,
@@ -253,11 +251,9 @@ async def test_compaction_model_reload_updates_effective_budgets(
             assert after.summary_input_budget_tokens > before[name].summary_input_budget_tokens
         else:
             assert after.summary_input_budget_tokens == before[name].summary_input_budget_tokens
-            assert after.compaction_fallback_summary_input_budget_tokens is not None
-            assert before[name].compaction_fallback_summary_input_budget_tokens is not None
             assert (
-                after.compaction_fallback_summary_input_budget_tokens
-                > before[name].compaction_fallback_summary_input_budget_tokens
+                after.compaction_fallbacks[0].input_budget_tokens
+                > before[name].compaction_fallbacks[0].input_budget_tokens
             )
 
 
@@ -298,7 +294,7 @@ async def test_agent_and_team_edits_reach_the_next_response_without_restarting_b
     new.teams["team"].mode = "collaborate"
     await _reload(runtime, new)
 
-    agent, _member, _team, _router = _materialize(runtime)
+    agent, _member, _team, _router = await _materialize(runtime)
     assert agent.spec.model.identity.id == "other-model"
     assert "Answer in one sentence." in agent.prompt.instructions
     assert "calculator" in {toolkit.name for toolkit in agent.spec.toolkits}

@@ -517,7 +517,7 @@
     "functions": [
       {
         "name": "browserbase",
-        "description": "Control a remote Browserbase headless browser session.\n- `navigate`: Open `url` (optional `connect_url`).\n- `get_page_content`: Return current page text or HTML (optional `connect_url`).\n- `close_session`: Close and clean up the active browser session.",
+        "description": "Control a remote Browserbase headless browser session.\n- `navigate`: Open `url`.\n- `get_page_content`: Return current page text or HTML.\n- `close_session`: Close and clean up the active browser session.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -530,9 +530,6 @@
               ]
             },
             "url": {
-              "type": "string"
-            },
-            "connect_url": {
               "type": "string"
             },
             "mindroom_output_path": {
@@ -556,7 +553,7 @@
       },
       {
         "name": "browserbase_screenshot",
-        "description": "Capture a screenshot of the current Browserbase page and save it to `path` (`full_page`, optional `connect_url`).",
+        "description": "Capture a screenshot of the current Browserbase page and save it to `path` (`full_page`).",
         "parameters": {
           "type": "object",
           "properties": {
@@ -565,9 +562,6 @@
             },
             "full_page": {
               "type": "boolean"
-            },
-            "connect_url": {
-              "type": "string"
             },
             "mindroom_output_path": {
               "anyOf": [
@@ -3280,64 +3274,6 @@
           },
           "required": [
             "text_input"
-          ]
-        },
-        "strict": false,
-        "gate": null,
-        "stop_after_tool_call": false
-      }
-    ]
-  },
-  "openbb": {
-    "overrides": {
-      "all": true,
-      "enable_get_company_news": true,
-      "enable_get_company_profile": true,
-      "enable_get_price_targets": true,
-      "enable_get_stock_price": true,
-      "enable_search_company_symbol": true
-    },
-    "instructions": null,
-    "guidance": null,
-    "functions": [
-      {
-        "name": "openbb_get",
-        "description": "Fetch equity data from the configured OpenBB provider.\nActions:\n- `stock_price`: quotes for `symbol` (comma-separated allowed, e.g. `AAPL,MSFT`).\n- `search_symbol`: search ticker symbols matching `company_name`.\n- `company_news`: recent news for `symbol` (up to `num_stories`).\n- `company_profile`: company overview for `symbol`.\n- `price_targets`: consensus price targets and recommendations for `symbol`.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "action": {
-              "type": "string",
-              "enum": [
-                "stock_price",
-                "search_symbol",
-                "company_news",
-                "company_profile",
-                "price_targets"
-              ]
-            },
-            "symbol": {
-              "type": "string"
-            },
-            "company_name": {
-              "type": "string"
-            },
-            "num_stories": {
-              "type": "integer"
-            },
-            "mindroom_output_path": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            }
-          },
-          "required": [
-            "action"
           ]
         },
         "strict": false,

@@ -17,6 +17,20 @@ from mindroom.timestamp_formatting import normalize_timestamp_ms
 if typing.TYPE_CHECKING:
     from collections.abc import Collection, Sequence
 
+__all__ = [
+    "FixedReply",
+    "PreparedVoiceSource",
+    "RevisionReplay",
+    "RevisionSnapshotChangedError",
+    "SourceDisposition",
+    "SourceEventMetadata",
+    "SourceEventRevision",
+    "TurnRecord",
+    "canonical_optional_string",
+    "canonical_source_event_ids",
+    "canonicalize_turn_record",
+]
+
 
 @dataclass(frozen=True)
 class PreparedVoiceSource:
@@ -134,6 +148,7 @@ class SourceDisposition(StrEnum):
     """Authorized interpretations of one authored revision, not inferred on replay."""
 
     GOAL = "goal"
+    GOAL_RESUME = "goal_resume"
     GOAL_USAGE = "goal_usage"
 
     @classmethod
@@ -263,6 +278,8 @@ class TurnRecord:
         if not dispositions:
             return None
         live = self.source_event_ids if sources is None else sources
+        if any(dispositions.get(source) is SourceDisposition.GOAL_RESUME for source in live):
+            return SourceDisposition.GOAL_RESUME
         if any(dispositions.get(source) is SourceDisposition.GOAL for source in live):
             return SourceDisposition.GOAL
         if not any(dispositions.get(source) is SourceDisposition.GOAL_USAGE for source in live):

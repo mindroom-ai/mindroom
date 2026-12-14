@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -20,8 +21,8 @@ import pytest
 from pydantic import TypeAdapter
 
 import mindroom.knowledge.rerank as rerank_module
-import mindroom.memory._file_backend as file_backend_module
 import mindroom.memory._semantic_file_search as semantic_file_search
+import mindroom.memory.file_backend as file_backend_module
 import mindroom.memory.functions as memory_functions
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeRerankerConfig, RerankerConfig
@@ -33,17 +34,18 @@ from mindroom.knowledge.file_memory_knowledge import resolve_file_memory_knowled
 from mindroom.knowledge.read_protocol import DISTANCE_KEY, SearchHit
 from mindroom.knowledge.utils import KnowledgeBaseAccessResolution
 from mindroom.knowledge.vector_store import KnowledgeCollection, StoredRow
-from mindroom.memory import ConversationRef, MemoryPromptParts
-from mindroom.memory import add_agent_memory as public_add_agent_memory
-from mindroom.memory import build_memory_prompt_parts as public_build_memory_prompt_parts
-from mindroom.memory import delete_agent_memory as public_delete_agent_memory
-from mindroom.memory import get_agent_memory as public_get_agent_memory
-from mindroom.memory import list_all_agent_memories as public_list_all_agent_memories
-from mindroom.memory import search_agent_memories as public_search_agent_memories
-from mindroom.memory import store_conversation_memory as public_store_conversation_memory
-from mindroom.memory import update_agent_memory as public_update_agent_memory
-from mindroom.memory._file_backend import FileMemoryBackend
-from mindroom.memory._shared import MemoryNotFoundError
+from mindroom.memory.entrypoint_snapshots import ConversationRef
+from mindroom.memory.file_backend import FileMemoryBackend
+from mindroom.memory.functions import MemoryPromptParts
+from mindroom.memory.functions import add_agent_memory as public_add_agent_memory
+from mindroom.memory.functions import build_memory_prompt_parts as public_build_memory_prompt_parts
+from mindroom.memory.functions import delete_agent_memory as public_delete_agent_memory
+from mindroom.memory.functions import get_agent_memory as public_get_agent_memory
+from mindroom.memory.functions import list_all_agent_memories as public_list_all_agent_memories
+from mindroom.memory.functions import search_agent_memories as public_search_agent_memories
+from mindroom.memory.functions import store_conversation_memory as public_store_conversation_memory
+from mindroom.memory.functions import update_agent_memory as public_update_agent_memory
+from mindroom.memory.shared import FILE_MEMORY_ENTRY_PATTERN, MemoryNotFoundError
 from mindroom.prompt_templates import render_prompt_template
 from mindroom.prompts import PROMPT_DEFAULTS
 from mindroom.timing import timing_scope
@@ -51,15 +53,15 @@ from mindroom.token_counting.families import load_o200k
 from mindroom.tool_system.runtime_context import current_execution_identity, detached_tool_scope
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
-    agent_state_root_path,
+    agent_scope_root_path,
     agent_workspace_root_path,
     private_instance_scope_root_path,
     resolve_worker_key,
 )
-from tests.conftest import bind_runtime_paths, runtime_paths_for
 from tests.fakes.knowledge import install_recording_refresh_scheduler
 from tests.knowledge_test_support import collection_meta
-from tests.memory_test_support import MockTeamConfig
+from tests.memory_test_support import MockTeamConfig, memory_context
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -623,28 +625,77 @@ async def test_file_backend_lists_unstructured_daily_memory_lines(storage_path: 
     ]
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "- [id= raw id ]\t first   second \N{NO-BREAK SPACE}",
+        "- [id=foo] \t \n\n",
+        "- [id=foo]\n",
+        "- [id=foo]",
+        "- [id=foo]\n text \r next \n",
+        "- [id=foo] text \n next",
+        "  - [id=foo] indented  ",
+        "- [id=] empty id",
+        "- [id=foo] " + "x" * 7600 + "\t ",
+    ],
+)
+def test_file_memory_entry_pattern_preserves_legacy_captures(line: str) -> None:
+    legacy = re.compile(r"^- \[id=(?P<id>[^\]]+)\]\s*(?P<memory>.+?)\s*$")
+    # The backend strips its lines, but the team-memory migration does not.
+    for snippet in (line, line.strip()):
+        expected = legacy.match(snippet)
+        actual = FILE_MEMORY_ENTRY_PATTERN.match(snippet)
+        assert ((actual.regs, actual.groupdict()) if actual else None) == (
+            (expected.regs, expected.groupdict()) if expected else None
+        )
+
+
 @pytest.mark.asyncio
-async def test_file_backend_deduplicates_unstructured_lines_with_internal_whitespace(
+@pytest.mark.parametrize("limit", [2, 3, 100])
+async def test_file_backend_lists_in_one_off_loop_scan(
     storage_path: Path,
     config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int,
 ) -> None:
-
-    await add_agent_memory("Bas prefers repo-grounded answers.", "general", config)
-
     workspace = agent_workspace_root_path(storage_path, "general")
-    daily_file = workspace / "memory" / "2026-06-13.md"
-    daily_file.parent.mkdir(parents=True, exist_ok=True)
-    daily_file.write_text(
-        "Bas   prefers\trepo-grounded   answers.\nUnique raw note.\n",
+    daily = workspace / "memory"
+    daily.mkdir(parents=True)
+    (workspace / "MEMORY.md").write_text("Curated text\n  - [id=one] Same fact\n", encoding="utf-8")
+    (daily / "a.md").write_text(" SAME\tFACT \nFirst raw note\n\n# Heading\n", encoding="utf-8")
+    (daily / "b.md").write_text(
+        "first  RAW note\n- [id=two] Same fact\n- [id= ] ignored\n- [id=empty]  \nSecond raw note\n",
         encoding="utf-8",
     )
+    loop_thread = threading.get_ident()
+    reader = file_backend_module.read_scope_memory_files
+    normalize = file_backend_module._normalize_memory_text_for_dedup
+    reads: list[int] = []
+    dedup_threads: list[int] = []
 
-    results = await list_all_agent_memories("general", config)
+    def read(root: Path) -> list[file_backend_module._ScopeMemoryFile]:
+        reads.append(threading.get_ident())
+        return reader(root)
 
-    assert [result["memory"] for result in results] == [
-        "Bas prefers repo-grounded answers.",
-        "Unique raw note.",
-    ]
+    def normalize_off_loop(text: str) -> str:
+        dedup_threads.append(threading.get_ident())
+        return normalize(text)
+
+    monkeypatch.setattr(file_backend_module, "read_scope_memory_files", read)
+    monkeypatch.setattr(file_backend_module, "_normalize_memory_text_for_dedup", normalize_off_loop)
+
+    results = await list_all_agent_memories("general", config, limit=limit)
+
+    assert [(result["id"], result["memory"], result["metadata"]) for result in results] == [
+        ("one", "Same fact", {"source_file": "MEMORY.md", "line": 2}),
+        ("two", "Same fact", {"source_file": "memory/b.md", "line": 2}),
+        ("file:memory/a.md:2", "First raw note", {"source_file": "memory/a.md", "line": 2}),
+        ("file:memory/b.md:4", "- [id=empty]", {"source_file": "memory/b.md", "line": 4}),
+        ("file:memory/b.md:5", "Second raw note", {"source_file": "memory/b.md", "line": 5}),
+    ][:limit]
+    assert len(reads) == 1
+    assert reads[0] != loop_thread
+    assert dedup_threads == [reads[0]] * {2: 0, 3: 4, 100: 7}[limit]
 
 
 @pytest.mark.asyncio
@@ -767,7 +818,7 @@ async def test_file_backend_semantic_search_reads_daily_memory_root(storage_path
     (workspace / "memory" / "2026-06-02.md").write_text("Bas prefers small precise plans.\n", encoding="utf-8")
     (workspace / "MEMORY.md").write_text("Entrypoint should not be indexed by default.\n", encoding="utf-8")
 
-    with patch("mindroom.memory._file_backend.search_semantic_file_memories") as semantic_search:
+    with patch("mindroom.memory.file_backend.search_semantic_file_memories") as semantic_search:
         semantic_search.return_value = [
             {
                 "id": "semantic:memory/2026-06-02.md:0",
@@ -793,7 +844,7 @@ async def test_semantic_search_ids_are_read_only_crud_locators(config: Config) -
     semantic_id = "semantic:memory/notes.md:1"
 
     with patch(
-        "mindroom.memory._file_backend.search_semantic_file_memories",
+        "mindroom.memory.file_backend.search_semantic_file_memories",
         return_value=[
             {
                 "id": semantic_id,
@@ -846,7 +897,7 @@ async def test_file_backend_semantic_search_falls_back_to_keyword_on_index_error
     await add_agent_memory("Keyword fallback memory", "general", config)
 
     with patch(
-        "mindroom.memory._file_backend.search_semantic_file_memories",
+        "mindroom.memory.file_backend.search_semantic_file_memories",
         side_effect=RuntimeError("embedder offline"),
     ):
         outcome = await public_search_agent_memories(
@@ -878,7 +929,7 @@ async def test_file_backend_cold_failed_index_degrades_instead_of_healthy_fallba
     custom_note.write_text("Custom semantic-only path.\n", encoding="utf-8")
 
     with patch(
-        "mindroom.memory._file_backend.search_semantic_file_memories",
+        "mindroom.memory.file_backend.search_semantic_file_memories",
         side_effect=semantic_file_search.SemanticFileMemoryIndexUnavailableError(
             "Semantic file-memory index is not ready",
             degraded_reason="embedder authentication failed (HTTP 401)",
@@ -908,7 +959,7 @@ async def test_prompt_parts_carry_degradation_notice_with_keyword_matches(
     await add_agent_memory("Keyword fallback memory", "general", config)
 
     with patch(
-        "mindroom.memory._file_backend.search_semantic_file_memories",
+        "mindroom.memory.file_backend.search_semantic_file_memories",
         side_effect=RuntimeError("embedder offline"),
     ):
         prompt_parts = await public_build_memory_prompt_parts(
@@ -1449,7 +1500,7 @@ async def test_file_backend_private_semantic_search_uses_requester_root(
     with (
         detached_tool_scope(identity),
         patch(
-            "mindroom.memory._file_backend.search_semantic_file_memories",
+            "mindroom.memory.file_backend.search_semantic_file_memories",
         ) as semantic_search,
     ):
         semantic_search.return_value = [
@@ -1620,7 +1671,7 @@ async def test_file_backend_team_conversation_memory_lives_once_in_the_team_stor
     team_text = _team_memory_file(storage_path, "team_calculator+general").read_text(encoding="utf-8")
     assert team_text.count("Alice-authored shared team memory") == 1
     for member in ("general", "calculator"):
-        assert not (agent_state_root_path(storage_path, member) / "memory_files").exists()
+        assert not (agent_scope_root_path(storage_path / "agent_state", member) / "memory_files").exists()
         assert not (agent_workspace_root_path(storage_path, member) / "MEMORY.md").exists()
 
 
@@ -2185,6 +2236,13 @@ async def test_file_backend_rejects_unstructured_entrypoint_path_ids(
 
 
 @pytest.mark.asyncio
+async def test_file_backend_ignores_empty_conversation(config: Config) -> None:
+    """A direct provider call with no messages stores nothing."""
+    await FileMemoryBackend().store_conversation(memory_context(config, "general", "store_conversation"), [])
+    assert await list_all_agent_memories("general", config) == []
+
+
+@pytest.mark.asyncio
 async def test_file_backend_store_conversation_memory_uses_agent_scope_only(
     config: Config,
 ) -> None:
@@ -2341,7 +2399,7 @@ def test_daily_file_date_follows_the_agent_timezone(
     config.agents["general"].timezone = agent_timezone
     instant = datetime(2026, 3, 20, 23, 30, tzinfo=UTC)
 
-    with patch("mindroom.memory._file_backend.datetime") as mock_datetime:
+    with patch("mindroom.memory.file_backend.datetime") as mock_datetime:
         mock_datetime.now.side_effect = instant.astimezone
         append_agent_daily_memory("Daily note", "general", config)
 
@@ -2546,7 +2604,7 @@ async def test_only_edits_of_the_agents_own_memory_refresh_its_semantic_index(
     config.teams = {"pair": MockTeamConfig(agents=["general", "calculator"])}
     refreshed: list[str] = []
     monkeypatch.setattr(
-        "mindroom.memory._file_backend.schedule_semantic_file_memory_refresh",
+        "mindroom.memory.file_backend.schedule_semantic_file_memory_refresh",
         lambda **kwargs: refreshed.append(str(kwargs["scope_user_id"])),
     )
     await store_conversation_memory("Quarterly metrics reviewed", ["general", "calculator"], "session", config)
@@ -2594,7 +2652,7 @@ async def test_agent_and_team_matches_rank_together_within_the_limit(config: Con
 async def test_file_backend_refuses_an_agent_without_file_memory(config: Config) -> None:
     """Only an agent on file memory gets a file-memory root, the one this backend reads and writes."""
     config.agents["general"].memory_backend = "mem0"
-    backend = FileMemoryBackend(runtime_paths=runtime_paths_for(config))
+    backend = FileMemoryBackend()
 
     with pytest.raises(ValueError, match="did not resolve a file-memory root"):
-        await backend.list_all("general", config, limit=5)
+        await backend.list_all(memory_context(config, "general", "list_all"), limit=5)

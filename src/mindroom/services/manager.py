@@ -11,6 +11,8 @@ from mindroom.services.systemd import manager as systemd_manager
 if TYPE_CHECKING:
     from mindroom.services.config import ServiceManager
 
+__all__ = ["get_service_manager"]
+
 
 def get_service_manager() -> ServiceManager:
     """Return the launchd or systemd user service manager for this platform."""

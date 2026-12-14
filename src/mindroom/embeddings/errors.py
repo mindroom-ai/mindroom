@@ -11,6 +11,22 @@ from mindroom.providers.openai.errors import provider_error
 if TYPE_CHECKING:
     from mindroom.llm.errors import ProviderError
 
+__all__ = [
+    "EMBEDDER_EMPTY_VECTOR_DETAIL",
+    "EMBEDDER_UNREACHABLE_DETAIL",
+    "EmbedderRequestError",
+    "classified_embedder_error",
+    "describe_embedder_error",
+    "embedder_batch_cardinality_mismatch",
+    "embedder_credentials_rejected",
+    "embedder_failure_is_transient",
+    "embedder_request_error",
+    "embedder_retry_after_seconds",
+    "extract_classified_embedder_detail",
+    "is_embedder_auth_failure_detail",
+    "openai_embedder_error",
+]
+
 # A credential rejection names the status it came with: a 401, or another client error whose wording names the
 # credentials, such as Gemini's 400 "API key not valid" on an OpenAI-compatible endpoint.
 _EMBEDDER_AUTH_FAILED_PATTERN = re.compile(r"embedder authentication failed \(HTTP \d{3}\)")

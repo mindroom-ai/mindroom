@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, TypedDict, Unpac
 from uuid import uuid4
 
 from mindroom.agent_loop.build import tool_owners_by_agent
+from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.agents import create_agent
-from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.approval.receipt_readers import add_approval_receipt_reader, approval_receipt_call_ids
 from mindroom.approval.resume import ResumeDecisions, ResumeRunner, approval_decisions, forward_resume
 from mindroom.approval.tool_approval import tool_may_require_approval
@@ -24,22 +24,27 @@ from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subage
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
+    DelegationPendingError,
     authorize_delegation,
+    budget_for_child_admission,
     child_run_context,
+    child_tool_result,
     child_tool_runtime_context,
+    delegation_cost_limit,
     finish_child_turn,
     live_delegation_config,
     note_child_run_id,
     observe_child_event,
     original_prompt,
     prepare_child_turn,
+    reauthorize_child,
     reserve_child_turn,
     settle_child_response,
     start_child_turn,
 )
 from mindroom.delegation.parent_updates import ParentChannelState, parent_channel_result
-from mindroom.delegation.recovery import interrupt_child, interrupt_stopped_child, read_child_run
-from mindroom.delegation.sessions import subagent_liveness
+from mindroom.delegation.recovery import confirmation_call_ids, interrupt_child, interrupt_stopped_child, read_child_run
+from mindroom.delegation.sessions import SubagentSessionError, load_retained_subagent_turn, subagent_liveness
 from mindroom.delegation.state import (
     DELEGATION_FUNCTIONS,
     DELEGATION_STATE_KEY,
@@ -74,32 +79,34 @@ from mindroom.response_turn import (
 from mindroom.run_storage import RunStorage, TerminalRecord
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.checkpoint import retry_checkpoint_read
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.background_after import BACKGROUND_AFTER, application_arguments, read_background_after
-from mindroom.tool_jobs.control import job_owns_execution
+from mindroom.tool_jobs.control import job_owns_execution, job_stopped_by_shutdown
 from mindroom.tool_jobs.runtime import parent_channel
 from mindroom.tool_jobs.settings import toolkit_is_background_excluded
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
-from mindroom.tool_system.output_files import (
-    OUTPUT_PATH_ARGUMENT,
-    ToolOutputFilePolicy,
-    ToolOutputFileRequest,
-    finalize_tool_output_file,
-    normalize_output_path_argument,
-    prepare_tool_output_file,
-)
-from mindroom.tool_system.runtime_context import (
+from mindroom.tool_system.context_scope import (
     current_budget_monitor,
     get_detached_requester_context,
     get_tool_runtime_context,
-    tool_runtime_context,
 )
-from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
+from mindroom.tool_system.output_files import (
+    ToolOutputFilePolicy,
+    ToolOutputFileRequest,
+    finalize_tool_output_file,
+    prepare_tool_output_file,
+)
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import (
+    OUTPUT_PATH_ARGUMENT,
+    POLICY_CONFIRMATION_APPROVAL_TYPE,
+    normalize_output_path_argument,
+)
 from mindroom.turn_continuation import continuation_decision_from_tools, stopped_calls
 from mindroom.turn_model import ModelScope, resolve_turn_model
+from mindroom.usage.turn_storage import prior_approval_provider_calls
 from mindroom.workers.placements import placement_for_session
-
-logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -113,16 +120,25 @@ if TYPE_CHECKING:
         DelegationTerminalStatus,
     )
     from mindroom.delegation.steering import SteeringChannel
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.llm.usage import RunMetrics
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
-    from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobSpec, ToolJobRuntime
+    from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+__all__ = [
+    "advance_hidden_delegation_call",
+    "answered_delegation_calls",
+    "delegation_call_job",
+    "drive_delegation_stream",
+    "resume_from_approval",
+]
+
+logger = get_logger(__name__)
 
 
 class _DelegationOptions(TypedDict):
@@ -257,7 +273,7 @@ async def _persist_delegation_state(
             for member in handed_over.member_responses:
                 opened.save_run(session, member, record_usage=False)
 
-    await run_session_storage_operation(lambda: store, persist)
+    await run_session_storage_operation(lambda: store, persist, session_id=session.session_id)
 
 
 async def _run_child(
@@ -299,6 +315,7 @@ async def _run_child(
                 approval_calls=approval_calls,
                 fresh=fresh,
                 prompt=prompt,
+                carried_cost=carried_cost,
             )
         # The child's latest record: the one its run's stream ended with, or, for a child that did not run, the one
         # retained for it.
@@ -331,7 +348,7 @@ def _require_child_context(
     return context
 
 
-async def _execute_child(
+async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns share the execution boundary
     child: DelegationChild,
     *,
     observation: ChildRunObservation,
@@ -342,6 +359,7 @@ async def _execute_child(
     approval_calls: Sequence[ApprovalCall] | None,
     fresh: bool,
     prompt: str | None,
+    carried_cost: SubagentCost | None,
 ) -> _ChildOutcome:
     """Start a fresh envelope or resume the exact stored child under its own scope."""
     identity = child_execution_identity(child)
@@ -357,7 +375,7 @@ async def _execute_child(
             refresh_scheduler=refresh_scheduler,
         )
     assert context is not None
-    persisted = await read_child_run(child, config, runtime_paths)
+    persisted = await _await_checkpoint(partial(read_child_run, child, config, runtime_paths))
     if persisted is None:
         msg = "Delegated run was interrupted before retaining an outcome"
         raise RuntimeError(msg)
@@ -391,6 +409,10 @@ async def _execute_child(
             else ()
         ),
     )
+    observation.running = persisted
+    observation.restore_approval_spend(carried_cost)
+    if (refused := await _stop_before_approved_tools(observation, persisted, config, runtime_paths)) is not None:
+        return _ChildOutcome(refused, {})
     await settle_child_response(
         child,
         persisted,
@@ -415,6 +437,7 @@ async def _execute_child(
     store, session = await run_session_storage_operation(
         partial(create_session_storage, child.child_agent_name, config, runtime_paths, execution_identity=identity),
         lambda opened: (opened, opened.load_session(child.session_id)),
+        session_id=child.session_id,
     )
     if session is None:
         msg = "Delegated run's session is no longer available"
@@ -446,6 +469,10 @@ async def _execute_child(
     )
     toolkit_owners = tool_owners_by_agent(build)
     validate_approval_tool_owners(toolkit_owners, approved_calls, pending_approval_requirements(persisted))
+    earlier_calls = observation.earlier_calls
+    persisted.prior_provider_calls = (
+        earlier_calls if earlier_calls is not None else await prior_approval_provider_calls(persisted, store)
+    )
     runner = ResumeRunner(
         build=build,
         config=config,
@@ -453,17 +480,21 @@ async def _execute_child(
         model_name=child.model_name,
         storage=RunStorage(store, session, child_scope(child)),
         user_id=identity.requester_id,
+        execution_identity=identity,
         # A job asks for its child's approvals and resumes each paused row once, so nothing settles from that row and
         # the resume checkpoints as the child's fresh run does: a crash then keeps its work for its continuation.
         checkpoints=job_owns_execution(),
     )
+    # A sibling can spend the remaining workflow budget while resume setup awaits.
+    refused = await _stop_before_approved_tools(observation, persisted, config, runtime_paths, live_only=True)
+    if refused is not None:
+        return _ChildOutcome(refused, {})
     with tool_runtime_context(child_tool_runtime_context(context, child, config=config)):
         response = await _continue_child(
             runner,
             run_child,
             child,
             persisted,
-            identity=identity,
             refresh_scheduler=refresh_scheduler,
             approval_calls=approval_calls,
         )
@@ -471,12 +502,21 @@ async def _execute_child(
     if response.status == RunStatus.completed:
         decision = continuation_decision_from_tools(
             stopped_calls(response.tools or ()),
-            original_prompt=original_prompt(child),
+            original_prompt=await original_prompt(child),
             continuation_count=0,
         )
-        if decision.continuation is not None:
-            note_child_run_id(child, uuid4().hex, runtime_paths, model_name=decision.continuation.model_name)
-            spent = {} if response.metrics is None else {response.run_id: response.metrics}
+        if decision.continuation is not None and (switched_model := decision.continuation.model_name) is not None:
+            model_calls = response.model_calls_before_resume
+            budget = ModelCallBudget(build.spec.max_model_calls_per_turn, started=model_calls)
+            if budget.stop_if_exhausted(entity=child.child_agent_name):
+                return _ChildOutcome(response, toolkit_owners)
+            note_child_run_id(
+                child,
+                uuid4().hex,
+                runtime_paths,
+                model_name=switched_model,
+                requested_model_name=decision.continuation.requested_model_name,
+            )
             return await _start_child_envelope(
                 child,
                 observation,
@@ -485,11 +525,56 @@ async def _execute_child(
                 runtime_paths,
                 prompt=decision.continuation.prompt,
                 refresh_scheduler=refresh_scheduler,
-                # The continuation's runs follow the resumed run and the attempts its turn spent before it.
-                prior_usage=prior_usage_by_run(response.metadata) | spent,
-                include_folded_tool_outputs=False,
+                predecessor=response,
             )
     return _ChildOutcome(response, toolkit_owners)
+
+
+async def _await_checkpoint[T](read: Callable[[], Awaitable[T]]) -> T:
+    """Wait for a contended approval read without authorizing or refusing the work."""
+    while not job_stopped_by_shutdown():
+        try:
+            with retry_checkpoint_read(DelegationPendingError):
+                return await read()
+        except DelegationPendingError:
+            await asyncio.sleep(0.08)
+    raise asyncio.CancelledError
+
+
+async def _stop_before_approved_tools(
+    observation: ChildRunObservation,
+    persisted: RunRecord,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    live_only: bool = False,
+) -> RunRecord | None:
+    """Retry transient spend reads early; settle without dispatch if the cap binds or spend cannot be verified."""
+    stop = (
+        observation.live_approval_budget_stop()
+        if live_only
+        else await _await_checkpoint(partial(observation.approval_budget_stop, persisted, config, runtime_paths))
+    )
+    if stop is None:
+        return None
+    limit, shared = stop
+    if limit is None:
+        reason, status = "Could not verify child spend before executing approved tools.", "failed"
+    else:
+        reason, status = "Child stopped at its cost limit before executing approved tools.", "cancelled"
+    if job_stopped_by_shutdown():
+        raise asyncio.CancelledError
+    settled = await interrupt_child(
+        observation.child,
+        config=config,
+        runtime_paths=runtime_paths,
+        reason=reason,
+        status=status,
+        budget_stop=limit,
+        workflow_budget_stop=shared,
+        undispatched_call_ids=confirmation_call_ids(persisted),
+    )
+    return settled or persisted
 
 
 async def _start_child_envelope(
@@ -501,14 +586,12 @@ async def _start_child_envelope(
     *,
     prompt: str,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
-    prior_usage: Mapping[str, RunMetrics] | None = None,
-    include_folded_tool_outputs: bool = True,
+    predecessor: RunRecord | None = None,
 ) -> _ChildOutcome:
     """Run the normal response loop in the child's retained conversation scope.
 
     The outcome is the record the stream of the turn's last run ended with, which ``observation`` kept; a turn whose
-    last run handed over none fails with the turn's reply. ``prior_usage`` is the usage of the child's turn before
-    the loop's first run, by run id.
+    last run handed over none fails with the turn's reply.
     """
     result = None
     toolkit_owners = {}
@@ -519,8 +602,7 @@ async def _start_child_envelope(
             config=config,
             runtime_paths=runtime_paths,
             refresh_scheduler=refresh_scheduler,
-            prior_usage=prior_usage,
-            include_folded_tool_outputs=include_folded_tool_outputs,
+            predecessor=predecessor,
         )
     except ResponsePausedForApproval as suspension:
         # The paused attempt published its run id and model when it started, through ``run_child``.
@@ -562,7 +644,6 @@ async def _continue_child(
     child: DelegationChild,
     persisted: RunRecord,
     *,
-    identity: ToolExecutionIdentity,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall],
 ) -> RunRecord:
@@ -576,7 +657,7 @@ async def _continue_child(
         run_child=run_child,
         config=runner.config,
         runtime_paths=runner.runtime_paths,
-        execution_identity=identity,
+        execution_identity=runner.execution_identity,
         delegation_depth=child.depth,
         refresh_scheduler=refresh_scheduler,
         approval_calls=driver_calls,
@@ -703,37 +784,6 @@ def _prepare_delegation_output(
     return json.dumps(request) if isinstance(request, dict) else request
 
 
-def _delegation_output_request(request: ToolOutputFileRequest | None, *, failed: bool) -> ToolOutputFileRequest | None:
-    if failed and request is not None and request.path is not None:
-        return replace(request, path=None)
-    return request
-
-
-def _finalize_delegation_output(result: str, request: ToolOutputFileRequest | None, *, failed: bool) -> str:
-    """Apply the shared file policy once and keep the child's result text-serializable."""
-    request = _delegation_output_request(request, failed=failed)
-    formatted = finalize_tool_output_file(request, result) if request is not None else result
-    return formatted if isinstance(formatted, str) else json.dumps(formatted)
-
-
-def _finalize_managed_delegation_output(
-    text: str,
-    request: ToolOutputFileRequest | None,
-    job: BackgroundJob | None,
-    *,
-    failed: bool,
-) -> str:
-    """Save the handoff with any file, but grant it only when a caller reads the job."""
-    request = _delegation_output_request(request, failed=failed)
-    if request is None:
-        return text
-    state = parent_channel(job) if job is not None else ParentChannelState()
-    handoff = parent_channel_result(replace(state, delivered_seq=0), text, grant=False)
-    finalized = finalize_tool_output_file(request, handoff)
-    # When nothing was saved, leave the text undecorated for collection to render the unread notes.
-    return text if isinstance(finalized, str) else json.dumps(finalized)
-
-
 def _resolve_delegation_requirement(
     requirement: RunRequirement,
     result: str,
@@ -754,11 +804,11 @@ def _resolve_delegation_requirement(
     return result
 
 
-def _child_result_text(child: DelegationChild, receipt: str) -> str:
+def _child_result_text(child: DelegationChild) -> str:
     result = child.result or "Agent completed the task but returned no content."
     if child.status != "completed":
         result = f"Delegation to '{child.child_agent_name}' {child.status}: {result}"
-    return f"{result}\n\n{receipt}"
+    return result
 
 
 def _require_interactive_approval(owner: ToolExecutionIdentity) -> None:
@@ -781,14 +831,14 @@ async def _run_job_child(  # noqa: C901
     prompt: str | None,
     paused: _ChildOutcome | None = None,
     carried_cost: SubagentCost | None = None,
-) -> tuple[DelegationTerminalStatus, str]:
-    """Start, run, and settle a child inside its job, which asks for its approvals; return its status and text.
+) -> tuple[DelegationTerminalStatus, str, str]:
+    """Settle a child inside its job, returning its status, result text, and audit receipt separately.
 
     With ``paused``, the turn of a workflow run's agent that waited for approvals when a restart came, nothing
     starts: the job asks about that turn's calls again, on the cards they have, and resumes it.
     """
 
-    def failed_unsettled(primary_error: str, stage: str, error: Exception) -> tuple[DelegationTerminalStatus, str]:
+    def failed_unsettled(primary_error: str, stage: str, error: Exception) -> tuple[DelegationTerminalStatus, str, str]:
         logger.warning(
             f"Subagent job {stage} failed after execution failure",
             delegation_id=child.delegation_id,
@@ -797,8 +847,11 @@ async def _run_job_child(  # noqa: C901
         )
         return (
             "failed",
-            f"{primary_error}\n\nDelegation {stage} did not complete; recovery may still be required: "
-            f"{redact_sensitive_text(failure_text(error))}",
+            (
+                f"{primary_error}\n\nDelegation {stage} did not complete; recovery may still be required: "
+                f"{redact_sensitive_text(failure_text(error))}"
+            ),
+            "",
         )
 
     run = partial(
@@ -807,6 +860,7 @@ async def _run_job_child(  # noqa: C901
         run_child=run_child,
         runtime_paths=runtime_paths,
         refresh_scheduler=refresh_scheduler,
+        carried_cost=carried_cost,
     )
     # Settlement stays inside this claim, so recovery cannot take a child that failed before its terminal state.
     async with subagent_liveness(child, runtime_paths), AsyncExitStack() as stack:
@@ -845,6 +899,7 @@ async def _run_job_child(  # noqa: C901
                         owner=owner,
                         caller_depth=child.depth - 1,
                         storage_bindings=child.storage_bindings,
+                        model_provider=lambda: child.requested_model_name,
                         status_provider=lambda: (
                             "awaiting_approval"
                             if (job := runtime.retained_job(job_id)) is not None and job.status == "awaiting_approval"
@@ -857,7 +912,6 @@ async def _run_job_child(  # noqa: C901
                 approval_calls=None,
                 fresh=True,
                 prompt=prompt,
-                carried_cost=carried_cost,
                 steering=steering,
             )
             while outcome.response.status == RunStatus.paused:
@@ -872,10 +926,27 @@ async def _run_job_child(  # noqa: C901
                     config=config,
                     runtime_paths=runtime_paths,
                 )
+                # Approval does not override a delegation grant or model policy changed since the child paused.
+                live_config = live_delegation_config(config)
+                authorized = reauthorize_child(
+                    child,
+                    child.task,
+                    config=live_config,
+                    runtime_paths=runtime_paths,
+                    execution_identity=owner,
+                )
+                if isinstance(authorized, str):
+                    await audit_unread_steering()
+                    await interrupt_child(
+                        child,
+                        config=live_config,
+                        runtime_paths=runtime_paths,
+                        reason=authorized,
+                        status="failed",
+                    )
+                    break
                 outcome = await run(
-                    # A child resumes long after it started: it rebuilds under the policy current now, as its
-                    # approvals did, so a rule a reload added gates its later calls too.
-                    config=live_delegation_config(config),
+                    config=authorized,
                     approval_calls=calls,
                     fresh=False,
                     steering=steering,
@@ -909,10 +980,10 @@ async def _run_job_child(  # noqa: C901
         status = child.status
         assert status != "running"
         assert status != "paused"
-        return status, _child_result_text(child, receipt)
+        return status, _child_result_text(child), receipt
 
 
-def delegation_call_job(
+def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordinary child results differ.
     child: DelegationChild,
     *,
     job_id: str,
@@ -970,7 +1041,7 @@ def delegation_call_job(
             await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=None)
             return delegation_outcome("failed", hook_state.blocked_result)
         try:
-            status, text = await _run_job_child(
+            status, text, receipt = await _run_job_child(
                 child,
                 job_id=job_id,
                 owner=owner,
@@ -993,34 +1064,45 @@ def delegation_call_job(
                 error=error,
             )
             raise
+        summary = text
         if child.workflow_run_id is None:
-            result = _finalize_managed_delegation_output(
+            # A saved receipt carries every handed-off note. Inline collection still renders only unread notes.
+            def saved_handoff() -> str:
+                retained = runtime.retained_job(job_id)
+                channel = replace(parent_channel(retained), delivered_seq=0) if retained else ParentChannelState()
+                return parent_channel_result(channel, "", grant=False)
+
+            formatted = await child_tool_result(
+                child,
                 text,
-                output_request,
-                runtime.retained_job(job_id),
+                receipt,
+                request=output_request,
                 failed=status != "completed",
+                saved_handoff=saved_handoff,
             )
-        elif (
-            status == "completed"
-            and output_request is not None
-            and (record := await read_child_run(child, config, runtime_paths)) is not None
-        ):
-            formatted = finalize_tool_output_file(output_request, record.handover_content or "")
-            receipt = formatted.get("mindroom_tool_output") if isinstance(formatted, dict) else None
-            if isinstance(receipt, dict) and receipt.get("status") == "error":
+            result = formatted if isinstance(formatted, str) else json.dumps(formatted)
+            if isinstance(formatted, dict):
+                summary = result  # Do not expose redirected file bytes through the job summary.
+        elif status == "completed" and output_request is not None:
+            formatted = finalize_tool_output_file(output_request, text)
+            file_receipt = formatted.get("mindroom_tool_output") if isinstance(formatted, dict) else None
+            if isinstance(file_receipt, dict) and file_receipt.get("status") == "error":
                 status = "failed"
-                result = str(receipt.get("error") or json.dumps(formatted))
+                result = str(file_receipt.get("error") or json.dumps(formatted))
             else:
                 result = formatted if isinstance(formatted, str) else json.dumps(formatted)
+            summary = result
         else:
             result = text
         await after_delegation(hook_state, config=config, runtime_paths=runtime_paths, result=result)
-        return delegation_outcome(status, result)
+        return delegation_outcome(status, summary, delivery=result)
 
     job = delegation_job(
         child,
         operation,
         cleanup=partial(interrupt_stopped_child, config=config, runtime_paths=runtime_paths),
+        config=config,
+        runtime_paths=runtime_paths,
     )
     if (output_path := arguments.get(OUTPUT_PATH_ARGUMENT)) is not None:
         # Saved with the job, so a continuation after a restart writes the child's answer where the call asked.
@@ -1134,6 +1216,27 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             caller_run_id,
             partial(member_call_id, requirement.member_agent_id),
         )
+
+    async def refuse(reason: str, *, interrupt_retained: bool = True) -> str:
+        if retained is not None and interrupt_retained:
+            await interrupt_child(retained, config=config, runtime_paths=runtime_paths, reason=reason)
+        if waited_child is not None and on_event is not None:
+            _settle_pending_child_tools(previous.pending_tools, on_event, reason=reason)
+        result = resolve_result(reason, failed=True)
+        if pause_id in state.hooks:
+            await after_delegation(state.hooks[pause_id], config=config, runtime_paths=runtime_paths, result=reason)
+        return result
+
+    if retained is not None:
+        # Parent metadata is not authoritative for the identity or models of the paused attempt.
+        try:
+            stored = await load_retained_subagent_turn(retained, runtime_paths, owner=caller_identity)
+        except SubagentSessionError:
+            stored = None
+        if stored is None:
+            return await refuse("Subagent ID is not available in this conversation.", interrupt_retained=False)
+        retained.adopt_retained_attempt(stored)
+
     if (
         retained is None
         and BACKGROUND_AFTER in (tool.tool_args or {})
@@ -1146,6 +1249,14 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     except ValueError as error:
         return resolve_result(str(error), failed=True)
     args = application_arguments(tool.tool_args)
+    budget, remaining, scope_key = budget_for_child_admission(config, record=response)
+    budget_refusal = budget.child_refusal(scope_key) if budget is not None and remaining <= 0 else None
+    if retained is None and budget_refusal is not None:
+        return resolve_result(budget_refusal, failed=True)
+    try:
+        max_cost_usd = delegation_cost_limit(args.get("max_cost_usd"), remaining_usd=remaining)
+    except ValueError as exc:
+        return resolve_result(str(exc), failed=True)
     target = await resolve_delegation_target(
         tool,
         retained,
@@ -1165,6 +1276,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         args = {**args, "subagent_id": target.previous_child.subagent_id}
 
     # Recheck current authorization and output policy, including resumed calls.
+    previous_child = retained or target.previous_child
     authorization = authorize_delegation(
         caller,
         target.agent_name,
@@ -1174,12 +1286,16 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         execution_identity=caller_identity,
         depth=delegation_depth,
         model=target.model,
+        saved_model=previous_child.requested_model_name if previous_child is not None else None,
     )
+    # An existing approval still settles its tool; the child's request hook decides if it can ask the model again.
+    if retained is not None and retained.result is None and child_calls is None and budget_refusal is not None:
+        authorization = budget_refusal
     if not isinstance(authorization, str):
         sandbox_refusal = validate_sandbox_target(
             caller_name=caller,
             target=target,
-            previous_child=retained or target.previous_child,
+            previous_child=previous_child,
             owner=caller_identity,
             config=authorization,
             runtime_paths=runtime_paths,
@@ -1201,24 +1317,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
         else:
             output_request = prepared_output
     if isinstance(authorization, str):
-        if retained is not None:
-            await interrupt_child(
-                retained,
-                config=config,
-                runtime_paths=runtime_paths,
-                reason=authorization,
-            )
-            if waited_child is not None and on_event is not None:
-                _settle_pending_child_tools(previous.pending_tools, on_event, reason=authorization)
-        result = resolve_result(authorization, failed=True)
-        if pause_id in state.hooks:
-            await after_delegation(
-                state.hooks[pause_id],
-                config=config,
-                runtime_paths=runtime_paths,
-                result=authorization,
-            )
-        return result
+        return await refuse(authorization)
 
     # Approval and the before hook must settle before a child can start.
     gated = tool_may_require_approval(config, tool_name, agent_name=caller)
@@ -1274,7 +1373,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             target.agent_name,
             target.task,
             owner=execution_identity,
-            config=config,
+            config=authorization,
             runtime_paths=runtime_paths,
             depth=delegation_depth,
             budget_monitor=current_budget_monitor(),
@@ -1288,6 +1387,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             dedicated_worker=target.dedicated_worker,
             worker_resource_profile=target.resource_profile,
             worker_sandbox=target.sandbox,
+            max_cost_usd=max_cost_usd,
         )
         state.children.append(child)
     channel = ParentChannelState()
@@ -1295,19 +1395,37 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     async with subagent_liveness(child, runtime_paths):
         if child.result is None:
             # Scope violations must propagate; they are not ordinary child failures.
-            _validate_child_scope(child, target, caller_identity=caller_identity, config=config, depth=delegation_depth)
+            _validate_child_scope(
+                child,
+                target,
+                caller_identity=caller_identity,
+                config=authorization,
+                depth=delegation_depth,
+            )
             try:
                 if fresh:
                     await start_child_turn(
                         child,
                         parent_run_id=caller_run_id,
-                        config=config,
+                        config=authorization,
                         runtime_paths=runtime_paths,
                         caller_execution_identity=caller_identity,
                     )
                     # Persist the child before execution, with startup covered by cleanup.
                     await persist(state)
+                authorized_requested_model = child.requested_model_name
                 await reserve_child_turn(child, owner=caller_identity, runtime_paths=runtime_paths)
+                if not fresh and child.requested_model_name != authorized_requested_model:
+                    rechecked = reauthorize_child(
+                        child,
+                        target.task,
+                        config=authorization,
+                        runtime_paths=runtime_paths,
+                        execution_identity=caller_identity,
+                    )
+                    if isinstance(rechecked, str):
+                        raise RuntimeError(rechecked)  # noqa: TRY301 - settle through the child failure handler below
+                    authorization = rechecked
                 child_outcome = await _run_child(
                     child,
                     run_child=run_child,
@@ -1365,12 +1483,16 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     # The turn the parent call's answer reaches receives what the child cost.
     receive_subagent_cost(child.delegation_id, child.cost_usd, unknown=child.cost_unknown)
     failed = child.status != "completed"
+    formatted = await child_tool_result(
+        child,
+        _child_result_text(child),
+        receipt,
+        request=output_request,
+        handoff=parent_channel_result(channel, ""),
+        failed=failed,
+    )
     result = resolve_result(
-        _finalize_delegation_output(
-            parent_channel_result(channel, _child_result_text(child, receipt)),
-            output_request,
-            failed=failed,
-        ),
+        formatted if isinstance(formatted, str) else json.dumps(formatted),
         failed=failed,
     )
     await after_delegation(

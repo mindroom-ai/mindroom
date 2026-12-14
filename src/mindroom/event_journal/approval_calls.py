@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -27,6 +27,32 @@ if TYPE_CHECKING:
 
     from .approval_cards import ApprovalDecisionMetadata, RecordedApprovalDecision
     from .backend import Row, Transaction
+
+__all__ = [
+    "JOB_ENDED_REASON",
+    "JOB_RUN_PREFIX",
+    "LIVE_CARD",
+    "REPLY_STOPPED_REASON",
+    "ApprovalCall",
+    "ApprovalDecision",
+    "BackgroundApprovalDecision",
+    "CallKey",
+    "DecisionStatus",
+    "OwnerKind",
+    "approval_arguments_digest",
+    "delete_reply_calls",
+    "deny_pending",
+    "detached_decision",
+    "insert_detached",
+    "insert_reply_generation",
+    "prune",
+    "reply_call",
+    "reply_call_rows",
+    "resolve_call",
+    "set_approver",
+    "tool_job_run_id",
+    "undecided_tool_call_ids",
+]
 
 type OwnerKind = Literal["reply", "job", "script", "scheduled"]
 type DecisionStatus = Literal["approved", "denied", "expired"]
@@ -95,6 +121,8 @@ class BackgroundApprovalDecision:
 
     status: DecisionStatus
     reason: str | None
+    # Distinguish an authenticated denial from publication or job failure.
+    answered_by_user: bool = field(default=False, compare=False)
 
 
 def tool_job_run_id(job_id: str) -> str:
@@ -269,14 +297,18 @@ def detached_decision(transaction: Transaction, principal_id: str, call: CallKey
     """Return one detached call's decision, if it has one."""
     row = transaction.fetchone(
         """
-        SELECT decision, reason FROM approval_calls
+        SELECT decision, reason, resolved_by FROM approval_calls
         WHERE principal_id = ? AND owner_id = ? AND generation = ? AND tool_call_id = ?
         """,
         (principal_id, call.owner_id, call.generation, call.tool_call_id),
     )
     if row is None or row["decision"] is None:
         return None
-    return BackgroundApprovalDecision(status=cast("DecisionStatus", str(row["decision"])), reason=row["reason"])
+    return BackgroundApprovalDecision(
+        status=cast("DecisionStatus", str(row["decision"])),
+        reason=row["reason"],
+        answered_by_user=row["resolved_by"] is not None,
+    )
 
 
 def deny_pending(transaction: Transaction, *, owner_id: str, reason: str) -> tuple[RecordedApprovalDecision, ...]:
@@ -437,6 +469,8 @@ def resolve_call(
             resolved_by=decided_by,
             created_grant=decided_by is not None and "auto_approval" in resolution,
             payload=approval_cards.decode_object_payload(card.payload_json, description="approval card"),
+            principal_id=card.principal_id,
+            sender_principal_id=card.sender_principal_id,
         )
     # Its waiter wakes, and its card's terminal edit is sent, as this commits, whoever decided it.
     approval_signals.decided(transaction, call, decided_card)

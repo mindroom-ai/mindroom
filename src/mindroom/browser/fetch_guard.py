@@ -11,9 +11,20 @@ from urllib.parse import urlsplit, urlunsplit
 from mindroom.server_fetch_url import ServerFetchUrlError, validate_server_fetch_url
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from playwright.async_api import Route, WebSocketRoute
+
+__all__ = [
+    "BROWSER_WORKER_BLOCK_SCRIPT",
+    "browser_paused_request_blocked",
+    "continue_or_abort_browser_fetch",
+    "continue_or_abort_browser_websocket",
+    "run_browser_dns_lookup",
+    "run_browser_tool_url_check",
+    "validate_browser_fetch_url",
+    "validate_browser_websocket_url",
+]
 
 _BROWSER_INTERNAL_SCHEMES = frozenset({"about", "blob", "data"})
 _WEBSOCKET_TO_HTTP_SCHEME = {
@@ -22,6 +33,37 @@ _WEBSOCKET_TO_HTTP_SCHEME = {
 }
 _WS_BLOCKED_CLOSE_CODE = 1008
 _WS_BLOCKED_CLOSE_REASON = "Destination blocked"
+# Playwright route handlers never see redirect hops, and service or shared workers fetch outside the page's
+# request interception. Guarded pages therefore get this script, which mirrors Playwright's own
+# ``service_workers="block"`` approach, plus a CDP-level paused request check. The properties stay
+# non-configurable so page scripts cannot restore them. Install once, before site scripts run.
+BROWSER_WORKER_BLOCK_SCRIPT = """(() => {
+  const lock = (target, name, value) => {
+    Object.defineProperty(target, name, { value, writable: false, configurable: false });
+  };
+  if (typeof ServiceWorkerContainer !== "undefined") {
+    let container;
+    try {
+      container = navigator.serviceWorker;
+    } catch (error) {
+      // Chromium exposes the interface in secure sandboxed frames, but denies access to the container.
+      if (globalThis.origin !== "null" || error.name !== "SecurityError") throw error;
+    }
+    for (const [name, value] of Object.entries({
+      register: () => Promise.reject(new DOMException(
+        "Service workers are blocked by the desktop browser policy.", "SecurityError")),
+      getRegistration: () => Promise.resolve(undefined),
+      getRegistrations: () => Promise.resolve([]),
+      ready: new Promise(() => {}),
+      controller: null,
+    })) {
+      lock(ServiceWorkerContainer.prototype, name, value);
+      if (container) lock(container, name, value);
+    }
+  }
+  if ("SharedWorker" in globalThis) lock(globalThis, "SharedWorker", undefined);
+  return true;
+})();"""
 # A page can open many connections to hostnames whose nameservers never answer. Browser lookups therefore
 # run on their own threads, so they cannot exhaust the default executor the rest of the runtime shares, and each
 # destination relay holds at most a few of them at once.
@@ -46,7 +88,7 @@ def validate_browser_fetch_url(
     url: str,
     *,
     allow_private_networks: bool = False,
-    allow_loopback: bool = False,
+    allow_loopback: bool | None = None,
     resolve_hostnames: bool = True,
 ) -> str:
     """Validate a browser request URL while allowing non-network browser internals."""
@@ -68,7 +110,7 @@ def validate_browser_websocket_url(
     url: str,
     *,
     allow_private_networks: bool = False,
-    allow_loopback: bool = False,
+    allow_loopback: bool | None = None,
     resolve_hostnames: bool = True,
 ) -> str:
     """Validate a browser WebSocket URL against server-side destination rules."""
@@ -90,11 +132,41 @@ def validate_browser_websocket_url(
     return normalized_url
 
 
+async def browser_paused_request_blocked(
+    paused: Mapping[str, object],
+    *,
+    allow_private_networks: bool = False,
+    allow_loopback: bool | None = None,
+    resolve_hostnames: bool = True,
+) -> bool:
+    """Return whether one CDP ``Fetch.requestPaused`` event targets a blocked destination.
+
+    Every paused request is checked, not only redirect hops: Chromium restarts cross-origin CORS redirects as a
+    new interception without ``redirectedRequestId``, and Playwright continues those without its route guard.
+    Missing URLs and unexpected lookup failures fail closed so a paused request is never left hanging.
+    """
+    request = paused.get("request")
+    url = request.get("url") if isinstance(request, dict) else None
+    if not isinstance(url, str):
+        return True
+    try:
+        await run_browser_dns_lookup(
+            validate_browser_fetch_url,
+            url,
+            allow_private_networks=allow_private_networks,
+            allow_loopback=allow_loopback,
+            resolve_hostnames=resolve_hostnames,
+        )
+    except Exception:
+        return True
+    return False
+
+
 async def continue_or_abort_browser_fetch(
     route: Route,
     *,
     allow_private_networks: bool = False,
-    allow_loopback: bool = False,
+    allow_loopback: bool | None = None,
     resolve_hostnames: bool = False,
 ) -> None:
     """Continue public browser fetches and abort unsafe server-side destinations.
@@ -130,7 +202,7 @@ async def continue_or_abort_browser_websocket(
     ws_route: WebSocketRoute,
     *,
     allow_private_networks: bool = False,
-    allow_loopback: bool = False,
+    allow_loopback: bool | None = None,
     resolve_hostnames: bool = True,
 ) -> None:
     """Close blocked browser WebSocket routes and connect allowed ones to their upstream server."""

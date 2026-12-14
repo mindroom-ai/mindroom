@@ -265,6 +265,16 @@
           "title": "Credential Managers",
           "type": "array"
         },
+        "desktop_pairing_users": {
+          "default": [],
+          "description": "Same-server human Matrix IDs allowed new Desktop pairings with this linked agent on mindroom.chat",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "title": "Desktop Pairing Users",
+          "type": "array"
+        },
         "mcp_gateway_shared_credentials": {
           "default": false,
           "description": "Let users who may use this agent call its tools through the MCP gateway even though its worker scope is shared or unset, so every caller runs them with the agent's shared credentials and worker, without the agent's instructions; agents with per-user scopes are available without it",
@@ -374,6 +384,41 @@
             "reference": "model"
           }
         },
+        "default_subagent_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Model alias for new self-copies when neither the call nor its profile specifies a model",
+          "title": "Default Subagent Model",
+          "x-mindroom": {
+            "reference": "model"
+          }
+        },
+        "allowed_subagent_models": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional allowlist of configured model aliases (without @<level>) for subagents and workflow agent() calls started by this agent; null allows all configured models",
+          "title": "Allowed Subagent Models",
+          "x-mindroom": {
+            "reference": "model"
+          }
+        },
         "timezone": {
           "anyOf": [
             {
@@ -398,11 +443,18 @@
               "type": "string"
             },
             {
+              "not": {
+                "const": "plugin:__headless__"
+              },
+              "pattern": "^plugin:[a-z0-9_-]+$",
+              "type": "string"
+            },
+            {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Memory backend override for this agent ('mem0', 'file', or 'none'); inherits memory.backend when omitted",
+          "description": "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); inherits memory.backend when omitted",
           "title": "Memory Backend"
         },
         "memory_search": {
@@ -553,6 +605,20 @@
           "description": "Maximum tool calls one turn may execute (per-agent override)",
           "title": "Max Tool Calls Per Turn"
         },
+        "max_model_calls_per_turn": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Maximum logical model requests started per turn (per-agent override)",
+          "title": "Max Model Calls Per Turn"
+        },
         "show_tool_calls": {
           "anyOf": [
             {
@@ -702,7 +768,11 @@
             "enabled": false,
             "model": null,
             "review_interval": 10,
-            "timeout_seconds": 120,
+            "cooldown_seconds": 1800,
+            "triage_model": null,
+            "max_input_tokens": 100000,
+            "max_tool_calls": 6,
+            "timeout_seconds": 90,
             "notify": true,
             "archive_after_days": 30
           },
@@ -852,7 +922,7 @@
             }
           ],
           "default": null,
-          "description": "Private root path relative to the canonical private-instance state root; defaults to <agent_name>_data",
+          "description": "Workspace path relative to the private-instance agent directory under private_instances/; defaults to <agent_name>_data",
           "title": "Root"
         },
         "template_dir": {
@@ -1094,6 +1164,19 @@
           "default": null,
           "description": "Optional mapping of top-level argument names to scalar matchers or non-empty lists of matchers; every listed key must match",
           "title": "Arguments"
+        },
+        "mcp_read_only": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "True matches only MCP tools whose trusted, current catalog declares readOnlyHint: true. False matches everything else, including non-MCP tools and tools with false, missing, stale, or uncached hints. Tool, agent, and argument filters still apply.",
+          "title": "Mcp Read Only"
         },
         "action": {
           "anyOf": [
@@ -1568,22 +1651,6 @@
             "reference": "model"
           }
         },
-        "fallback_model": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional model config name retried once when the summary model refuses for safeguards; summary input is rebuilt under the fallback model's context budget when needed",
-          "title": "Fallback Model",
-          "x-mindroom": {
-            "reference": "model"
-          }
-        },
         "timeout_seconds": {
           "default": 600.0,
           "description": "Maximum seconds allowed for each compaction summary request",
@@ -1702,22 +1769,6 @@
             "reference": "model"
           }
         },
-        "fallback_model": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Optional model config name retried once when the summary model refuses for safeguards; summary input is rebuilt under the fallback model's context budget when needed",
-          "title": "Fallback Model",
-          "x-mindroom": {
-            "reference": "model"
-          }
-        },
         "timeout_seconds": {
           "anyOf": [
             {
@@ -1810,6 +1861,47 @@
         }
       },
       "title": "ContactsConfig",
+      "type": "object"
+    },
+    "DatabaseDefaultsConfig": {
+      "additionalProperties": false,
+      "description": "PostgreSQL defaults for session storage and workflow runs, not the event journal.",
+      "properties": {
+        "database_url_env": {
+          "default": "MINDROOM_DATABASE_URL",
+          "description": "Name of the runtime variable containing the shared PostgreSQL connection URL.",
+          "title": "Database Url Env",
+          "type": "string"
+        },
+        "postgres_schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Default explicit PostgreSQL schema; omit to use the connection's default schema.",
+          "title": "Postgres Schema"
+        },
+        "pool": {
+          "$ref": "#/$defs/PostgresPoolConfig",
+          "default": {
+            "min_size": 0,
+            "max_size": 8,
+            "connect_timeout_seconds": 10.0,
+            "acquire_timeout_seconds": 15.0,
+            "max_idle_seconds": 300.0,
+            "max_lifetime_seconds": 3600.0,
+            "statement_timeout_ms": 30000,
+            "prepared_statements": true
+          },
+          "description": "Shared connection pool defaults."
+        }
+      },
+      "title": "DatabaseDefaultsConfig",
       "type": "object"
     },
     "DebugConfig": {
@@ -2004,7 +2096,6 @@
             "replay_window_tokens": null,
             "reserve_tokens": 16384,
             "model": null,
-            "fallback_model": null,
             "timeout_seconds": 600.0,
             "idle": {
               "enabled": true,
@@ -2063,6 +2154,27 @@
           "minimum": 1,
           "title": "Max Tool Calls Per Turn",
           "type": "integer"
+        },
+        "max_automatic_wakes": {
+          "default": 10,
+          "description": "Automatic goal wakes allowed per explicit start or resume",
+          "minimum": 0,
+          "title": "Max Automatic Wakes",
+          "type": "integer"
+        },
+        "max_model_calls_per_turn": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Maximum logical model requests started by one agent or team leader per turn (None = unlimited)",
+          "title": "Max Model Calls Per Turn"
         },
         "show_tool_calls": {
           "default": true,
@@ -2244,6 +2356,22 @@
             "reference": "model"
           }
         },
+        "composer_edit_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Model alias for in-composer AI text fixes and quick rewrites (falls back to 'default')",
+          "title": "Composer Edit Model",
+          "x-mindroom": {
+            "reference": "model"
+          }
+        },
         "thread_summary_temperature": {
           "anyOf": [
             {
@@ -2254,7 +2382,7 @@
             }
           ],
           "default": 0.2,
-          "description": "Temperature override for automatic thread summaries. Set to null to omit temperature and use provider defaults. MindRoom always uses provider temperature defaults for OpenAI GPT-5 and GPT-6 models, Vertex Claude, Claude Opus 4.7, Opus 4.8, Mythos Preview, Claude 5 and 5.x models, and direct Google Gemini 4 Neon, Carbon, Argon, and Hydrogen, Gemini 3.8 Flash, Gemini 3.6 Flash, and Gemini 3.5 Flash-Lite thread summaries.",
+          "description": "Temperature override for automatic thread summaries. Set to null to omit temperature and use provider defaults. MindRoom always uses provider temperature defaults for OpenAI GPT-5 and later, Vertex Claude, Claude Opus 4.7 and later, Mythos Preview, Claude 5 and later, and direct Gemini 3.6 and later, plus Gemini 3.5 Flash-Lite.",
           "title": "Thread Summary Temperature"
         },
         "thread_summary_first_threshold": {
@@ -2991,6 +3119,7 @@
             "issue_comment",
             "check_run",
             "check_suite",
+            "workflow_run",
             "release",
             "issues",
             "push"
@@ -4087,6 +4216,17 @@
           "title": "Dynamic Client Registration",
           "type": "boolean"
         },
+        "client_registration": {
+          "default": "auto",
+          "description": "Automatic client setup: auto prefers dynamic client registration (DCR) and uses a client ID metadata document (CIMD) only without a registration endpoint; dcr or cimd requires that method. An operator-configured client takes precedence.",
+          "enum": [
+            "auto",
+            "dcr",
+            "cimd"
+          ],
+          "title": "Client Registration",
+          "type": "string"
+        },
         "token_endpoint_auth_method": {
           "default": "none",
           "description": "OAuth token endpoint client authentication method",
@@ -4311,6 +4451,12 @@
           "title": "Allow Private Network",
           "type": "boolean"
         },
+        "allow_loopback": {
+          "default": false,
+          "description": "Let a remote server's URL reach loopback (localhost, *.localhost, 127.0.0.0/8, ::1), such as a local sidecar; private networks require a separate opt-in, and link-local and cloud metadata stay blocked",
+          "title": "Allow Loopback",
+          "type": "boolean"
+        },
         "headers": {
           "additionalProperties": {
             "type": "string"
@@ -4374,10 +4520,17 @@
           "type": "number"
         },
         "call_timeout_seconds": {
-          "default": 120.0,
+          "default": 300.0,
           "description": "Default call timeout",
           "exclusiveMinimum": 0,
           "title": "Call Timeout Seconds",
+          "type": "number"
+        },
+        "close_timeout_seconds": {
+          "default": 5.0,
+          "description": "Close timeout",
+          "exclusiveMinimum": 0,
+          "title": "Close Timeout Seconds",
           "type": "number"
         },
         "max_concurrent_calls": {
@@ -4415,6 +4568,12 @@
           "description": "Display name for the root Matrix Space when enabled",
           "title": "Name",
           "type": "string"
+        },
+        "include_personal_rooms": {
+          "default": false,
+          "description": "Show eligible personal rooms in the root Space. Space members can see room IDs but gain no access to messages.",
+          "title": "Include Personal Rooms",
+          "type": "boolean"
         }
       },
       "title": "MatrixSpaceConfig",
@@ -4536,15 +4695,26 @@
       "description": "Memory system configuration.",
       "properties": {
         "backend": {
-          "default": "mem0",
-          "description": "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), or 'none' (disabled memory)",
-          "enum": [
-            "mem0",
-            "file",
-            "none"
+          "anyOf": [
+            {
+              "enum": [
+                "mem0",
+                "file",
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "not": {
+                "const": "plugin:__headless__"
+              },
+              "pattern": "^plugin:[a-z0-9_-]+$",
+              "type": "string"
+            }
           ],
-          "title": "Backend",
-          "type": "string"
+          "default": "mem0",
+          "description": "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), or 'plugin:<name>' (enabled memory plugin)",
+          "title": "Backend"
         },
         "embedder": {
           "$ref": "#/$defs/_MemoryEmbedderConfig",
@@ -4889,7 +5059,7 @@
             }
           ],
           "default": null,
-          "description": "Actual provider context window size in tokens. MindRoom uses it for compaction summary input and as the default replay-planning window unless compaction.replay_window_tokens sets a smaller replay cap. An explicit compaction.model or compaction.fallback_model also needs its own context_window for summary generation. With compaction enabled, every model request of a reply is also checked against it, and the reply compacts when its next request would not fit",
+          "description": "Actual provider context window size in tokens. MindRoom uses it for compaction summary input and as the default replay-planning window unless compaction.replay_window_tokens sets a smaller replay cap. An explicit compaction.model also needs its own context_window for summary generation. With compaction enabled, every model request of a reply is also checked against it, and the reply compacts when its next request would not fit",
           "title": "Context Window"
         },
         "stream_idle_timeout_seconds": {
@@ -4932,7 +5102,7 @@
         },
         "fallbacks": {
           "default": [],
-          "description": "Names of other configured models to answer with, in order, when this model's provider cannot serve a request: a quota or usage limit, an outage after automatic retries, or missing or rejected credentials",
+          "description": "Names of other configured models to answer with, in order, when this model's provider cannot serve a request: a safeguard refusal, a quota or usage limit, an outage after automatic retries, or missing or rejected credentials",
           "items": {
             "type": "string"
           },
@@ -4990,6 +5160,15 @@
           "default": null,
           "description": "USD per million cache-write input tokens; unset uses the input price",
           "title": "Cache Write"
+        },
+        "tiers": {
+          "default": [],
+          "description": "Optional whole-request long-context prices",
+          "items": {
+            "$ref": "#/$defs/ModelPricingTier"
+          },
+          "title": "Tiers",
+          "type": "array"
         }
       },
       "required": [
@@ -4997,6 +5176,65 @@
         "output"
       ],
       "title": "ModelPricing",
+      "type": "object"
+    },
+    "ModelPricingTier": {
+      "additionalProperties": false,
+      "description": "Whole-request rates above an exclusive prompt token threshold.",
+      "properties": {
+        "input": {
+          "description": "USD per million uncached input tokens",
+          "minimum": 0,
+          "title": "Input",
+          "type": "number"
+        },
+        "output": {
+          "description": "USD per million output tokens, including reasoning tokens",
+          "minimum": 0,
+          "title": "Output",
+          "type": "number"
+        },
+        "cache_read": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "USD per million cache-read input tokens; unset uses the input price",
+          "title": "Cache Read"
+        },
+        "cache_write": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "USD per million cache-write input tokens; unset uses the input price",
+          "title": "Cache Write"
+        },
+        "above_input_tokens": {
+          "description": "Apply above this many prompt tokens, including cached input",
+          "exclusiveMinimum": 0,
+          "title": "Above Input Tokens",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input",
+        "output",
+        "above_input_tokens"
+      ],
+      "title": "ModelPricingTier",
       "type": "object"
     },
     "OpenAIDecisionsJudgmentConfig": {
@@ -5431,6 +5669,69 @@
         "path"
       ],
       "title": "PluginEntryConfig",
+      "type": "object"
+    },
+    "PostgresPoolConfig": {
+      "additionalProperties": false,
+      "description": "Connection pool sizing and timeouts for PostgreSQL stores.",
+      "properties": {
+        "min_size": {
+          "default": 0,
+          "description": "Minimum number of connections to keep open.",
+          "minimum": 0,
+          "title": "Min Size",
+          "type": "integer"
+        },
+        "max_size": {
+          "default": 8,
+          "description": "Maximum number of connections in the shared pool.",
+          "minimum": 1,
+          "title": "Max Size",
+          "type": "integer"
+        },
+        "connect_timeout_seconds": {
+          "default": 10.0,
+          "description": "Time limit for establishing a connection, rounded up to whole seconds.",
+          "exclusiveMinimum": 0,
+          "title": "Connect Timeout Seconds",
+          "type": "number"
+        },
+        "acquire_timeout_seconds": {
+          "default": 15.0,
+          "description": "Time limit for borrowing a connection from the pool.",
+          "exclusiveMinimum": 0,
+          "title": "Acquire Timeout Seconds",
+          "type": "number"
+        },
+        "max_idle_seconds": {
+          "default": 300.0,
+          "description": "How long surplus connections may remain idle.",
+          "exclusiveMinimum": 0,
+          "title": "Max Idle Seconds",
+          "type": "number"
+        },
+        "max_lifetime_seconds": {
+          "default": 3600.0,
+          "description": "How long a pooled connection may live before being replaced.",
+          "exclusiveMinimum": 0,
+          "title": "Max Lifetime Seconds",
+          "type": "number"
+        },
+        "statement_timeout_ms": {
+          "default": 30000,
+          "description": "Session statement time limit in milliseconds; zero leaves the server default in effect. For PgBouncer in transaction mode, set this to zero and configure the timeout on the PostgreSQL role.",
+          "minimum": 0,
+          "title": "Statement Timeout Ms",
+          "type": "integer"
+        },
+        "prepared_statements": {
+          "default": true,
+          "description": "Use automatic prepared statements; disable for poolers that do not support them.",
+          "title": "Prepared Statements",
+          "type": "boolean"
+        }
+      },
+      "title": "PostgresPoolConfig",
       "type": "object"
     },
     "PromptCacheKeepWarmConfig": {
@@ -5901,7 +6202,7 @@
         },
         "admins": {
           "default": [],
-          "description": "Matrix users granted administrator power in every managed room",
+          "description": "Matrix users granted administrator power in every managed room, the root Space, and the server emoji room",
           "items": {
             "type": "string"
           },
@@ -6014,7 +6315,7 @@
     },
     "SkillLearningConfig": {
       "additionalProperties": false,
-      "description": "Periodically review standalone agent conversations and maintain learned workspace skills.",
+      "description": "Review standalone agent conversations for durable improvements to learned workspace skills.",
       "properties": {
         "enabled": {
           "default": false,
@@ -6032,7 +6333,7 @@
             }
           ],
           "default": null,
-          "description": "Review model alias; defaults to the model of the reviewed response",
+          "description": "Editor model alias; defaults to the agent's resolved room or thread model",
           "title": "Model",
           "x-mindroom": {
             "reference": "model"
@@ -6040,14 +6341,55 @@
         },
         "review_interval": {
           "default": 10,
-          "description": "Model replies, counting each tool-calling step, between reviews of one conversation",
+          "deprecated": true,
+          "description": "Deprecated compatibility field; evidence-based skill learning ignores this value",
           "maximum": 1000,
           "minimum": 1,
           "title": "Review Interval",
           "type": "integer"
         },
+        "cooldown_seconds": {
+          "default": 1800,
+          "description": "Minimum seconds between review attempts in one conversation",
+          "maximum": 86400,
+          "minimum": 0,
+          "title": "Cooldown Seconds",
+          "type": "integer"
+        },
+        "triage_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional candidate-filter model alias; omit to review in one stage",
+          "title": "Triage Model",
+          "x-mindroom": {
+            "reference": "model"
+          }
+        },
+        "max_input_tokens": {
+          "default": 100000,
+          "description": "Aggregate input token budget for the editor",
+          "maximum": 600000,
+          "minimum": 4000,
+          "title": "Max Input Tokens",
+          "type": "integer"
+        },
+        "max_tool_calls": {
+          "default": 6,
+          "description": "Maximum tool calls per review",
+          "maximum": 32,
+          "minimum": 1,
+          "title": "Max Tool Calls",
+          "type": "integer"
+        },
         "timeout_seconds": {
-          "default": 120,
+          "default": 90,
           "description": "Maximum seconds per review",
           "maximum": 900,
           "minimum": 10,
@@ -6062,7 +6404,7 @@
         },
         "archive_after_days": {
           "default": 30,
-          "description": "Archive learned skills with no use, creation, or skill_manage edit for this many days; 0 keeps them indefinitely",
+          "description": "Archive learned skills this many days after creation or last use; 0 keeps them indefinitely",
           "maximum": 3650,
           "minimum": 0,
           "title": "Archive After Days",
@@ -6191,6 +6533,76 @@
         "model"
       ],
       "title": "SpeechServiceConfig",
+      "type": "object"
+    },
+    "StoreDatabaseConfig": {
+      "additionalProperties": false,
+      "description": "Backend selection and optional overrides for one store.",
+      "properties": {
+        "backend": {
+          "default": "sqlite",
+          "description": "Storage backend for this store.",
+          "enum": [
+            "sqlite",
+            "postgres"
+          ],
+          "title": "Backend",
+          "type": "string"
+        },
+        "database_url_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override the shared runtime variable name for the PostgreSQL connection URL.",
+          "title": "Database Url Env"
+        },
+        "postgres_schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Override the shared PostgreSQL schema for this store.",
+          "title": "Postgres Schema"
+        },
+        "pool": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PostgresPoolConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Replace the shared connection pool settings for this store."
+        },
+        "expected_generation": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Expected generation UUID for this PostgreSQL store.",
+          "title": "Expected Generation"
+        }
+      },
+      "title": "StoreDatabaseConfig",
       "type": "object"
     },
     "StreamingConfig": {
@@ -6437,6 +6849,20 @@
           "default": null,
           "description": "Maximum tool calls the team coordinator may execute in one turn, delegations included (per-team override)",
           "title": "Max Tool Calls Per Turn"
+        },
+        "max_model_calls_per_turn": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Maximum logical model requests started by the team leader per turn (per-team override)",
+          "title": "Max Model Calls Per Turn"
         }
       },
       "required": [
@@ -6638,7 +7064,7 @@
         },
         "max_reactive_triggers_per_owner": {
           "default": 50,
-          "description": "Maximum reactive trigger records one owner may create",
+          "description": "Maximum active (enabled, unexpired) reactive triggers per owner; terminal and expired rules are pruned automatically",
           "maximum": 1000,
           "minimum": 1,
           "title": "Max Reactive Triggers Per Owner",
@@ -7370,7 +7796,6 @@
         "cheap_model": null,
         "compaction": {
           "enabled": true,
-          "fallback_model": null,
           "idle": {
             "enabled": true,
             "idle_seconds": null,
@@ -7388,6 +7813,8 @@
         "num_history_messages": null,
         "max_tool_calls_from_history": null,
         "max_tool_calls_per_turn": 1000,
+        "max_automatic_wakes": 10,
+        "max_model_calls_per_turn": null,
         "show_tool_calls": true,
         "tool_trace_preview": {
           "max_arg_value_chars": 2000,
@@ -7414,6 +7841,7 @@
         },
         "thread_summary_passive": false,
         "thread_summary_model": null,
+        "composer_edit_model": null,
         "thread_summary_temperature": 0.2,
         "thread_summary_first_threshold": 1,
         "thread_summary_subsequent_interval": 4
@@ -7701,6 +8129,46 @@
       },
       "description": "Durable Matrix event-journal store"
     },
+    "database": {
+      "$ref": "#/$defs/DatabaseDefaultsConfig",
+      "default": {
+        "database_url_env": "MINDROOM_DATABASE_URL",
+        "postgres_schema": null,
+        "pool": {
+          "acquire_timeout_seconds": 15.0,
+          "connect_timeout_seconds": 10.0,
+          "max_idle_seconds": 300.0,
+          "max_lifetime_seconds": 3600.0,
+          "max_size": 8,
+          "min_size": 0,
+          "prepared_statements": true,
+          "statement_timeout_ms": 30000
+        }
+      },
+      "description": "Shared PostgreSQL defaults for session storage and workflow runs (not the event journal)"
+    },
+    "session_storage": {
+      "$ref": "#/$defs/StoreDatabaseConfig",
+      "default": {
+        "backend": "sqlite",
+        "database_url_env": null,
+        "postgres_schema": null,
+        "pool": null,
+        "expected_generation": null
+      },
+      "description": "Session storage database settings, pinned at startup"
+    },
+    "workflow_runs": {
+      "$ref": "#/$defs/StoreDatabaseConfig",
+      "default": {
+        "backend": "sqlite",
+        "database_url_env": null,
+        "postgres_schema": null,
+        "pool": null,
+        "expected_generation": null
+      },
+      "description": "Workflow run database settings, pinned at startup"
+    },
     "matrix_sync": {
       "$ref": "#/$defs/MatrixSyncConfig",
       "default": {
@@ -7756,7 +8224,8 @@
       "$ref": "#/$defs/MatrixSpaceConfig",
       "default": {
         "enabled": true,
-        "name": "MindRoom"
+        "name": "MindRoom",
+        "include_personal_rooms": false
       },
       "description": "Optional root Matrix Space for grouping managed rooms"
     },

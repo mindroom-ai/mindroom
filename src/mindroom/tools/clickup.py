@@ -11,6 +11,8 @@ from mindroom.tool_system.declarations import ConfigField, SetupType, ToolCatego
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tools.native_helpers import error_json, json_dumps, require_non_empty, safe_path_segment
 
+__all__ = ["clickup_tools"]
+
 _ReadAction = Literal["list_spaces", "list_lists", "list_tasks", "get_task"]
 _WriteAction = Literal["create_task", "update_task", "delete_task"]
 _CLICKUP_BASE_URL = "https://api.clickup.com/api/v2"

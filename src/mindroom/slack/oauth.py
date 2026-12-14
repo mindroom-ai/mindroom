@@ -31,9 +31,9 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.oauth.providers import OAuthClientConfig
 
-__all__ = ["SLACK_USER_SCOPES", "slack_oauth_provider"]
+__all__ = ["slack_oauth_provider"]
 
-SLACK_USER_SCOPES = (
+_SLACK_USER_SCOPES = (
     "search:read",
     "channels:history",
     "channels:read",
@@ -66,7 +66,7 @@ async def _slack_runtime_endpoints(provider: OAuthProvider, runtime_paths: Runti
 
     The lookup caches the bot's workspace, which the token parser compares every connecting account against.
     Running it here puts it before both the authorization URL and the code exchange.
-    Without a client nothing can connect, so status reports the missing client instead of checking the app.
+    Without a saved client, skip checking the app during Connect or token refresh.
     """
     endpoints = OAuthRuntimeEndpoints(
         authorization_url=provider.authorization_url,
@@ -140,7 +140,7 @@ def slack_oauth_provider() -> OAuthProvider:
         token_url="https://slack.com/api/oauth.v2.access",  # noqa: S106
         scopes=(),
         allow_empty_scopes=True,
-        extra_auth_params={"user_scope": ",".join(SLACK_USER_SCOPES)},
+        extra_auth_params={"user_scope": ",".join(_SLACK_USER_SCOPES)},
         credential_service="slack_oauth",
         tool_config_service="slack",
         client_config_services=("slack_oauth_client",),

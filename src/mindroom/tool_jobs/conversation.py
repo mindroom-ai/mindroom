@@ -6,21 +6,23 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND, is_automation_source_kind
+from mindroom.dispatch_source import is_automation_source_kind
 from mindroom.reply_lifecycle import SOURCES_PENDING_OUTCOMES, ReplyState
 from mindroom.reply_scope import current_span
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.conversation_key import ConversationKey
+from mindroom.tool_jobs.detached import current_detached_job_turn
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.legacy_source_turn import legacy_source_turn
 from mindroom.tool_jobs.runtime import (
     SOURCE_TURN_FIELDS,
     SOURCE_TURN_KEY,
-    get_background_runtime,
     job_turn_restrictions,
     job_visible_to_current_follow_up,
     validate_source_turn,
 )
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, with_derived_turn_restrictions
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import current_execution_identity, with_derived_turn_restrictions
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS, TurnRestrictions
 
@@ -28,6 +30,15 @@ if TYPE_CHECKING:
     from mindroom.event_journal.replies import ReplyStore
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+__all__ = [
+    "current_approval_wait_timeout",
+    "current_conversation",
+    "current_ended_jobs",
+    "current_source_turn",
+    "restored_job_context",
+    "unheld_jobs",
+]
 
 
 def current_source_turn() -> dict[str, Any] | None:
@@ -55,7 +66,13 @@ def restored_job_context(context: ToolRuntimeContext, job: BackgroundJob) -> Too
     ):
         restrictions = TurnRestrictions.combine((restrictions, UNATTENDED_TURN_RESTRICTIONS))
     return with_derived_turn_restrictions(
-        replace(context, membership_turn_id=job.source_event_id, source_kind=job.source_kind, **fields),
+        replace(
+            context,
+            membership_turn_id=job.source_event_id,
+            source_kind=job.source_kind,
+            silent=job.silent,
+            **fields,
+        ),
         restrictions,
     )
 
@@ -79,7 +96,7 @@ def current_conversation() -> tuple[ToolJobRuntime, ConversationKey] | None:
         room_id=context.room_id,
         thread_id=context.resolved_thread_id,
         requester_id=context.requester_id,
-        silent=context.source_kind == SILENT_SCHEDULE_SOURCE_KIND,
+        silent=context.silent,
     )
 
 
@@ -117,6 +134,11 @@ async def unheld_jobs(
 
 async def current_ended_jobs() -> tuple[BackgroundJob, ...]:
     """Return ended jobs this turn can announce or batch-collect, including its own."""
+    if (authority := get_detached_requester_context()) is not None and (
+        turn := current_detached_job_turn(authority.runtime_paths, current_execution_identity(), depth=0)
+    ) is not None:
+        runtime = turn.session.runtime
+        return () if runtime is None else await runtime.ended_for_owner(turn.session.lead)
     context = get_tool_runtime_context()
     current = current_conversation()
     if context is None or current is None:

@@ -7,11 +7,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from mindroom.constants import SUPPRESS_PUSH_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.thread_summary import schedule
 from mindroom.thread_summary.state import (
     THREAD_SUMMARY_MAX_LENGTH,
@@ -21,13 +21,27 @@ from mindroom.thread_summary.state import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Sequence
+
     import nio
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.provenance import OutboundProvenance
+
+__all__ = [
+    "ThreadSummaryWriteError",
+    "normalize_thread_summary_text",
+    "send_thread_summary_notice",
+    "send_welcome_thread_summary",
+    "set_initial_thread_summary",
+    "set_manual_thread_summary",
+    "summary_generated_at",
+    "validate_thread_summary_text",
+]
 
 logger = get_logger(__name__)
 _MARKDOWN_LINK_RE = re.compile(r"!\[([^\]]*)\]\([^)]+\)|\[([^\]]+)\]\([^)]+\)")
@@ -314,6 +328,7 @@ async def set_manual_thread_summary(
     entity_name: str,
     membership_index: AgentReplyMembershipIndex,
     pin: bool = True,
+    allows_history: Callable[[str, Sequence[ResolvedVisibleMessage]], Awaitable[bool]] | None = None,
 ) -> _ThreadSummaryWriteResult:
     """Write one validated manual summary for a canonical thread root.
 
@@ -333,6 +348,9 @@ async def set_manual_thread_summary(
             msg = "Failed to fetch thread history for the target thread."
             raise ThreadSummaryWriteError(msg) from exc
 
+        if allows_history is not None and not await allows_history(thread_id, thread_history):
+            msg = "Thread history is not fully visible to the requester."
+            raise ThreadSummaryWriteError(msg)
         state = current_thread_summary_from_history(
             client,
             room_id,

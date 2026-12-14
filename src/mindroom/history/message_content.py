@@ -14,6 +14,16 @@ if TYPE_CHECKING:
     from mindroom.llm.media import Audio, File, Image, Video
     from mindroom.llm.messages import Message
 
+__all__ = [
+    "has_in_turn_fallback",
+    "media_payload_snapshot",
+    "message_media_entries",
+    "project_history_media_for_replay",
+    "prune_in_turn_tool_images",
+    "render_message_content",
+    "with_tool_calls",
+]
+
 
 def has_in_turn_fallback(messages: Sequence[Message]) -> bool:
     """Return whether a fallback model already answered inside the current turn."""

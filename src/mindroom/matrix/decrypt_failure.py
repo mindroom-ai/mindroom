@@ -249,4 +249,8 @@ async def handle_decrypt_failure(
         raise RuntimeError(msg)
 
 
-__all__ = ["E2EEStats", "e2ee_stats", "handle_decrypt_failure"]
+__all__ = [
+    "E2EEStats",
+    "e2ee_stats",
+    "handle_decrypt_failure",
+]

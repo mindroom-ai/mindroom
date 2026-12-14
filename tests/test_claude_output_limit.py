@@ -12,7 +12,7 @@ import httpx2
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, OutputLimitPolicy
 from mindroom.ai import ai_response
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
 from mindroom.config.agent import AgentConfig
@@ -23,8 +23,9 @@ from mindroom.llm.messages import Message
 from mindroom.loop_hooks import _answer_tool_calls
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import bind_runtime_paths, make_turn_context, runtime_paths_for, test_runtime_paths
 from tests.providers.golden_support import httpx2_transport
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_mocks import make_turn_context
 from tests.tool_job_helpers import NewerMessageWaits
 
 if TYPE_CHECKING:
@@ -322,14 +323,14 @@ def test_each_run_gets_its_own_cut_off_retries() -> None:
 
     Two runs that share one model count their cut-offs apart, so neither spends the other's retries.
     """
-    first, second = output_limit_policy(), output_limit_policy()
+    first, second = OutputLimitPolicy().answer_tool_calls, OutputLimitPolicy().answer_tool_calls
     for _ in range(2):
         [result] = first([_cut_off_call()], "output_limit") or []
         assert (result.role, result.tool_call_id, result.tool_name, result.content, result.tool_call_error) == (
             "tool",
             "toolu_cut",
             "save_file",
-            CUT_OFF_TOOL_CALL_RESULT,
+            _CUT_OFF_TOOL_CALL_RESULT,
             True,
         )
         assert second([_cut_off_call()], "output_limit")
@@ -347,7 +348,10 @@ async def test_a_cut_off_response_after_the_pause_notice_ends_the_run() -> None:
     messages = [Message(role="user", content="Save the file.")]
     with queued_message_signal_context(NewerMessageWaits()):
         await queued_notice_after_tool_batch("Pause and answer the newer message.")(messages, ())
-        [result] = _answer_tool_calls()([*messages, _cut_off_call()], "output_limit") or []
+        [result] = (
+            _answer_tool_calls(OutputLimitPolicy().answer_tool_calls)([*messages, _cut_off_call()], "output_limit")
+            or []
+        )
     assert "newer message" in str(result.content)
     assert result.stop_after_tool_call
 

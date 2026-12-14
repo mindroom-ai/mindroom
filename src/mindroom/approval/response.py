@@ -15,12 +15,7 @@ from mindroom.approval.tool_approval import (
     toolkit_approval_alias,
 )
 from mindroom.delegation.state import member_slot_id, pending_call_slot
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalContinuation,
-    ApprovalDecision,
-    approval_arguments_digest,
-)
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.message_target import MessageTarget
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.events import tool_markers_match_trace
@@ -35,11 +30,23 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.event_journal.approval_store import ApprovalStore
     from mindroom.llm.runs import ToolExecution
     from mindroom.response_turn import PausedAttempt
     from mindroom.tool_approval_grants import ApprovalOperation
     from mindroom.tool_system.registry import ToolRegistry
+
+__all__ = [
+    "ApprovalPausePlan",
+    "continuation_response_kind",
+    "continuation_target",
+    "identify_approval_tools",
+    "plan_approval_calls",
+    "publish_generation",
+    "require_ordered_pause_presentation",
+    "timed_grant_operation",
+]
 
 
 @dataclass(frozen=True)
@@ -139,13 +146,16 @@ async def plan_approval_calls(
     tools = config_plugins(config, runtime_paths).tools
     decisions: dict[str, tuple[ApprovalDecision | None, float, bool, str | None]] = {}
     for tool, invoking_agent in identified:
+        toolkit_name = toolkit_owners.get((invoking_agent, tool.tool_name))
         requires_approval, timeout_seconds = await evaluate_tool_approval(
             config,
             runtime_paths,
             tool.tool_name,
             dict(tool.tool_args or {}),
             invoking_agent,
-            toolkit_approval_alias(config, tools, toolkit_owners.get((invoking_agent, tool.tool_name)), tool.tool_name),
+            toolkit_approval_alias(config, tools, toolkit_name, tool.tool_name),
+            requester_id=requester_id,
+            toolkit_name=toolkit_name,
         )
         tool_authored_confirmation = (
             tool.requires_confirmation is True and tool.approval_type != POLICY_CONFIRMATION_APPROVAL_TYPE
@@ -204,6 +214,8 @@ def timed_grant_operation(
     *,
     runtime_paths: RuntimePaths | None = None,
     tools: ToolRegistry | None = None,
+    agent_name: str | None = None,
+    requester_id: str | None = None,
 ) -> ApprovalOperation | None:
     """Return the operation a timed approval of this call covers; a tool's own confirmation is approved only once."""
     if tool.approval_type != POLICY_CONFIRMATION_APPROVAL_TYPE:
@@ -217,6 +229,9 @@ def timed_grant_operation(
         dict(tool.tool_args or {}),
         tools=resolved_tools,
         toolkit_name=call.toolkit_name,
+        runtime_paths=runtime_paths,
+        agent_name=agent_name,
+        requester_id=requester_id,
     )
 
 
@@ -256,7 +271,15 @@ async def _publish_cards(
             expires_at_ns=call.expires_at_ns,
             agent_name=call.invoking_agent,
             thread_id=target.resolved_thread_id,
-            grant_operation=timed_grant_operation(config, tool, call, tools=tools),
+            grant_operation=timed_grant_operation(
+                config,
+                tool,
+                call,
+                runtime_paths=runtime_paths,
+                tools=tools,
+                agent_name=call.invoking_agent,
+                requester_id=continuation.requester_id,
+            ),
             explicit_confirmation=tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
         )
         if card is None:

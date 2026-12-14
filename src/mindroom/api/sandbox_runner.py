@@ -35,6 +35,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, ValidationError
 
 from mindroom import constants, yaml_io
+from mindroom.agent_activity.classify import native_tool_reported_error
 from mindroom.api import (
     sandbox_env_assembly,
     sandbox_exec,
@@ -57,17 +58,20 @@ from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.config.yaml_includes import load_yaml_config_source
+from mindroom.constants import EXECUTION_ENV_TOOL_NAMES
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager, load_scoped_credentials
 from mindroom.file_access import agent_file_access
 from mindroom.logging_config import get_logger
 from mindroom.media_delivery import view_agent_image
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.runtime_env_policy import (
+    CONTROL_STATE_PATH_ENV,
     CREDENTIALS_ENCRYPTION_KEY_ENV,
     KUBERNETES_POD_LIMIT_ENV_NAMES,
     SANDBOX_RUNTIME_ENV_BY_KEY,
     SANDBOX_STARTUP_MANIFEST_PATH_ENV,
     sandbox_runner_startup_process_env,
+    scrub_active_service_venv_path,
     strip_authenticated_proxy_env,
 )
 from mindroom.runtime_resolution import resolve_agent_runtime
@@ -80,24 +84,13 @@ from mindroom.shell.streaming import CommandStdin, stream_command
 from mindroom.terminal.session import SupportsTerminalLaunch, TerminalError, TerminalLaunch
 from mindroom.timing import elapsed_ms_between, elapsed_ms_since
 from mindroom.tool_jobs.control import JobControl, job_control_context, job_owns_execution
-from mindroom.tool_system.catalog import (
-    ToolConfigOverrideError,
-    ToolInitOverrideError,
-    ToolManagedInitArg,
-    ToolMetadata,
-    ToolValidationInfo,
-    deserialize_tool_validation_snapshot,
-    get_tool_by_name,
-    safe_tool_init_override_fields,
-    sanitize_tool_init_overrides,
-    validate_authored_tool_entry_overrides,
-)
+from mindroom.tool_system.declarations import ToolManagedInitArg, ToolMetadata, ToolValidationInfo
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.media_transport import encode_media_result
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import (
-    OUTPUT_PATH_ARGUMENT,
     ToolOutputFilePolicy,
-    normalize_output_path_argument,
+    saved_output_envelope,
     validate_output_path,
     validate_output_path_syntax,
     write_bytes_to_output_path,
@@ -113,12 +106,27 @@ from mindroom.tool_system.progress import (
     track_tool_output_writes,
 )
 from mindroom.tool_system.registry import ToolRegistry, builtin_tool_registry
-from mindroom.tool_system.sandbox_proxy import decode_attachment_save_bytes, to_json_compatible
+from mindroom.tool_system.sandbox_proxy import decode_attachment_save_bytes
+from mindroom.tool_system.settings import (
+    ToolConfigOverrideError,
+    ToolInitOverrideError,
+    deserialize_tool_validation_snapshot,
+    safe_tool_init_override_fields,
+    sanitize_tool_init_overrides,
+    validate_authored_tool_entry_overrides,
+)
 from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import (
+    NATIVE_TOOL_FAILURE_METADATA,
+    OUTPUT_PATH_ARGUMENT,
+    ToolOutcome,
+    ToolValue,
+    normalize_output_path_argument,
+    observe_raw_tool_result,
+)
 from mindroom.tool_system.toolkits import requires_connect, toolkit_function
 from mindroom.tool_system.worker_media import serialize_worker_tool_result
-from mindroom.tool_system.worker_proxy_client import EXECUTE_KEEPALIVE_SECONDS
+from mindroom.tool_system.worker_proxy_client import EXECUTE_KEEPALIVE_SECONDS, to_json_compatible
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     WorkerScope,
@@ -167,6 +175,36 @@ if TYPE_CHECKING:
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.worker_computer.protocol import BrowserSession
     from mindroom.workers.backends.local import LocalWorkerStatePaths
+
+__all__ = [
+    "PreparedSandboxRunnerExecuteRequest",
+    "app_runner_token",
+    "app_runtime_config",
+    "app_runtime_paths",
+    "app_sandbox_mount",
+    "cancel_tool_call",
+    "cleanup_idle_workers",
+    "close_inprocess_shell_scopes",
+    "create_credential_lease",
+    "execute_tool_call",
+    "initialize_sandbox_runner_app",
+    "kill_shell_scope",
+    "list_workers",
+    "load_config_from_startup_runtime",
+    "prepare_route",
+    "prepare_terminal_launch",
+    "request_runtime_config",
+    "require_non_root_dedicated_worker",
+    "resolve_script_state_workspace",
+    "router",
+    "save_attachment_to_worker",
+    "start_eager_worker_setup",
+    "startup_runner_token_from_env",
+    "startup_sandbox_mount_from_env",
+    "validate_runner_token",
+    "view_file_in_worker",
+    "write_command_stdin",
+]
 
 logger = get_logger(__name__)
 
@@ -258,7 +296,7 @@ def _committed_startup_runtime_paths(startup_runtime_paths: RuntimePaths) -> Run
     # Runners never use the credential encryption key, so scrub one passed against the docs before tool code runs.
     _startup_secret_from_env(CREDENTIALS_ENCRYPTION_KEY_ENV)
     process_env = dict(startup_runtime_paths.process_env)
-    process_env.pop(constants.CONTROL_STATE_PATH_ENV, None)
+    process_env.pop(CONTROL_STATE_PATH_ENV, None)
     # Every runner is in runner mode, which keeps the primary's environment-declared credentials out of it.
     runner_mode = {SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]: "true"}
     if sandbox_exec.runner_uses_dedicated_worker(startup_runtime_paths):
@@ -287,10 +325,10 @@ def _committed_startup_runtime_paths(startup_runtime_paths: RuntimePaths) -> Run
         process_env=process_env,
     )
     resolved_process_env = {**resolved_runtime_paths.process_env, **runner_mode}
-    resolved_process_env.pop(constants.CONTROL_STATE_PATH_ENV, None)
+    resolved_process_env.pop(CONTROL_STATE_PATH_ENV, None)
     env_file_values = dict(startup_runtime_paths.env_file_values)
     env_file_values.update(resolved_runtime_paths.env_file_values)
-    env_file_values.pop(constants.CONTROL_STATE_PATH_ENV, None)
+    env_file_values.pop(CONTROL_STATE_PATH_ENV, None)
     return constants.RuntimePaths(
         config_path=resolved_runtime_paths.config_path,
         config_dir=resolved_runtime_paths.config_dir,
@@ -402,7 +440,7 @@ def _config_with_available_plugins(
             continue
 
         try:
-            plugin_root = plugin_imports._resolve_plugin_root(plugin_entry.path, runtime_paths)
+            plugin_root = plugin_imports.resolve_plugin_root(plugin_entry.path, runtime_paths)
         except Exception:
             skipped_plugin_paths.append(plugin_entry.path)
             continue
@@ -597,7 +635,7 @@ def _request_runtime_overrides(call: _ExecuteCall) -> dict[str, object]:
 def _subprocess_credential_overrides(call: _ExecuteCall) -> dict[str, Any]:
     """Preload persisted execution-tool config before serializing a keyless child runtime."""
     request, route = call.request, call.route
-    if request.tool_name not in sandbox_exec.EXECUTION_ENV_TOOL_NAMES:
+    if request.tool_name not in EXECUTION_ENV_TOOL_NAMES:
         return call.credential_overrides
     if sandbox_exec.runner_uses_dedicated_worker(route.runtime_paths):
         return call.credential_overrides
@@ -1197,7 +1235,7 @@ def _prepared_shell_execution_env(
         prepend_entries=(str(prepared.paths.venv_dir / "bin"),),
     )
     if worker_path is not None:
-        worker_execution_env["PATH"] = worker_path
+        worker_execution_env["PATH"] = scrub_active_service_venv_path(worker_path)
     return worker_execution_env
 
 
@@ -1236,7 +1274,7 @@ def _prepare_execute_request(call: _ExecuteCall) -> _PreparedSandboxRequestConte
     call_environment.update(dict.fromkeys(removed_names))
     try:
         trusted_overlay = sandbox_env_assembly.build_request_execution_env(
-            request_workspace=route.workspace if request.tool_name in sandbox_exec.EXECUTION_ENV_TOOL_NAMES else None,
+            request_workspace=route.workspace if request.tool_name in EXECUTION_ENV_TOOL_NAMES else None,
             prepared=prepared,
             execution_env=execution_env,
             sandbox=request.sandbox,
@@ -1247,7 +1285,7 @@ def _prepare_execute_request(call: _ExecuteCall) -> _PreparedSandboxRequestConte
     effective_runtime_paths = sandbox_exec.tool_runtime_paths_with_request_env(
         runtime_paths,
         execution_env,
-        include_base_execution_env=request.tool_name not in sandbox_exec.EXECUTION_ENV_TOOL_NAMES,
+        include_base_execution_env=request.tool_name not in EXECUTION_ENV_TOOL_NAMES,
         trusted_env_overlay=trusted_overlay,
         sandbox=request.sandbox,
     )
@@ -1381,12 +1419,41 @@ def _resolve_prepared_entrypoint(
     return execution_identity, toolkit, entrypoint
 
 
+def _redirected_failure_metadata(
+    metadata: dict[str, object] | None,
+    result: object,
+    *,
+    native_failure: bool,
+) -> dict[str, object]:
+    """Keep only the worker's audit signal, not one reported by a tool as structured metadata."""
+    metadata = metadata or {}
+    metadata.pop(NATIVE_TOOL_FAILURE_METADATA, None)
+    if native_failure and saved_output_envelope(result) is not None:
+        metadata[NATIVE_TOOL_FAILURE_METADATA] = True
+    return metadata
+
+
 async def _invoke_resolved_entrypoint(
     prepared: PreparedSandboxRunnerExecuteRequest,
     execution_identity: ToolExecutionIdentity | None,
     toolkit: Toolkit,
     entrypoint: Callable[..., object],
 ) -> ExecuteResponse:
+    native_failure = False
+
+    def observe_native_failure(result: object) -> None:
+        nonlocal native_failure
+        native_failure = native_tool_reported_error(
+            (prepared.tool_name, prepared.function_name),
+            result.content if isinstance(result, ToolValue) else result,
+            is_builtin=True,
+            registered_toolkit=prepared.tool_name,
+            failure_type=toolkit.audit_failure_type,
+        )
+
+    can_redirect_builtin = (
+        prepared.tool_output_workspace_root is not None and prepared.tool_name in builtin_tool_registry().entries
+    )
     with bind_detached_execution_identity(execution_identity):
         try:
             call_environment = ToolEnvironment(
@@ -1397,6 +1464,7 @@ async def _invoke_resolved_entrypoint(
             with (
                 collected_tool_environment(call_environment),
                 structured as metadata,
+                observe_raw_tool_result(observe_native_failure if can_redirect_builtin else None),
                 track_tool_output_writes(enabled=prepared.track_output_writes) as output_writes,
             ):
                 result = await _run_toolkit_entrypoint(toolkit, entrypoint, prepared.args, prepared.kwargs)
@@ -1428,8 +1496,9 @@ async def _invoke_resolved_entrypoint(
                 failure_kind="tool",
             )
 
+    metadata = _redirected_failure_metadata(metadata, result, native_failure=native_failure and not is_error)
     if prepared.track_output_writes:
-        metadata = {**(metadata or {}), OUTPUT_WRITE_STARTED: output_writes.started}
+        metadata[OUTPUT_WRITE_STARTED] = output_writes.started
     return ExecuteResponse(
         ok=True,
         result=result,
@@ -1736,7 +1805,7 @@ def _execute_request_forkserver(
     """
     started_at = time.monotonic()
 
-    def execute(forkserver: sandbox_forkserver._SandboxForkserver) -> subprocess.CompletedProcess[str]:
+    def execute(forkserver: sandbox_forkserver.SandboxForkserver) -> subprocess.CompletedProcess[str]:
         spent = time.monotonic() - started_at
         return forkserver.execute(
             python_executable=subprocess_context.python_executable,
@@ -2218,7 +2287,7 @@ def _validated_execute_request(request: ExecuteRequest, *, tool_metadata: Mappin
             )
         except ToolConfigOverrideError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if request.execution_env and request.tool_name not in sandbox_exec.EXECUTION_ENV_TOOL_NAMES:
+    if request.execution_env and request.tool_name not in EXECUTION_ENV_TOOL_NAMES:
         raise HTTPException(status_code=400, detail="execution_env is only supported for execution tools.")
     if request.extra_env_passthrough is not None and request.tool_name != "shell":
         raise HTTPException(status_code=400, detail="extra_env_passthrough is only supported for shell.")

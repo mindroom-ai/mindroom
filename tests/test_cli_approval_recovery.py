@@ -28,35 +28,37 @@ from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.minimal_agent import prepare_minimal_catalog
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL, RELOAD_STOPPED, CliAuthenticationError, TurnToolRegistry
+from mindroom.agent_cli.shell_access import agent_cli_shell_env
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_loop.tools import PlannedCall, dispatch_tool_calls
-from mindroom.ai_run_metadata import with_prior_usage
+from mindroom.ai import stream_agent_response as ai_stream_agent_response
 from mindroom.approval import execution as approval_execution
 from mindroom.approval import tool_owners as approval_tools
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.approval.response import require_ordered_pause_presentation
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.config.models import CompactionConfig, ModelConfig
-from mindroom.constants import AI_RUN_METADATA_KEY
+from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.delegation.cost import SubagentCost
 from mindroom.dispatch_source import ScheduledHistoryBudget
-from mindroom.event_journal import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
+from mindroom.history.conversation_text import is_draft_run
 from mindroom.history.storage import read_fold_basis, update_pruned_tool_outputs
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
+from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.llm.events import ToolCallOrigin
 from mindroom.llm.media import Audio, Image
-from mindroom.llm.messages import Message, MessageMeta, is_continuation_notice, system_text
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message, is_continuation_notice, system_text
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
-from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.llm.usage import ProviderCall, RunMetrics
 from mindroom.matrix.users import AgentMatrixUser
-from mindroom.media_inputs import MediaInputs
 from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import (
     OwnerRun,
@@ -66,6 +68,8 @@ from mindroom.owner_run_options import (
     restore_owner_run,
 )
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
+from mindroom.providers.identity import model_identity
+from mindroom.reply_scope import current_span
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import (
     CompletedApprovalRun,
@@ -75,22 +79,26 @@ from mindroom.response_turn import (
     TurnResume,
     apply_exact_approval_decisions,
 )
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.run_storage import RunStorage
+from mindroom.run_telemetry import TurnTelemetry
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_session_storage
 from mindroom.session_storage.store import persist_to
 from mindroom.session_storage.summary_rows import append_summary
 from mindroom.session_storage.types import ConversationSession
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
-from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_call, current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.events import CollectedStreamPresentation
-from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
 from mindroom.turn_origin import TurnIntent
+from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
+from mindroom.usage.turn import with_prior_usage
 from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import (
     RECEIPT_CALLS,
@@ -102,18 +110,10 @@ from tests.approval_continuation_helpers import (
     resumed_approval,
 )
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    install_model_providers,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    message_origin,
-    stored_session_state,
-    unwrap_extracted_collaborator,
-)
 from tests.delegation_helpers import ScriptedAgents, default_delegation_executor
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
+from tests.goal_helpers import goal_context
 from tests.history_helpers import SummaryCalls, store_fold
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
@@ -126,9 +126,16 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     settled_receipt,
     shell_cli_owner,
 )
-from tests.reply_span_helpers import response_span
+from tests.providers.golden_support import pipeline_provider
+from tests.reply_span_helpers import reply_span, response_span
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _bot
+from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.support.common import TEST_PASSWORD
+from tests.support.sessions import stored_session_state
+from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin
+from tests.support.turn_mocks import install_model_providers
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.turn_model_helpers import turn_model
 
@@ -137,7 +144,8 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.main import Config
-    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_origin import TurnOrigin
@@ -179,12 +187,18 @@ def _with_toolkit(build: AgentBuild, toolkit: AdaptedToolkit) -> AgentBuild:
     return replace(build, spec=replace(build.spec, toolkits=(*build.spec.toolkits, authored)))
 
 
-def _saved(store: ConversationStore, session_id: str, record: RunRecord) -> tuple[RunRecord, ConversationSession]:
-    """Store ``record`` as the run an approval paused in, and return it with its session as recovery reads them."""
+def _saved(
+    store: ConversationStore,
+    session_id: str,
+    record: RunRecord,
+    *,
+    record_usage: bool = False,
+) -> tuple[RunRecord, ConversationSession]:
+    """Store ``record`` and return it with its session as recovery reads them."""
     store.save_run(
         ConversationSession(session_id=session_id, kind="agent", owner_id="helper"),
         record,
-        record_usage=False,
+        record_usage=record_usage,
     )
     session = store.load_session(session_id)
     persisted = store.get_run(record.run_id)
@@ -298,7 +312,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
     model = ScriptedModel([answer("Recovered with knowledge.")])
     install_model_providers(monkeypatch, {"default": model})
     resumed_counts = []
-    real_shell_env = response_owner.agent_cli_shell_env
+    real_shell_env = agent_cli_shell_env
 
     def shell_env(config, runtime_paths, agent_name, token, *, headless_base_url=None):
         # The resumed response issues its grant with the remaining continuation budget.
@@ -383,7 +397,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
     )
     execution = _approval_execution(tmp_path, runtime, monkeypatch, knowledge)
     run_ids = []
-    stream_agent_response = approval_execution.stream_agent_response
+    stream_agent_response = ai_stream_agent_response
     monkeypatch.setattr(
         approval_execution,
         "stream_agent_response",
@@ -433,6 +447,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
 async def test_a_recovered_call_s_follow_up_publishes_the_usage_its_turn_spent_before_the_pause(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    journal_store: EventJournalStore,
 ) -> None:
     """The follow-up turn of a call recovered after a restart publishes the attempts its turn spent before the pause.
 
@@ -441,10 +456,42 @@ async def test_a_recovered_call_s_follow_up_publishes_the_usage_its_turn_spent_b
     """
     runtime = _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell", "thread_model"])
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
-    identity = runtime.execution_identity
-    install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Recovered.", usage(30, 3))])})
-    store = create_session_storage("helper", runtime.config, runtime.runtime_paths, identity)
-    spent = RunMetrics(tokens=TokenCounts(input_tokens=100, output_tokens=5))
+    configured = runtime.config.models["default"]
+    configured.pricing = ModelPricing(
+        input=1,
+        output=0,
+        tiers=[ModelPricingTier(above_input_tokens=100_000, input=10, output=0)],
+    )
+    model = model_identity(configured)
+    provisional = []
+
+    async def snapshot_before_answer() -> None:
+        span = current_span()
+        assert span is not None
+        provisional.append(span.ai_run_progress.payload())
+
+    provider = ScriptedModel([[Await(snapshot_before_answer), *answer("Recovered.", usage(30, 3))]], identity=model)
+    install_model_providers(monkeypatch, {"default": pipeline_provider(provider)})
+    store = create_session_storage("helper", runtime.config, runtime.runtime_paths, runtime.execution_identity)
+    spent = RunMetrics()
+    spent.add(usage(100, 5), model_id=model.id, provider=model.provider)
+    paused_usage = usage(120_000, 1)
+    paused_metrics = RunMetrics()
+    paused_metrics.add(paused_usage, model_id=model.id, provider=model.provider)
+    _saved(
+        store,
+        runtime.session_id,
+        RunRecord(
+            run_id="run-1",
+            session_id=runtime.session_id,
+            agent_id="helper",
+            status=RunStatus.completed,
+            model=model.id,
+            model_provider=model.provider,
+            metrics=spent,
+        ),
+        record_usage=True,
+    )
     _saved(
         store,
         runtime.session_id,
@@ -453,6 +500,21 @@ async def test_a_recovered_call_s_follow_up_publishes_the_usage_its_turn_spent_b
             session_id=runtime.session_id,
             agent_id="helper",
             status=RunStatus.cancelled,
+            model=model.id,
+            model_provider=model.provider,
+            metrics=paused_metrics,
+            provider_calls=[
+                ProviderCall(
+                    provider_attempt_id="paused-call",
+                    provider=model.provider,
+                    model_id=model.id,
+                    run_id="saved-run",
+                    started_at=100,
+                    duration_ms=1,
+                    outcome="completed",
+                    tokens=paused_usage.tokens,
+                ),
+            ],
             metadata=with_prior_usage({"agent_mode": "minimal"}, {"run-1": spent}),
             messages=[Message(role="user", content="Switch, then answer")],
         ),
@@ -502,20 +564,34 @@ async def test_a_recovered_call_s_follow_up_publishes_the_usage_its_turn_spent_b
     execution = _approval_execution(tmp_path, runtime, monkeypatch, _knowledge([]))
 
     with approval_receipt_context(RECEIPT_CALLS, run_id=continuation.run_id):
-        result = await execution.continue_run(
-            continuation,
-            paused_answer=PausedAnswer(),
-            tool_context=runtime,
-            tool_trace_collector=[],
-            quiet=False,
-            progress=None,
-            system_enrichment_items=(),
-        )
+        async with reply_span(
+            journal_store.principal("helper"),
+            source_event_id=runtime.reply_to_event_id,
+            room_id=runtime.room_id,
+            thread_id=runtime.thread_id,
+            entity_name="helper",
+        ):
+            result = await execution.continue_run(
+                continuation,
+                paused_answer=PausedAnswer(),
+                tool_context=runtime,
+                tool_trace_collector=[],
+                quiet=False,
+                progress=None,
+                system_enrichment_items=(),
+                turn_recorder=TurnRecorder(telemetry=TurnTelemetry(runtime.config, "default", None)),
+            )
 
     assert isinstance(result, CompletedApprovalRun)
     assert "Recovered." in result.response_text
-    published = result.metadata_content[AI_RUN_METADATA_KEY]["usage"]
-    assert (published["input_tokens"], published["output_tokens"]) == (130, 8)
+    [live] = provisional
+    assert live is not None
+    assert live["cost"] == {"usd": "1.2001"}
+    assert "cost_unknown" not in live
+    published = result.metadata_content[AI_RUN_METADATA_KEY]
+    assert (published["usage"]["input_tokens"], published["usage"]["output_tokens"]) == (120_130, 9)
+    assert published["cost"] == {"usd": "1.20013"}
+    assert "cost_unknown" not in published
 
 
 @pytest.mark.asyncio
@@ -590,7 +666,15 @@ DENIED_WITHOUT_A_REASON = (False, None, "Not approved by requester")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("approved", "reason", "denial"), [APPROVED, DENIED, DENIED_WITHOUT_A_REASON])
+@pytest.mark.parametrize(
+    ("approved", "reason", "denial", "no_tools"),
+    [
+        (*APPROVED, False),
+        (*DENIED, False),
+        (*DENIED_WITHOUT_A_REASON, False),
+        pytest.param(True, None, NO_TOOLS_DENIAL_MESSAGE, True, id="approved-but-no-tools"),
+    ],
+)
 @pytest.mark.parametrize("control", [None, "after-toolcall", "next-turn", "invalid"])
 async def test_restart_resolves_hidden_call_and_never_replays_parent(
     tmp_path: Path,
@@ -599,6 +683,8 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
     reason: str | None,
     denial: str | None,
     control: str | None,
+    *,
+    no_tools: bool,
 ) -> None:
     """Real prepared execution keeps arguments, while normal response gets an honest notice."""
     effects = []
@@ -621,6 +707,10 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
 
     name = "thread_model" if control else "action"
     runtime = _helper_runtime(tmp_path, tools=["shell"])
+    catalog = AsyncMock(side_effect=AssertionError("Must not prepare CLI tools during a no-tools recovery"))
+    if no_tools:
+        runtime = replace(runtime, turn_restrictions=TurnRestrictions(no_tools=True))
+        monkeypatch.setattr(cli_approval_recovery, "prepare_minimal_catalog", catalog)
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     build = _with_toolkit(
         _minimal_build(runtime),
@@ -722,7 +812,6 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
             paused_answer=PausedAnswer(text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
             tool_trace_collector=[],
-            refresh_scheduler=None,
             authorize=authorize,
             progress=publish,
         )
@@ -730,15 +819,18 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
     assert follow_up.ctx.prompt_meta.runtime_event is None
     # The turn after the recovered call answers the event its tools answer, which a routed turn's source is not.
     assert follow_up.ctx.reply_to_event_id == runtime.reply_to_event_id != continuation.source_event_ids[0]
-    if control == "after-toolcall" and approved:
-        assert follow_up.reusable_build is None
+    executed = approved and not no_tools
+    if no_tools:
+        catalog.assert_not_called()
+    if control == "after-toolcall" and executed:
+        assert follow_up.ctx.reusable_build is None
         assert follow_up.ctx.active_model_name == "new-model"
-        assert "SYSTEM NOTICE" in follow_up.prompt
-        assert continuation.request_body in follow_up.prompt
+        assert "SYSTEM NOTICE" in follow_up.ctx.prompt
+        assert continuation.request_body in follow_up.ctx.prompt
     else:
         # Any other call's result reaches the follow-up turn on its build through the recovery notice below.
-        assert follow_up.reusable_build is build
-        assert follow_up.prompt == continuation.request_body
+        assert follow_up.ctx.reusable_build is build
+        assert follow_up.ctx.prompt == continuation.request_body
     has_folded_wake.assert_not_called()
     trace = follow_up.presentation.tool_trace
     assert len(trace) == 1
@@ -754,17 +846,20 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
         "actions",
     )
     assert "⏳" not in follow_up.presentation.final_text()
-    if not approved:
+    if not executed:
         assert trace[0].result_preview == denial
     else:
         # The hidden call's own start and completion reach the continued reply live.
         assert published[-1].tool_trace[0].type == "tool_call_completed"
-    assert effects == (["exact\nargument"] if approved else [])
+    assert effects == (["exact\nargument"] if executed else [])
     notice = follow_up.ctx.transient_enrichment_items[0].text
     assert "interrupted" in notice
-    assert ((control_result if control else "action result") if approved else denial) in notice
+    assert ((control_result if control else "action result") if executed else denial) in notice
     saved = store.get_run("run")
     assert saved is not None
+    assert is_draft_run(saved) is no_tools
+    assert is_draft_run(replace(persisted, metadata=follow_up.ctx.matrix_run_metadata)) is no_tools
+    assert persisted.metadata == {"source": "original"}
     assert saved.metadata["mindroom_replay_state"] == "interrupted"
     assert all(not message.tool_calls for message in saved.messages)
     assert saved.messages[0].role == "user"
@@ -772,8 +867,8 @@ async def test_restart_resolves_hidden_call_and_never_replays_parent(
     replayed = saved.messages[-1].get_content_string()
     assert "turn stopped before completion" in replayed
     # Later turns see the recovered call whole, as the tool got and returned it.
-    outcome, result_kind = ("finished", "output") if approved else ("failed", "error")
-    recovered = (control_result if control else "action result: " + "x" * 600) if approved else denial
+    outcome, result_kind = ("finished", "output") if executed else ("failed", "error")
+    recovered = (control_result if control else "action result: " + "x" * 600) if executed else denial
     arguments = json.dumps({"value": "exact\nargument"})
     assert (
         f"- The `{name}` tool {outcome} with input {arguments} and {result_kind} {json.dumps(recovered)}." in replayed
@@ -867,7 +962,6 @@ async def test_a_later_save_of_the_recovered_session_keeps_the_state_the_recover
             paused_answer=PausedAnswer(text="", tool_trace=()),
             runtime_context=runtime,
             tool_trace_collector=[],
-            refresh_scheduler=None,
             authorize=authorize,
             progress=None,
         )
@@ -956,7 +1050,6 @@ async def test_restart_settles_outer_bash_approval_without_running_it(
             paused_answer=PausedAnswer(text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
             tool_trace_collector=[],
-            refresh_scheduler=None,
             authorize=AsyncMock(),
             progress=None,
         )
@@ -1049,7 +1142,6 @@ async def test_a_recovered_approval_keeps_the_thread_messages_its_paused_turn_re
             paused_answer=PausedAnswer(text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
             tool_trace_collector=[],
-            refresh_scheduler=None,
             authorize=AsyncMock(),
             progress=None,
         )
@@ -1148,7 +1240,6 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
             paused_answer=PausedAnswer(text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
             tool_trace_collector=[],
-            refresh_scheduler=None,
             authorize=AsyncMock(),
             progress=None,
         )
@@ -1164,8 +1255,8 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
     assert "nested tool output" not in saved
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in saved
     assert isinstance(follow_up, cli_approval_recovery.CliFollowUpTurn)
-    assert follow_up.prompt.startswith("[SYSTEM NOTICE - CLI APPROVAL RECOVERY]")
-    assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in follow_up.prompt
+    assert follow_up.ctx.prompt.startswith("[SYSTEM NOTICE - CLI APPROVAL RECOVERY]")
+    assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in follow_up.ctx.prompt
 
 
 @pytest.mark.asyncio
@@ -1266,7 +1357,6 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
                 paused_answer=paused_answer,
                 runtime_context=runtime,
                 tool_trace_collector=[],
-                refresh_scheduler=None,
                 authorize=AsyncMock(),
                 progress=None,
                 run_child=ai.run_delegated_child_response,
@@ -1308,7 +1398,7 @@ async def test_recovered_hidden_delegation_keeps_a_new_anchor_for_a_reused_call_
     ]
     written, denied = completed_trace
     assert written.result_preview is not None
-    assert written.result_preview.startswith("First written")
+    assert json.loads(written.result_preview)["result"] == "First written"
     assert written.is_error is False
     assert (denied.result_preview, denied.is_error) == ("Delegation denied by requester; child was not executed.", True)
     assert len(writer.requests) == 1
@@ -1384,7 +1474,8 @@ async def _checkpointed_batch(
     saved_session = store.load_session(runtime.session_id)
     assert isinstance(persisted, RunRecord)
     assert saved_session is not None
-    assert restore_owner_run(persisted) == (replace(owner, fulfilled=goal == "completed") if owner else None)
+    expected = replace(owner, fulfilled=True) if owner and goal == "completed" else owner
+    assert restore_owner_run(persisted) == expected
     if completed_receipt is not None:
         receipt = next(message for message in persisted.messages if message.tool_call_id == "goal-receipt")
         assert receipt.to_dict() == completed_receipt.to_dict()
@@ -1479,7 +1570,9 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
             shell_tokens.append(token)
         if nested == "reload":
             # The config reloads while the recovered command runs, before its CLI call.
-            reloaded.append(runtime.config.model_copy(update={"timezone": "Europe/Amsterdam"}))
+            updated = runtime.config.model_copy(deep=True)
+            updated.defaults.file_access = "unrestricted"
+            reloaded.append(updated)
         if nested:
             owner = shell_cli_owner(registry)
             queued = await owner.operation(
@@ -1630,14 +1723,14 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     provider = ScriptedProvider(steps=[*steps, "finished"])
     provider.install(monkeypatch)
     build = _with_toolkit(
-        _minimal_build(runtime, owner_tool_offers=resolve_owner_run(record=persisted).owner_tool_offers),
+        _minimal_build(runtime, owner_tool_offers=resolve_owner_run(restore_owner_run(persisted)).owner_tool_offers),
         media_toolkit,
     )
 
     def check_follow_up(follow_up: cli_approval_recovery.CliFollowUpTurn) -> None:
         assert follow_up.ctx.agent_mode == "minimal"
         assert follow_up.ctx.owner_run == owner
-        assert follow_up.delegation_depth == delegation_depth
+        assert follow_up.ctx.delegation_depth == delegation_depth
         trace = follow_up.presentation.tool_trace
         assert len(trace) == (2 if nested else 1)
         assert trace[0].type == "tool_call_completed"
@@ -1650,8 +1743,8 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
         if shell:
             assert_fresh_grant_revoked()
         if not shell or nested:
-            assert follow_up.media.images[-1].content == image.content
-            assert follow_up.media.audio[0].content == b"saved-audio"
+            assert follow_up.ctx.media.images[-1].content == image.content
+            assert follow_up.ctx.media.audio[0].content == b"saved-audio"
             assert runtime.runtime_attachment_ids
 
     async def authorize(binding, **_kwargs):
@@ -1674,7 +1767,6 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
             paused_answer=PausedAnswer(text=presentation.response_text, tool_trace=tuple(presentation.tool_trace)),
             runtime_context=runtime,
             tool_trace_collector=[],
-            refresh_scheduler=None,
             authorize=authorize,
             progress=publish,
         )
@@ -1683,22 +1775,17 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
         responses.append(recovered.ctx)
         check_follow_up(recovered)
         return await approval_execution._stream_continuation_turn(
-            recovered.ctx,
+            replace(
+                recovered.ctx,
+                execution_identity=runtime.execution_identity,
+                show_tool_calls=recovered.presentation.show_tool_calls,
+            ),
             recovered.presentation,
-            prompt=recovered.prompt,
-            reusable_build=recovered.reusable_build,
             resume=TurnResume(continuation_count=recovered.initial_continuation_count),
-            delegation_depth=recovered.delegation_depth,
-            media=MediaInputs(images=recovered.media.images),
             config=runtime.config,
             runtime_paths=runtime.runtime_paths,
-            knowledge=None,
-            refresh_scheduler=None,
             tool_trace_collector=[],
-            tool_context=runtime,
             progress=publish,
-            system_enrichment_items=(),
-            quiet=False,
             subagent_cost=SubagentCost(),
         )
 
@@ -1758,7 +1845,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     assert all(request.messages[: len(first.messages)] == first.messages for request in provider.requests[1:])
     assert [len(receipts(request)) for request in provider.requests] == [1] * len(provider.requests)
     assert offered_tools(first) == ["bash", *(["complete_goal"] if goal == "active" else [])]
-    assert (GOAL_INSTRUCTIONS in system_text(first.messages)) is (goal == "active")
+    assert (GOAL_INSTRUCTIONS in goal_context(first.messages)) is (goal == "active")
     if goal == "active":
         notice = provider.requests[1].messages[-1]
         assert is_continuation_notice(notice)
@@ -2052,7 +2139,7 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
     )
     update_pruned_tool_outputs(store, session=session, add_ids=[result_message.id])
     cli_recovery_reads = []
-    prepare = cli_approval_recovery.prepare_minimal_catalog
+    prepare = prepare_minimal_catalog
 
     async def observe_recovered_catalog(*args, **kwargs):
         catalog = await prepare(*args, **kwargs)
@@ -2266,8 +2353,7 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
             store,
             session_id=runtime.session_id,
             scope_key="agent:helper",
-            based_on=None,
-            covered=basis.covered,
+            proof=basis.proof,
             summary="An earlier turn was summarized.",
         )
         is not None

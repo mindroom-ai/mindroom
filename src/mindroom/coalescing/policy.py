@@ -6,6 +6,7 @@ import enum
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from mindroom.commands.parsing import command_input, parse_goal_text
 from mindroom.constants import SUBMISSION_CONTENT_KEY
 from mindroom.dispatch_handoff import DispatchEvent, is_media_dispatch_event
 from mindroom.dispatch_source import (
@@ -18,6 +19,17 @@ from mindroom.timestamp_formatting import normalize_timestamp_ms
 
 if TYPE_CHECKING:
     from .batch import PendingEvent
+
+__all__ = [
+    "QueueKind",
+    "SubmissionMarker",
+    "pending_event_is_text",
+    "pending_events_sent_together",
+    "queue_kind",
+    "source_or_event_allows_room_scope_batching",
+    "submission_marker",
+    "submission_marker_from_source",
+]
 
 
 class QueueKind(enum.Enum):
@@ -106,5 +118,8 @@ def queue_kind(pending_event: PendingEvent) -> QueueKind:
     """Return the dispatch behavior for one resolved pending event."""
     # A route is a whole turn its steward selected, whatever its kind: it shares a turn with nothing.
     if source_kind_bypasses_coalescing(pending_event.facts.source_kind) or pending_event.facts.routed_event_ids:
+        return QueueKind.BYPASS
+    body, names = pending_event.event.body, pending_event.facts.mention_names
+    if parse_goal_text(command_input(body, names)) is not None:
         return QueueKind.BYPASS
     return QueueKind.NORMAL

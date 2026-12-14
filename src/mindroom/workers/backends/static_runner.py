@@ -37,6 +37,8 @@ from mindroom.workers.models import (
     normalize_sandbox_runner_api_root,
 )
 
+__all__ = ["StaticSandboxRunnerBackend"]
+
 _HEALTH_CHECK_TIMEOUT_SECONDS = 5.0
 _OLDER_RUNNER_HINT = "Restart the runner on this release, pulling its image again when it runs a tag such as ':latest'."
 
@@ -148,6 +150,15 @@ class StaticSandboxRunnerBackend(WorkerBackendDefaults):
                 return None
             lifecycle = touch_worker_lifecycle(lifecycle, now=timestamp)
             self._workers[worker_key] = lifecycle
+            return self._to_handle(worker_key, lifecycle, now=timestamp)
+
+    def get_worker(self, worker_key: str, *, now: float | None = None) -> WorkerHandle | None:
+        """Read just the requested shared-runner worker's lifecycle."""
+        timestamp = time.time() if now is None else now
+        with self._lock:
+            lifecycle = self._workers.get(worker_key)
+            if lifecycle is None:
+                return None
             return self._to_handle(worker_key, lifecycle, now=timestamp)
 
     def list_workers(self, *, include_idle: bool = True, now: float | None = None) -> list[WorkerHandle]:

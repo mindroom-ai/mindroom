@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = ["conversation_context_before_sources", "message_judgment_text"]
+
 
 def message_judgment_text(message: ResolvedVisibleMessage) -> str | None:
     """Return one message as judges read it: tool calls as tags, earlier media as a placeholder."""

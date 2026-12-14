@@ -23,6 +23,14 @@ if TYPE_CHECKING:
     from mindroom.config.knowledge import KnowledgeBaseMode
     from mindroom.config.main import Config
 
+__all__ = [
+    "IndexingSettings",
+    "indexing_settings_key",
+    "knowledge_git_dir",
+    "published_index_settings_compatible",
+    "storage_key_for_base",
+]
+
 _INDEXING_MODES: set[str] = {"semantic", "files"}
 #: Storage format semantic indexes are written in; a change rebuilds every semantic index.
 _VECTOR_STORE_FORMAT = "sqlite-1"

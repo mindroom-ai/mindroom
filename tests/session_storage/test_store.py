@@ -9,11 +9,16 @@ import asyncio
 import copy
 import json
 import sqlite3
+import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
+from textwrap import dedent
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
+from weakref import ref
 
 import pytest
 
@@ -22,17 +27,26 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import TOKEN_FIELDS, HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.session_storage import store as store_module
+from mindroom.session_storage.activity import (
+    PrivateOwnerBackfill,
+    SessionActivity,
+    SessionActivityScope,
+    subscribe_session_activity,
+)
+from mindroom.session_storage.agent_storage import create_agent_state_storage
+from mindroom.session_storage.postgres_backend import PostgresBackend, StoreKey
 from mindroom.session_storage.schema import LOG_VERSION
 from mindroom.session_storage.store import (
     ConversationStore,
     ensure_session_row,
+    open_prepared_conversation_store,
     persist_to,
     runs_without,
     store_fold,
     watch_session_row,
 )
 from mindroom.session_storage.types import ConversationSession, session_state_snapshot
-from tests.conftest import delete_runs, seed_session_row, seed_session_state, stored_session_state
+from tests.support.sessions import delete_runs, seed_session_row, seed_session_state, stored_session_state
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -43,6 +57,43 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import SessionKind
 
 _NON_VISIBLE = [RunStatus.paused, RunStatus.cancelled, RunStatus.error]
+
+
+def test_sqlite_identity_resolves_at_construction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A SQLite handle retains its identity, and replacing it resolves the new handle independently."""
+    link = tmp_path / "link.db"
+    left, right = (tmp_path.resolve() / name for name in ("left.db", "right.db"))
+    link.symlink_to(left)
+    path_class = type(link)
+    resolutions = Mock(side_effect=path_class.resolve)
+    monkeypatch.setattr(path_class, "resolve", lambda path: resolutions(path))
+    store = ConversationStore(link)
+    for _ in range(5):
+        assert store.identity_key == left
+    resolutions.assert_called_once_with(link)
+
+    link.unlink()
+    link.symlink_to(right)
+    same_fields = replace(store)
+    assert same_fields.identity_key == right
+    assert same_fields == store
+    assert hash(same_fields) == hash(store)
+    assert repr(same_fields) == repr(store)
+    assert replace(store, path=left).identity_key == left
+    assert resolutions.call_count == 3
+
+
+def test_postgres_identity_uses_live_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A PostgreSQL handle never resolves its local path and tracks changes in the backend generation."""
+    resolve = Mock(side_effect=AssertionError("PostgreSQL identity resolved a local path"))
+    monkeypatch.setattr(type(tmp_path), "resolve", resolve)
+    backend = PostgresBackend(pool=Mock(), schema="sessions", generation="old")
+    key = StoreKey("code", "code", "shared_agent", "agent", "code")
+    store = ConversationStore(tmp_path / "ephemeral", postgres=backend, store_key=key)
+    assert store.identity_key == "postgres:sessions:old:code"
+    backend.generation = "new"
+    assert store.identity_key == "postgres:sessions:new:code"
+    resolve.assert_not_called()
 
 
 def _session(session_id: str = "s1", *, kind: SessionKind = "agent", owner: str = "code") -> ConversationSession:
@@ -255,6 +306,38 @@ def _fold(
 
 
 # --- seq ----------------------------------------------------------------------------------------------------------
+
+
+def test_prepared_store_distinguishes_an_empty_database_from_an_absent_one(tmp_path: Path) -> None:
+    """An empty database blocks cursor migration without being created or initialized by the probe."""
+    path = tmp_path / "sessions" / "code.db"
+    path.parent.mkdir()
+    assert open_prepared_conversation_store(path) is None
+    assert not path.exists()
+    path.touch()
+    with pytest.raises(ValueError, match="Conversation database is not yet in the current layout:"):
+        open_prepared_conversation_store(path)
+    assert path.read_bytes() == b""
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("sibling", ["windows-metadata", "sqlite", "unreadable-link"])
+def test_a_thumbs_db_sibling_is_ignored_only_when_it_is_os_metadata(tmp_path: Path, sibling: str) -> None:
+    """A real SQLite DB (or a file we cannot safely inspect) can still own a legacy cursor."""
+    storage = create_agent_state_storage("Thumbs_", tmp_path)
+    thumbs = storage.path.with_name("Thumbs.db")
+    if sibling == "windows-metadata":
+        thumbs.write_bytes(bytes.fromhex("d0cf11e0a1b11ae1") + bytes(128))  # Windows OLE2 magic.
+        assert open_prepared_conversation_store(storage.path) is not None
+        return
+    if sibling == "sqlite":
+        create_agent_state_storage("Thumbs", tmp_path)
+        with pytest.raises(ValueError, match=r"contains a sibling \.db entry"):
+            open_prepared_conversation_store(storage.path)
+    else:
+        thumbs.symlink_to(tmp_path / "missing")
+        with pytest.raises(OSError, match=r"Thumbs\.db"):
+            open_prepared_conversation_store(storage.path)
 
 
 def test_a_first_write_takes_the_next_seq_whatever_its_status(team_store: ConversationStore) -> None:
@@ -963,8 +1046,13 @@ def traced(monkeypatch: pytest.MonkeyPatch) -> list[Callable[[str], None]]:
     hooks: list[Callable[[str], None]] = []
     connect = store_module.connect_conversation_database
 
-    def traced_connect(path: Path) -> sqlite3.Connection:
-        connection = connect(path)
+    def traced_connect(
+        path: Path,
+        *,
+        timeout: float = store_module.BUSY_TIMEOUT_SECONDS,
+        create: bool = True,
+    ) -> sqlite3.Connection:
+        connection = connect(path, timeout=timeout, create=create)
         connection.set_trace_callback(lambda statement: [hook(statement) for hook in hooks])
         return connection
 
@@ -1427,6 +1515,32 @@ async def test_a_run_save_keeps_the_state_in_its_column_and_its_usage_in_the_led
     assert _usage_row(store, "r2")["metrics"]["input_tokens"] == 10
 
 
+@pytest.mark.parametrize(
+    "raw",
+    ["{", '{"provider_calls": {}}', '{"provider_calls": [{}]}'],
+    ids=["invalid-json", "not-a-list", "invalid-call"],
+)
+def test_provider_call_read_marks_corrupt_usage_incomplete(store: ConversationStore, raw: str) -> None:
+    """A corrupt usage row cannot establish the cost of a predecessor."""
+    _save(store, _run("r1", metrics=_usage(10)), record_usage=True)
+    _execute(store, "UPDATE code_sessions_usage SET usage_data = ? WHERE run_id = 'r1'", raw)
+
+    evidence = store.run_provider_calls("s1", ["r1"], include_members=False)
+    assert evidence.value == ()
+    assert not evidence.complete
+
+
+@pytest.mark.parametrize("raw", ["{}", '{"provider_calls": null}', '{"provider_calls": []}'])
+def test_provider_call_read_accepts_legacy_usage(store: ConversationStore, raw: str) -> None:
+    """A valid usage row need not contain any attempts."""
+    _save(store, _run("r1", metrics=_usage(10)), record_usage=True)
+    _execute(store, "UPDATE code_sessions_usage SET usage_data = ? WHERE run_id = 'r1'", raw)
+
+    evidence = store.run_provider_calls("s1", ["r1"], include_members=False)
+    assert evidence.value == ()
+    assert evidence.complete
+
+
 @pytest.mark.asyncio
 async def test_saves_read_a_session_state_another_thread_keeps_changing(store: ConversationStore) -> None:
     """Saves copy ``session_state`` while another thread changes it in place, and each records what its row holds.
@@ -1753,6 +1867,104 @@ def test_news_in_the_log_moves_the_sessions_update_time_and_rewrites_do_not(stor
     # A paused run takes no place in the log yet; its recorded usage still moves the update time.
     _persist(store, _session(), _run("r5", RunStatus.paused, metrics=_usage(1)))
     assert updated_at() > 5
+
+
+def test_activity_reports_committed_writes_and_isolates_listeners(store: ConversationStore) -> None:
+    """A listener can see the committed run; refusal and usage alone don't publish activity."""
+    scope = SessionActivityScope(store.path.parent, HistoryScope(kind="agent", scope_id="code"), None)
+    store = replace(store, activity_scope=scope)
+    seen: list[tuple[SessionActivity, list[str]]] = []
+
+    def broken(_event: SessionActivity | PrivateOwnerBackfill) -> None:
+        msg = "listener unavailable"
+        raise RuntimeError(msg)
+
+    class Listener:
+        def on_activity(self, event: SessionActivity | PrivateOwnerBackfill) -> None:
+            assert isinstance(event, SessionActivity)
+            seen.append((event, [run.run.run_id for run in store.logged_runs(event.session_id)]))
+
+    listener = Listener()
+    unsubscribe_broken = subscribe_session_activity(broken)
+    unsubscribe_listener = subscribe_session_activity(listener.on_activity)
+    try:
+        session = _session()
+        assert store.save_run(session, _run("first"), record_usage=False) == "written"
+        assert store.save_run(session, _run("first"), record_usage=False) == "final"
+        store.save_independent_usage(
+            session_id=session.session_id,
+            usage_id="helper",
+            kind="compaction_summary",
+            requester_id=None,
+            usage=_run("helper"),
+        )
+        assert seen == [(SessionActivity(scope, session.session_id), ["first"])]
+
+        weak_listener = ref(listener)
+        del listener
+        assert weak_listener() is None
+        unsubscribe_broken()
+        assert store.save_run(session, _run("second"), record_usage=False) == "written"
+        assert len(seen) == 1
+    finally:
+        unsubscribe_broken()  # Unsubscribing twice is safe, as is unsubscribing a dead listener.
+        unsubscribe_listener()
+
+
+def test_activity_survives_listener_gc_during_subscribe_and_notify() -> None:
+    """Force GC at both allocation sites, in a child so a deadlock cannot wedge the suite."""
+    script = dedent("""
+        import gc
+        from pathlib import Path
+        from weakref import ref
+
+        from mindroom.session_storage import activity
+
+        class Listener:
+            def receive(self, event):
+                raise AssertionError("a dead listener must not receive an event")
+
+        def abandon_listener():
+            listener = Listener()
+            listener.cycle = listener
+            activity.subscribe_session_activity(listener.receive)
+            return ref(listener)
+
+        gc.disable()
+        first = abandon_listener()
+        seen = []
+
+        def receive(event):
+            seen.append(event)
+
+        def collect_during_ref(*args):
+            gc.collect()
+            assert first() is None
+            return ref(*args)
+
+        activity.ref = collect_during_ref
+        unsubscribe = activity.subscribe_session_activity(receive)
+        activity.ref = ref
+        second = abandon_listener()
+
+        def collect_during_snapshot(values):
+            items = iter(values)
+            head = next(items)
+            gc.collect()
+            assert second() is None
+            return (head, *items)
+
+        activity.tuple = collect_during_snapshot
+        event = activity.PrivateOwnerBackfill(Path("."))
+        activity.notify_session_activity(event)
+        del activity.tuple
+        assert seen == [event]
+        unsubscribe()
+        activity.notify_session_activity(event)
+        assert seen == [event]
+        assert not activity._listeners
+        """)
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=10)
 
 
 def test_independent_usage_is_recorded_beside_the_runs(store: ConversationStore) -> None:

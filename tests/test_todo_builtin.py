@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -28,18 +29,19 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
+from mindroom.turn_restrictions import SLACK_WRITE_CAPABILITY, TurnRestrictions
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    plant_workspace_entry,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
+from tests.support.plugins import plant_workspace_entry
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -531,14 +533,17 @@ def test_todo_bundled_templates_are_visible_and_apply(tmp_path: Path) -> None:
     config = _config(tmp_path)
     tool = _todo(config)
 
-    with tool_runtime_context(_tool_context(config)):
+    context = replace(_tool_context(config), turn_restrictions=TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY})))
+    with tool_runtime_context(context):
         listing = tool.todo(action="list_templates")
+        tool.todo(action="list")
         preview = tool.todo(
             action="apply_template",
             template_name="mindroom-dev",
             params={"ISSUE_REF": "ISSUE-9", "REPO": "mindroom"},
             dry_run=True,
         )
+        assert not _todos_path(config, room_id=context.room_id, thread_id="$thread-root").exists()
         result = tool.todo(
             action="apply_template",
             template_name="mindroom-dev",
@@ -553,6 +558,7 @@ def test_todo_bundled_templates_are_visible_and_apply(tmp_path: Path) -> None:
     assert "Applied template `mindroom-dev`" in result
     assert "- `BRANCH`: `issue-9`" in result
     state = _read_todos(config)
+    assert state["turn_restrictions"] == {"denied": [SLACK_WRITE_CAPABILITY]}
     items = state["items"]
     assert len(items) > 1
     assert any(item["depends_on"] for item in items)
@@ -952,7 +958,7 @@ def test_list_templates_examines_only_the_first_workspace_entries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """However many entries worker code plants, one listing examines a bounded number of them."""
-    monkeypatch.setattr(skills_module, "_MAX_WORKSPACE_SKILL_SCANNED_ENTRIES", 4)
+    monkeypatch.setattr(skills_module, "_MAX_SKILL_SCANNED_ENTRIES", 4)
     config = _config(tmp_path)
     tool = _todo(config)
     for index in range(10):
@@ -994,7 +1000,7 @@ def test_list_templates_hides_builtins_that_unlisted_workspace_templates_replace
     tool = _todo(config)
     if unlisted == "unscanned":
         # The entry scan stops before reaching the template, as when worker code fills the window with other entries.
-        monkeypatch.setattr(skills_module, "_MAX_WORKSPACE_SKILL_SCANNED_ENTRIES", 0)
+        monkeypatch.setattr(skills_module, "_MAX_SKILL_SCANNED_ENTRIES", 0)
         _write_workspace_template(config, "mindroom-dev", _template_text("mindroom-dev", "  - title: Workspace todo\n"))
     else:
         _write_workspace_template(config, "mindroom-dev", 'name: mindroom-dev\nversion: "1"\ntodos: [\n')

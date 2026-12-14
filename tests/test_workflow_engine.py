@@ -24,11 +24,18 @@ from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import DefaultsConfig
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
-from mindroom.hooks import EVENT_TOOL_RESULT_TRANSFORM, HookBindings, HookRegistry, ToolResultTransformContext, hook
+from mindroom.hooks.context import HookBindings, ToolResultTransformContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM
 from mindroom.llm.errors import ProviderError
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
 from mindroom.script_runs.broker import ScriptBrokerAuthenticationError, ScriptToolCallRequest, _shell_exit_completes
-from mindroom.script_runs.launch_contract import digest_arguments
+from mindroom.script_runs.launch_contract import (
+    WORKFLOW_FINISH_ACK_LOST_EXIT_CODE,
+    WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE,
+    digest_arguments,
+)
 from mindroom.script_runs.manager import ScriptRunLimits
 from mindroom.script_runs.models import (
     ScriptCallRecord,
@@ -46,7 +53,6 @@ from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
-from mindroom.workflow_runs.engine import SupersededAttemptError
 from mindroom.workflow_runs.models import (
     DispatchHandle,
     NodeRequest,
@@ -55,11 +61,11 @@ from mindroom.workflow_runs.models import (
     WorkflowRunState,
 )
 from mindroom.workflow_runs.replay import node_digest
-from mindroom.workflow_runs.store import WorkflowRunStoreError
+from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from mindroom.workflow_runs.structured import SCHEMA_TURNS
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.scripted_agent_helpers import raising
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_tool_hooks import _plugin
 from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
 
@@ -936,6 +942,42 @@ async def test_failed_exit_after_a_success_report_fails_the_run(stack: WorkflowS
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exit_code", "reported", "report_error"),
+    [
+        (WORKFLOW_FINISH_ACK_LOST_EXIT_CODE, True, None),
+        (WORKFLOW_FINISH_ACK_LOST_EXIT_CODE, True, "saved failure"),
+        (WORKFLOW_FINISH_ACK_LOST_EXIT_CODE, False, None),
+        (WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE, False, None),
+    ],
+)
+async def test_gateway_retry_exit_only_honors_a_saved_report_for_lost_finish_ack(
+    stack: WorkflowStack,
+    exit_code: int,
+    reported: bool,
+    report_error: str | None,
+) -> None:
+    """Otherwise the attempt fails and preserves its terminal diagnostic after noisy stdout."""
+    if reported:
+        result = None if report_error else "done"
+        await nodes_module.finish(stack.engine, stack.attempt, result=result, error=report_error)
+    diagnostic = "Script gateway reconnect deadline exhausted: URLError / TimeoutError (timed out)"
+    output = f"{'x' * 5000}\n{diagnostic}"
+    await stack.scripts.end(stack.attempt.run_id, ScriptRunState.FAILED, output=output, exit_code=exit_code)
+    await stack.settle()
+
+    run = await stack.engine.wait(stack.run_id)
+    if reported and exit_code == WORKFLOW_FINISH_ACK_LOST_EXIT_CODE:
+        expected = WorkflowRunState.COMPLETED if report_error is None else WorkflowRunState.FAILED
+        assert (run.state, run.error) == (expected, report_error)
+    else:
+        assert run.state == WorkflowRunState.FAILED
+        assert run.error is not None
+        assert run.error.endswith(f"\n{diagnostic}")
+        assert len(run.error) == 4096
+
+
+@pytest.mark.asyncio
 async def test_report_after_the_run_ended_is_not_stored(stack: WorkflowStack) -> None:
     """A report reaches the run only while it runs, so a leftover process cannot rewrite an ended run."""
     attempt = stack.attempt
@@ -1012,6 +1054,37 @@ async def test_workflow_store_error_never_fails_the_script_runtime_pass(
 
     await stack.end_attempt(ScriptRunState.EXITED)
     assert stack.store.get_run(stack.run_id).state is WorkflowRunState.FAILED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True], ids=["retry-while-live", "stop-during-backoff"])
+async def test_progress_publish_retries_without_new_settlements(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    persistent: bool,
+) -> None:
+    """A failed revision is retried on its own, but shutdown does not wait out a retry delay."""
+    attempts: list[int] = []
+    failed, published = asyncio.Event(), asyncio.Event()
+    if persistent:
+        monkeypatch.setattr(engine_module, "_STOP_POLL_SECONDS", 30.0)
+
+    async def publish(revision: int) -> None:
+        attempts.append(revision)
+        if persistent or len(attempts) == 1:
+            failed.set()
+            msg = "Could not persist the workflow revision"
+            raise OSError(msg)
+        published.set()
+
+    async with asyncio.timeout(5), stack.engine.publish_settlements(stack.run_id, publish, revision=0):
+        assert await stack.result("@0", "tool", _APPEND) == "appended"
+        await failed.wait()
+        if not persistent:
+            await published.wait()
+            assert attempts == [1, 1]
+
+    assert attempts == [1, 1]
 
 
 @pytest.mark.asyncio

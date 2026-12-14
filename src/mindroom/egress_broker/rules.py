@@ -25,11 +25,7 @@ __all__ = [
     "Route",
     "RuleMatch",
     "config_covers_rule",
-    "host_has_rules",
     "inject_credentials",
-    "is_ambiguous_path",
-    "match_rule",
-    "path_matches",
     "read_only_allows",
     "route_request",
     "strip_hop_by_hop",
@@ -148,7 +144,7 @@ def _rule_applies(rule: EgressRule, host: str, port: int) -> bool:
     return _host_matches(rule.host, host)
 
 
-def path_matches(prefix: str, path: str) -> bool:
+def _path_matches(prefix: str, path: str) -> bool:
     """Return whether `path` falls under `prefix`, comparing whole path segments.
 
     A prefix ending in ``/`` matches by plain prefix, so ``/`` matches every path. Any other prefix matches
@@ -172,7 +168,7 @@ def _has_dot_segment(path: str) -> bool:
     )
 
 
-def is_ambiguous_path(path: str) -> bool:
+def _is_ambiguous_path(path: str) -> bool:
     """Return whether an upstream could resolve `path` above or beside the segments it appears to name.
 
     Raw backslashes and empty segments (``//``) are refused outright. Then the raw path and every
@@ -224,12 +220,12 @@ def read_only_allows(read_only: EgressReadOnly | None, request: SecretRequest) -
         return True
     return (
         method == "POST"
-        and not is_ambiguous_path(request.path)
-        and any(path_matches(prefix, request.path) for prefix in read_only.post_paths)
+        and not _is_ambiguous_path(request.path)
+        and any(_path_matches(prefix, request.path) for prefix in read_only.post_paths)
     )
 
 
-def host_has_rules(config: EgressBrokerConfig, host: str, port: int) -> bool:
+def _host_has_rules(config: EgressBrokerConfig, host: str, port: int) -> bool:
     """Check if any rule matches the given host and port."""
     host = host.lower()
     return any(_rule_applies(rule, host, port) for service in config.services.values() for rule in service.rules)
@@ -277,12 +273,12 @@ class EgressRules:
 
     def intercepts(self, host: str, port: int) -> bool:
         """Return whether a rule applies on `host`:`port`; under `deny` only where an operator rule names it."""
-        if self.operator.unmatched_hosts == "deny" and not host_has_rules(self.operator, host, port):
+        if self.operator.unmatched_hosts == "deny" and not _host_has_rules(self.operator, host, port):
             return False
-        return host_has_rules(self.effective, host, port)
+        return _host_has_rules(self.effective, host, port)
 
 
-def match_rule(
+def _match_rule(
     config: EgressBrokerConfig,
     host: str,
     port: int,
@@ -293,7 +289,7 @@ def match_rule(
 ) -> RuleMatch | None:
     """Find the best matching rule for the given request of the routing agent `agent_name`.
 
-    Paths match by segment (see `path_matches`). This does not refuse ambiguous paths;
+    Paths match by segment (see `_path_matches`). This does not refuse ambiguous paths;
     request handling goes through `route_request`, which does.
 
     Matching priority:
@@ -322,12 +318,12 @@ def _best_match(
     preferred: Collection[str] = (),
     agent_name: str | None = None,
 ) -> RuleMatch | None:
-    """Return the best rule of `services` for a lowercase host and `agent_name`, in `match_rule`'s priority order."""
+    """Return the best rule of `services` for a lowercase host and `agent_name`, in `_match_rule`'s priority order."""
     candidates = [
         (service_name, rule)
         for service_name, service in services.items()
         for rule in service.rules
-        if _rule_applies(rule, host, port) and path_matches(rule.path_prefix, path)
+        if _rule_applies(rule, host, port) and _path_matches(rule.path_prefix, path)
     ]
     if not candidates:
         return None
@@ -400,11 +396,11 @@ def route_request(  # noqa: PLR0911 - one return per row of the table
     | Row | Condition                                                         | Route                                 |
     |-----|-------------------------------------------------------------------|---------------------------------------|
     | 1   | No applicable rule names the host and port.                       | `host_has_rules=False`                |
-    | 2   | The path is ambiguous (`is_ambiguous_path`).                      | `refusal="bad_request"` (400)         |
+    | 2   | The path is ambiguous (`_is_ambiguous_path`).                     | `refusal="bad_request"` (400)         |
     | 3   | An operator service restricts the host; no operator rule matches. | `refusal="path_not_allowed"` (403)    |
     | 4   | A user service restricts the host; no user rule matches.          | `refusal="path_not_allowed"` (403)    |
     | 5   | The request names a user service; no rule of it matches.          | `refusal="service_not_matched"` (403) |
-    | 6   | Otherwise.                                                        | `match=match_rule(...)`, or None      |
+    | 6   | Otherwise.                                                        | `match=_match_rule(...)`, or None     |
 
     Row 1 leaves the request to the caller's `unmatched_hosts`, whatever the path. `EgressRules.intercepts` decides
     whether rules apply: under `deny` a user rule applies only on a host and port that an operator rule names.
@@ -419,7 +415,7 @@ def route_request(  # noqa: PLR0911 - one return per row of the table
     does not have matches nothing. So a request picks a user service that ties with an operator service on purpose
     only, and never changes which operator credential the most specific operator rule picks.
     Without a name, row 6 chooses the credential: the most specific applicable rule, operator's or user's, outside `restrict_only`
-    services, of a service that serves `agent_name` if one matches (`match_rule`); an operator rule wins a tie with a
+    services, of a service that serves `agent_name` if one matches (`_match_rule`); an operator rule wins a tie with a
     user rule. So a user's limit in place keeps the operator's service, with the user's connection or key, for the
     paths it allows. With no matching rule the request goes out without credentials; `unmatched_hosts` does not apply,
     since the host has rules.
@@ -427,7 +423,7 @@ def route_request(  # noqa: PLR0911 - one return per row of the table
     host = host.lower()
     if not rules.intercepts(host, port):
         return Route(host_has_rules=False)
-    if is_ambiguous_path(path):
+    if _is_ambiguous_path(path):
         return Route(host_has_rules=True, refusal="bad_request")
     operator = rules.operator.services
     # A user service never takes an operator service's name, so the names tell the parties apart.
@@ -439,7 +435,7 @@ def route_request(  # noqa: PLR0911 - one return per row of the table
     if user_refusal is not None:
         return user_refusal
     if requested is None:
-        match = match_rule(rules.effective, host, port, path, preferred=operator, agent_name=agent_name)
+        match = _match_rule(rules.effective, host, port, path, preferred=operator, agent_name=agent_name)
         return Route(host_has_rules=True, match=match)
     named = user.get(requested)
     match = None if named is None or named.restrict_only else _best_match({requested: named}, host, port, path)

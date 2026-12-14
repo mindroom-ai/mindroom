@@ -20,28 +20,25 @@ from mindroom.ai import ai_response, stream_agent_response
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DebugConfig, ModelConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, tracking_dir
+from mindroom.constants import tracking_dir
 from mindroom.logging_config import get_logger, setup_logging
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.response_payload_preparation import DispatchPayloadInputs
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.turn_policy import PreparedDispatch, ResponseAction
 from mindroom.turn_record import TurnRecord
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    bind_runtime_paths,
-    install_model_providers,
-    make_turn_context,
-    replace_turn_deps,
-    request_envelope,
-    test_runtime_paths,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.providers.golden_support import pipeline_provider
+from tests.runtime_fixture_helpers import bind_runtime_paths, flush_tool_call_logs, test_runtime_paths
 from tests.scripted_agent_helpers import registered_toolkit, stored_runs, streamed_text
+from tests.support.turn_deps import replace_turn_deps
+from tests.support.turn_inputs import request_envelope
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -141,8 +138,9 @@ def _json_log_payloads(stderr_text: str) -> list[dict[str, object]]:
     return payloads
 
 
-def _tool_calls_path(runtime_paths: object) -> Path:
-    return tracking_dir(runtime_paths) / "tool_calls.jsonl"
+def _read_tool_call_entries(runtime_paths: RuntimePaths) -> list[dict[str, object]]:
+    flush_tool_call_logs()
+    return _read_jsonl(tracking_dir(runtime_paths) / "tool_calls.jsonl")
 
 
 def _stored_metadata(config: Config, runtime_paths: RuntimePaths, session_id: str) -> dict[str, object]:
@@ -274,7 +272,7 @@ async def test_cross_sink_correlation_invariant_for_matrix_turn_processing_log(
     )
 
     llm_entry = _read_llm_entries(llm_log_dir)[0]
-    tool_entry = _read_jsonl(_tool_calls_path(runtime_paths))[0]
+    tool_entry = _read_tool_call_entries(runtime_paths)[0]
     log_payload = next(
         payload
         for payload in _json_log_payloads(capsys.readouterr().err)
@@ -359,7 +357,7 @@ async def test_streaming_tool_call_shares_correlation_id_across_streaming_sinks(
 
     assert "".join(streamed_text(chunks)) == "Done"
     llm_entry = _read_llm_entries(llm_log_dir)[0]
-    tool_entry = _read_jsonl(_tool_calls_path(runtime_paths))[0]
+    tool_entry = _read_tool_call_entries(runtime_paths)[0]
     metadata = _stored_metadata(config, runtime_paths, "!room:localhost:$thread:localhost")
 
     assert llm_entry["correlation_id"] == "$event:localhost"
@@ -413,7 +411,7 @@ async def test_non_matrix_request_mints_uuid_correlation_id_across_sinks(
 
     assert response.text == "Done"
     llm_entry = _read_llm_entries(llm_log_dir)[0]
-    tool_entry = _read_jsonl(_tool_calls_path(runtime_paths))[0]
+    tool_entry = _read_tool_call_entries(runtime_paths)[0]
     metadata = _stored_metadata(config, runtime_paths, "openai-session")
     correlation_id = llm_entry["correlation_id"]
 

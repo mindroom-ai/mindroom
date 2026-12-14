@@ -15,14 +15,33 @@ from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.config.agent import AgentConfig
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import validate_assigned_call_profiles, validate_matrix_localpart
-from mindroom.constants import AGENT_NAME_PATTERN, config_relative_path, tracking_dir
+from mindroom.constants import AGENT_NAME_PATTERN, RESERVED_ENTITY_NAMES, config_relative_path, tracking_dir
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, MIND_WORKSPACE_TEMPLATE, validate_workspace_template_dir
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+
+__all__ = [
+    "CreatedAgentEntry",
+    "GeneratedAgentEdits",
+    "PersonalAgentInstance",
+    "PersonalAgentRoster",
+    "PersonalAgentRosterEntry",
+    "PersonalAgentTemplateConfig",
+    "expand_personal_agents",
+    "is_possible_unexpanded_personal_agent_name",
+    "live_generated_agent_owners",
+    "personal_agent_data",
+    "personal_agent_display_name",
+    "personal_agent_roster_lock_path",
+    "personal_agent_roster_path",
+    "personal_agent_username",
+    "read_personal_agent_roster",
+    "read_personal_agent_roster_file",
+]
 
 _USERNAME_PLACEHOLDER = "{username}"
 _PLACEHOLDER_PATTERN = re.compile(r"\{(user|username|user_display_name|user_first_name)\}")
@@ -135,6 +154,9 @@ class PersonalAgentTemplateConfig(BaseModel):
     def _validate_users(cls, value: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         validate_concrete_matrix_user_ids(list(value), field_name="users")
         for user_id, overrides in value.items():
+            if "desktop_pairing_users" in overrides:
+                msg = "desktop_pairing_users is not supported for personal agents"
+                raise ValueError(msg)
             if "allow_ai_tags" in overrides:
                 msg = f"users[{user_id!r}]: allow_ai_tags must be set on the personal agent template"
                 raise ValueError(msg)
@@ -151,6 +173,9 @@ class PersonalAgentTemplateConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_agent(self) -> Self:
+        if self.agent.desktop_pairing_users:
+            msg = "desktop_pairing_users is not supported for personal agents"
+            raise ValueError(msg)
         _reject_unsupported_fields(
             private=self.agent.private,
             allow_self_config=self.agent.allow_self_config,
@@ -380,16 +405,49 @@ def _probe_agents(
     return agents
 
 
+def is_possible_unexpanded_personal_agent_name(
+    name: str,
+    *,
+    teams: Collection[str],
+    personal_agents: Collection[str],
+) -> bool:
+    """Check a possible roster name without assuming it matches the current template pattern.
+
+    A roster entry keeps its onboarded agent name even if its template's name pattern later changes.
+    """
+    return (
+        AGENT_NAME_PATTERN.fullmatch(name) is not None
+        and name not in teams
+        and name not in personal_agents
+        and name not in RESERVED_ENTITY_NAMES
+    )
+
+
 def _call_templates(config: Mapping[str, Any], templates: Mapping[str, object], *, offline: bool) -> dict[str, str]:
     """Return the authored call assignments set aside during expansion."""
     calls = config.get("calls")
     if not isinstance(calls, dict) or not isinstance(calls.get("agents"), dict):
         return {}
     concrete = config.get("agents", {})
+    teams = config.get("teams")
+    raw_templates = config.get("personal_agents")
     assigned = {
         key: profile
         for key, profile in calls["agents"].items()
-        if isinstance(key, str) and isinstance(profile, str) and (key in templates or (offline and key not in concrete))
+        if isinstance(key, str)
+        and isinstance(profile, str)
+        and (
+            key in templates
+            or (
+                offline
+                and key not in concrete
+                and is_possible_unexpanded_personal_agent_name(
+                    key,
+                    teams=teams if isinstance(teams, dict) else (),
+                    personal_agents=raw_templates if isinstance(raw_templates, dict) else (),
+                )
+            )
+        )
     }
     # Expansion removes these keys, so check their profiles before CallsConfig sees the remaining assignments.
     profiles = calls.get("profiles")
@@ -488,6 +546,19 @@ def read_personal_agent_roster_file(runtime_paths: RuntimePaths) -> PersonalAgen
     except ValueError as exc:  # JSON and pydantic errors are both ValueErrors.
         msg = f"Personal agent roster {path} is invalid: {exc}"
         raise ValueError(msg) from exc
+
+
+def live_generated_agent_owners(runtime_paths: RuntimePaths) -> dict[str, list[str]]:
+    """Index live owners, granting no access when the roster cannot be loaded."""
+    try:
+        roster = read_personal_agent_roster_file(runtime_paths)
+    except (OSError, ValueError):
+        return {}
+    owners: dict[str, list[str]] = {}
+    for entry in (*roster.entries, *roster.created):
+        # Match Desktop pairing's first-entry lookup, including pending entries.
+        owners.setdefault(entry.agent_name, [] if entry.pending else entry.owners)
+    return owners
 
 
 def read_personal_agent_roster(runtime_paths: RuntimePaths) -> list[PersonalAgentRosterEntry]:

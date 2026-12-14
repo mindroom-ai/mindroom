@@ -16,6 +16,8 @@ from mindroom.tool_system.declarations import (
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
 
+__all__ = ["x_tools"]
+
 _XReadAction = Literal["get_user_info", "get_home_timeline", "search_posts"]
 _XWriteAction = Literal["create_post", "reply_to_post", "send_dm"]
 

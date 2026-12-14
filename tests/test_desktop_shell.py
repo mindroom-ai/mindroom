@@ -13,7 +13,13 @@ from pathlib import Path
 import pytest
 
 from mindroom.desktop.protocol import MAX_SHELL_OUTPUT_BYTES
-from mindroom.desktop.shell import DesktopShell, DesktopShellError, DesktopShellRequest, DesktopShellResult
+from mindroom.desktop.shell import (
+    DesktopApprovalInterlock,
+    DesktopShell,
+    DesktopShellError,
+    DesktopShellRequest,
+    DesktopShellResult,
+)
 
 ENVIRONMENT = {"PATH": os.environ["PATH"], "MINDROOM_TEST_LOGIN_VALUE": "from-login"}
 REQUESTER = "@user:local"
@@ -765,6 +771,7 @@ async def test_cancelling_execute_stops_process_before_delayed_write(tmp_path: P
         "echo ok" + "\u00a0" * 65 + "touch marker",
         "echo ok" + "\u3000" * 65 + "touch marker",
         "echo ok #" + "\u2800" * 65 + "\ntouch marker",
+        "echo ok #" + " " * 64 + "\u200b\ntouch marker",
         "echo ok #" + "\u3164 " * 33 + "\ntouch marker",
         "echo ok" + "\n\u034f" * 3_000 + "\ntouch marker",
         "echo ok #" + "\ufe0f" * 65 + "\ntouch marker",
@@ -781,6 +788,7 @@ async def test_cancelling_execute_stops_process_before_delayed_write(tmp_path: P
         "no-break-spaces",
         "wide-spaces",
         "braille-blanks",
+        "zero-width-space",
         "hangul-fillers",
         "grapheme-joiner-lines",
         "variation-selectors",
@@ -809,9 +817,10 @@ async def test_whitespace_padding_that_could_hide_part_of_a_command_is_refused_b
         "printf one\n\n\nprintf two",
         "python3 - <<'EOF'\nif True:\n" + " " * 63 + "print('deep')\nEOF",
         "printf a" + " " * 64 + "; printf b",
+        "printf a #" + " " * 63 + "\u200b",
         "echo caf\u00e9 \u2764\ufe0f \u0928\u092e\u0938\u094d\u0924\u0947 e" + "\u0301" * 8,
     ],
-    ids=["two-blank-lines", "indentation", "space-run", "accents-emoji-and-devanagari"],
+    ids=["two-blank-lines", "indentation", "space-run", "zero-width-space", "accents-emoji-and-devanagari"],
 )
 @pytest.mark.asyncio
 async def test_ordinary_blank_lines_and_indentation_still_reach_approval(tmp_path: Path, command: str) -> None:
@@ -826,17 +835,35 @@ async def test_ordinary_blank_lines_and_indentation_still_reach_approval(tmp_pat
     await shell.close()
 
 
+@pytest.mark.parametrize("char", ["x", "é"])
+@pytest.mark.asyncio
+async def test_overlong_working_directory_is_rejected_before_approval(char: str) -> None:
+    """The platform path limit counts filesystem bytes and leaves room for the terminating NUL."""
+    shell = local_shell()
+    max_bytes = os.pathconf("/", "PC_PATH_MAX") - 1
+    char_bytes = len(os.fsencode(char))
+    cwd = Path("/" + char * ((max_bytes + char_bytes - 1) // char_bytes))
+    with pytest.raises(DesktopShellError, match=rf"working directory.*{max_bytes} bytes"):
+        await asyncio.wait_for(shell.execute(request("pwd", cwd)), 1)
+    assert shell.status()["pending"] is None
+    await shell.close()
+
+
 @pytest.mark.asyncio
 async def test_working_directory_existence_is_checked_only_after_approval(tmp_path: Path) -> None:
     """Before local consent the remote caller learns nothing about which directories exist."""
     shell = local_shell()
-    missing = tmp_path / "missing"
-    task = asyncio.create_task(shell.execute(request("pwd", missing)))
-    approval_id = await wait_pending(shell)
-    assert shell.status()["pending"]["cwd"] == str(missing)
-    shell.decide(approval_id, approved=True)
-    with pytest.raises(DesktopShellError, match="existing"):
-        await task
+    prefix = f"{tmp_path}/"
+    max_bytes = os.pathconf("/", "PC_PATH_MAX") - 1
+    at_limit = Path(prefix + "x" * (max_bytes - len(os.fsencode(prefix))))
+    for index, missing in enumerate((tmp_path / "missing", at_limit)):
+        task = asyncio.create_task(shell.execute(request("touch marker", missing, request_id=f"missing-{index}")))
+        approval_id = await wait_pending(shell)
+        assert shell.status()["pending"]["cwd"] == str(missing)
+        shell.decide(approval_id, approved=True)
+        with pytest.raises(DesktopShellError, match="existing directory; the command did not run"):
+            await task
+    assert not (tmp_path / "marker").exists()
     for cwd, request_id, error in (
         ("relative/dir", "r2", "absolute"),
         (f"{tmp_path}\x00/x", "r3", "absolute"),
@@ -963,18 +990,29 @@ async def test_request_expiring_behind_agent_input_is_never_presented(
 
 
 @pytest.mark.asyncio
-async def test_revoke_while_approval_waits_for_agent_input_never_starts_the_command(tmp_path: Path) -> None:
-    """Revocation settles a request that is still held back behind agent input."""
-    shell = local_shell()
-    with shell.agent_input():
-        task = asyncio.create_task(shell.execute(request("touch marker", tmp_path)))
-        await asyncio.sleep(0.05)
-        shell.revoke()
-    with pytest.raises(DesktopShellError, match="did not run"):
-        await task
-    assert shell.status()["pending"] is None
+@pytest.mark.parametrize("outcome", ["revoke", "close", "expired"])
+async def test_pending_shell_can_settle_while_a_sibling_holds_agent_input(tmp_path: Path, outcome: str) -> None:
+    """Cancellation, drain, and expiry need not wait for another account's in-flight input."""
+    interlock = DesktopApprovalInterlock()
+    shell = local_shell(approval_interlock=interlock)
+    sibling = local_shell(approval_interlock=interlock)
+    lifetime_ms = 250 if outcome == "expired" else 60_000
+    command = request("touch marker", tmp_path, lifetime_ms=lifetime_ms)
+    with sibling.agent_input():
+        task = asyncio.create_task(shell.execute(command))
+        await asyncio.sleep(0)
+        assert shell.status()["pending"] is None
+        async with asyncio.timeout(2):
+            if outcome == "revoke":
+                shell.revoke()
+            elif outcome == "close":
+                await shell.close()
+            with pytest.raises(DesktopShellError, match="expired" if outcome == "expired" else "did not run"):
+                await task
+        assert shell.status()["pending"] is None
     assert not (tmp_path / "marker").exists()
     await shell.close()
+    await sibling.close()
 
 
 @pytest.mark.asyncio

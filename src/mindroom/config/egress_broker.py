@@ -21,6 +21,20 @@ from mindroom.runtime_env_policy import RUNNER_CA_BUNDLE_ENV
 if TYPE_CHECKING:
     from pydantic import ModelWrapValidatorHandler
 
+__all__ = [
+    "EGRESS_SERVICE_NAME_PATTERN",
+    "RESERVED_PLACEHOLDER_NAMES",
+    "RESERVED_PLACEHOLDER_PREFIXES",
+    "EgressAuth",
+    "EgressBrokerConfig",
+    "EgressGitHubApp",
+    "EgressReadOnly",
+    "EgressRule",
+    "EgressService",
+    "GitHubRepositoryAccess",
+    "validate_egress_service_name",
+]
+
 _AuthType = Literal["bearer", "basic", "header", "query"]
 
 # RFC 7230 token: the characters allowed in an HTTP header field name.

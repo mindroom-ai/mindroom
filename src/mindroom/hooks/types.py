@@ -8,6 +8,68 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 
+__all__ = [
+    "BUILTIN_EVENT_NAMES",
+    "EVENT_AGENT_STARTED",
+    "EVENT_AGENT_STOPPED",
+    "EVENT_APPROVAL_DECIDED",
+    "EVENT_APPROVAL_REQUESTED",
+    "EVENT_BOT_READY",
+    "EVENT_COMPACTION_AFTER",
+    "EVENT_COMPACTION_BEFORE",
+    "EVENT_CONFIG_RELOADED",
+    "EVENT_CONTACT_BEFORE_SEND",
+    "EVENT_JUDGMENT_COMPLETED",
+    "EVENT_MESSAGE_AFTER_RESPONSE",
+    "EVENT_MESSAGE_BEFORE_RESPONSE",
+    "EVENT_MESSAGE_CANCELLED",
+    "EVENT_MESSAGE_ENRICH",
+    "EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM",
+    "EVENT_MESSAGE_RECEIVED",
+    "EVENT_REACTION_RECEIVED",
+    "EVENT_ROOM_MEMBER_JOINED",
+    "EVENT_ROOM_MEMBER_LEFT",
+    "EVENT_SCHEDULE_FIRED",
+    "EVENT_SESSION_STARTED",
+    "EVENT_SYSTEM_ENRICH",
+    "EVENT_TOOL_AFTER_CALL",
+    "EVENT_TOOL_BEFORE_BATCH",
+    "EVENT_TOOL_BEFORE_CALL",
+    "EVENT_TOOL_ENVIRONMENT",
+    "EVENT_TOOL_RESULT_TRANSFORM",
+    "EVENT_TURN_ENDED",
+    "EVENT_TURN_PAUSED",
+    "EVENT_TURN_RESOLVE_PLAN",
+    "EVENT_TURN_RESUMED",
+    "EVENT_TURN_STARTED",
+    "SERVICE_SCOPE_EVENTS",
+    "ApprovalOutcome",
+    "BoundTurnRerunner",
+    "EnrichmentCachePolicy",
+    "EnrichmentItem",
+    "HookCallback",
+    "HookMatrixAdmin",
+    "HookMessageSender",
+    "HookRoomStateEventsQuerier",
+    "HookRoomStatePutter",
+    "HookRoomStateQuerier",
+    "HookRoomStateSnapshotQuerier",
+    "HookScope",
+    "ModelSelectionSource",
+    "RegisteredHook",
+    "RoomStateEvent",
+    "TurnAgentMode",
+    "TurnOutcome",
+    "TurnPlan",
+    "TurnRerunResult",
+    "TurnRerunStatus",
+    "WorkflowPlan",
+    "default_timeout_ms_for_event",
+    "format_hook_source",
+    "split_hook_source",
+    "validate_event_name",
+]
+
 EVENT_MESSAGE_RECEIVED = "message:received"
 EVENT_MESSAGE_ENRICH = "message:enrich"
 EVENT_SYSTEM_ENRICH = "system:enrich"
@@ -26,6 +88,7 @@ EVENT_ROOM_MEMBER_JOINED = "room:member_joined"
 EVENT_ROOM_MEMBER_LEFT = "room:member_left"
 EVENT_CONFIG_RELOADED = "config:reloaded"
 EVENT_SESSION_STARTED = "session:started"
+EVENT_TOOL_BEFORE_BATCH = "tool:before_batch"
 EVENT_TOOL_BEFORE_CALL = "tool:before_call"
 EVENT_TOOL_AFTER_CALL = "tool:after_call"
 EVENT_TOOL_RESULT_TRANSFORM = "tool:result_transform"
@@ -59,6 +122,7 @@ _DEFAULT_EVENT_TIMEOUT_MS: dict[str, int] = {
     EVENT_COMPACTION_AFTER: 5000,
     EVENT_CONFIG_RELOADED: 5000,
     EVENT_SESSION_STARTED: 5000,
+    EVENT_TOOL_BEFORE_BATCH: 200,
     EVENT_TOOL_BEFORE_CALL: 200,
     EVENT_TOOL_AFTER_CALL: 300,
     EVENT_TOOL_RESULT_TRANSFORM: 30000,
@@ -262,6 +326,23 @@ class HookMatrixAdmin(Protocol):
         """Write one room state event."""
 
 
+@dataclass(frozen=True, slots=True)
+class RoomStateEvent:
+    """Matrix room state with its homeserver-supplied sender and optional event metadata."""
+
+    event_type: str
+    state_key: str
+    sender: str
+    content: dict[str, Any]
+    event_id: str | None = None
+    origin_server_ts: int | None = None
+
+
+type HookRoomStateEventsQuerier = Callable[[str, str], Awaitable[dict[str, RoomStateEvent] | None]]
+type HookRoomStateSnapshotQuerier = Callable[
+    [str, tuple[str, ...]],
+    Awaitable[dict[str, dict[str, RoomStateEvent]] | None],
+]
 type HookRoomStateQuerier = Callable[
     [str, str, str | None],
     Awaitable[dict[str, Any] | None],
@@ -314,10 +395,10 @@ def default_timeout_ms_for_event(event_name: str) -> int:
     return _DEFAULT_EVENT_TIMEOUT_MS.get(event_name, _DEFAULT_CUSTOM_EVENT_TIMEOUT_MS)
 
 
-def validate_event_name(event_name: str) -> str:
-    """Validate one hook event name and return the normalized value."""
+def validate_event_name(event_name: str, *, allow_builtin: bool = True) -> str:
+    """Validate and normalize a hook name, allowing only custom names when emitting a custom event."""
     normalized = event_name.strip()
-    if normalized in BUILTIN_EVENT_NAMES:
+    if allow_builtin and normalized in BUILTIN_EVENT_NAMES:
         return normalized
     if not _EVENT_NAME_PATTERN.fullmatch(normalized):
         msg = f"Invalid hook event name: {event_name!r}"

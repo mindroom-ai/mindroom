@@ -37,6 +37,8 @@ from mindroom.voice.openai_realtime_speech import (
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["MatrixVoiceMessageTools"]
+
 _OPUS_FILENAME = "voice-message.opus"
 _DEFAULT_RESPONSE_FORMAT = "opus"
 _SpeechResponseFormat = Literal["aac", "flac", "mp3", "opus", "wav"]

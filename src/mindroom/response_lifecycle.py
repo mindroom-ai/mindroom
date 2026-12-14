@@ -3,18 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import Context, ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
-from mindroom import constants
 from mindroom.ai_runtime import bind_mid_turn_gate, queued_message_signal_context
 from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.cancellation import current_task_is_process_shutdown
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.final_delivery import (
     AwaitingApproval,
     Cancelled,
@@ -27,15 +25,7 @@ from mindroom.final_delivery import (
     hook_failure_reason,
     outcome_label,
 )
-from mindroom.hooks import (
-    EVENT_MESSAGE_AFTER_RESPONSE,
-    EVENT_MESSAGE_BEFORE_RESPONSE,
-    EVENT_MESSAGE_CANCELLED,
-    EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
-    EVENT_TURN_ENDED,
-    EVENT_TURN_PAUSED,
-    EVENT_TURN_RESUMED,
-    EVENT_TURN_STARTED,
+from mindroom.hooks.context import (
     AfterResponseContext,
     BeforeResponseContext,
     CancelledResponseContext,
@@ -45,12 +35,21 @@ from mindroom.hooks import (
     ResponseDraft,
     ResponseResult,
     TurnLifecycleContext,
+)
+from mindroom.hooks.execution import emit, emit_final_response_transform, emit_transform
+from mindroom.hooks.types import (
+    EVENT_MESSAGE_AFTER_RESPONSE,
+    EVENT_MESSAGE_BEFORE_RESPONSE,
+    EVENT_MESSAGE_CANCELLED,
+    EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
+    EVENT_TURN_ENDED,
+    EVENT_TURN_PAUSED,
+    EVENT_TURN_RESUMED,
+    EVENT_TURN_STARTED,
     TurnOutcome,
-    emit,
-    emit_final_response_transform,
-    emit_transform,
 )
 from mindroom.logging_config import get_logger
+from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, is_standalone_no_reply
 from mindroom.message_target import ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnMode, MidTurnOutcome, QueuedMessage, message_text_for_judgment
 from mindroom.post_response_effects import apply_post_response_effects
@@ -61,6 +60,7 @@ from mindroom.tool_jobs.control import ReplyToolCalls, pending_human_messages_co
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
+    from contextlib import AbstractAsyncContextManager
 
     from structlog.stdlib import BoundLogger
 
@@ -70,13 +70,23 @@ if TYPE_CHECKING:
     from mindroom.delivery_gateway import ResponseIdentity
     from mindroom.event_journal.approval_signals import ApprovalSignals, PausedReply
     from mindroom.final_delivery import FinalDeliveryOutcome, TurnEnding
-    from mindroom.hooks import HookContextSupport, MessageEnvelope
+    from mindroom.hooks.context import HookContextSupport, MessageEnvelope
     from mindroom.message_target import MessageTarget
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
     from mindroom.run_telemetry import RunTelemetry, TurnTelemetry
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.events import ToolTraceEntry
+
+__all__ = [
+    "QueuedHumanNoticeReservation",
+    "ResponseHookService",
+    "ResponseLifecycle",
+    "ResponseLifecycleCoordinator",
+    "ResponseLifecycleDeps",
+    "answer_suppression",
+    "response_lifecycle_reservation_context",
+]
 
 logger = get_logger(__name__)
 
@@ -135,9 +145,33 @@ class _ResponseLifecycleReservation:
             raise RuntimeError(msg)
         self._consumed = True
 
-    async def wait_until_acquired(self) -> None:
+    async def wait_until_acquired(
+        self,
+        *,
+        on_lock_wait: Callable[[], AbstractAsyncContextManager[object]] | None = None,
+        on_lock_reserved: Callable[[], None] | None = None,
+    ) -> None:
         """Wait until this place owns its lifecycle lock: in the queue it reserved early, or else right here."""
-        await (self._acquire_task or self._acquire())
+        wait_cm = (
+            on_lock_wait()
+            if (
+                on_lock_wait is not None
+                and not self._owns_lock
+                and self._conversation.lock.locked()
+                and self._conversation.pins > 0
+            )
+            else nullcontext()
+        )
+        async with wait_cm:
+            # Keep acquisition inline: when this callback gets an event-loop turn, acquire()
+            # has either taken the lock or suspended after joining its FIFO queue.
+            ready = asyncio.get_running_loop().call_soon(on_lock_reserved) if on_lock_reserved is not None else None
+            try:
+                await (self._acquire_task or self._acquire())
+            except BaseException:
+                if ready is not None:
+                    ready.cancel()
+                raise
 
     def _consume_notice(self) -> None:
         if self._notice is None:
@@ -243,7 +277,6 @@ class _Conversation:
     # Work that is no reply and waits here without a begun turn; the record, and so its one lock, stays while any does.
     pins: int = 0
     calls: ReplyToolCalls = field(init=False)
-    _activity_watchers: set[Callable[[], None]] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         self._idle_event.set()
@@ -328,7 +361,6 @@ class _Conversation:
         existing_turn = self._active_response_turns > 0
         self._active_response_turns += 1
         self._idle_event.clear()
-        self._notify_activity()
         return existing_turn
 
     def finish_response_turn(self) -> None:
@@ -366,7 +398,6 @@ class _Conversation:
         entry = self._waiting_entries[source_event_id] = _WaitingEntry(message, retained_stop=retained_stop)
         self._remember_requester_message(entry)
         self._notify_changed()
-        self._notify_activity()
         return True
 
     def update_waiting_human_message(
@@ -400,15 +431,19 @@ class _Conversation:
         self._changed.set()
         self._changed = asyncio.Event()
 
-    def _notify_activity(self) -> None:
-        for on_active in tuple(self._activity_watchers):
-            on_active()
-
     def has_pending_human_messages(self) -> bool:
         return self.pending_human_messages > 0
 
     def has_active_response_turn(self) -> bool:
         return self._active_response_turns > 0
+
+    async def wait_for_requester_steer(self) -> None:
+        """Wait for the reply's requester to steer, without acknowledging or judging the queue."""
+        while True:
+            changed = self._changed
+            if self.requester_steer_snapshot():
+                return
+            await changed.wait()
 
     async def wait(self) -> None:
         """Return once a queued message needs the reply's attention; the mid-turn judge can let messages wait.
@@ -585,44 +620,6 @@ class ResponseLifecycleCoordinator:
             )
         )
 
-    @contextmanager
-    def watch_conversation_activity(
-        self,
-        room_id: str,
-        thread_id: str | None,
-        on_active: Callable[[], None],
-    ) -> Iterator[None]:
-        """Notify synchronously when a turn or other foreground operation claims the conversation."""
-        conversation = self._conversation_for_key(ResponseLifecycleKey(room_id, thread_id))
-        conversation._activity_watchers.add(on_active)
-        try:
-            if self.is_conversation_busy(room_id, thread_id):
-                on_active()
-            yield
-        finally:
-            conversation._activity_watchers.discard(on_active)
-
-    async def run_idle_commit(
-        self,
-        room_id: str,
-        thread_id: str | None,
-        *,
-        is_still_idle: Callable[[], bool],
-        operation: Callable[[], Awaitable[bool]],
-    ) -> bool:
-        """Commit only if the conversation is idle now, without waiting behind foreground work."""
-        if self.is_conversation_busy(room_id, thread_id) or not is_still_idle():
-            return False
-        conversation = self._conversation_for_key(ResponseLifecycleKey(room_id, thread_id))
-        # No turn or pin means no lock waiter, so acquisition cannot suspend after the checks above.
-        async with conversation.lock:
-            conversation.pins += 1
-            try:
-                # The storage operation drains an accepted write even if its caller is cancelled.
-                return await operation()
-            finally:
-                conversation.pins -= 1
-
     def note_edited_source(self, source_event_id: str) -> None:
         """Count a continued reply's source as news again once its sender edits it."""
         self.continued_sources -= {source_event_id}
@@ -698,23 +695,26 @@ class ResponseLifecycleCoordinator:
         conversation = self._conversations.get(lifecycle_key)
         if conversation is not None:
             return conversation
-        # The table is capped softly: an entry stays while there is unfinished work or a watcher on it.
+        # The table is capped softly: an entry stays while there is unfinished work on it.
         # A held lock always has a begun turn or a pin; checking it too keeps a mistake from making a second lock.
         if len(self._conversations) >= 100:
             for key, candidate in list(self._conversations.items()):
-                if not (
-                    candidate._waiting_entries
-                    or candidate.has_active_response_turn()
-                    or candidate.lock.locked()
-                    or candidate.pins
-                    or candidate._activity_watchers
-                ):
+                if not self._conversation_in_use(candidate):
                     del self._conversations[key]
                     if len(self._conversations) < 100:
                         break
         conversation = _Conversation()
         self._conversations[lifecycle_key] = conversation
         return conversation
+
+    @staticmethod
+    def _conversation_in_use(conversation: _Conversation) -> bool:
+        return bool(
+            conversation._waiting_entries
+            or conversation.has_active_response_turn()
+            or conversation.lock.locked()
+            or conversation.pins,
+        )
 
     def visible_progress_callback(
         self,
@@ -826,7 +826,6 @@ class ResponseLifecycleCoordinator:
             claim = _ResponseLifecycleReservation(self, key, conversation, None, _turn=False)
             paused = False
             try:
-                conversation._notify_activity()
                 while key in self._approval_holds.values():
                     if not await runtime.wait_for_admission_or_shutdown(self._approval_released.wait()):
                         raise ResponseAdmissionRefusedError
@@ -841,6 +840,33 @@ class ResponseLifecycleCoordinator:
                 raise ResponseAdmissionRefusedError
             await asyncio.sleep(0)  # Others run before this waits for the approval that appeared.
 
+    async def try_run_locked[T](
+        self,
+        target: MessageTarget,
+        runtime: BotRuntimeView,
+        op: Callable[[], Awaitable[T]],
+    ) -> tuple[bool, T | None]:
+        """Run non-reply work under one conversation's lock only if idle and admitting now, without waiting."""
+        key = target.lifecycle_key
+        if (
+            self.is_conversation_busy(key.room_id, key.thread_id)
+            or not runtime.accepting_work
+            or not runtime.response_admission_gate.admit()
+        ):
+            return False, None
+        conversation = self._conversation_for_key(key)
+        conversation.pins += 1
+        try:
+            async with conversation.lock:
+                if not runtime.accepting_work or key in self._approval_holds.values():
+                    return False, None
+                return True, await op()
+        finally:
+            conversation.pins -= 1
+            if not self._conversation_in_use(conversation) and self._conversations.get(key) is conversation:
+                del self._conversations[key]
+            runtime.response_admission_gate.release()
+
     async def run_locked_response(
         self,
         *,
@@ -854,12 +880,17 @@ class ResponseLifecycleCoordinator:
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
         visible_event_ids: tuple[str, ...] | None = None,
         notify_response_finished: bool = True,
+        on_lock_wait: Callable[[], AbstractAsyncContextManager[object]] | None = None,
+        on_lock_reserved: Callable[[], None] | None = None,
     ) -> _LockedResponseResult:
         """Run one locked response operation with shared queued-message bookkeeping.
 
         ``notices`` are this turn's own waiting-message reservations. Close
         them on lock acquisition, or before releasing the reservation if
         lock acquisition never completes.
+
+        ``on_lock_reserved`` lets a dispatcher hand off once the response has
+        begun its lifecycle turn and acquired or queued on the lock.
         """
         reservation: _ResponseLifecycleReservation | None = None
         try:
@@ -881,7 +912,7 @@ class ResponseLifecycleCoordinator:
             conversation = reservation._conversation
             if pipeline_timing is not None:
                 pipeline_timing.mark("lock_wait_start")
-            await reservation.wait_until_acquired()
+            await reservation.wait_until_acquired(on_lock_wait=on_lock_wait, on_lock_reserved=on_lock_reserved)
             if pipeline_timing is not None:
                 pipeline_timing.mark("lock_acquired")
             # Keep any stop on an ingress notice that shares the re-armed lock-wait entry.
@@ -945,6 +976,7 @@ class ResponseHookService:
         context = BeforeResponseContext(
             **self.hook_context.base_kwargs(EVENT_MESSAGE_BEFORE_RESPONSE, identity.correlation_id),
             turn_id=identity.turn_id,
+            memory_exposures=tuple(identity._memory_exposures),
             draft=draft,
         )
         return await emit_transform(self.hook_context.registry, EVENT_MESSAGE_BEFORE_RESPONSE, context)
@@ -968,6 +1000,7 @@ class ResponseHookService:
         context = FinalResponseTransformContext(
             **self.hook_context.base_kwargs(EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM, identity.correlation_id),
             turn_id=identity.turn_id,
+            memory_exposures=tuple(identity._memory_exposures),
             draft=draft,
         )
         draft = await emit_final_response_transform(
@@ -1010,6 +1043,7 @@ class ResponseHookService:
         context = AfterResponseContext(
             **self.hook_context.base_kwargs(EVENT_MESSAGE_AFTER_RESPONSE, identity.correlation_id),
             turn_id=identity.turn_id,
+            memory_exposures=tuple(identity._memory_exposures),
             result=ResponseResult(
                 response_text=response_text,
                 response_event_id=response_event_id,
@@ -1105,17 +1139,23 @@ async def answer_suppression(
     entity_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
+    run_succeeded: bool = False,
 ) -> Suppression | None:
     """Return why a whole answer the hooks left must not be shown, and record a silent schedule's result.
 
-    A hook can suppress it, and neither a silent schedule's no-report answer nor a contact turn's answer is ever shown.
+    A hook can suppress it, and an automation's no-report answer or a contact turn's answer can also be withheld.
     """
     suppression = Suppression.HOOK if draft.suppress else None
-    if suppression is None and draft.envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND:
+    silent = draft.envelope.origin.silent
+    visible_automation = run_succeeded and identity.silent_schedule is not None and not identity.contact_turn
+    if suppression is None and (silent or visible_automation):
         no_report_text = draft.response_text
         if draft.tool_trace:
             no_report_text = strip_matching_visible_tool_markers(no_report_text, draft.tool_trace)
-        if constants.is_silent_schedule_no_report_response(no_report_text):
+        no_report = (
+            is_silent_schedule_no_report_response(no_report_text) if silent else is_standalone_no_reply(no_report_text)
+        )
+        if no_report:
             suppression = Suppression.SILENT_NO_REPORT
     if suppression is None and identity.contact_turn:
         suppression = Suppression.CONTACT_TURN

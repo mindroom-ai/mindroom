@@ -12,13 +12,15 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, get_args
 
+from mindroom.agent_cli_launchers import append_agent_cli_path
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.constants import (
     RuntimePaths,
     shell_execution_runtime_env_values,
     shell_extra_env_values,
 )
 from mindroom.path_confinement import MAX_READ_BYTES, resolve_path_within_root
-from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
+from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY, scrub_active_service_venv_env
 from mindroom.shared_directories.tool_roots import no_shared_directory_roots
 from mindroom.shell.background_log import BackgroundLogPolicy
 from mindroom.shell.background_scope import current_shell_background_scope
@@ -65,6 +67,7 @@ from mindroom.tool_system.progress import report_tool_metadata, report_tool_prog
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.tool_environment import (
     current_primary_shell_broker_environment,
+    current_shell_scratch,
     current_tool_environment,
 )
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
@@ -78,6 +81,8 @@ if TYPE_CHECKING:
     from mindroom.shell.background_scope import ShellBackgroundScope
     from mindroom.shell.runner import ShellRunResult
     from mindroom.tool_system.tool_function import ToolFunction
+
+__all__ = ["shell_refuses_commands", "shell_tools"]
 
 _WORKSPACE_CWD_NOTE = (
     "CWD is your agent workspace. Always use relative paths or `$MINDROOM_AGENT_WORKSPACE` instead of `~` "
@@ -102,7 +107,12 @@ _WORKING_METHOD_NOTE = (
 _KILL_AFTER_GUIDANCE = "Omit `kill_after` (null) unless the command may hang; setting it hard-kills the command."
 _MANAGED_RUN_NOTE = (
     "Waits up to `background_after` (default 120s); if still running, returns a managed job handle (`job_id`). "
-    'The command continues until done, `kill_after`, or `job(action="cancel")`.'
+    'The command continues until done, `kill_after`, or `job(action="cancel")`. '
+    "Use `service=True` only when the running process itself is the deliverable (e.g., a preview server). "
+    "Leave it false for tests, builds, migrations, or scripts whose output or exit is the deliverable, even with "
+    "`background_after=0`. Services default to `background_after=0` and do not report back automatically on exit. "
+    "Run the server in the foreground (no `nohup` or `&`). For Computer previews use the default browser worker, "
+    "not a named worker. Before reporting ready, verify it responds (browser or curl) and the job is still running."
 )
 _UNMANAGED_RUN_NOTE = (
     "Outside a managed shell job, turn-scoped calls wait up to 120s in the foreground. "
@@ -218,6 +228,15 @@ def _terminal_cwd(base_dir: Path | None, cwd: str | None) -> str | None:
     if folder is None or not folder.is_dir():
         raise TerminalError(400, "A terminal starts only in a folder inside the workspace.")
     return str(folder)
+
+
+def _launch_env(env: dict[str, str], cwd: str | None, *, launcher_storage_root: Path | None = None) -> dict[str, str]:
+    # Relative entries were left intact when composing the command environment.
+    env = scrub_active_service_venv_env(env, cwd=Path(cwd).resolve() if cwd is not None else Path.cwd())
+    # Append after scrubbing so an exhausted PATH gets its system fallback first.
+    if launcher_storage_root is not None and (path := env.get("PATH")) is not None:
+        env["PATH"] = append_agent_cli_path(launcher_storage_root, path)
+    return env
 
 
 def _shell_directory_writable(directory: Path) -> bool:
@@ -486,9 +505,19 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 function,
                 description="\n\n".join((description, unmanaged, *notes)).strip(),
                 managed_description="\n\n".join((description, managed, *notes)).strip(),
+                offer_service=True,
                 offer_output_path=not read_only,
                 parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),
             )
+
+        @property
+        def _primary_local_execution(self) -> bool:
+            return not (self._in_worker or self._runs_in_worker or self._in_sandbox_request or self._sandbox)
+
+        @property
+        def uses_private_scratch(self) -> bool:
+            """Only an unsandboxed default shell on the primary shares the child's private TMPDIR."""
+            return self._primary_local_execution and not self._local_sandbox_active
 
         def _command_env(
             self,
@@ -497,7 +526,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             interactive: bool = False,
         ) -> dict[str, str]:
             """Return the environment a command runs with, from ``process_environ`` (by default this process's)."""
-            return shell_subprocess_env(
+            env = shell_subprocess_env(
                 self._runtime_env,
                 # The call's own environment: plugin hooks' changes and the response's CLI grant.
                 call_environment=current_tool_environment(),
@@ -509,6 +538,11 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 in_sandbox_request=self._in_sandbox_request,
                 sandbox=self._sandbox,
             )
+            # Sandboxed commands build their own environment; an approved host call still uses this one.
+            if (scratch := current_shell_scratch()) is not None and self._primary_local_execution:
+                scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+                env["TMPDIR"] = str(scratch)
+            return env
 
         def _resolve_workdir(self, workdir: str | None, env: Mapping[str, str]) -> str | None:
             """Resolve a command's cwd without restricting it to the workspace."""
@@ -557,10 +591,12 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 raise TerminalError(400, "A local sandboxed shell cannot start a persistent terminal.")
             env = self._command_env(process_environ, interactive=True)
             env.update(TERM="xterm-256color", PROMPT_COMMAND=PROMPT_COMMAND, INPUTRC="/dev/null")
+            launch_cwd = _terminal_cwd(self.base_dir, cwd)
+            launcher_storage_root = self._runtime_paths.storage_root if self._in_sandbox_request else None
             return TerminalLaunch(
                 argv=("bash", "--noprofile", "--norc", "-i"),
-                env=env,
-                cwd=_terminal_cwd(self.base_dir, cwd),
+                env=_launch_env(env, launch_cwd, launcher_storage_root=launcher_storage_root),
+                cwd=launch_cwd,
             )
 
         def command_launch(
@@ -586,8 +622,11 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 msg = "workdir must be a string path."
                 raise ValueError(msg)
             env = self._command_env(process_environ)
+            cwd = self._resolve_workdir(workdir, env)
+            launcher_storage_root = self._runtime_paths.storage_root if self._in_sandbox_request else None
+            env = _launch_env(env, cwd, launcher_storage_root=launcher_storage_root)
             argv = shell_subprocess_args(normalize_shell_args(call["args"]), env)
-            launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=self._resolve_workdir(workdir, env))
+            launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=cwd)
             return launch, shell_call_timeout(kill_after)
 
         def _refusal(self, *, named_worker: bool) -> str | None:
@@ -600,7 +639,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             return None
 
         def _background_log_policy(self, log_root: Path | None) -> BackgroundLogPolicy:
-            if log_root is None:
+            if log_root is None or not _shell_log_dirs_writable(log_root):
                 temp_root = (
                     self._process_environ.get("TMPDIR") if self._process_environ else None
                 ) or tempfile.gettempdir()
@@ -624,10 +663,9 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             *,
             bg_scope: ShellBackgroundScope | None,
             kill_after: int | None,
-            log_root: Path | None,
+            background_log: BackgroundLogPolicy | None,
             local_policy: LocalSandboxPolicy | None,
         ) -> Callable[..., Awaitable[ShellRunResult]]:
-            background_log = self._background_log_policy(log_root) if bg_scope is not None else None
             if local_policy is not None:
                 return functools.partial(run_foreground, stdin=subprocess.DEVNULL, sandbox=local_policy)
             if self._supervisor_socket is not None:
@@ -716,7 +754,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                         shell_path_prepend=self._shell_path_prepend,
                     )
                 else:
-                    subprocess_env = self._command_env(self._process_environ)
+                    subprocess_env = await run_blocking_until_complete(self._command_env, self._process_environ)
             except (OSError, LocalSandboxError) as exc:
                 result = _not_started(f"Error: {exc}")
                 return ToolOutputFileHandled(result) if request is not None else result
@@ -769,12 +807,13 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 )
             if not isinstance(justification, str) or not justification.strip():
                 return _not_started("Error: Provide a non-blank justification for unsandboxed execution.")
+            subprocess_env = await run_blocking_until_complete(self._command_env, self._process_environ)
             return await self._run_command(
                 args,
                 tail,
                 kill_after,
                 workdir,
-                self._command_env(self._process_environ),
+                subprocess_env,
                 local_policy=None,
                 named_worker=False,
                 mount_read_only=False,
@@ -800,10 +839,20 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 # A sandboxed tilde never selects the host HOME as cwd.
                 cwd_env = {"HOME": str(local_policy.workspace)} if local_policy else subprocess_env
                 cwd = self._resolve_workdir(workdir, cwd_env)
-            except ValueError as exc:
+                subprocess_env = (
+                    await asyncio.to_thread(
+                        _launch_env,
+                        subprocess_env,
+                        cwd,
+                        launcher_storage_root=self._runtime_paths.storage_root,
+                    )
+                    if self._in_sandbox_request and local_policy is None and "PATH" in subprocess_env
+                    else _launch_env(subprocess_env, cwd)
+                )
+            except (OSError, ValueError) as exc:
                 refused = _not_started(f"Error: {exc}")
                 # Structured workflow calls need the not-started metadata in the result.
-                if named_worker and not structured_result_requested():
+                if isinstance(exc, ValueError) and named_worker and not structured_result_requested():
                     raise
                 return refused
             argv = shell_subprocess_args(command_args, subprocess_env)
@@ -811,7 +860,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             read_only = (
                 (local_policy is not None and local_policy.mode == "read_only")
                 or mount_read_only
-                or (log_root is not None and not _shell_directory_writable(log_root))
+                or (log_root is not None and not await asyncio.to_thread(_shell_directory_writable, log_root))
             )
             output_destination, spill_policy = _shell_output_policies(
                 allow_spill=not read_only,
@@ -820,15 +869,18 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             scope = None if inline_only or local_policy is not None else current_shell_background_scope()
             wait_limit = default_run_timeout_seconds()
             bg_scope = scope if scope is not None and (kill_after is None or kill_after > wait_limit) else None
-            if read_only or (bg_scope is not None and log_root is not None and not _shell_log_dirs_writable(log_root)):
-                log_root = None
+            background_log = (
+                await asyncio.to_thread(self._background_log_policy, None if read_only else log_root)
+                if bg_scope is not None
+                else None
+            )
             runner = (
                 functools.partial(run_foreground, stdin=subprocess.DEVNULL, kill_group_after_exit=True)
                 if inline_only
                 else self._command_runner(
                     bg_scope=bg_scope,
                     kill_after=kill_after,
-                    log_root=log_root,
+                    background_log=background_log,
                     local_policy=local_policy,
                 )
             )

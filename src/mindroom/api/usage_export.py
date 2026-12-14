@@ -11,6 +11,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state as get_app_state
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
@@ -19,6 +20,16 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from mindroom.constants import RuntimePaths
+
+__all__ = [
+    "RETRY_AFTER_SECONDS",
+    "UsageExportContext",
+    "UsageExportRunner",
+    "UsageExportStatus",
+    "close_usage_export_runner",
+    "context_is_current",
+    "usage_export_runner",
+]
 
 _SUCCESS_TTL_SECONDS = 60
 _FAILURE_TTL_SECONDS = 5
@@ -229,7 +240,7 @@ def usage_export_runner(api_app: FastAPI) -> UsageExportRunner:
     """Return the single usage-export runner scoped to one FastAPI application."""
     api_state = config_lifecycle.require_api_state(api_app)
     with api_state.config_lock:
-        app_state = config_lifecycle.app_state(api_app)
+        app_state = get_app_state(api_app)
         runner = app_state.usage_export_runner
         if runner is None or runner.closed:
             runner = UsageExportRunner()
@@ -249,7 +260,7 @@ def close_usage_export_runner(api_app: FastAPI) -> None:
     """Retire an app's runner without waiting for a running daemon scan."""
     api_state = config_lifecycle.require_api_state(api_app)
     with api_state.config_lock:
-        state = config_lifecycle.app_state(api_app)
+        state = get_app_state(api_app)
         runner = state.usage_export_runner
         state.usage_export_runner = None
     if runner is not None:

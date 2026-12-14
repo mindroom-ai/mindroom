@@ -10,11 +10,13 @@ import tempfile
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import nio
 import pytest
 import yaml
 from structlog.testing import capture_logs
@@ -34,8 +36,10 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.delivery_gateway import SendTextRequest
-from mindroom.file_watcher import _tree_snapshot
-from mindroom.hooks import EVENT_MESSAGE_RECEIVED, ConfigReloadedContext, hook
+from mindroom.file_watcher import tree_snapshot
+from mindroom.hooks.context import ConfigReloadedContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.refresh_runner import KnowledgeRefreshResult
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
@@ -46,6 +50,7 @@ from mindroom.orchestration.config_updates import (
     ConfigUpdatePlan,
     build_config_update_plan,
 )
+from mindroom.orchestration.entity_fleet import EntityStartResults
 from mindroom.orchestration.plugin_watch import (
     _collect_plugin_root_changes,
     _drop_unconfigured_plugin_root_snapshots,
@@ -59,25 +64,21 @@ from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Owned, ResponseSources, SourceFate
 from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, ENTITY_REMOVED_SHUTDOWN, SYNC_RESTART_SHUTDOWN
 from mindroom.startup_errors import PermanentStartupError
-from mindroom.tool_system.plugins import PluginGeneration, PluginReloadResult, config_plugins
+from mindroom.tool_system.plugins import PluginGeneration, PluginReloadResult, config_plugins, dispose_plugins
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    cached_plugin_module,
+from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.config_reload import (
     initialize_from_config_file,
     install_bots,
-    install_send_response_mock,
     orchestrator_runtime_paths,
     published_config_load,
-    replace_response_runner_deps,
-    request_envelope,
-    runtime_paths_for,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-    write_hook_plugin,
 )
-from tests.runtime_fakes import ready_runtime
+from tests.support.plugins import cached_plugin_module, write_hook_plugin
+from tests.support.turn_deps import replace_response_runner_deps, unwrap_extracted_collaborator
+from tests.support.turn_inputs import request_envelope
+from tests.support.turn_mocks import install_send_response_mock
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
 from tests.test_plugins import _write_import_task_plugin
@@ -216,8 +217,8 @@ async def test_watch_skills_task_snapshots_off_event_loop(monkeypatch: pytest.Mo
         clear_calls += 1
 
     monkeypatch.setattr(orchestrator_module, "get_skill_snapshot", direct_snapshot_call)
-    monkeypatch.setattr(orchestrator_module.asyncio, "to_thread", fake_to_thread)
-    monkeypatch.setattr(orchestrator_module.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
     monkeypatch.setattr(orchestrator_module, "clear_skill_cache", fake_clear_skill_cache)
 
     with pytest.raises(StopWatchingError):
@@ -240,7 +241,7 @@ def _write_plugin_removal_test_files(tmp_path: Path) -> Path:
     )
     hooks_path = plugin_root / "hooks.py"
     hooks_path.write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -353,8 +354,8 @@ async def test_plugin_watcher_debounces_changes_and_ignores_unconfigured_roots(
     tmp_path: Path,
 ) -> None:
     """Plugin watcher should coalesce local edits and ignore unconfigured plugin roots."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
 
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
@@ -410,8 +411,8 @@ async def test_plugin_watcher_idles_until_cancelled_once_shutdown_begins(
     tmp_path: Path,
 ) -> None:
     """A watcher that returned at shutdown would be restarted with a warning, so it idles until cancelled."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
     (plugin_root / "mindroom.plugin.json").write_text(
@@ -458,8 +459,8 @@ async def test_plugin_watcher_tracks_configured_absolute_root_outside_config_dir
     tmp_path: Path,
 ) -> None:
     """Plugin watcher should follow configured absolute roots, not just config_dir/plugins."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
 
     runtime_root = tmp_path / "runtime"
     external_plugin_root = tmp_path / "external-plugin"
@@ -506,8 +507,8 @@ async def test_plugin_watcher_catches_first_save_after_startup(
     tmp_path: Path,
 ) -> None:
     """A save immediately after watcher startup should still trigger one reload."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.05)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
 
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
@@ -550,8 +551,8 @@ async def test_plugin_watcher_catches_first_save_after_config_switch(
     tmp_path: Path,
 ) -> None:
     """A save under a newly configured plugin root should not be absorbed into its first baseline."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.05)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
 
     first_root = tmp_path / "plugins" / "first"
     first_root.mkdir(parents=True)
@@ -610,8 +611,8 @@ async def test_plugin_watcher_does_not_reload_on_config_switch_without_plugin_ed
     tmp_path: Path,
 ) -> None:
     """Switching configured plugin roots should not trigger a watcher reload on its own."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.05)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
 
     first_root = tmp_path / "plugins" / "first"
     first_root.mkdir(parents=True)
@@ -661,8 +662,8 @@ async def test_plugin_watcher_ignores_cache_artifacts_created_during_reload(
     tmp_path: Path,
 ) -> None:
     """Plugin watcher should not self-trigger on cache artifacts created during reload."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
 
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
@@ -726,8 +727,8 @@ async def test_manual_plugin_reload_consumes_pending_watcher_changes(
     tmp_path: Path,
 ) -> None:
     """A manual reload should consume the current dirty save so the watcher does not reload it again."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.05)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.05)
 
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
@@ -820,8 +821,8 @@ async def test_plugin_watcher_drops_pending_changes_when_reload_commits_during_s
     tmp_path: Path,
 ) -> None:
     """A reload committing mid-scan should consume pending edits."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.0)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.0)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.0)
     orchestrator, config, plugin_root, hooks_path = _plugin_watcher_race_runtime(tmp_path)
     second_scan_started = asyncio.Event()
     release_second_scan = asyncio.Event()
@@ -876,7 +877,7 @@ async def test_manual_plugin_reload_keeps_edit_landing_while_source_loads(
         source_loaded = True
         return PluginGeneration()
 
-    monkeypatch.setattr("mindroom.orchestration.plugin_watch.file_watcher._tree_snapshot", snapshot)
+    monkeypatch.setattr("mindroom.orchestration.plugin_watch.file_watcher.tree_snapshot", snapshot)
     with patch("mindroom.orchestrator.prepare_plugins", side_effect=load_source):
         await orchestrator.reload_plugins_now(source="command")
     changed_paths = await _collect_plugin_root_changes((plugin_root,), orchestrator.plugin_watch.last_snapshot_by_root)
@@ -916,7 +917,7 @@ def test_plugin_tree_snapshot_ignores_git_metadata(tmp_path: Path) -> None:
     git_ref.parent.mkdir(parents=True)
     git_ref.write_text("deadbeef\n", encoding="utf-8")
 
-    snapshot = _tree_snapshot(plugin_root)
+    snapshot = tree_snapshot(plugin_root)
 
     assert hooks_path in snapshot
     assert git_head not in snapshot
@@ -940,7 +941,7 @@ def test_plugin_tree_snapshot_never_reads_ignored_directories(monkeypatch: pytes
 
     monkeypatch.setattr(os, "stat", recording_stat)
 
-    snapshot = _tree_snapshot(plugin_root)
+    snapshot = tree_snapshot(plugin_root)
 
     assert list(snapshot) == [hooks_path]
     assert not [path for path in statted if "/.git/" in path or "/__pycache__/" in path]
@@ -952,8 +953,8 @@ async def test_plugin_watcher_does_not_retry_failed_reload_without_new_change(
     tmp_path: Path,
 ) -> None:
     """One broken save should trigger one failed reload attempt until another change arrives."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
 
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
@@ -1014,7 +1015,7 @@ async def test_an_explicit_reload_skips_a_broken_plugin_and_ends_its_tasks(tmp_p
     )
     hooks_path = (plugin_root / "hooks.py").resolve()
     hooks_path.write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -1057,7 +1058,7 @@ async def test_a_reload_with_two_plugins_of_one_name_keeps_the_live_hooks_and_sk
         encoding="utf-8",
     )
     (first_root / "hooks.py").write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -1080,7 +1081,7 @@ async def test_a_reload_with_two_plugins_of_one_name_keeps_the_live_hooks_and_sk
         encoding="utf-8",
     )
     (second_root / "hooks.py").write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -1249,7 +1250,7 @@ def demo_consolidated_tools() -> type[DemoConsolidatedTools]:
             patch.object(
                 orchestrator_module,
                 "dispose_plugins",
-                wraps=orchestrator_module.dispose_plugins,
+                wraps=dispose_plugins,
             ) as dispose_spy,
             pytest.raises(ConfigRuntimeValidationError, match="demo_action_tool"),
         ):
@@ -1275,14 +1276,19 @@ async def _audit(ctx: object) -> None:
     del ctx
 
 
-def _write_hook_plugins_config(tmp_path: Path, plugin_paths: list[str], *, role: str = "Helpful") -> None:
-    """Write the config file of the plugin reload tests: one agent and ``plugin_paths`` in order."""
+def _write_hook_plugins_config(
+    tmp_path: Path,
+    plugin_entries: list[str | dict[str, Any]],
+    *,
+    role: str = "Helpful",
+) -> None:
+    """Write the config file of the plugin reload tests: one agent and ``plugin_entries`` in order."""
     config_data = {
         "models": {"default": {"provider": "anthropic", "id": "claude-sonnet-5-5"}},
         "router": {"model": "default"},
         "agents": {"assistant": {"display_name": "Assistant", "role": role, "model": "default", "rooms": ["lobby"]}},
         "administrators": ["@owner:localhost"],
-        "plugins": plugin_paths,
+        "plugins": plugin_entries,
     }
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config_data, sort_keys=False), encoding="utf-8")
 
@@ -1298,7 +1304,7 @@ def _live_hook_context(orchestrator: _MultiAgentOrchestrator) -> ConfigReloadedC
         logger=MagicMock(),
         correlation_id="reload",
         _hook_registry_state=orchestrator.hook_registry_state,
-        _hook_registry_snapshot=orchestrator.hook_registry,
+        _hook_registry_snapshot=config_plugins(orchestrator.config, orchestrator.runtime_paths).hooks,
         changed_entities=(),
         added_entities=(),
         removed_entities=(),
@@ -1317,21 +1323,50 @@ async def test_a_hook_stays_active_through_a_config_edit_and_ends_with_a_plugin_
 ) -> None:
     """An edit that leaves the plugin entries alone keeps the live hooks; a plugin reload replaces them."""
     write_hook_plugin(tmp_path / "plugins" / "p", "p", [_audit])
-    _write_hook_plugins_config(tmp_path, ["./plugins/p"])
+    cutoff = date(2026, 12, 4)
+    entries: list[str | dict[str, Any]] = [{"path": "./plugins/p", "settings": {"cutoff": cutoff}}]
+    _write_hook_plugins_config(tmp_path, entries)
     _patch_orchestrator_plugin_update_test_runtime(monkeypatch)
     orchestrator = await initialize_from_config_file(orchestrator_runtime_paths(tmp_path))
     orchestrator.running = True
     context = _live_hook_context(orchestrator)
-    _write_hook_plugins_config(tmp_path, ["./plugins/p"], role="Edited")
+    assert context.is_active()
+    _write_hook_plugins_config(tmp_path, entries, role="Edited")
 
     assert await orchestrator.config_reload._update_config() is True
     assert orchestrator.config.agents["assistant"].role == "Edited"
+    assert orchestrator.config.plugins[0].settings["cutoff"] == cutoff
     assert context.is_active()
-    assert config_plugins(orchestrator.config, orchestrator.runtime_paths).hooks is orchestrator.hook_registry
+    assert _live_hook_context(orchestrator).is_active()
 
     await orchestrator.reload_plugins_now(source="test")
 
     assert not context.is_active()
+    assert _live_hook_context(orchestrator).is_active()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["Helpful", "Edited"], ids=["type-only", "with-agent-edit"])
+async def test_a_plugin_setting_type_edit_republishes_the_live_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    role: str,
+) -> None:
+    """Reload a setting whose YAML type changed even though the Python values compare equal."""
+    write_hook_plugin(tmp_path / "plugins" / "p", "p", [_audit])
+    _write_hook_plugins_config(tmp_path, [{"path": "./plugins/p", "settings": {"retry": 0}}])
+    _patch_orchestrator_plugin_update_test_runtime(monkeypatch)
+    orchestrator = await initialize_from_config_file(orchestrator_runtime_paths(tmp_path))
+    orchestrator.running = True
+    previous = _live_hook_context(orchestrator)
+    assert previous.is_active()
+    _write_hook_plugins_config(tmp_path, [{"path": "./plugins/p", "settings": {"retry": False}}], role=role)
+
+    assert await orchestrator.config_reload._update_config() is True
+    assert orchestrator.config.agents["assistant"].role == role
+    (hook_entry,) = orchestrator.hook_registry.hooks_for(EVENT_MESSAGE_RECEIVED)
+    assert hook_entry.settings["retry"] is False
+    assert not previous.is_active()
     assert _live_hook_context(orchestrator).is_active()
 
 
@@ -1552,8 +1587,7 @@ async def test_update_config_cancels_tasks_for_removed_plugins(
         assert updated is True
         assert task.cancelled()
         assert all(
-            cached.module.__file__ != str(hooks_path.resolve())
-            for cached in plugin_module._MODULE_IMPORT_CACHE.values()
+            cached.module.__file__ != str(hooks_path.resolve()) for cached in plugin_module.MODULE_IMPORT_CACHE.values()
         )
         assert not any(
             module_name == package_root or module_name.startswith(f"{package_root}.") for module_name in sys.modules
@@ -1597,6 +1631,49 @@ async def test_initialize_and_reload_warn_about_foreign_homeserver_authorities(
     assert updated is False
     assert [log["user_ids"] for log in startup_logs if log["event"] == warning] == [["@test:m-test-4.mindroom.chat"]]
     assert [log["user_ids"] for log in reload_logs if log["event"] == warning] == [["@admin:remote.example"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["admins", "name", "personal-on", "personal-off"])
+async def test_update_config_only_reconciles_managed_space_for_managed_changes(tmp_path: Path, change: str) -> None:
+    """The personal-link flag publishes normally without rerunning managed Space setup/invitations."""
+    owner, new_admin = "@owner:localhost", "@new-admin:localhost"
+    initial_config = Config(
+        rooms={"lobby": {}},
+        room_defaults={"admins": [owner]},
+        matrix_space={"include_personal_rooms": change == "personal-off"},
+    )
+    updated_config = initial_config.model_copy(deep=True)
+    if change == "admins":
+        updated_config.room_defaults.admins = [owner, new_admin]
+    elif change == "name":
+        updated_config.matrix_space.name = "New root"
+    else:
+        updated_config.matrix_space.include_personal_rooms = change == "personal-on"
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=initial_config)
+    client = AsyncMock(spec=nio.AsyncClient, user_id="@router:localhost", rooms={})
+    client.room_get_state.return_value = nio.RoomGetStateResponse([], "!lobby:localhost")
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse([])
+    router = MagicMock(spec=AgentBot, running=True, client=client, agent_name=ROUTER_AGENT_NAME)
+    install_bots(orchestrator, {ROUTER_AGENT_NAME: router})
+    room_ids = {"lobby": "!lobby:localhost"}
+
+    with (
+        patch.object(orchestrator.config_reload, "load_config", return_value=published_config_load(updated_config)),
+        patch.object(orchestrator._rooms, "ensure_rooms_exist", new=AsyncMock(return_value=room_ids)) as ensure_rooms,
+        patch(
+            "mindroom.orchestration.rooms.ensure_root_space",
+            new=AsyncMock(return_value="!space:localhost"),
+        ) as space,
+    ):
+        updated = await orchestrator.config_reload._update_config()
+
+    assert updated is False  # No bots had to restart.
+    router.apply_published_config.assert_called_once_with()
+    should_reconcile = change in {"admins", "name"}
+    assert ensure_rooms.await_count == space.await_count == int(should_reconcile)
+    if should_reconcile:
+        assert space.await_args.kwargs["admin_user_ids"] == ({owner, new_admin} if change == "admins" else {owner})
 
 
 @pytest.mark.asyncio
@@ -1782,6 +1859,62 @@ async def test_config_update_serializes_manual_plugin_reload_and_mcp_catalog_cha
     prepare_plugins_mock.assert_called_once_with(replacement_config, orchestrator.runtime_paths)
 
 
+@pytest.mark.asyncio
+async def test_deferred_mcp_catalog_restart_drains_skill_reviews_and_notices_before_replacing_bots(
+    tmp_path: Path,
+) -> None:
+    """A catalog-triggered replacement must wait for the old bot's reviews and notices to unwind."""
+    config = _runtime_bound_config(
+        Config(
+            agents={"agent1": AgentConfig(display_name="Agent 1", tools=["mcp_demo"])},
+            mcp_servers={"demo": {"transport": "stdio", "command": "npx"}},
+        ),
+        tmp_path,
+    )
+    runtime = _MultiAgentOrchestrator(runtime_paths_for(config), config=config)
+    runtime.running = True
+    install_bots(runtime, {"agent1": MagicMock(spec=AgentBot, running=True)})
+    started = [asyncio.Event(), asyncio.Event()]
+    cancelled = [asyncio.Event(), asyncio.Event()]
+    release = asyncio.Event()
+
+    async def active(ready: asyncio.Event, unwinding: asyncio.Event) -> None:
+        ready.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            unwinding.set()
+            await release.wait()
+            raise
+
+    review, notice = [
+        asyncio.create_task(active(ready, unwind)) for ready, unwind in zip(started, cancelled, strict=True)
+    ]
+    runtime.skill_reviews._reviews["agent1:session"] = review
+    runtime.skill_reviews._notices[notice] = "agent1"
+    await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started)), timeout=5)
+
+    async def replace_fleet(names: set[str]) -> EntityStartResults:
+        assert names == runtime.skill_reviews._fenced_agents == {"agent1"}
+        assert review.cancelled()
+        assert notice.cancelled()
+        return EntityStartResults()
+
+    with (
+        patch.object(runtime.fleet, "replace", side_effect=replace_fleet) as replace_bots,
+        patch.object(runtime, "_set_up_rooms_then_bind", new=AsyncMock()),
+    ):
+        restart = asyncio.create_task(runtime._apply_mcp_catalog_change("demo"))
+        try:
+            await asyncio.wait_for(asyncio.gather(*(event.wait() for event in cancelled)), timeout=5)
+            replace_bots.assert_not_awaited()
+        finally:
+            release.set()
+            await asyncio.wait_for(restart, timeout=5)
+        replace_bots.assert_awaited_once_with({"agent1"})
+    assert not runtime.skill_reviews._fenced_agents
+
+
 def _reply_request(agent_name: str) -> ResponseRequest:
     """Return one request for ``agent_name`` to answer ``$reply`` in ``!room:localhost``."""
     return ResponseRequest(
@@ -1878,7 +2011,11 @@ async def test_queued_config_reload_waits_for_in_flight_response(
 def _entity_edit_config(change: Callable[[dict[str, Any]], object] | None = None) -> Config:
     data: dict[str, Any] = {
         "agents": {
-            "helper": {"display_name": "Helper", "tools": [{"shell": {"enable_run_shell_command": False}}]},
+            "helper": {
+                "display_name": "Helper",
+                "default_subagent_model": "default",
+                "tools": [{"shell": {"enable_run_shell_command": False}}],
+            },
             "other": {"display_name": "Other"},
         },
         "teams": {"crew": {"display_name": "Crew", "role": "Coordinate", "agents": ["helper"]}},
@@ -1929,7 +2066,9 @@ def _update_helper(**fields: object) -> Callable[[dict[str, Any]], object]:
     ("change", "entity"),
     [
         pytest.param(_update_helper(instructions=["Be brief."]), "helper", id="instructions"),
+        pytest.param(_update_helper(desktop_pairing_users=["@guest:localhost"]), "helper", id="desktop-pairing-users"),
         pytest.param(_update_helper(model="fast"), "helper", id="model"),
+        pytest.param(_update_helper(max_model_calls_per_turn=3), "helper", id="agent-model-call-limit"),
         pytest.param(_update_helper(tools=["shell", "calculator"]), "helper", id="tools"),
         pytest.param(
             _update_helper(tools=[{"shell": {"enable_run_shell_command": True}}]),
@@ -1940,11 +2079,18 @@ def _update_helper(**fields: object) -> Callable[[dict[str, Any]], object]:
         pytest.param(_update_helper(mid_turn={"judgment": "mid-turn"}), "helper", id="mid-turn"),
         pytest.param(_update_helper(contacts={"rules": ["Be brief."]}), "helper", id="contacts"),
         pytest.param(_update_helper(cheap_model="fast"), "helper", id="cheap-model"),
+        pytest.param(_update_helper(default_subagent_model="fast"), "helper", id="default-subagent-model"),
+        pytest.param(_update_helper(allowed_subagent_models=["default"]), "helper", id="allowed-subagent-models"),
         pytest.param(_update_helper(allow_ai_tags=["local"]), "helper", id="agent-trust-zone"),
         pytest.param(_update_helper(cheap_model="fast", cold_cache={}), "helper", id="cold-cache"),
         pytest.param(_update_helper(access={"users": ["@alice:localhost"]}), "helper", id="access"),
         pytest.param(_update_helper(listen={"rooms": ["!lobby:localhost"], "tools": ["shell"]}), "helper", id="listen"),
         pytest.param(lambda data: data["teams"]["crew"].update(mode="collaborate"), "crew", id="team-mode"),
+        pytest.param(
+            lambda data: data["teams"]["crew"].update(max_model_calls_per_turn=4),
+            "crew",
+            id="team-model-call-limit",
+        ),
         pytest.param(lambda data: data["teams"]["crew"].update(agents=["helper", "other"]), "crew", id="team-members"),
     ],
 )
@@ -3504,6 +3650,54 @@ async def test_knowledge_reindex_waits_for_publication_before_using_looser_polic
         assert refresh.await_args.kwargs["config"] is incoming
     finally:
         await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_skill_reviews_are_fenced_before_replaced_and_removed_bots_stop() -> None:
+    """The runner's drain must complete, and the fence must stay raised throughout bot teardown."""
+    old = _owner_reload_config(["lobby"])
+    new = _owner_reload_config(["lobby"], display_name="Generalist")
+    del new.agents["other"]
+
+    def assert_fenced(runtime: _MultiAgentOrchestrator) -> None:
+        assert runtime.config is old
+        assert runtime.skill_reviews._fenced_agents == {"general", "other"}
+
+    runtime, bots, _ = await _reload_with_bots(
+        old,
+        new,
+        (ROUTER_AGENT_NAME, "general", "other"),
+        on_bot_stop=assert_fenced,
+    )
+    bots["general"].stop.assert_awaited_once_with(shutdown_intent=CONFIG_RELOAD_SHUTDOWN)
+    bots["other"].stop.assert_awaited_once_with(shutdown_intent=ENTITY_REMOVED_SHUTDOWN)
+    assert not runtime.skill_reviews._fenced_agents
+
+
+@pytest.mark.asyncio
+async def test_skill_review_invalidation_runs_immediately_after_config_publish(tmp_path: Path) -> None:
+    """The runtime drains stale skill reviewers on the new config before applying other published services."""
+    previous = _runtime_bound_config(_owner_reload_config([]), tmp_path)
+    previous.agents["general"].skill_learning.enabled = True
+    incoming = previous.model_copy(deep=True)
+    incoming.agents["general"].skill_learning.enabled = False
+    runtime = _MultiAgentOrchestrator(runtime_paths_for(previous), config=previous)
+    apply_plugins = AsyncMock()
+
+    async def reload(old: Config, new: Config) -> None:
+        assert old is previous
+        assert new is incoming
+        assert runtime.config is new
+        apply_plugins.assert_not_awaited()
+
+    with (
+        patch.object(runtime.skill_reviews, "on_config_reload", side_effect=reload) as reviews,
+        patch.object(runtime._plugin_lifespans, "apply_published", new=apply_plugins),
+        patch.object(runtime, "_sync_runtime_support_services", new=AsyncMock()),
+    ):
+        await runtime._apply_config_update_plan(previous, ConfigUpdatePlan(new_config=incoming))
+    reviews.assert_awaited_once_with(previous, incoming)
+    apply_plugins.assert_awaited_once()
 
 
 @pytest.mark.asyncio

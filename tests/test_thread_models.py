@@ -26,15 +26,17 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, FORK_CONTENT_KEY, ROUTE_EVENT_TYPE, ROUTER_AGENT_NAME
+from mindroom.constants import FORK_CONTENT_KEY, ROUTER_AGENT_NAME
 from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.journal_dispatch import _route_as_message
-from mindroom.llm.runs import RunStatus
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.providers.openai.responses_wire import _tool_dicts
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.thread_models import (
     _get_thread_model_override,
     _store_path,
@@ -45,10 +47,9 @@ from mindroom.thread_models import (
 )
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
-from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_record import TurnRecord
@@ -58,22 +59,21 @@ from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
 from tests.bot_helpers import _matrix_room, make_test_agent_bot, unique_room_send_responses
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    drain_coalescing,
-    install_model_providers,
-    make_conversation_reader_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
-    make_visible_message,
-    parsed_route,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.room_settings_helpers import set_room_model_override
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import (
+    bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import parsed_route
+from tests.support.turn_inputs import drain_coalescing
+from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.test_hook_sender import _agent_bot, _dispatch_context
 from tests.test_model_selection_commands import OTHER, resolved_thread_models, restricted_config
 from tests.test_model_selection_scope import ROOM, USER
@@ -1927,15 +1927,11 @@ def test_ai_run_metadata_uses_preparation_time_model(tmp_path: Path, display_nam
     )
 
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=RunRecord(run_id="run-1", model="default-model", model_provider="openai"),
         config=config,
         model_name=prepared_model_name,
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="default-model",
-        model_provider="openai",
-        tool_count=0,
     )
 
     assert metadata[AI_RUN_METADATA_KEY]["model"] == {
@@ -1967,15 +1963,11 @@ def test_ai_run_metadata_optional_model_display_name(
     config.models["default"] = ModelConfig(provider="openai", id="default-model", display_name=display_name)
 
     metadata = build_ai_run_metadata_content(
-        prices={},
+        record=RunRecord(run_id="run-1", model="default-model", model_provider="openai"),
         config=config,
         model_name=model_name,
-        run_id="run-1",
         session_id="session-1",
         status=RunStatus.completed,
-        model="default-model",
-        model_provider="openai",
-        tool_count=0,
     )
 
     model = metadata[AI_RUN_METADATA_KEY]["model"]

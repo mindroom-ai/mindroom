@@ -14,24 +14,22 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.tool_system.registry import ToolRegistry
 
+__all__ = ["build_agent_status_message", "is_user_online", "set_presence_status", "should_use_streaming"]
+
 logger = get_logger(__name__)
 
 _VOICE_CALLS_STATUS = "📞 Voice calls"
 
 
-async def set_presence_status(
-    client: nio.AsyncClient,
-    status_msg: str,
-    presence: str = "online",
-) -> None:
+async def set_presence_status(client: nio.AsyncClient, status_msg: str) -> None:
     """Set presence status for a Matrix user.
 
     Args:
         client: The Matrix client
         status_msg: The status message to display
-        presence: The presence state (online, offline, unavailable)
 
     """
+    presence = "online"
     response = await client.set_presence(presence, status_msg)
 
     if isinstance(response, nio.PresenceSetResponse):

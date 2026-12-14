@@ -4,7 +4,7 @@ icon: lucide/repeat
 
 # Automation & Platforms
 
-Use these tools to invoke AWS Lambda functions, send email through Amazon SES, edit Airflow DAG files, run code in hosted E2B or Daytona sandboxes, call Composio-connected apps, or make HTTP requests to APIs that have no dedicated MindRoom tool.
+Use these tools to invoke AWS Lambda functions, send email through Amazon SES, edit Airflow DAG files, run code in hosted E2B or Daytona sandboxes or on boxd cloud machines, call Composio-connected apps, or make HTTP requests to APIs that have no dedicated MindRoom tool.
 
 ## Tools On This Page
 
@@ -14,7 +14,8 @@ Use these tools to invoke AWS Lambda functions, send email through Amazon SES, e
 | [`aws_ses`] | AWS credentials and a verified SES sender | Sending plain-text email. |
 | [`airflow`] | Nothing | Reading and writing Airflow DAG source files. |
 | [`e2b`] | E2B API key | A hosted code interpreter with file transfer, commands, and temporary public URLs. |
-| [`daytona`] | Daytona API key | A remote sandbox that keeps state and a working directory across calls. |
+| [`daytona`] | Daytona API key | A remote sandbox that can keep files and installed packages between replies. |
+| [`boxd`] | boxd API key | A persistent cloud machine per worker scope that keeps files and installed packages between replies. |
 | [`composio`] | Composio API key and connected accounts | Calling selected actions from many apps through one Composio account. |
 | [`custom_api`] | Nothing, or the target API's credentials | HTTP requests to public APIs. |
 
@@ -29,9 +30,10 @@ The sandbox and platform tools read their key from the environment when none is 
 | --- | --- |
 | `e2b` | `E2B_API_KEY` |
 | `daytona` | `DAYTONA_API_KEY` (and `DAYTONA_API_URL` for `api_url`) |
+| `boxd` | `BOXD_API_KEY` (and `BOXD_ORG` for `org`) |
 | `composio` | `COMPOSIO_API_KEY` |
 
-All these tools run in the primary runtime by default; `e2b`, `daytona`, and `composio` always do, even when listed in `worker_tools` (see [Worker Routing](../deployment/sandbox-proxy.md#worker-routed-execution)).
+All these tools run in the primary runtime by default; `e2b`, `daytona`, `boxd`, and `composio` always do, even when listed in `worker_tools` (see [Worker Routing](../deployment/sandbox-proxy.md#worker-routed-execution)).
 Missing Python dependencies install on first use; see [Automatic Dependency Installation](index.md#automatic-dependency-installation).
 Toolkits with an `all` option enable every function when `all: true`, regardless of the individual `enable_*` flags.
 
@@ -139,11 +141,24 @@ agents:
 ## [`daytona`]
 
 `daytona` runs code and shell commands in a remote Daytona sandbox.
-It provides `daytona_run(action, ...)` (`code`, `shell`), `daytona_inspect(action, ...)` (`read_file`, `list_files`), and `daytona_files(action, ...)` (`create_file`, `delete_file`, `change_directory`).
-With `persistent: true`, the same sandbox is reused across calls within one reply, and each new reply creates a new sandbox unless `sandbox_id` is set.
-The working directory persists only within one reply, so later relative paths in that reply resolve from it and the next reply starts in `/home/daytona`.
-Change it with `daytona_files(action="change_directory", ...)` or a standalone `daytona_run(action="shell", command="cd <directory>")` call.
-When no reusable sandbox is found, the tool creates one, even with `auto_create_sandbox: false`.
+It provides `daytona_run(action, ...)` (`code`, `shell`), `daytona_inspect(action, ...)` (`read_file`, `list_files`), and `daytona_files(action, ...)` (`create_file`, `delete_file`).
+Relative file paths resolve from `/home/daytona`, which is also the default directory for `list_files` and shell commands.
+Set `cwd` on `daytona_run(action="shell")` to use a different directory (absolute or relative to `/home/daytona`); the `code` action does not accept `cwd`.
+A shell `cd` affects only that command, not later tool calls.
+
+Without an explicit `sandbox_id`, `persistent: true` (the default) reuses one sandbox per MindRoom worker scope across replies, approval resumes, and voice turns; `persistent: false` creates a fresh sandbox per tool call.
+Like `boxd`, it follows the agent's `worker_scope`: an unscoped or `shared` agent has its own sandbox, `user` shares one across the requester's agents, and `user_agent` uses one per requester and agent.
+Lookup matches the worker, language, configured target (if any), and all configured `sandbox_labels`.
+If multiple MindRoom installations share one Daytona organization, give each a different value for the same `sandbox_labels` key (for example `{"installation": "prod"}` vs `{"installation": "staging"}`) to keep their sandboxes separate.
+For automatically managed persistent sandboxes, MindRoom reserves `created_by`, `mindroom_worker`, `language`, `persistent`, and the SDK-managed `code-toolbox-language` label.
+Ephemeral sandboxes default to `created_by: mindroom_daytona_toolkit` and a `language` label matching `sandbox_language`; both can be overridden in `sandbox_labels`.
+If multiple sandboxes match, remove the duplicates or configure an explicit `sandbox_id` before retrying.
+MindRoom refuses to reuse an automatically managed sandbox if its environment variables, preview visibility, or explicitly configured OS user differ from `sandbox_env_vars`, `sandbox_public` (private by default), or `sandbox_os_user`.
+To replace it, back up any needed files and remove the old sandbox, or configure a distinct `sandbox_labels` value and retire the old sandbox separately.
+Changing MindRoom's settings does not make old public previews private; disable them in Daytona if needed.
+If an auto-managed sandbox becomes unavailable during a reply, the call fails instead of switching sandboxes.
+Retry to select a sandbox. If an unusable sandbox still holds the managed name, recover it in Daytona or back up any needed files and remove it before retrying.
+Use an explicit `sandbox_id` to keep using an existing sandbox or to manage the sandbox's settings in Daytona yourself.
 Set `instructions` to override the default sandbox instructions in the agent prompt.
 
 `verify_ssl: false` disables TLS certificate checks for that Daytona toolkit instance, exposing its API key and sandbox traffic to anyone who can intercept the connection.
@@ -160,13 +175,13 @@ Set it only for a self-hosted Daytona API whose certificate you cannot otherwise
 | `auto_stop_interval` | `number` | `60` | Minutes of inactivity before a created sandbox stops; `0` disables auto-stop. |
 | `sandbox_os_user` | `text` | `null` | OS user in the sandbox. |
 | `sandbox_env_vars` | `password` | `null` | JSON object of string environment-variable names and values. |
-| `sandbox_labels` | `text` | `{}` | JSON object of string label names and values. |
+| `sandbox_labels` | `text` | `{}` | JSON object of string labels for new sandboxes, also matched by persistent lookup. |
 | `organization_id` | `text` | `null` | Daytona organization ID. |
 | `timeout` | `number` | `300` | Timeout in seconds for sandbox operations. |
-| `auto_create_sandbox` | `boolean` | `true` | Create a replacement sandbox when finding, creating, or starting one fails. |
+| `auto_create_sandbox` | `boolean` | `true` | Allow creation when no sandbox matches or when `persistent: false`. Never replaces an explicit `sandbox_id` or a matched sandbox that fails to start. |
 | `verify_ssl` | `boolean` | `true` | Verify Daytona TLS certificates; see the warning above. |
-| `persistent` | `boolean` | `true` | Reuse one sandbox across calls within one reply. |
-| `sandbox_public` | `boolean` | `null` | Make created sandboxes public. |
+| `persistent` | `boolean` | `true` | Reuse a sandbox for the same worker instead of creating one per call. |
+| `sandbox_public` | `boolean` | `null` | Make created sandboxes public only when `true`. |
 | `instructions` | `text` | `null` | Custom toolkit instructions replacing the bundled write, run, and show-results guidance. |
 
 ```yaml
@@ -176,6 +191,56 @@ agents:
       - daytona:
           api_url: https://api.daytona.io
           auto_stop_interval: 30
+```
+
+## [`boxd`]
+
+`boxd` runs code and shell commands on a [boxd](https://boxd.sh) cloud machine, an Ubuntu VM with Python, Node.js, Docker, and git.
+It provides `boxd_run(action, ...)` (`code`, `shell`), `boxd_inspect(action, ...)` (`read_file`, `list_files`), and `boxd_files(action, ...)` (`create_file`, `delete_file`).
+Without `machine_id`, the tool finds or creates a machine on the first call of a reply and uses the same one in later replies, so files and installed packages stay.
+Machines follow the agent's `worker_scope`: without one or with `shared`, each agent has its own machine; with `user`, each requester has one machine for all of their agents; with `user_agent`, each requester has one per agent.
+Machine lookup is partitioned by `org`, `region`, `machine_name_prefix`, and `worker_scope`, and matches all configured `machine_labels`, so removing a label filter can still match an existing machine.
+`created-by` and `mindroom-worker` are reserved by MindRoom and cannot be set in `machine_labels`.
+If multiple MindRoom installations use one boxd account, give each a distinct `machine_name_prefix` or a different value for the same `machine_labels` key to keep their machines separate.
+Machines created from scratch are isolated from other machines in the boxd organization: they do not join organization networks or receive boot-time credentials.
+In exec and SSH sessions, boxd still injects [organization environment variables and secrets](https://docs.boxd.sh/guides/env-secrets) whose scope matches the machine (`all`, `private` on private machines, or `shared` on shared machines).
+Machines created with `from_snapshot` receive the same matching variables and secrets and can also inherit named networks, files, and credentials from the snapshot itself.
+An explicit `machine_id` uses that existing machine's networking and credentials.
+The tool looks up that ID in the configured `region`, or in `BOXD_REGION` if set, otherwise in `fra`.
+The API key stays in MindRoom and is never sent to the machine.
+A machine in standby wakes on the next call; a stopped machine is started.
+The tool never deletes machines, so delete the ones you no longer need in the boxd console.
+Relative file paths resolve from `/home/boxd`, which is also the default for `list_files` and `boxd_run`.
+Set `cwd` on either `boxd_run` action to use a different directory (absolute or relative to `/home/boxd`). A shell `cd` affects only that command, not later tool calls.
+If an auto-managed machine is deleted, the next call returns an error instead of switching machines. Retry to select a machine again.
+Use `action="shell"` to run TypeScript or other runtimes installed on the machine.
+After `timeout` seconds, MindRoom cancels the exec stream so boxd terminates the command's remote process group; detached background processes outside that group may keep running.
+A command or code run with more than 64 MiB of combined stdout and stderr returns an error instead of its output, and `boxd_inspect(action="read_file", ...)` refuses files larger than 64 MiB.
+It fails to load when no API key is available, reporting `boxd API key is required.`
+
+| Option | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `api_key` | `password` | `null` | boxd API key. |
+| `org` | `text` | `null` | boxd organization; `null` uses the API key's organization. |
+| `region` | `text` | `null` | `fra` or `nyc`; `null` uses `BOXD_REGION` if set, otherwise boxd's home region (`fra`). |
+| `machine_id` | `text` | `null` | Existing machine to use for every reply instead of finding or creating one. |
+| `from_snapshot` | `text` | `null` | Snapshot to create new machines from, such as one with your tools preinstalled. |
+| `size` | `select` | `null` | `1x4`, `2x8`, `4x16`, or `8x32` (vCPUs x GiB of memory) for new machines; `null` uses the organization's default. |
+| `auto_suspend_timeout` | `number` | `null` | Seconds without network traffic before a new machine goes to standby; `0` disables standby. |
+| `machine_env_vars` | `password` | `null` | JSON object of string environment-variable names and values for code and commands run in Bash. |
+| `machine_labels` | `text` | `{}` | JSON object of string label names and values used to find machines and label new ones. |
+| `machine_name_prefix` | `text` | `mindroom` | Prefix of new machine names that also separates machine lookups. |
+| `language` | `text` | `python` | `python` or `javascript` for the `code` action. |
+| `timeout` | `number` | `300` | Timeout in seconds for each tool call, including preparing the machine. |
+| `instructions` | `text` | `null` | Custom toolkit instructions replacing the default ones. |
+
+```yaml
+agents:
+  remote_dev:
+    tools:
+      - boxd:
+          region: fra
+          size: 4x16
 ```
 
 ## [`composio`]

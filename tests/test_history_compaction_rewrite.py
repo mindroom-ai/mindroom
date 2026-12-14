@@ -14,46 +14,42 @@ import pytest
 
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.models import CompactionOverrideConfig
-from mindroom.constants import (
-    DEFAULT_COMPACTION_TIMEOUT_SECONDS,
-    MATRIX_EVENT_ID_METADATA_KEY,
-)
+from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS
 from mindroom.history.compaction import (
     _rewrite_working_session_for_compaction,
     compact_scope_history,
     emit_compaction_hook,
 )
+from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import estimate_prompt_visible_history_tokens, estimate_summary_text_tokens
-from mindroom.history.storage import (
-    append_compaction_chunk,
-    read_scope_seen_event_ids,
-    read_scope_state,
-    with_force_compaction,
-)
+from mindroom.history.runtime import run_scope_compaction_with_lifecycle
+from mindroom.history.storage import append_compaction_chunk, read_scope_seen_event_ids, read_scope_state
 from mindroom.history.summarizer import SummaryModel, summarize_chunk, summarize_runs
 from mindroom.history.summary_call import DEFAULT_SUMMARY_RETRY_POLICY, CompactionSummaryOutputLimitError
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.types import (
+    CompactionLifecycleFailure,
     CompactionLifecycleProgress,
+    CompactionLifecycleStart,
     HistoryScope,
+    with_force_compaction,
 )
-from mindroom.hooks import (
+from mindroom.hooks.context import CompactionHookContext, HookBindings, TranscriptLine
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.enrichment import render_enrichment_block
+from mindroom.hooks.matrix_admin import build_hook_matrix_admin
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_COMPACTION_AFTER,
     EVENT_COMPACTION_BEFORE,
-    CompactionHookContext,
     EnrichmentItem,
-    HookBindings,
-    HookRegistry,
-    HookRegistryState,
-    TranscriptLine,
-    build_hook_matrix_admin,
-    hook,
-    render_enrichment_block,
+    default_timeout_ms_for_event,
+    validate_event_name,
 )
-from mindroom.hooks.types import default_timeout_ms_for_event, validate_event_name
 from mindroom.llm.errors import ModelSafeguardRefusal, ProviderError, RateLimited
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import TokenCounter
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics
@@ -61,21 +57,15 @@ from mindroom.message_target import MessageTarget
 from mindroom.native_compaction import replay_basis
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.providers.errors import classify_provider_error
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
-    install_model_providers,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    prepare_history_for_run_for_test,
-    seed_session,
-)
 from tests.fakes.scripted_model import ScriptedModel
-from tests.fakes.summary_model import summary_model
+from tests.fakes.summary_model import summary_model, summary_turn
 from tests.fakes.token_counter import quarter_tokens
 from tests.history_helpers import (
     _ALL_HISTORY_SETTINGS,
@@ -97,9 +87,16 @@ from tests.history_helpers import (
     summary_rows_of,
 )
 from tests.providers.openai_family_support import responses_adapter
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.sessions import seed_session
+from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_preparation import prepare_history_for_run_for_test
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from mindroom.history.summarizer import SummaryChunk
+    from mindroom.history.types import CompactionOutcome
     from mindroom.llm.provider import ModelProvider
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
@@ -123,7 +120,7 @@ async def _rewrite_single_run(
 
     async def after_persist(chunk: SummaryChunk, _compacted_run_count: int, _remaining: object) -> None:
         if served_models is not None:
-            served_models.append(chunk.model.name)
+            served_models.append(chunk.model_name)
 
     await _rewrite_working_session_for_compaction(
         storage=storage,
@@ -732,8 +729,8 @@ async def test_rewrite_switches_to_fallback_and_uses_it_for_later_chunks(tmp_pat
     ]
     _assert_fold_reported(report, storage, 2)
     chunk, _ = report.await_args.args
-    assert chunk.model.model is fallback
-    assert chunk.model.name == "fallback-model"
+    assert chunk.model_id == fallback.identity.id
+    assert chunk.model_name == "fallback-model"
     assert served_models == ["fallback-model", "fallback-model"]
     persisted = storage.load_session("session-1")
     assert persisted is not None
@@ -1311,6 +1308,106 @@ async def test_compact_scope_history_emits_before_hook_for_each_persisted_chunk(
         ("compaction:before", ["run-2"], ["v" * 200, "b" * 200]),
         ("compaction:after", [] if second_chunk_stored else ["run-2"], stored_lines),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observer_cancelled", [False, True], ids=["observer-completes", "observer-cancels"])
+async def test_compaction_reports_the_committed_prefix_when_a_later_summary_fails(
+    tmp_path: Path,
+    *,
+    observer_cancelled: bool,
+) -> None:
+    config, runtime_paths = _make_config(tmp_path)
+    storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=None)
+    first_run, second_run = [
+        _completed_run(
+            run_id,
+            messages=[
+                Message(role="user", content=f"{run_id} question " + "word " * 500),
+                Message(role="assistant", content=f"{run_id} answer"),
+            ],
+        )
+        for run_id in ("run-1", "run-2")
+    ]
+    session = _session("session-1", runs=[first_run, second_run])
+    seed_session(storage, session)
+    history_settings = config.resolve_scope("test_agent").history_settings
+    plan = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=history_settings,
+        active_model_name="default",
+    ).execution_plan
+    primary = summary_model("First chunk summary", "Oversized summary " * 100, default=None)
+    fallback = summary_model(summary_turn("Truncated", stop_reason="output_limit"), model_id="backup", default=None)
+    # Each input fits one run and is already below the floor for shrink retries.
+    summarizer = _summarizer(primary, 1_200, fallback=SummaryModel(fallback, "backup", 1_200))
+    history_budget = 200
+    observed: list[CompactionHookContext] = []
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(ctx: CompactionHookContext) -> None:
+        observed.append(ctx)
+        if observer_cancelled:
+            raise asyncio.CancelledError
+
+    runtime_context = _hook_runtime_context(
+        config=config,
+        runtime_paths=runtime_paths,
+        registry=HookRegistry.from_plugins([_plugin("compaction-hooks", [after])]),
+        session_id=session.session_id,
+    )
+
+    async def compact(
+        progress: Callable[[CompactionLifecycleProgress], Awaitable[None]] | None,
+        complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]],
+        on_model_attempt: Callable[[str], None],
+    ) -> CompactionOutcome | None:
+        return await compact_scope_history(
+            storage=storage,
+            session=session,
+            mode="auto",
+            summarizer=replace(summarizer, on_model_attempt=on_model_attempt),
+            available_history_budget=history_budget,
+            max_summary_tokens=history_budget,
+            before_tokens=12_000,
+            replay_window_tokens=plan.replay_window_tokens,
+            threshold_tokens=plan.trigger_threshold_tokens,
+            progress=progress,
+            complete=complete,
+            model=primary,
+        )
+
+    lifecycle = RecordingCompactionLifecycle()
+    with tool_runtime_context(runtime_context):
+        result = await run_scope_compaction_with_lifecycle(
+            mode="auto",
+            session_id=session.session_id,
+            scope=HistoryScope(kind="agent", scope_id="test_agent"),
+            execution_plan=plan,
+            history_budget=history_budget,
+            current_history_tokens=12_000,
+            runs_before=2,
+            compaction_lifecycle=lifecycle,
+            compact=compact,
+        )
+
+    assert len(primary.requests) == 2
+    assert len(fallback.requests) == 1
+    assert folded_run_ids(storage) == ["run-1"]
+    assert [run.run_id for run in session.runs] == ["run-2"]
+    assert result.outcome is None
+    assert result.reply_outcome == "failed"
+    start, progress, failure = lifecycle.events
+    assert isinstance(start, CompactionLifecycleStart)
+    assert isinstance(progress, CompactionLifecycleProgress)
+    assert isinstance(failure, CompactionLifecycleFailure)
+    assert failure.summary_model == "backup"
+    assert failure.failure_reason is not None
+    assert "hit configured output token limit" in failure.failure_reason
+    [after_event] = observed
+    assert after_event.compacted_run_count == 1
+    assert after_event.compaction_summary == "First chunk summary"
+    assert [line.text for line in after_event.transcript] == [message.content for message in first_run.messages]
 
 
 @pytest.mark.asyncio
@@ -2287,7 +2384,7 @@ async def test_run_local_summary_switches_to_fallback_for_later_chunks() -> None
         )
 
     assert summary == "merged summary"
-    assert served_by.name == "fallback-model"
+    assert served_by == "fallback-model"
     assert [call.kwargs["model"] for call in summary_mock.await_args_list] == [primary, fallback, fallback]
     summary_inputs = [call.kwargs["summary_input"] for call in summary_mock.await_args_list]
     assert "RUN1-MARKER" in summary_inputs[1]
@@ -2454,3 +2551,119 @@ async def test_xml_only_history_skips_replay_basis_computation() -> None:
     ):
         summary, _ = await summarize_runs(_summarizer(), "PREVIOUS SUMMARY", runs)
     assert summary == "xml summary"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rewrite_during", ["chunk1", "chunk2"])
+async def test_two_chunk_compaction_does_not_overwrite_in_place_rewritten_second_run(
+    tmp_path: Path,
+    rewrite_during: str,
+) -> None:
+    """An in-place save_interrupted_record rewrite of run B during chunk 1 or chunk 2 must never lose B-new."""
+    config, runtime_paths = _make_config(tmp_path)
+    storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=None)
+    first_run = _completed_run(
+        "run-1",
+        messages=[
+            Message(role="user", content="first question " + "u" * 200),
+            Message(role="assistant", content="first answer " + "a" * 200),
+        ],
+    )
+    second_run = _completed_run(
+        "run-2",
+        messages=[
+            Message(role="user", content="second question " + "v" * 200),
+            Message(role="assistant", content="OLD_B_ANSWER " + "b" * 200),
+        ],
+    )
+    session = _session("session-1", runs=[first_run, second_run])
+    seed_session(storage, session)
+    history_settings = config.resolve_scope("test_agent").history_settings
+    summary_input_budget = next(
+        budget
+        for budget in range(1, 5_000)
+        if len(
+            build_summary_input(
+                previous_summary=None,
+                compacted_runs=[first_run, second_run],
+                max_input_tokens=budget,
+                history_settings=history_settings,
+                token_estimator=quarter_tokens,
+            )[1],
+        )
+        == 1
+        and "OLD_B_ANSWER"
+        in build_summary_input(
+            previous_summary="summary of run-1",
+            compacted_runs=[second_run],
+            max_input_tokens=budget,
+            history_settings=history_settings,
+            token_estimator=quarter_tokens,
+        )[0]
+    )
+
+    def _run2_seq_and_status() -> tuple[int, str]:
+        with storage.transaction(write=False) as connection:
+            row = connection.execute(
+                f"SELECT seq, status FROM {storage.names.log_runs} WHERE session_id = ? AND run_id = ?",  # noqa: S608
+                ("session-1", "run-2"),
+            ).fetchone()
+        assert row is not None
+        return (int(row[0]), str(row[1]))
+
+    def _rewrite_second_run_in_place() -> None:
+        before = _run2_seq_and_status()
+        writer = storage.load_session("session-1")
+        assert writer is not None
+        target = next(run for run in writer.runs if run.run_id == "run-2")
+        target.messages[1].content = "NEW_B_ANSWER " + "b" * 200
+        assert storage.save_interrupted_record(writer, target) == "written"
+        assert _run2_seq_and_status() == before
+
+    seen_prompts: list[str] = []
+
+    async def _summarize(**kwargs: object) -> str:
+        prompt = str(kwargs["summary_input"])
+        seen_prompts.append(prompt)
+        call_index = len(seen_prompts)
+        if (rewrite_during == "chunk1" and call_index == 1) or (rewrite_during == "chunk2" and call_index == 2):
+            _rewrite_second_run_in_place()
+        if call_index == 1:
+            return "summary of run-1"
+        if "NEW_B_ANSWER" in prompt:
+            return "summary of NEW_B_ANSWER"
+        return "summary of OLD_B_ANSWER"
+
+    with patch("mindroom.history.summarizer.generate_compaction_summary", new=_summarize):
+        outcome = await compact_scope_history(
+            storage=storage,
+            session=session,
+            mode="auto",
+            summarizer=_summarizer(input_budget_tokens=summary_input_budget, history_settings=history_settings),
+            available_history_budget=1,
+            max_summary_tokens=None,
+            before_tokens=2,
+            replay_window_tokens=16_000,
+            threshold_tokens=1,
+            progress=None,
+            complete=_reported,
+            model=ScriptedModel([]),
+        )
+
+    assert outcome is not None
+    assert len(seen_prompts) == 2
+    persisted = storage.load_session("session-1")
+    assert persisted is not None
+    assert persisted.summary is not None
+    if rewrite_during == "chunk1":
+        # Prefix-only validation allowed chunk 1 to commit run-1; chunk 2 refreshed run-2 and summarized NEW_B_ANSWER.
+        assert "NEW_B_ANSWER" in seen_prompts[1]
+        assert "OLD_B_ANSWER" not in seen_prompts[1]
+        assert persisted.summary.text == "summary of NEW_B_ANSWER"
+        assert persisted.runs == []
+    else:
+        # Chunk 2 captured a fresh proof of OLD_B_ANSWER before run-2 was rewritten, so CAS rejected publishing over NEW_B_ANSWER.
+        assert "OLD_B_ANSWER" in seen_prompts[1]
+        assert persisted.summary.text == "summary of run-1"
+        assert [run.run_id for run in persisted.runs] == ["run-2"]
+        assert "NEW_B_ANSWER" in str(persisted.runs[0].messages[1].content)

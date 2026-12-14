@@ -15,7 +15,7 @@ datas = copy_metadata("mindroom") + [
     (str(root / "src/mindroom/desktop/browser_extension"), "browser-extension"),
 ]
 binaries = []
-for package in ("aiohttp", "mcp", "httpx2", "httpcore2", "nio", "olm", "playwright", "pyautogui", "PIL"):
+for package in ("aiohttp", "mcp", "httpx2", "httpcore2", "nio", "olm", "playwright", "PIL"):
     package_datas, package_binaries, package_hidden = collect_all(package)
     datas += package_datas
     binaries += package_binaries

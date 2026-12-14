@@ -12,7 +12,7 @@ import pytest
 
 from mindroom.attachments.storage import _attachment_id_for_event, register_local_attachment
 from mindroom.coalescing.batch import CoalescingKey, PreparedTurn, RequesterCoalescingOwner
-from mindroom.coalescing.gate import CoalescingGate, LaneSlot, ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     FORK_CONTENT_KEY,
@@ -25,9 +25,7 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
 )
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
-    EnrichmentItem,
-)
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.inbound_turn_normalizer import (
     DispatchPayload,
     DispatchPayloadWithAttachmentsRequest,
@@ -64,18 +62,16 @@ from tests.bot_helpers import (
     make_mock_agent_user,
     make_test_agent_bot,
 )
-from tests.conftest import (
-    drain_coalescing,
-    install_generate_response_mock,
-    make_visible_message,
-    replace_turn_deps,
-    runtime_paths_for,
-)
+from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.support.turn_deps import replace_turn_deps
+from tests.support.turn_inputs import drain_coalescing
+from tests.support.turn_mocks import install_generate_response_mock, make_visible_message
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
+    from mindroom.coalescing.cleanup import ReadyPendingEvent
+    from mindroom.coalescing.ingress_lanes import LaneSlot, ReceiptLaneKey
     from mindroom.matrix.users import AgentMatrixUser
 
 
@@ -243,9 +239,10 @@ class TestAgentBot(AgentBotTestBase):
             lane_key: ReceiptLaneKey,
             *,
             receipt_time: float | None = None,
+            submission_id: str | None = None,
         ) -> LaneSlot:
             call_order.append("reserve")
-            return original_enter_lane(lane_key, receipt_time=receipt_time)
+            return original_enter_lane(lane_key, receipt_time=receipt_time, submission_id=submission_id)
 
         def record_submit(
             slot: LaneSlot,

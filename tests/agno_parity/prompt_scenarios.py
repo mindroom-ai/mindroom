@@ -12,10 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextvars
 import json
 import re
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -36,7 +35,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.history.manual import schedule_compaction_before_next_reply
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.knowledge_graph.clients import MindRoomLLMClient
 from mindroom.llm.media import Image
@@ -48,7 +47,7 @@ from mindroom.memory.auto_flush import _extract_memory_summary
 from mindroom.message_target import MessageTarget
 from mindroom.participation import ParticipationGate
 from mindroom.providers import registry
-from mindroom.providers.assistant_turn import stamp_model
+from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.response_turn import TurnSinks
 from mindroom.routing import suggest_responder
@@ -56,9 +55,6 @@ from mindroom.routing_judgment import ResponderSelection
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
-from mindroom.skill_learning.capture import SkillReviewCapture
-from mindroom.skill_learning.reviewer import review_conversation
-from mindroom.skill_learning.tools import ReviewProgress
 from mindroom.teams.envelope import TeamTurnSpec, team_response_stream
 from mindroom.teams.formation import select_ad_hoc_team_mode
 from mindroom.teams.spec import TeamMode
@@ -66,7 +62,6 @@ from mindroom.thread_summary.generation import GeneratedSummary, generate_summar
 from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
 )
-from mindroom.tool_system.skills import agent_workspace_skills_root
 from mindroom.tool_system.tool_access import tool_definition
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from mindroom.topic_generator import generate_room_topic_ai
@@ -74,17 +69,16 @@ from mindroom.voice.handler import _process_transcription
 from tests.agno_parity.golden_files import sorted_keys, turn_message
 from tests.api.conftest import publish_api_config
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.runtime_fakes import openai_compat_app
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
     make_relation_lookup,
-    make_turn_context,
-    make_visible_message,
-    seed_session_row,
     test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
-from tests.runtime_fakes import openai_compat_app
+from tests.support.sessions import seed_session_row
+from tests.support.turn_mocks import make_turn_context, make_visible_message
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -94,6 +88,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.read_protocol import SearchHit
+    from mindroom.llm.messages import Message
     from mindroom.llm.provider import (
         ModelProvider,
         ModelRequest,
@@ -244,7 +239,7 @@ async def _answered(
     response = respond(request)
     if response.content:
         yield TextDelta(response.content)
-    stamp_model(response, adapter.identity)
+    _stamp_model(response, adapter.identity)
     yield TurnCompleted(message=response, stop_reason="tool_use" if response.tool_calls else "end")
 
 
@@ -276,11 +271,27 @@ def _output_schema_dict(schema: type[BaseModel] | None) -> dict[str, Any] | None
     return {"json_schema": schema.model_json_schema(), "model": f"{schema.__module__}:{schema.__qualname__}"}
 
 
+def _stable_turn_message(message: Message) -> dict[str, Any]:
+    """Pin telemetry shape, not how fast the recorded child ran on this host."""
+    view = turn_message(message)
+    content = view.get("content")
+    if message.role == "tool" and isinstance(content, str) and content.startswith('{"result":'):
+        with suppress(ValueError):
+            payload = json.loads(content)
+            if isinstance(payload, dict) and {"result", "runtime", "receipt"} <= payload.keys():
+                runtime = payload["runtime"]
+                assert isinstance(runtime, dict)
+                assert type(runtime.get("elapsed_seconds")) in (float, int)
+                runtime["elapsed_seconds"] = 0.0
+                view["content"] = json.dumps(payload, ensure_ascii=False)
+    return view
+
+
 def call_dict(call: ModelCall) -> dict[str, Any]:
     """Return one recorded request as the prompt goldens record it."""
     return {
         "model": {"id": call.model_id, "provider": call.model_provider},
-        "messages": [turn_message(message) for message in call.messages],
+        "messages": [_stable_turn_message(message) for message in call.messages],
         "tools": [tool_definition(tool) for tool in call.tools],
         "tool_choice": call.tool_choice,
         "output_schema": _output_schema_dict(call.output_schema),
@@ -392,7 +403,6 @@ def reply_runtime(turn: AgentTurn) -> Iterator[ToolRuntimeContext]:
 async def _agent_turn(
     turn: AgentTurn,
     *,
-    skill_review_capture: SkillReviewCapture | None = None,
     participation: ParticipationGate | None = None,
 ) -> ToolExecutionIdentity:
     """Stream one Matrix reply through ``ai.stream_agent_response`` with the arguments the response runner passes."""
@@ -410,7 +420,6 @@ async def _agent_turn(
             system_enrichment_items=turn.system_enrichment,
         ),
         agent_mode=turn.agent_mode,
-        skill_review_capture=skill_review_capture,
         participation=participation,
     )
     recorder = TurnRecorder(user_message=turn.prompt)
@@ -552,6 +561,8 @@ def _shell_agent_config(**agent: object) -> dict[str, Any]:
 
 def _shell_agent_turn(root: Path, *, agent_mode: AgentMode, **agent: object) -> AgentTurn:
     authored = _shell_agent_config(**agent)
+    # Standalone regeneration, unlike pytest, does not install the shell-allowing fixture.
+    authored["defaults"] = {"allow_shell_without_worker": True}
     config, runtime_paths = _bound_config(root, authored)
     prompt = "How much free disk space is left?"
     return AgentTurn(
@@ -941,64 +952,6 @@ async def _run_voice_cascaded(root: Path) -> ScenarioOutput:
     )
 
 
-def _skill_learning_config() -> dict[str, Any]:
-    return {
-        "agents": {
-            "assistant": {
-                "display_name": "Assistant",
-                "role": "Answer questions about the team handbook.",
-                "tools": ["calculator"],
-                "skill_learning": {"enabled": True},
-            },
-        },
-        "memory": {"backend": "none"},
-        "models": {"default": _ANTHROPIC},
-        "timezone": "UTC",
-    }
-
-
-def _skill_review_turn(root: Path) -> AgentTurn:
-    authored = _skill_learning_config()
-    config, runtime_paths = _bound_config(root, authored)
-    _write_workspace_files(runtime_paths, "assistant")
-    prompt = "How do I file an expense report?"
-    return AgentTurn(
-        config=config,
-        runtime_paths=runtime_paths,
-        agent_name="assistant",
-        prompt=prompt,
-        input={
-            "config": authored,
-            "workspace_files": _WORKSPACE_FILES,
-            "turn": _turn_input(prompt),
-            "review_entry_point": "mindroom.skill_learning.reviewer.review_conversation",
-        },
-    )
-
-
-async def _run_skill_review_fork(root: Path) -> ScenarioOutput:
-    turn = _skill_review_turn(root)
-    capture = SkillReviewCapture()
-    identity = await _agent_turn(turn, skill_review_capture=capture)
-    assert capture.latest is not None
-    skills_root = agent_workspace_skills_root(
-        agent_workspace_root_path(turn.runtime_paths.storage_root, turn.agent_name),
-    )
-    review = review_conversation(
-        config=turn.config,
-        runtime_paths=turn.runtime_paths,
-        agent_name=turn.agent_name,
-        session_id=_SESSION_ID,
-        identity=identity,
-        skills_root=skills_root,
-        captured=capture.latest,
-        progress=ReviewProgress(),
-    )
-    # The review runner starts each review in a fresh context, apart from the response's turn state.
-    await asyncio.create_task(review, context=contextvars.Context())
-    return ScenarioOutput(turn.input)
-
-
 def _assistant_config(*, model: dict[str, Any] = _ANTHROPIC, **agent: object) -> dict[str, Any]:
     """Return a one-agent config without default tools, which keeps the scenario's requests small."""
     return {
@@ -1278,12 +1231,6 @@ SCENARIOS: dict[str, Scenario] = {
     "voice_call_cascaded": Scenario(
         "Cascaded voice call: the Live model's system prompt and one transcript answered by the call's reused agent.",
         _run_voice_cascaded,
-    ),
-    "skill_review_fork": Scenario(
-        "Skill review forking a response's final request: the response's request, then the review's request with "
-        "the same messages, the review prompt appended, and the agent's tools.",
-        _run_skill_review_fork,
-        turn=_skill_review_turn,
     ),
     **_structured_helper(
         "routing",

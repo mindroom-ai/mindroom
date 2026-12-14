@@ -13,19 +13,11 @@ import pytest
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
-    INLINE_MEDIA_CONTENT_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-    TOOL_TRACE_CONTENT_KEY,
-    resolve_runtime_paths,
-)
+from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_api import MatrixApiTools
 from mindroom.custom_tools.matrix_conversation_operations import _message_payload
 from mindroom.delivery_gateway import DeliveryGateway, DeliveryGatewayDeps, _reply_row_wire_content
-from mindroom.event_journal import DeliveryStage
 from mindroom.event_journal.models import MatrixDelivery, ReplyRowFacts
 from mindroom.matrix.client_delivery import (
     build_edit_event_content,
@@ -43,7 +35,15 @@ from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.segmented_messages import segment_matrix_content
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix_content_keys import (
+    INLINE_MEDIA_CONTENT_KEY,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     register_tool_runtime_media_attachment,
@@ -51,14 +51,14 @@ from mindroom.tool_system.runtime_context import (
 )
 from tests.access_schema_support import with_current_room_member_access
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import bind_runtime_paths, make_relation_lookup
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_relation_lookup
 from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 
 @pytest.fixture(autouse=True)
@@ -93,6 +93,7 @@ def _encrypted_client(room_id: str, *, encrypted: bool = True, has_olm: bool = T
     client.olm = MagicMock() if has_olm else None
     client.user_id = "@mindroom_agent:localhost"
     client.room_send = AsyncMock(return_value=nio.RoomSendResponse(event_id="$sent", room_id=room_id))
+    client.room_get_state = AsyncMock(return_value=nio.RoomGetStateResponse([], room_id))
     return client
 
 
@@ -591,7 +592,18 @@ async def test_model_read_boundaries_strip_inline_media_keys(tmp_path: Path) -> 
             "content": edit_with_keys,
         },
     )
-    ctx.client.room_get_event = AsyncMock(return_value=raw_response)
+    original = nio.RoomGetEventResponse.from_dict(
+        {
+            "type": "m.room.message",
+            "event_id": "$e1",
+            "sender": "@mindroom_agent:localhost",
+            "origin_server_ts": 999,
+            "content": sent,
+        },
+    )
+    ctx.client.room_get_event = AsyncMock(
+        side_effect=lambda _, event_id: {"$e1": original, "$e2": raw_response}[event_id],
+    )
     with tool_runtime_context(ctx):
         api_payload = json.loads(await MatrixApiTools().matrix_api_read(action="get_event", event_id="$e2"))
     assert api_payload["status"] == "ok"

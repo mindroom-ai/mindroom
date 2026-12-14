@@ -29,16 +29,42 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
-from mindroom.constants import DURABLE_DELIVERY_ID_KEY
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 from . import approval_signals
 from .identity import decode_thread_id, delivery_transaction_id, encode_thread_id, matrix_user_of_principal
 from .membership_state import claim_membership_epoch
-from .models import DeliveryStage, MatrixDelivery, ReplyRowFacts, UnreadableMatrixDelivery
+from .models import MatrixDelivery, ReplyRowFacts, UnreadableMatrixDelivery
 
 if TYPE_CHECKING:
     from .backend import Row, Transaction
+
+__all__ = [
+    "RUN_SUCCEEDED_RESULT_KEY",
+    "acknowledge",
+    "claim",
+    "claim_active_delivery_ownership",
+    "delivery_ownership",
+    "enqueue",
+    "event_belongs_to_membership",
+    "has_attempted_unacknowledged_prompt_delivery",
+    "is_attempted",
+    "load",
+    "materialize_intent",
+    "matrix_delivery_payload",
+    "record_matrix_delivery_device",
+    "record_permanent_failure",
+    "retire",
+    "retire_unattempted_intent",
+    "turn_ownership",
+    "unacknowledged",
+    "unresolved_reply_rows",
+]
+
+# The recorded model outcome and the delivery's visible shape are separate facts.
+RUN_SUCCEEDED_RESULT_KEY = "run_succeeded"
 
 _OUTBOX_COLUMNS = """
     delivery_id, stage, event_type, room_id, membership_epoch, thread_id, transaction_id,
@@ -547,7 +573,7 @@ def _signal_shown_request_card(transaction: Transaction, principal_id: str, *, d
     """Signal the first showing of the request card this delivery carries, while its call is undecided."""
     row = transaction.fetchone(
         """
-        SELECT cards.room_id, initial.payload_json
+        SELECT cards.room_id, initial.payload_json, cards.sender_principal_id
         FROM approval_cards AS cards
         INNER JOIN matrix_delivery_outbox AS initial
           ON initial.principal_id = cards.principal_id
@@ -564,7 +590,14 @@ def _signal_shown_request_card(transaction: Transaction, principal_id: str, *, d
     if row is not None:
         approval_signals.shown(
             transaction,
-            approval_signals.ShownCard(delivery_id, event_id, str(row["room_id"]), json.loads(row["payload_json"])),
+            approval_signals.ShownCard(
+                delivery_id,
+                event_id,
+                str(row["room_id"]),
+                json.loads(row["payload_json"]),
+                principal_id=principal_id,
+                sender_principal_id=row["sender_principal_id"],
+            ),
         )
 
 

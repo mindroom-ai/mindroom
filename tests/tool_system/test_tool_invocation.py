@@ -15,7 +15,8 @@ import pytest
 
 from mindroom.failure_text import failure_text
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_call, current_tool_call
 from mindroom.tool_system.invocation import (
     CallResult,
     ToolArgumentError,
@@ -23,7 +24,6 @@ from mindroom.tool_system.invocation import (
     ToolCallContext,
     ToolNext,
     client_tool_result,
-    current_tool_call,
     execute_tool_call,
     parse_tool_arguments,
     run_tool_call,
@@ -36,7 +36,7 @@ from mindroom.tool_system.tool_hooks import (
     track_sync_tool_completion,
 )
 from mindroom.tool_system.toolkits import adapt_toolkit
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_system import agno_parity_support as support
 
 if TYPE_CHECKING:

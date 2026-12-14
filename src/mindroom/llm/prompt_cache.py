@@ -19,7 +19,6 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelRequest
 
-
 __all__ = [
     "ELASTIC_PROMPT_CACHE",
     "EXTENDED_PROMPT_CACHE",
@@ -33,9 +32,7 @@ __all__ = [
     "assess_idle_prompt_cache",
     "assess_request_prompt_cache",
     "carried_answered_audio",
-    "clear_prompt_cache_refreshes",
     "effective_activity_window",
-    "prompt_activity_window",
     "record_prompt_cache_refresh",
     "session_warm_touch",
 ]
@@ -127,7 +124,7 @@ class PromptCacheState:
         return not self.allows_prefix_mutation
 
 
-def prompt_activity_window(message: Message) -> tuple[float, float] | None:
+def _prompt_activity_window(message: Message) -> tuple[float, float] | None:
     """Bound when a completed turn could have touched the cache by its finish time and duration."""
     created_at = message.created_at
     if created_at is None or not isfinite(created_at):
@@ -200,7 +197,7 @@ def effective_activity_window(message: Message, *, routing: str | None = None) -
     """Prefer a newer refresh proven for the answer's wire prefix and cache partition."""
     from mindroom.llm.request_identity import is_v2_stamp  # noqa: PLC0415 - keep llm.provider slim
 
-    base = prompt_activity_window(message)
+    base = _prompt_activity_window(message)
     identity, route = message.meta.request_identity, routing or message.meta.cache_routing
     if base is None or identity is None or route is None or not (is_v2_stamp(identity) and is_v2_stamp(route)):
         return base
@@ -219,14 +216,6 @@ def session_warm_touch(key: SessionWarmKey) -> float | None:
             _REFRESHES.move_to_end(refresh)
             return refresh.window[1]
     return None
-
-
-def clear_prompt_cache_refreshes() -> None:
-    """Forget all in-memory cache refreshes."""
-    with _REFRESH_LOCK:
-        _REFRESHES.clear()
-        _BY_REQUEST.clear()
-        _BY_SESSION.clear()
 
 
 def assess_idle_prompt_cache(

@@ -129,8 +129,8 @@ class ClaudeCodeProvider:
         messages = request.messages
         try:
             system, blocks = await asyncio.to_thread(rebuild_input, messages, self.identity.provider)
-            if not no_tools:
-                # A decision request, unlike an ordinary turn, must not retire the conversation's processes.
+            if not no_tools and request.overrides.prompt_cache is not False:
+                # A one-off decision or summary must not retire the conversation's processes.
                 held = {call["id"] for message in messages for call in message.tool_calls or ()}
                 stale = SESSIONS.superseded(self._conversation, held)
                 if session is None and stale:
@@ -156,11 +156,14 @@ class ClaudeCodeProvider:
             raise
         return session
 
-    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:  # noqa: C901 - keep session ownership in one scope
         """Answer ``request`` with the process that waits for it, or with a new one given the whole conversation."""
         timer = TurnTimer()
         # The live process already read any notice in its prefix; hashing the history belongs off the event loop.
         prefixes = await asyncio.to_thread(request_prefixes, self, request, count_queued_notices=True)
+        keep_idle = (
+            bool(self.scope) and not disables_tools(request.tool_choice) and request.overrides.prompt_cache is not False
+        )
         # A process rests under the identity of the request it answered, which precedes its answer in the next one.
         answered = max((i for i, message in enumerate(request.messages) if message.role == "assistant"), default=None)
         tail = [] if answered is None else list(request.messages[answered:])
@@ -173,15 +176,15 @@ class ClaudeCodeProvider:
             if session is None or not await self._continue(request, continued, session):
                 session = await self._rebuild(request, session)
             rests = False
+            closed_early = False
             try:
                 async for event in read_step(session, self.identity, timer):
                     answer = session.answer
-                    # A process parked on tool calls waits for their results. An idle one waits for the next message
-                    # of its conversation, which a request that could call no tool, such as a summary, never gets.
+                    # A process parked on tool calls waits for their results. A one-off request does not go idle.
                     if (
                         isinstance(event, TurnCompleted)
                         and answer is not None
-                        and (answer.calls or (self.scope and not disables_tools(request.tool_choice)))
+                        and (answer.calls or keep_idle)
                         and prefixes[-1] is not None
                     ):
                         # It rests before the turn is handed over, since the caller may stop reading there.
@@ -194,11 +197,17 @@ class ClaudeCodeProvider:
                     raise
                 # The process that starts over closes this one when it takes its slot, and no sooner.
                 rests = True
+            except GeneratorExit:
+                closed_early = True
+                raise
             else:
                 return
             finally:
                 if not rests:
-                    SESSIONS.retire(session)
+                    retirement = SESSIONS.retire(session)
+                    if closed_early:
+                        # A guard retry can start as soon as aclose() returns.
+                        await retirement
 
     async def preflight(self) -> None:
         """Start Claude Code as a request would, send it nothing, and close it, raising what a request would."""

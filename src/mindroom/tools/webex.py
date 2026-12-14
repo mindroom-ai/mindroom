@@ -15,6 +15,8 @@ from mindroom.tool_system.declarations import (
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
 
+__all__ = ["webex_tools"]
+
 
 class _WebexTools(Toolkit):
     """List Webex rooms and send messages via the Webex SDK."""

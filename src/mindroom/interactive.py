@@ -22,6 +22,15 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+__all__ = [
+    "InteractiveMetadata",
+    "add_reaction_buttons",
+    "build_prompt_content",
+    "build_selection_prompt",
+    "hide_unfinished_interactive",
+    "parse_and_format_interactive",
+]
+
 logger = get_logger(__name__)
 
 _MAX_PROMPT_METADATA_BYTES = 8_000
@@ -171,8 +180,9 @@ _DEFAULT_QUESTION = "Please choose an option:"
 _INSTRUCTION_TEXT = "React with an emoji or type the number to respond."
 
 
-def _preview_text(text: str, max_length: int = 160) -> str:
+def _preview_text(text: str) -> str:
     """Return a compact preview for warning logs."""
+    max_length = 160
     compact = " ".join(text.split())
     if len(compact) <= max_length:
         return compact

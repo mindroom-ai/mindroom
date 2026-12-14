@@ -14,6 +14,21 @@ from mindroom.redaction import redact_sensitive_text
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
 
+__all__ = [
+    "MAX_BATCH_REQUEST_BYTES",
+    "MAX_REQUEST_BYTES",
+    "ChoiceQuestion",
+    "JudgmentMessage",
+    "JudgmentQuestion",
+    "JudgmentRequest",
+    "build_batch_request",
+    "build_judgment_request",
+    "clip_is_unredacted",
+    "clip_judgment_text",
+    "fit_judgment_request",
+    "is_unredacted",
+]
+
 MAX_REQUEST_BYTES = 16_000
 # The posted wire body's limit: about 50 candidates clipped to 2,000 characters, under TypeSafe's 64k-token context.
 MAX_BATCH_REQUEST_BYTES = 128_000

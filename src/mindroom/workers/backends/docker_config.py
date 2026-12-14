@@ -61,11 +61,9 @@ __all__ = [
     "docker_backend_cleanup_signature",
     "docker_backend_config_signature",
     "docker_primary_runtime_paths",
+    "docker_worker_name_prefix",
     "docker_workers_root",
     "normalize_docker_name_prefix",
-    "validate_docker_endpoint_host",
-    "validate_docker_extra_labels",
-    "validate_docker_mount_layout",
 ]
 
 _DEFAULT_READY_TIMEOUT_SECONDS = 60.0
@@ -130,7 +128,7 @@ _DOCKER_RESERVED_LABEL_NAMES = frozenset(
 )
 
 
-def validate_docker_extra_labels(extra_labels: Mapping[str, str]) -> None:
+def _validate_docker_extra_labels(extra_labels: Mapping[str, str]) -> None:
     """Reject extra labels that would override backend-owned Docker metadata."""
     invalid_names = sorted(name for name in extra_labels if name in _DOCKER_RESERVED_LABEL_NAMES)
     if not invalid_names:
@@ -140,7 +138,7 @@ def validate_docker_extra_labels(extra_labels: Mapping[str, str]) -> None:
     raise WorkerBackendError(msg)
 
 
-def validate_docker_mount_layout(*, storage_mount_path: str, config_path: str) -> None:
+def _validate_docker_mount_layout(*, storage_mount_path: str, config_path: str) -> None:
     """Reject projected-config mount layouts that overlap the writable worker state root."""
     storage_root = PurePosixPath(storage_mount_path)
     config_dir = PurePosixPath(config_path).parent
@@ -152,7 +150,7 @@ def validate_docker_mount_layout(*, storage_mount_path: str, config_path: str) -
         raise WorkerBackendError(msg)
 
 
-def validate_docker_endpoint_host(*, endpoint_host: str) -> None:
+def _validate_docker_endpoint_host(*, endpoint_host: str) -> None:
     """Reject unusable endpoint hosts for worker health checks and returned handles."""
     if endpoint_host != "0.0.0.0":  # noqa: S104 - explicit wildcard bind host validation
         return
@@ -195,6 +193,11 @@ def normalize_docker_name_prefix(raw_value: str) -> str:
     """Normalize a configured Docker name prefix to container-safe characters."""
     normalized = re.sub(r"[^a-z0-9-]+", "-", raw_value.strip().lower()).strip("-")
     return normalized or _DEFAULT_NAME_PREFIX
+
+
+def docker_worker_name_prefix(runtime_paths: RuntimePaths) -> str:
+    """Read the naming setting without needing any other Docker configuration."""
+    return read_env(runtime_env_values(runtime_paths), _NAME_PREFIX_ENV, _DEFAULT_NAME_PREFIX) or _DEFAULT_NAME_PREFIX
 
 
 def docker_workers_root(base_storage_path: Path) -> Path:
@@ -251,12 +254,12 @@ class DockerWorkerBackendConfig:
                     f"If overriding {_USER_ENV}, ensure the non-root worker user can access its bind mounts."
                 )
                 raise WorkerBackendError(msg)
-        validate_docker_extra_labels(self.extra_labels)
-        validate_docker_mount_layout(
+        _validate_docker_extra_labels(self.extra_labels)
+        _validate_docker_mount_layout(
             storage_mount_path=self.storage_mount_path,
             config_path=self.config_path,
         )
-        validate_docker_endpoint_host(endpoint_host=self.endpoint_host)
+        _validate_docker_endpoint_host(endpoint_host=self.endpoint_host)
 
     def validate_runtime_security(self, runtime_paths: RuntimePaths) -> None:
         """Require a compatible pool policy when Computer is enabled."""
@@ -294,7 +297,7 @@ class DockerWorkerBackendConfig:
             host_config_path=_read_host_config_path(runtime_paths, env),
             idle_timeout_seconds=read_float_env(env, _IDLE_TIMEOUT_ENV, DEFAULT_IDLE_TIMEOUT_SECONDS),
             ready_timeout_seconds=read_float_env(env, _READY_TIMEOUT_ENV, _DEFAULT_READY_TIMEOUT_SECONDS),
-            name_prefix=read_env(env, _NAME_PREFIX_ENV, _DEFAULT_NAME_PREFIX) or _DEFAULT_NAME_PREFIX,
+            name_prefix=docker_worker_name_prefix(runtime_paths),
             publish_host=publish_host,
             endpoint_host=endpoint_host,
             user=_read_docker_user(env),

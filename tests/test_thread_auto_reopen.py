@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import pytest
 
-from mindroom.constants import (
+from mindroom.constants import VISIBLE_ROUTER_VOICE_ECHO_KEY
+from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content
+from mindroom.matrix.segmented_messages import segment_matrix_content
+from mindroom.matrix_content_keys import (
     RESOLVED_IN_TURN_KEY,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
-    VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
-from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content
-from mindroom.matrix.segmented_messages import segment_matrix_content
-from mindroom.thread_auto_reopen import event_origin_server_ts, extract_auto_reopen_reply
+from mindroom.thread_auto_reopen import _event_origin_server_ts, extract_auto_reopen_reply
 from mindroom.thread_snooze import THREAD_SNOOZE_CONTENT_KEY
 
 ROOT, HUMAN, BOT = "$root:localhost", "@alice:localhost", "@mindroom_code:localhost"
@@ -51,10 +51,10 @@ def _reply(
 
 def test_event_origin_server_ts_rejects_booleans_and_non_ints() -> None:
     """Only genuine integer timestamps are accepted."""
-    assert event_origin_server_ts({"origin_server_ts": 1234}) == 1234
-    assert event_origin_server_ts({"origin_server_ts": True}) is None
-    assert event_origin_server_ts({"origin_server_ts": "1234"}) is None
-    assert event_origin_server_ts({}) is None
+    assert _event_origin_server_ts({"origin_server_ts": 1234}) == 1234
+    assert _event_origin_server_ts({"origin_server_ts": True}) is None
+    assert _event_origin_server_ts({"origin_server_ts": "1234"}) is None
+    assert _event_origin_server_ts({}) is None
 
 
 _QUALIFYING = [

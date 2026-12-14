@@ -27,7 +27,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.agent_loop.model_loop import LoopHooks
-from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, OutputLimitPolicy
 from mindroom.agent_loop.run import run_agent
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.summary_call import generate_compaction_summary
@@ -35,6 +35,7 @@ from mindroom.llm.errors import (
     CONNECTION_ERROR,
     MALFORMED_TOOL_CALL,
     QUOTA_EXHAUSTED,
+    STREAM_STALLED,
     TOKENS_PER_MINUTE,
     TRANSPORT_TIMEOUT,
     AuthenticationFailed,
@@ -49,7 +50,6 @@ from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, ReportedUsage, TextDelta, complete
 from mindroom.providers.pipeline import retry as retry_stage
-from mindroom.providers.pipeline.retry import STREAM_STALLED
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.providers.anthropic_family_support import ROUTE_CONFIGS, provider_for
 from tests.providers.gemini_ollama_support import build_adapter
@@ -1754,12 +1754,12 @@ async def test_a_call_the_output_limit_cut_off_is_answered_without_running_it(ro
                 ctx=context(),
                 persist=None,
                 request_template=ModelRequest(messages=()),
-                hooks=LoopHooks(answer_tool_calls=output_limit_policy()),
+                hooks=LoopHooks(answer_tool_calls=OutputLimitPolicy().answer_tool_calls),
             ),
         )
 
     assert (record.content, len(bodies)) == (f"{_PARTIAL}\n\nok", 2)
-    assert _tool_results(route, bodies[1]) == [("call_1", CUT_OFF_TOOL_CALL_RESULT)]
+    assert _tool_results(route, bodies[1]) == [("call_1", _CUT_OFF_TOOL_CALL_RESULT)]
     if route == "openai_responses":
         assert bodies[1]["previous_response_id"] == "resp_1"
     assert [entry.get("stop_reason") for entry in logs if entry["event"] == "LLM usage"] == ["output_limit", "end"]

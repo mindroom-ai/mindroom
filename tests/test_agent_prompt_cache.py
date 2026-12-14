@@ -16,16 +16,17 @@ from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.history.request_messages import TurnMessages, build_request
 from mindroom.history.types import ScopeSummary
-from mindroom.hooks import EnrichmentItem, render_system_enrichment_block
+from mindroom.hooks.enrichment import render_system_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import ModelRequest
 from mindroom.media_inputs import MediaInputs
 from mindroom.providers.anthropic.messages import ClaudeProvider
 from mindroom.providers.anthropic.prompt_cache import _count_cache_markers, prepare_request_body
 from mindroom.tool_system.plugins import config_plugins
-from tests.conftest import test_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.bare_adapter import bare_adapter
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:

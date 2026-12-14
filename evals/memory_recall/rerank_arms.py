@@ -23,7 +23,7 @@ from mindroom.config.knowledge import KnowledgeRerankerConfig, ProbabilityRerank
 from mindroom.judgment import rerank as judgment_rerank
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.knowledge.rerank import _create_reranker
-from mindroom.memory._file_backend import _RECALL_RERANK_DEADLINE_SECONDS, _RECALL_SELECTION, _retrieve_memories
+from mindroom.memory.file_backend import _RECALL_RERANK_DEADLINE_SECONDS, _RECALL_SELECTION, _retrieve_memories
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
 from mindroom.token_counting.families import load_o200k
 
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from mindroom.judgment.answers import JudgmentResult
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.knowledge.rerank import Reranker
-    from mindroom.memory._shared import MemoryResult
+    from mindroom.memory.shared import MemoryResult
 
     from .rerank_cache import CachedReranker
     from .turns import Turn

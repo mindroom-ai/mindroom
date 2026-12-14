@@ -4,22 +4,32 @@ Every operation goes through no-follow descriptors below the resolved workspace,
 Like Hermes' ``created_by: agent`` usage records, ownership lives outside SKILL.md: a skill the learner created stays
 learner-owned when anyone later rewrites the file, and a skill created in chat belongs to its human owner. Adding
 ``metadata.mindroom.learned: true`` hands a skill to the learner, and ``metadata.mindroom.pinned: true`` takes any skill
-away from the learner and the curator. The learner changes only learner-owned skills; chat changes any workspace skill.
+away from the learner, archival, and compaction. The learner changes only learner-owned skills; chat changes any
+workspace skill.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
-import re
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
+from mindroom.skill_learning.tree import inventory_skill_tree
+from mindroom.skill_learning.validation import (
+    PRUNE_GUIDANCE,
+    SkillEditError,
+    learner_owns,
+    mindroom_flags,
+    validate_skill_content,
+    validate_skill_file_content,
+    validate_workspace_markdown,
+)
 from mindroom.tool_system.skill_usage import (
     SkillUsage,
     forget_missing_skill_usage,
@@ -27,52 +37,54 @@ from mindroom.tool_system.skill_usage import (
     update_skill_usages,
 )
 from mindroom.tool_system.skills import (
-    MAX_WORKSPACE_SKILL_DESCRIPTION_CHARS,
     MAX_WORKSPACE_SKILL_FILE_BYTES,
-    MAX_WORKSPACE_SKILL_NAME_CHARS,
     SKILL_FILENAME,
     SkillMarkdownError,
+    list_skill_files,
+    normalize_skill_path,
     parse_skill_markdown,
-    parse_skill_metadata,
+    skill_frontmatter_name,
     workspace_entry_names,
-    workspace_skill_file_names,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable
+    from contextlib import AbstractContextManager
     from pathlib import Path
+
+__all__ = [
+    "MAX_LEARNED_SKILLS_PER_WORKSPACE",
+    "MAX_LEARNED_SKILL_MD_CHARS",
+    "MAX_LEARNED_SKILL_TOTAL_BYTES",
+    "MAX_LEARNED_SUPPORT_FILES",
+    "MAX_LEARNED_SUPPORT_FILE_CHARS",
+    "NEW_SKILL_FILE_MODE",
+    "SkillFile",
+    "archive_unused_skills",
+    "content_digest",
+    "create_skill",
+    "learned_skill_directories",
+    "read_skill_file",
+    "read_skill_file_at",
+    "remove_skill_file",
+    "skill_read_call",
+    "skill_tree_stats",
+    "support_file_paths",
+    "write_skill_file",
+]
 
 logger = get_logger(__name__)
 
-# Hermes SKILL_PROMPT_DESC_LIMIT: new skills must fit the one-line skill index every prompt carries.
-_NEW_DESCRIPTION_CHARS = 60
-_MAX_SKILL_MARKDOWN_CHARS = 100_000
-# Only the support files the agent's skill tools can serve; Hermes also has templates/ and assets/.
-_SUPPORT_DIRECTORIES = frozenset({"references", "scripts"})
-_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+MAX_LEARNED_SKILL_MD_CHARS = 12_000
+MAX_LEARNED_SUPPORT_FILE_CHARS = 16_000
+MAX_LEARNED_SUPPORT_FILES = 6
+MAX_LEARNED_SKILL_TOTAL_BYTES = 64_000
+MAX_LEARNED_SKILLS_PER_WORKSPACE = 32
 _HISTORY_DIRNAME = ".history"
 _ARCHIVE_DIRNAME = ".archive"
 _HISTORY_KEEP = 10
 # New skill files and history snapshots are readable like a hand-written skill, not left at the temp file's 0o600.
-_NEW_FILE_MODE = 0o644
-# Hermes Agent's skill guard patterns for credentials written into skill content (tools/skills_guard.py, MIT).
-_CREDENTIAL_PATTERNS = tuple(
-    re.compile(pattern, re.IGNORECASE)
-    for pattern in (
-        r"(?:api[_-]?key|token|secret|password)\s*[=:]\s*[\"'](?!(?-i:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)[\"'])"
-        r"[A-Za-z0-9+/=_-]{20,}",
-        r"-----BEGIN\s+(RSA\s+)?PRIVATE\s+KEY-----",
-        r"ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{80,}",
-        r"sk-[A-Za-z0-9]{20,}",
-        r"sk-ant-[A-Za-z0-9_-]{90,}",
-        r"AKIA[0-9A-Z]{16}",
-        r"glpat-[A-Za-z0-9_\-]{20,}",
-    )
-)
-
-
-class SkillEditError(ValueError):
-    """A refused skill edit, worded for the model that asked for it."""
+NEW_SKILL_FILE_MODE = 0o644
 
 
 @dataclass(frozen=True)
@@ -83,6 +95,7 @@ class SkillFile:
     digest: str
     learned: bool
     name: str
+    pinned: bool = False
 
 
 def content_digest(content: str) -> str:
@@ -90,99 +103,15 @@ def content_digest(content: str) -> str:
     return hashlib.sha256(content.encode()).hexdigest()
 
 
-def _learner_owns(frontmatter: dict[str, object], usage: SkillUsage, *, path: str) -> bool:
-    """Return whether the learner created or was handed this skill and nobody pinned it."""
-    mindroom = (parse_skill_metadata(frontmatter.get("metadata"), path=path) or {}).get("mindroom")
-    flags = mindroom if isinstance(mindroom, dict) else {}
-    if flags.get("pinned") is True:
-        return False
-    return usage.created_by == "learner" or flags.get("learned") is True
+def skill_read_call(name: str, relative_path: str) -> str:
+    """Show how to reread the file a change is based on."""
+    path_argument = "" if relative_path == SKILL_FILENAME else f", path={relative_path!r}"
+    return f"skill(name={name!r}{path_argument})"
 
 
-def _validate_skill_name(name: str) -> None:
-    """Accept only lowercase hyphenated directory names."""
-    if len(name) > MAX_WORKSPACE_SKILL_NAME_CHARS or not _NAME.fullmatch(name):
-        msg = (
-            f"Invalid skill name {name!r}: use lowercase letters, digits and single hyphens, "
-            f"at most {MAX_WORKSPACE_SKILL_NAME_CHARS} characters."
-        )
-        raise SkillEditError(msg)
-
-
-def _parsed_markdown(content: str) -> tuple[dict[str, Any], str]:
-    """Return an edited SKILL.md's frontmatter and body, refusing what skill loading could not read."""
-    try:
-        return parse_skill_markdown(content)
-    except SkillMarkdownError as exc:
-        msg = f"SKILL.md frontmatter is not a valid YAML mapping: {exc}"
-        raise SkillEditError(msg) from exc
-
-
-def _validate_markdown(name: str, content: str, *, new: bool, learner: bool) -> None:
-    """Check a SKILL.md: frontmatter ``name`` must stay ``name``, and new skills need a short description."""
-    if len(content) > _MAX_SKILL_MARKDOWN_CHARS:
-        msg = (
-            f"SKILL.md is {len(content)} characters; the limit is {_MAX_SKILL_MARKDOWN_CHARS}. "
-            "Move depth into references/."
-        )
-        raise SkillEditError(msg)
-    frontmatter, body = _parsed_markdown(content)
-    description = frontmatter.get("description")
-    frontmatter_name = frontmatter.get("name")
-    # Like skill loading, surrounding whitespace is not part of the name.
-    if not isinstance(frontmatter_name, str) or frontmatter_name.strip() != name:
-        msg = f"Frontmatter name must be exactly {name!r}."
-        raise SkillEditError(msg)
-    # Skill loading drops a skill whose metadata it cannot read, so such an edit would silently remove the skill.
-    if parse_skill_metadata(frontmatter.get("metadata"), path=name) is None:
-        msg = "Frontmatter metadata must be a mapping or a JSON5 object string."
-        raise SkillEditError(msg)
-    if not isinstance(description, str) or not description.strip():
-        msg = "Frontmatter must include a non-empty description."
-        raise SkillEditError(msg)
-    if len(description) > MAX_WORKSPACE_SKILL_DESCRIPTION_CHARS or (
-        new and len(description.strip()) > _NEW_DESCRIPTION_CHARS
-    ):
-        limit = _NEW_DESCRIPTION_CHARS if new else MAX_WORKSPACE_SKILL_DESCRIPTION_CHARS
-        msg = f"Description exceeds {limit} characters; keep one trigger-first sentence and move detail into the body."
-        raise SkillEditError(msg)
-    if not body:
-        msg = "SKILL.md must contain instructions after the frontmatter."
-        raise SkillEditError(msg)
-    if new and learner and not _learner_owns(frontmatter, SkillUsage(), path=name):
-        msg = "A new learned skill needs `metadata: {mindroom: {learned: true}}` in its frontmatter."
-        raise SkillEditError(msg)
-
-
-def _validate_content(relative_path: str, content: str) -> None:
-    if len(content.encode()) > MAX_WORKSPACE_SKILL_FILE_BYTES:
-        msg = f"{relative_path} exceeds {MAX_WORKSPACE_SKILL_FILE_BYTES} bytes."
-        raise SkillEditError(msg)
-    if match := next(filter(None, (pattern.search(content) for pattern in _CREDENTIAL_PATTERNS)), None):
-        line = content.count("\n", 0, match.start()) + 1
-        msg = (
-            f"Line {line} of {relative_path} looks like a literal credential; replace it with a placeholder such as "
-            "<your token> and describe how to obtain it."
-        )
-        raise SkillEditError(msg)
-
-
-def _split_relative_path(relative_path: str) -> tuple[str | None, str]:
-    """Return ``(support directory, filename)``; SKILL.md has no support directory."""
-    if relative_path == SKILL_FILENAME:
-        return None, SKILL_FILENAME
-    directory, _, filename = relative_path.partition("/")
-    if directory not in _SUPPORT_DIRECTORIES or not filename or "/" in filename or filename.startswith("."):
-        msg = f"file_path must be SKILL.md or one file directly under {', '.join(sorted(_SUPPORT_DIRECTORIES))}/."
-        raise SkillEditError(msg)
-    return directory, filename
-
-
-@contextmanager
-def _open_skills_root(skills_root: Path, *, create: bool = False) -> Iterator[int]:
+def _open_skills_root(skills_root: Path, *, create: bool = False) -> AbstractContextManager[int]:
     """Pin ``<workspace>/skills`` below its workspace without following links."""
-    with open_directory_within_root(skills_root.parent, skills_root.name, create=create) as root_fd:
-        yield root_fd
+    return open_directory_within_root(skills_root.parent, skills_root.name, create=create)
 
 
 def _read_text(directory_fd: int, relative_path: str) -> str | None:
@@ -191,20 +120,24 @@ def _read_text(directory_fd: int, relative_path: str) -> str | None:
         data = read_regular_file_within_root(directory_fd, relative_path, max_bytes=MAX_WORKSPACE_SKILL_FILE_BYTES)
     except FileNotFoundError:
         return None
+    if b"\x00" in data:
+        msg = f"{relative_path} is binary; skill editing requires UTF-8 text."
+        raise SkillEditError(msg)
     return data.decode("utf-8")
 
 
 def read_skill_file(skills_root: Path, name: str, relative_path: str = SKILL_FILENAME) -> SkillFile | None:
     """Return one workspace skill file and whether its skill is learner-owned, or None when absent."""
-    _split_relative_path(relative_path)
+    relative_path = normalize_skill_path(relative_path)
     try:
         with _open_skills_root(skills_root) as root_fd, open_directory_within_root(root_fd, name) as skill_fd:
-            return _read_skill_file(skill_fd, name, relative_path, load_skill_usage(root_fd).get(name, SkillUsage()))
+            return read_skill_file_at(skill_fd, name, relative_path, load_skill_usage(root_fd).get(name, SkillUsage()))
     except FileNotFoundError:
         return None
 
 
-def _read_skill_file(skill_fd: int, name: str, relative_path: str, usage: SkillUsage) -> SkillFile | None:
+def read_skill_file_at(skill_fd: int, name: str, relative_path: str, usage: SkillUsage) -> SkillFile | None:
+    """Read a normalized file path and its ownership from a pinned skill directory."""
     markdown = _read_text(skill_fd, SKILL_FILENAME)
     content = markdown if relative_path == SKILL_FILENAME else _read_text(skill_fd, relative_path)
     if content is None:
@@ -214,13 +147,14 @@ def _read_skill_file(skill_fd: int, name: str, relative_path: str, usage: SkillU
     except SkillMarkdownError:
         # A pin in frontmatter that cannot be parsed must still hold, so such a skill is never the learner's.
         return SkillFile(content=content, digest=content_digest(content), learned=False, name=name)
-    skill_name = frontmatter.get("name")
+    flags = mindroom_flags(frontmatter, path=name)
     return SkillFile(
         content=content,
         digest=content_digest(content),
-        learned=_learner_owns(frontmatter, usage, path=name),
+        learned=learner_owns(flags, usage),
+        pinned=flags.get("pinned") is True,
         # An edit keeps the name the skill loads under, which may differ from its directory for an adopted skill.
-        name=skill_name.strip() if isinstance(skill_name, str) and skill_name.strip() else name,
+        name=skill_frontmatter_name(frontmatter, folder_name=name) or name,
     )
 
 
@@ -229,44 +163,68 @@ def learned_skill_directories(skills_root: Path, directories: Iterable[str]) -> 
     directories = list(directories)
     if not directories:
         return frozenset()
-    learned: set[str] = set()
     try:
         with _open_skills_root(skills_root) as root_fd:
-            usage = load_skill_usage(root_fd)
-            for directory in directories:
-                try:
-                    with open_directory_within_root(root_fd, directory) as skill_fd:
-                        markdown = _read_skill_file(
-                            skill_fd,
-                            directory,
-                            SKILL_FILENAME,
-                            usage.get(directory, SkillUsage()),
-                        )
-                except (OSError, ValueError):
-                    continue
-                if markdown is not None and markdown.learned:
-                    learned.add(directory)
+            return _learned_directories(root_fd, directories)
     except OSError:
         # Skill loading already warned about a skills directory it could not open.
         return frozenset()
+
+
+def _learned_directories(root_fd: int, directories: Iterable[str]) -> frozenset[str]:
+    learned: set[str] = set()
+    usage = load_skill_usage(root_fd)
+    for directory in directories:
+        try:
+            with open_directory_within_root(root_fd, directory) as skill_fd:
+                markdown = read_skill_file_at(skill_fd, directory, SKILL_FILENAME, usage.get(directory, SkillUsage()))
+        except (OSError, ValueError):
+            continue
+        if markdown is not None and markdown.learned:
+            learned.add(directory)
     return frozenset(learned)
 
 
-def support_file_paths(skills_root: Path, name: str) -> list[str]:
-    """Return the support files one workspace skill offers as ``directory/filename``, like its skill loading lists them."""
-    with _open_skills_root(skills_root) as root_fd, open_directory_within_root(root_fd, name) as skill_fd:
-        return [
-            f"{directory}/{filename}"
-            for directory in sorted(_SUPPORT_DIRECTORIES)
-            for filename in workspace_skill_file_names(skill_fd, directory)
-        ]
+def skill_tree_stats(skills_root: Path, directory: str) -> tuple[int, int]:
+    """Return the support file count and bytes across the active skill tree."""
+    with _open_skills_root(skills_root) as root_fd, open_directory_within_root(root_fd, directory) as skill_fd:
+        return _skill_tree_stats(skill_fd)
+
+
+def _skill_tree_stats(skill_fd: int) -> tuple[int, int]:
+    tree = inventory_skill_tree(skill_fd)
+    return tree.support_files, tree.total_bytes
+
+
+def _check_learner_budget(skill_fd: int, path: str, current: SkillFile | None, content: str) -> None:
+    file_cap = MAX_LEARNED_SKILL_MD_CHARS if path == SKILL_FILENAME else MAX_LEARNED_SUPPORT_FILE_CHARS
+    before = current.content if current is not None else ""
+    if len(content) > (limit := max(file_cap, len(before))):
+        msg = f"{path} cannot exceed {limit} characters. {PRUNE_GUIDANCE}"
+        raise SkillEditError(msg)
+    support_files, total_bytes = _skill_tree_stats(skill_fd)
+    if current is None and (support_files >= MAX_LEARNED_SUPPORT_FILES or total_bytes > MAX_LEARNED_SKILL_TOTAL_BYTES):
+        msg = f"Cannot add a support file: the skill is at its support file limit or over its byte budget. {PRUNE_GUIDANCE}"
+        raise SkillEditError(msg)
+    after_bytes = total_bytes - len(before.encode()) + len(content.encode())
+    if after_bytes > (limit := max(MAX_LEARNED_SKILL_TOTAL_BYTES, total_bytes)):
+        msg = f"The skill tree cannot exceed {limit} bytes. {PRUNE_GUIDANCE}"
+        raise SkillEditError(msg)
+
+
+def support_file_paths(skills_root: Path, name: str) -> tuple[tuple[str, ...], bool]:
+    """Return the same bounded support file listing as the chat skill reader."""
+    with _open_skills_root(skills_root) as root_fd:
+        return list_skill_files(root_fd, name)
 
 
 def create_skill(skills_root: Path, name: str, content: str, *, reserved_names: frozenset[str], learner: bool) -> None:
     """Create a skill, learner-owned when the learner writes it, whose name no configured or workspace skill uses."""
-    _validate_skill_name(name)
-    _validate_markdown(name, content, new=True, learner=learner)
-    _validate_content(SKILL_FILENAME, content)
+    validate_skill_content(name, content, new=True, learner=learner)
+    data = content.encode()
+    if learner and (len(content) > MAX_LEARNED_SKILL_MD_CHARS or len(data) > MAX_LEARNED_SKILL_TOTAL_BYTES):
+        msg = f"New SKILL.md must fit {MAX_LEARNED_SKILL_MD_CHARS} characters and {MAX_LEARNED_SKILL_TOTAL_BYTES} bytes. {PRUNE_GUIDANCE}"
+        raise SkillEditError(msg)
     if name in reserved_names:
         msg = f"A skill named {name!r} already exists; update it or choose a class-level name."
         raise SkillEditError(msg)
@@ -274,22 +232,19 @@ def create_skill(skills_root: Path, name: str, content: str, *, reserved_names: 
     # A workspace resolved without creating it may not exist yet.
     skills_root.parent.mkdir(parents=True, exist_ok=True)
     with _open_skills_root(skills_root, create=True) as root_fd:
-        # Like skill loading, any entry named SKILL.md counts, including a link.
-        try:
-            os.stat(SKILL_FILENAME, dir_fd=root_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            # Skill loading then reads skills/ as one skill, so a new skill directory would never load.
-            msg = f"skills/{SKILL_FILENAME} makes skills/ one skill; move it into skills/<its name>/ first."
+        directories = workspace_entry_names(root_fd, directories=True)
+        if learner and (
+            not directories.complete
+            or len(_learned_directories(root_fd, directories.names)) >= MAX_LEARNED_SKILLS_PER_WORKSPACE
+        ):
+            msg = f"Cannot create a skill within the {MAX_LEARNED_SKILLS_PER_WORKSPACE}-skill workspace cap; update an existing skill instead."
             raise SkillEditError(msg)
-        directories = workspace_entry_names(root_fd, directories=True).names
-        if name in {entry.lower() for entry in directories}:
+        if name in {entry.lower() for entry in directories.names}:
             msg = f"A workspace skill directory named {name!r} already exists."
             raise SkillEditError(msg)
         os.mkdir(name, dir_fd=root_fd)
         with open_directory_within_root(root_fd, name) as skill_fd:
-            atomic_write_bytes_at(skill_fd, SKILL_FILENAME, content.encode(), file_mode=_NEW_FILE_MODE)
+            atomic_write_bytes_at(skill_fd, SKILL_FILENAME, data, file_mode=NEW_SKILL_FILE_MODE)
         # Like Hermes' record of a create, a new skill never inherits the record of a deleted one of the same name.
         update_skill_usages(
             root_fd,
@@ -307,25 +262,25 @@ def write_skill_file(
     learner: bool,
 ) -> None:
     """Replace or add one file of a skill whose current version the write is based on."""
-    directory, filename = _split_relative_path(relative_path)
-    _validate_content(relative_path, content)
+    relative_path = normalize_skill_path(relative_path)
+    directory, _, filename = relative_path.rpartition("/")
+    if relative_path != SKILL_FILENAME:
+        validate_skill_file_content(relative_path, content)
     with _open_skills_root(skills_root) as root_fd, open_directory_within_root(root_fd, name) as skill_fd:
-        markdown, current = _require_writable(root_fd, skill_fd, name, relative_path, expected_digest, learner=learner)
+        current = _require_writable(root_fd, skill_fd, name, relative_path, expected_digest, learner=learner)
+        if relative_path == SKILL_FILENAME:
+            assert current is not None  # _require_writable already read SKILL.md.
+            validate_workspace_markdown(current.name, content, learner=learner)
+        if learner:
+            _check_learner_budget(skill_fd, relative_path, current, content)
         if current is not None and current.content == content:
-            # Like Hermes, an unchanged file is refused, so it never reads as an update or resets the skill's age.
+            # Like Hermes, an unchanged file is refused, so it never reads as an update.
             msg = f"No change was made because the new {relative_path} is identical to the current one."
             raise SkillEditError(msg)
-        if directory is None:
-            # An edit keeps the skill's identity, which may differ from its directory for an adopted skill.
-            _validate_markdown(markdown.name, content, new=False, learner=learner)
         if current is not None:
             _save_history(root_fd, name, relative_path, current.content)
-        if directory is None:
-            _write_keeping_mode(skill_fd, filename, content)
-        else:
-            with open_directory_within_root(skill_fd, directory, create=True) as support_fd:
-                _write_keeping_mode(support_fd, filename, content)
-        _record_patch(root_fd, name)
+        with open_directory_within_root(skill_fd, directory, create=True) as support_fd:
+            _write_keeping_mode(support_fd, filename, content)
 
 
 def remove_skill_file(
@@ -337,19 +292,19 @@ def remove_skill_file(
     learner: bool,
 ) -> None:
     """Remove one support file of a skill whose current version the removal is based on."""
-    directory, filename = _split_relative_path(relative_path)
-    if directory is None:
+    relative_path = normalize_skill_path(relative_path)
+    directory, _, filename = relative_path.rpartition("/")
+    if relative_path == SKILL_FILENAME:
         msg = "SKILL.md cannot be removed; only support files can."
         raise SkillEditError(msg)
     with _open_skills_root(skills_root) as root_fd, open_directory_within_root(root_fd, name) as skill_fd:
-        _markdown, current = _require_writable(root_fd, skill_fd, name, relative_path, expected_digest, learner=learner)
+        current = _require_writable(root_fd, skill_fd, name, relative_path, expected_digest, learner=learner)
         if current is None:
             msg = f"{relative_path} does not exist."
             raise SkillEditError(msg)
         _save_history(root_fd, name, relative_path, current.content)
         with open_directory_within_root(skill_fd, directory) as support_fd:
             os.unlink(filename, dir_fd=support_fd)
-        _record_patch(root_fd, name)
 
 
 def _require_writable(
@@ -360,10 +315,10 @@ def _require_writable(
     expected_digest: str | None,
     *,
     learner: bool,
-) -> tuple[SkillFile, SkillFile | None]:
-    """Return the skill's SKILL.md and the current target, which must be the version the write is based on."""
+) -> SkillFile | None:
+    """Check ownership and return the current target, which must be the version the write is based on."""
     usage = load_skill_usage(root_fd).get(name, SkillUsage())
-    markdown = _read_skill_file(skill_fd, name, SKILL_FILENAME, usage)
+    markdown = read_skill_file_at(skill_fd, name, SKILL_FILENAME, usage)
     if markdown is None:
         msg = f"Skill {name!r} has no SKILL.md."
         raise SkillEditError(msg)
@@ -373,19 +328,14 @@ def _require_writable(
             "your reply instead of editing it."
         )
         raise SkillEditError(msg)
-    current = _read_skill_file(skill_fd, name, relative_path, usage)
-    if current is not None and current.digest != expected_digest:
-        loader = (
-            'skill(action="instructions", ...)'
-            if relative_path == SKILL_FILENAME
-            else 'skill(action="reference", ...) or skill(action="script", ...)'
-        )
+    current = markdown if relative_path == SKILL_FILENAME else read_skill_file_at(skill_fd, name, relative_path, usage)
+    if (current.digest if current is not None else None) != expected_digest:
         msg = (
             f"The current {relative_path} of {name!r} is not the version this change is based on. Load it with "
-            f"{loader}, then retry using the content just returned."
+            f"{skill_read_call(markdown.name, relative_path)}, then retry using the content just returned."
         )
         raise SkillEditError(msg)
-    return markdown, current
+    return current
 
 
 def _write_keeping_mode(directory_fd: int, filename: str, content: str) -> None:
@@ -395,27 +345,23 @@ def _write_keeping_mode(directory_fd: int, filename: str, content: str) -> None:
         directory_fd,
         filename,
         content.encode(),
-        file_mode=_NEW_FILE_MODE if file_mode is None else file_mode,
-    )
-
-
-def _record_patch(root_fd: int, name: str) -> None:
-    now = datetime.now(UTC)
-    update_skill_usages(
-        root_fd,
-        {name: lambda usage: usage.model_copy(update={"last_patched_at": now})},
+        file_mode=NEW_SKILL_FILE_MODE if file_mode is None else file_mode,
     )
 
 
 def _save_history(root_fd: int, name: str, relative_path: str, content: str) -> None:
     """Keep the replaced file as plain text so a person can restore it by copying it back."""
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    # Escape separators and literal percent signs rather than flattening distinct paths to the same name.
+    escaped = quote(relative_path, safe="")
+    if len(escaped) > 180:
+        escaped = f"{escaped[:110]}--{content_digest(relative_path)}"
     with open_directory_within_root(root_fd, f"{_HISTORY_DIRNAME}/{name}", create=True) as history_fd:
         atomic_write_bytes_at(
             history_fd,
-            f"{stamp}--{relative_path.replace('/', '--')}",
+            f"{stamp}--{escaped}",
             content.encode(),
-            file_mode=_NEW_FILE_MODE,
+            file_mode=NEW_SKILL_FILE_MODE,
         )
         for stale in workspace_entry_names(history_fd, directories=False).names[:-_HISTORY_KEEP]:
             os.unlink(stale, dir_fd=history_fd)
@@ -447,16 +393,17 @@ def _archive_inactive(root_fd: int, directories: list[str], *, archive_after_day
     first_seen: list[str] = []
     usage = load_skill_usage(root_fd)
     for name in directories:
+        record = usage.get(name, SkillUsage())
         try:
             with open_directory_within_root(root_fd, name) as skill_fd:
-                markdown = _read_skill_file(skill_fd, name, SKILL_FILENAME, usage.get(name, SkillUsage()))
+                markdown = read_skill_file_at(skill_fd, name, SKILL_FILENAME, record)
         except (OSError, ValueError) as exc:
             # One unreadable user skill must not block archival, and with it every review of the workspace.
             logger.warning("Skipping unreadable workspace skill during archival", skill=name, error=str(exc))
             continue
         if markdown is None or not markdown.learned:
             continue
-        last_activity = usage.get(name, SkillUsage()).last_activity_at()
+        last_activity = record.last_activity_at()
         if last_activity is None:
             # First sight of an adopted or restored skill starts its inactivity clock, like Hermes' seeded records.
             first_seen.append(name)

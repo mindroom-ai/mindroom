@@ -13,6 +13,8 @@ from mindroom.matrix.provenance import TurnOutput
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.tool_system.authoring import Toolkit
 
+__all__ = ["StopReplyTools"]
+
 
 class StopReplyTools(Toolkit):
     """Stop the reply another agent or team is writing."""

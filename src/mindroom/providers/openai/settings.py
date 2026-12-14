@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.providers.extra_kwargs import SECRET
 from mindroom.providers.wire_options import (
@@ -28,10 +28,16 @@ __all__ = [
     "CODEX_FIELDS",
     "CODEX_REJECTED_FIELDS",
     "GROQ_FIELDS",
+    "OPENROUTER_DYNAMIC_ROUTING_KEYS",
     "RESPONSES_FIELDS",
     "ChatSettings",
+    "CodexAuthScope",
     "ResponsesSettings",
 ]
+
+type CodexAuthScope = Literal["shared", "user"]
+
+OPENROUTER_DYNAMIC_ROUTING_KEYS = frozenset({"models", "route", "preset"})
 
 _CLIENT_FIELDS = frozenset(
     {
@@ -80,14 +86,32 @@ class _WireSettings:
             "prompt_cache_options": self.prompt_cache_options,
         }
 
+    def _body_request_params(self) -> Mapping[str, Any]:
+        return self.request_params if isinstance(self.request_params, Mapping) else {}
+
     def effective_extra_body(self) -> Mapping[str, Any]:
         """Return the one extra body the SDK merges, even if the raw option clears the configured one."""
-        body = (self.request_params or {}).get("extra_body", self.extra_body)
+        body = self._body_request_params().get("extra_body", self.extra_body)
         return body if isinstance(body, Mapping) else {}
 
     def effective_body_field(self, name: str, authored: Any = None) -> Any:  # noqa: ANN401 - raw request body values
         """Return a body field after raw request parameters and the SDK's extra body override it."""
-        return self.effective_extra_body().get(name, (self.request_params or {}).get(name, authored))
+        return self.effective_extra_body().get(name, self._body_request_params().get(name, authored))
+
+    def sent_model_id(
+        self,
+        configured: str,
+        *,
+        openrouter: bool = False,
+        models: Sequence[str] | None = None,
+    ) -> str | None:
+        """Return the effective body model, or None when OpenRouter can choose another."""
+        if openrouter and (models or self.has_body_overrides(OPENROUTER_DYNAMIC_ROUTING_KEYS)):
+            return None
+        sent = self.effective_body_field("model", configured)
+        if not isinstance(sent, str) or (openrouter and "@preset/" in sent.lower()):
+            return None
+        return sent
 
     def effective_prompt_cache_options(self) -> Mapping[str, Any] | None:
         """Resolve SDK cache defaults without counting diagnostic comparisons as routing."""
@@ -100,14 +124,19 @@ class _WireSettings:
 
     def has_body_overrides(self, names: Collection[str]) -> bool:
         """Return whether any of these body fields is overridden, including a null override."""
-        body, params = self.effective_extra_body(), self.request_params or {}
+        body, params = self.effective_extra_body(), self._body_request_params()
         return any(name in body or name in params for name in names)
+
+    def merged_client_default_headers(self) -> dict[str, Any]:
+        """Merge both authored layers for managed Codex, whose auth headers are set separately."""
+        return merge_headers(self.default_headers, (self.client_params or {}).get("default_headers"))
 
     def routing_headers(
         self,
         *,
         defaults: Mapping[str, Any] | None = None,
         session: Mapping[str, str] | None = None,
+        merge_authored_defaults: bool = False,
     ) -> dict[str, str]:
         """Return routing headers before callback overlays, using the SDK client's defaults if already built."""
         if defaults is None:
@@ -120,7 +149,9 @@ class _WireSettings:
                     "OpenAI-Project": os.getenv("OPENAI_PROJECT_ID") if use_env and project is None else project,
                 },
                 parse_custom_headers_env("OPENAI_CUSTOM_HEADERS") if use_env else None,
-                options.get("default_headers", self.default_headers),
+                self.merged_client_default_headers()
+                if merge_authored_defaults
+                else options.get("default_headers", self.default_headers),
             )
         extra = (self.request_params or {}).get("extra_headers", self.extra_headers)
         return non_secret_routing_headers(merge_headers(defaults, session, extra))
@@ -158,6 +189,7 @@ class ChatSettings(_WireSettings):
 
     store: bool | None = None
     reasoning_effort: str | None = None
+    replay_reasoning_content: bool | None = None
     verbosity: str | None = None
     frequency_penalty: float | None = None
     logit_bias: Any = None
@@ -239,6 +271,7 @@ class ResponsesSettings(_WireSettings):
     base_url: str | None = None
     timeout: float | None = None
     # Codex CLI login.
+    auth_scope: CodexAuthScope = "shared"
     codex_home: str | None = None
     prompt_cache_key: str | None = None
     session_id: str | None = None
@@ -317,6 +350,7 @@ RESPONSES_FIELDS = _CLIENT_FIELDS | {
 # drops them.
 CODEX_REJECTED_FIELDS = frozenset({"max_output_tokens", "temperature"})
 CODEX_FIELDS = RESPONSES_FIELDS - CODEX_REJECTED_FIELDS | {
+    "auth_scope",
     "codex_home",
     "prompt_cache_key",
     "session_id",

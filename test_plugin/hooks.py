@@ -6,7 +6,7 @@ import json
 from fnmatch import fnmatch
 from typing import TYPE_CHECKING, Any
 
-from mindroom.hooks import (
+from mindroom.plugin_api import (
     EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_CALL,
     ToolAfterCallContext,

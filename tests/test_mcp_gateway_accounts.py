@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from typing import TYPE_CHECKING
 
 import pytest
 
-import mindroom.mcp_gateway.accounts as accounts_module
-import mindroom.mcp_gateway.legacy_schema as legacy_schema_module
 from mindroom.mcp_gateway.accounts import AccountConflictError, GatewayAccounts
 from mindroom.mcp_gateway.store import GatewayOAuthStore
 
@@ -114,7 +113,7 @@ async def test_external_token_cannot_revive_after_account_change(
 ) -> None:
     """Subsecond account cutoffs reject old JWTs after rename, reactivation or recreation."""
     now = [100.1]
-    monkeypatch.setattr(accounts_module.time, "time", lambda: now[0])
+    monkeypatch.setattr(time, "time", lambda: now[0])
     directory = _directory(tmp_path)
     account = await directory.create({"userName": "Alice@example.org", "active": True})
     assert await directory.resolve_external("Alice@example.org", 100.0) is None
@@ -145,7 +144,7 @@ async def test_external_token_cannot_revive_after_account_change(
 async def test_external_profile_update_preserves_access(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Unrelated profile updates do not invalidate an existing signed credential."""
     now = [100.1]
-    monkeypatch.setattr(accounts_module.time, "time", lambda: now[0])
+    monkeypatch.setattr(time, "time", lambda: now[0])
     directory = _directory(tmp_path)
     account = await directory.create({"userName": "Alice@example.org", "active": True})
     now[0] = 161.1
@@ -178,7 +177,7 @@ async def test_migration_does_not_revive_preexisting_tokens(tmp_path: Path, monk
             );
             """,
         )
-    monkeypatch.setattr(legacy_schema_module.time, "time", lambda: 200.5)
+    monkeypatch.setattr(time, "time", lambda: 200.5)
     migrated = _directory(tmp_path)
     assert await migrated.resolve_external("Alice@example.org", 200.4) is None
     assert await migrated.resolve_external("Alice@example.org", 260.5) is None
@@ -210,7 +209,7 @@ async def test_migration_does_not_revive_preexisting_tokens(tmp_path: Path, monk
                 200.5,
             ),
         ]
-    monkeypatch.setattr(legacy_schema_module.time, "time", lambda: 261.5)
+    monkeypatch.setattr(time, "time", lambda: 261.5)
     assert await _directory(tmp_path).resolve_external("Alice@example.org", 260.6) == "active-account"
     with sqlite3.connect(database_path) as connection:
         assert connection.execute(

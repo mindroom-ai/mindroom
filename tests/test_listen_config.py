@@ -12,7 +12,7 @@ from mindroom.config.contacts import CONTACT_CONTROL_TOOLS
 from mindroom.config.listening import ListenConfig
 from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

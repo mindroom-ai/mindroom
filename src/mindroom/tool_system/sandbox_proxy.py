@@ -28,14 +28,18 @@ from mindroom.constants import (
 )
 from mindroom.egress_broker.agent_scope import egress_agent_scope
 from mindroom.egress_broker.env import egress_broker_enabled
-from mindroom.runtime_env_policy import KUBERNETES_POD_LIMIT_ENV_NAMES
+from mindroom.runtime_env_policy import (
+    KUBERNETES_POD_LIMIT_ENV_NAMES,
+    scrub_active_service_venv_env,
+    scrub_active_service_venv_path_prepends,
+)
 from mindroom.shell.background_scope import current_shell_background_scope
 from mindroom.shell.policy import shell_request_budget_seconds
 from mindroom.timing import reply_timing_binding
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, normalize_output_path_argument
 from mindroom.tool_system.placement import primary_owns_tool_settings, sandbox_proxy_config
 from mindroom.tool_system.progress import report_tool_metadata, structured_result_requested, structured_tool_result
 from mindroom.tool_system.runtime_context import (
@@ -43,13 +47,17 @@ from mindroom.tool_system.runtime_context import (
     WorkerProgressPump,
     get_call_output_stream,
     get_call_progress_sink,
-    get_tool_runtime_context,
     get_worker_progress_pump,
     note_call_cancelled_never_ran,
     note_call_refusal,
 )
 from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import (
+    OUTPUT_PATH_ARGUMENT,
+    ToolOutcome,
+    ToolValue,
+    normalize_output_path_argument,
+)
 from mindroom.tool_system.worker_proxy_client import (
     STOP_CONFIRMATION_SECONDS,
     WorkerCallCancellation,
@@ -928,6 +936,10 @@ def _build_execute_request(
                     call_env=execution_env,
                 ),
             }
+    if tool_name == "shell" and execution_env:
+        # Call passthrough can restore the primary venv; ambient UV_ACTIVE is already filtered.
+        # The worker may still supply VIRTUAL_ENV for an explicit UV_ACTIVE override.
+        execution_env = scrub_active_service_venv_env(execution_env, require_venv_for_uv_active=False)
     request = ExecuteRequest(
         **dict(route),
         tool_name=tool_name,
@@ -943,10 +955,10 @@ def _build_execute_request(
             set_names=sorted(
                 name
                 for name, value in call_environment.values.items()
-                if value is not None and name not in KUBERNETES_POD_LIMIT_ENV_NAMES
+                if value is not None and name in execution_env and name not in KUBERNETES_POD_LIMIT_ENV_NAMES
             ),
             unset_names=sorted(call_environment.removed),
-            path_prepend=list(call_environment.path_prepend),
+            path_prepend=list(scrub_active_service_venv_path_prepends(call_environment.path_prepend)),
         ),
         extra_env_passthrough=extra_env_passthrough,
         sandbox=sandboxed,
@@ -1350,7 +1362,6 @@ __all__ = [
     "lease_worker_manager",
     "runner_config_snapshot",
     "save_attachment_to_worker",
-    "to_json_compatible",
     "view_file_from_worker",
     "worker_call",
     "worker_proxy_client_config",

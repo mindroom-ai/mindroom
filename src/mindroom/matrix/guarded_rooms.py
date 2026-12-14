@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+__all__ = ["allowed_send", "detached_room_guard_context", "guarded_room", "send_refused"]
+
 _GUARDED_ROOM: ContextVar[str | None] = ContextVar("guarded_room", default=None)
 _SEND_ALLOWED: ContextVar[bool] = ContextVar("guarded_room_send_allowed", default=False)
 

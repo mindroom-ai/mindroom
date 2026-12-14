@@ -21,6 +21,16 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
 
+__all__ = [
+    "ConfigUpdatePlan",
+    "build_config_update_plan",
+    "catalog_change_restarts",
+    "catalog_refresh_restarts",
+    "configured_entity_names",
+    "mcp_dependents",
+    "plugin_change_paths",
+]
+
 logger = get_logger(__name__)
 
 _ENTITY_CONSTRUCTION_PROMPTS = frozenset(
@@ -69,6 +79,9 @@ _AGENT_LIVE_FIELDS = frozenset(
         "created_agents_per_owner",
         "credential_managers",
         "dedicated_subagent_workers",
+        "desktop_pairing_users",
+        "default_subagent_model",
+        "allowed_subagent_models",
         "delegate_to",
         "named_workers",
         "file_access",
@@ -81,6 +94,7 @@ _AGENT_LIVE_FIELDS = frozenset(
         "markdown",
         "max_tool_calls_from_history",
         "max_tool_calls_per_turn",
+        "max_model_calls_per_turn",
         "mcp_gateway_shared_credentials",
         "memory_backend",
         "memory_search",
@@ -117,6 +131,7 @@ _TEAM_LIVE_FIELDS = frozenset(
         "compaction",
         "max_tool_calls_from_history",
         "max_tool_calls_per_turn",
+        "max_model_calls_per_turn",
         "mode",
         "model",
         "num_history_messages",
@@ -178,8 +193,8 @@ def configured_entity_names(config: Config) -> list[str]:
 
 def plugin_change_paths(current_config: Config, new_config: Config) -> tuple[str, ...]:
     """Return plugin paths whose entry config changed across a reload."""
-    old_entries = {entry.path: entry.model_dump(mode="python") for entry in current_config.plugins}
-    new_entries = {entry.path: entry.model_dump(mode="python") for entry in new_config.plugins}
+    old_entries = {entry.path: entry.reload_state() for entry in current_config.plugins}
+    new_entries = {entry.path: entry.reload_state() for entry in new_config.plugins}
     changed_paths = {
         path for path in set(old_entries) | set(new_entries) if old_entries.get(path) != new_entries.get(path)
     }
@@ -534,7 +549,10 @@ def build_config_update_plan(
         mindroom_user_changed=current_config.mindroom_user != new_config.mindroom_user,
         room_access_changed=current_config.room_defaults != new_config.room_defaults
         or current_config.rooms != new_config.rooms,
-        matrix_space_changed=current_config.matrix_space != new_config.matrix_space,
+        matrix_space_changed=(
+            current_config.matrix_space.enabled != new_config.matrix_space.enabled
+            or current_config.matrix_space.name != new_config.matrix_space.name
+        ),
         server_emoji_changed=current_config.server_emoji != new_config.server_emoji,
         authorization_changed=current_config.authorization != new_config.authorization,
         reply_authorization_changed=_reply_authorization_inputs_changed(current_config, new_config),

@@ -11,7 +11,8 @@ from pydantic import BaseModel
 
 from mindroom.config.models import ModelConfig
 from mindroom.history.request_size import RequestSizer
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,
@@ -21,7 +22,7 @@ from mindroom.llm.prompt_cache import (
     PromptCacheStatus,
     assess_idle_prompt_cache,
     assess_request_prompt_cache,
-    prompt_activity_window,
+    effective_activity_window,
 )
 from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec
 from mindroom.llm.request_identity import plain_context_key, v2_digest
@@ -115,9 +116,9 @@ def test_uncertain_time_neither_proves_warmth_nor_allows_mutation(
 def test_activity_ignores_unusable_durations_but_requires_a_timestamp(duration: float | None) -> None:
     """Timestamp gives the latest touch even if the duration is missing or invalid."""
     answer = Message(role="assistant", created_at=42, metrics=MessageMetrics(duration=duration))
-    assert prompt_activity_window(answer) == (42.0, 42.0)
+    assert effective_activity_window(answer) == (42.0, 42.0)
     for unusable in (None, inf, nan):
-        assert prompt_activity_window(replace(answer, created_at=cast("int", unusable))) is None
+        assert effective_activity_window(replace(answer, created_at=cast("int", unusable))) is None
 
 
 def _cache_request() -> tuple[ScriptedModel, ModelRequest]:
@@ -215,7 +216,15 @@ def test_an_override_disables_even_an_exact_anchor() -> None:
         ("ollama", {"keep_alive": 60}, PromptCachePolicy.fixed(60)),
         ("ollama", {"keep_alive": 30, "request_params": {"keep_alive": "0s"}}, None),
         ("gemini", {"cache_system_prompt": False}, None),
-        ("codex", {"extra_body": {"prompt_cache_retention": "24h"}}, PromptCachePolicy.fixed(86400)),
+        (
+            "codex",
+            {"extra_body": {"prompt_cache_retention": "24h"}},
+            PromptCachePolicy(
+                warm_ttl_seconds=240,
+                cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds,
+                fixed_ttl=False,
+            ),
+        ),
         ("synthetic", {}, None),
     ],
 )
@@ -278,7 +287,11 @@ def test_configured_model_family_cache_policy(config: ModelConfig, expected: Pro
                     "extra_body": {"prompt_cache_retention": "24h"},
                 },
             },
-            FIXED_24H_PROMPT_CACHE,
+            PromptCachePolicy(
+                warm_ttl_seconds=240,
+                cold_ttl_seconds=FIXED_24H_PROMPT_CACHE.cold_ttl_seconds,
+                fixed_ttl=False,
+            ),
         ),
         (
             "codex",

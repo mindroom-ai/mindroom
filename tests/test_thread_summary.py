@@ -7,7 +7,7 @@ import contextlib
 import importlib.util
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,13 +29,10 @@ from mindroom.config.agent import AgentConfig, RoomConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import (
-    COMPACTION_NOTICE_CONTENT_KEY,
     FORK_CONTENT_KEY,
-    SKILL_REVIEW_NOTICE_CONTENT_KEY,
-    SUPPRESS_PUSH_KEY,
-    THREAD_SUMMARY_CONTENT_KEY,
-    UI_ACTION_CONTENT_KEY,
+    TURN_RESTRICTIONS_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
+    RuntimePaths,
     resolve_runtime_paths,
 )
 from mindroom.conversation_resolver import MessageContext
@@ -43,7 +40,7 @@ from mindroom.dispatch_handoff import DispatchPayloadMetadata, PreparedIngress
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
-from mindroom.hooks import MessageEnvelope
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import Capabilities, RequestOverrides
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -53,6 +50,13 @@ from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
+from mindroom.matrix_content_keys import (
+    COMPACTION_NOTICE_CONTENT_KEY,
+    SKILL_REVIEW_NOTICE_CONTENT_KEY,
+    SUPPRESS_PUSH_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
+    UI_ACTION_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.prompts import THREAD_SUMMARY_INSTRUCTIONS, THREAD_SUMMARY_KEEP_INSTRUCTIONS
@@ -91,24 +95,24 @@ from mindroom.thread_summary.schedule import (
     thread_summary_message_count_hint,
 )
 from mindroom.thread_summary.state import THREAD_SUMMARY_MAX_LENGTH, SummaryState
-from mindroom.thread_tag_vocabulary import claim_vocabulary_check, load_tag_vocabulary_snapshot
+from mindroom.thread_tag_vocabulary import (
+    _load_tag_vocabulary_snapshot,
+    claim_vocabulary_check,
+    maybe_rebuild_tag_vocabulary,
+)
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch
 from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.turns.dispatch import TurnDispatchDeps, TurnDispatcher, _PreparedTextDispatch
 from mindroom.turns.facts import IngressFacts
-from tests.conftest import (
-    fresh_thread_summary_baselines,
-    install_model_providers,
-    make_conversation_reader_mock,
-    make_matrix_client_mock,
-    serve_conversation_reader,
-    summarized_lines,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.golden_support import SentRequest, httpx2_transport
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock
+from tests.support.delivery import serve_conversation_reader, summarized_lines
+from tests.support.turn_inputs import fresh_thread_summary_baselines
+from tests.support.turn_mocks import install_model_providers
 from tests.test_conversation_hydration import encrypted
 from tests.test_thread_export_projected_history import PRINCIPAL as _PROJECTION_PRINCIPAL
 from tests.test_thread_export_projected_history import ROOM as _PROJECTION_ROOM
@@ -124,8 +128,7 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel
 
-    from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.matrix.conversation_reads import ConversationReader
 
@@ -305,6 +308,7 @@ class _RoomState:
 
     user_id: str
     events: dict[str, dict[str, object]] = field(default_factory=dict)
+    history_visibility: str | None = None
     failing_reads: frozenset[int] = frozenset()
     read_failure: Exception | nio.RoomGetStateError = field(default_factory=lambda: TimeoutError("state timeout"))
     failing_tags: frozenset[str] = frozenset()
@@ -348,15 +352,30 @@ class _RoomState:
         failure = self._count_read()
         if failure is not None:
             return failure
-        events: list[dict[str, object]] = [
+        events: list[dict[str, object]] = [{"type": "m.room.create", "state_key": "", "content": {}}]
+        events.extend(
             {"type": THREAD_TAGS_EVENT_TYPE, "state_key": key, "content": content}
             for key, content in self.events.items()
-        ]
+        )
+        if self.history_visibility is not None:
+            events.append(
+                {
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "origin_server_ts": 1000,
+                    "content": {"history_visibility": self.history_visibility},
+                },
+            )
         rooms = self._client.rooms if self._client is not None and isinstance(self._client.rooms, dict) else {}
         room = rooms.get(room_id)
         if room is not None:
             events.extend(
-                {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
+                {
+                    "type": "m.room.member",
+                    "state_key": user_id,
+                    "origin_server_ts": 0,
+                    "content": {"membership": "join"},
+                }
                 for user_id in room.users
             )
         return nio.RoomGetStateResponse(events=events, room_id=room_id)
@@ -466,10 +485,9 @@ def _mock_config(
     )
 
 
-def _mock_runtime_paths() -> MagicMock:
-    rp = MagicMock()
-    rp.storage_root = Path("/var/empty/test_storage")
-    return rp
+def _mock_runtime_paths() -> RuntimePaths:
+    root = Path("/var/empty/test_storage")
+    return RuntimePaths(config_path=root / "config.yaml", config_dir=root, env_path=root / ".env", storage_root=root)
 
 
 def _runtime_paths(tmp_path: Path) -> RuntimePaths:
@@ -625,6 +643,18 @@ class TestBaselineCounts:
         thread_summary_baselines.record("!a:x", "b:$c", 12)
 
         assert thread_summary_baselines.count("!a:x:b", "$c") == 0
+
+    def test_superseding_title_discards_claims(self, thread_summary_baselines: _ThreadSummaryBaselines) -> None:
+        """A superseded thread retains neither earlier prompt sets nor rejected new ones."""
+        baselines = thread_summary_baselines
+        assert baselines.claim_provisional_title(_ROOM, _THREAD, ("$first",))
+        assert baselines.claim_provisional_title(_ROOM, _THREAD, ("$first", "$second"))
+
+        baselines.supersede_provisional_title(_ROOM, _THREAD)
+
+        assert not baselines._provisional_titles
+        assert not baselines.claim_provisional_title(_ROOM, _THREAD, ("$later",))
+        assert not baselines._provisional_titles
 
 
 # -- the state one history records --
@@ -934,7 +964,7 @@ class TestShouldQueueThreadSummary:
     ) -> None:
         """Failure cooldown suppresses summary queueing (including hint=None) while still letting due vocabulary run."""
         now = [100.0]
-        monkeypatch.setattr(schedule.time, "monotonic", lambda: now[0])
+        monkeypatch.setattr(time, "monotonic", lambda: now[0])
         config = _mock_config()
 
         thread_summary_baselines.record_failure_cooldown(_ROOM, _THREAD)
@@ -1528,7 +1558,102 @@ class TestMaybeGenerateThreadSummary:
 
         assert len(model.requests) == 2
         assert _sent_summaries(self.client)[1]["message_count"] == 2
+        # Both the provisional and after-reply title notices are unattended output.
+        for call in self.client.room_send.await_args_list:
+            wire = call.kwargs["content"]
+            if THREAD_SUMMARY_CONTENT_KEY in wire:
+                assert wire[TURN_RESTRICTIONS_KEY] == {"denied": ["*"]}
         assert not self.room_state.tags(_THREAD)
+
+    @pytest.mark.parametrize("phase", ["provisional", "after-reply", "passive"])
+    @pytest.mark.parametrize("trusted", [True, False], ids=["managed-wake", "forged-human-metadata"])
+    async def test_draft_only_inputs_produce_no_automatic_title(self, phase: str, *, trusted: bool) -> None:
+        """No hosted title model runs and no title notice can wake an include_bots room watch."""
+        config = _mock_config(first_threshold=2)
+        persist_entity_accounts(config, self.rp)
+        model = self._summarizer(_title("Trip answer"))
+        messages = _make_thread_history(1 if phase == "provisional" else 2)
+        root = messages[0]
+        messages[0] = replace(
+            root,
+            sender=entity_identity_registry(config, self.rp).current_id("router").full_id if trusted else root.sender,
+            content={**root.content, TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": True}},
+        )
+        self._history(messages)
+
+        if phase == "provisional":
+            await self._provisional(config=config)
+        elif phase == "after-reply":
+            await self._maybe_generate(config)
+        else:
+            await self._maybe_generate(config, delivered_response=None)
+
+        assert len(model.requests) == (0 if trusted else 1)
+        assert len(_sent_summaries(self.client)) == (0 if trusted else 1)
+        assert not self.room_state.tags(_THREAD)
+
+    def _draft_then_human_history(self, config: Config, count: int) -> list[ResolvedVisibleMessage]:
+        persist_entity_accounts(config, self.rp)
+        bot = entity_identity_registry(config, self.rp).current_id("router").full_id
+        history = _make_thread_history(count)
+        for index in (0, 1):
+            message = history[index]
+            text = f"Restricted draft text {index}"
+            history[index] = replace(
+                message,
+                sender=bot,
+                body=text,
+                content={**message.content, "body": text, TURN_RESTRICTIONS_KEY: {"denied": [], "no_tools": True}},
+            )
+        return history
+
+    @pytest.mark.parametrize("retitle", [False, True], ids=["later-human-turn", "explicit-retitle"])
+    async def test_later_title_pass_omits_draft_only_messages(self, *, retitle: bool) -> None:
+        """A human turn can get a title without giving the title model earlier drafts."""
+        config = _mock_config(first_threshold=2)
+        model = self._summarizer(_title("Trip answer"))
+        self._history(self._draft_then_human_history(config, 4))
+
+        await self._maybe_generate(config, retitle=retitle)
+
+        [request] = model.requests
+        assert "Restricted draft text" not in _prompt(request)
+        assert "Message 2" in _prompt(request)
+        assert [notice["summary"] for notice in _sent_summaries(self.client)] == ["Trip answer"]
+
+    async def test_mixed_thread_enrichment_is_due_at_the_persisted_baseline_plus_interval(self) -> None:
+        """The enrichment cadence uses the durable count, while both passes omit draft text."""
+        config = _mock_config(first_threshold=2, subsequent_interval=4)
+        history = self._draft_then_human_history(config, 8)
+        model = self._summarizer(_title("Trip answer"), _ThreadEnrichment(title="Trip answer", tags=["bug"]))
+        self._history(history[:4])
+
+        await self._maybe_generate(config)
+
+        (first_notice,) = _sent_summaries(self.client)
+        assert first_notice["message_count"] == 4
+        first_title = _make_summary_notice_message(
+            _THREAD,
+            message_count=first_notice["message_count"],
+            summary=first_notice["summary"],
+            initial_enrichment_complete=None,
+        )
+        # Restart: recover the count from the title in Matrix rather than the in-memory baseline.
+        self.monkeypatch.setattr(schedule, "THREAD_SUMMARY_BASELINES", _ThreadSummaryBaselines())
+        self._history([*history[:7], first_title])
+        await self._maybe_generate(config)
+        assert len(model.requests) == 1
+        assert self.room_state.tags(_THREAD) == []
+
+        self._history([*history, first_title])
+        await self._maybe_generate(config)
+
+        assert [request.output_schema for request in model.requests] == [_ThreadSummary, _ThreadEnrichment]
+        assert all("Restricted draft text" not in _prompt(request) for request in model.requests)
+        _first, final_notice = _sent_summaries(self.client)
+        assert final_notice["message_count"] == 8
+        assert final_notice["initial_enrichment_complete"] is True
+        assert self.room_state.tags(_THREAD) == ["bug"]
 
     async def test_room_title_rules_reach_every_automatic_pass(self) -> None:
         """The provisional, after-reply, and forced passes all append the room's rules to the normal instructions."""
@@ -1978,6 +2103,41 @@ class TestMaybeGenerateThreadSummary:
         assert len(model.requests) == 1
         assert len(_sent_summaries(self.client)) == 1
 
+    @pytest.mark.parametrize("first_delivered", [False, True], ids=["split-before-title", "already-titled"])
+    async def test_split_opening_can_title_the_complete_prompt_only_if_batch_one_did_not(
+        self,
+        *,
+        first_delivered: bool,
+    ) -> None:
+        """A stale subset's claim does not block a larger set, but a sent notice wins even without a sync echo."""
+        expected_title = "First title" if first_delivered else "Complete title"
+        model = self._summarizer(_title(expected_title))
+        split_history = _make_thread_history(2)
+        self._history(_make_thread_history(1) if first_delivered else split_history)
+
+        await self._provisional("First prompt")
+        assert len(model.requests) == int(first_delivered)
+        assert len(_sent_summaries(self.client)) == int(first_delivered)
+        self._history(split_history)
+        await self._provisional("First prompt\nFollow-up", prompt_event_ids=("$event0", "$event1"))
+
+        [request] = model.requests
+        assert ("Follow-up" in _prompt(request)) is not first_delivered
+        (notice,) = _sent_summaries(self.client)
+        assert notice["summary"] == expected_title
+
+    async def test_provisional_title_claim_deduplicates_the_same_set_even_without_delivery(self) -> None:
+        """Different event order does not let another responder retry the same claimed set."""
+        model = self._summarizer(_title("Extra attempt"))
+        self._history(_make_thread_history(3))
+        await self._provisional(prompt_event_ids=("$event0", "$event1"))
+
+        self._history(_make_thread_history(2))
+        await self._provisional(prompt_event_ids=("$event1", "$event0"))
+
+        assert not model.requests
+        assert not _sent_summaries(self.client)
+
     async def test_pinned_thread_skips_generation_and_advances_baseline(self) -> None:
         """A pinned thread past the threshold must not call the LLM, and bailing advances the baseline.
 
@@ -2202,7 +2362,7 @@ class TestMaybeGenerateThreadSummary:
         assert _sent_summaries(self.client) == []
         assert self.baselines.is_finalized(_ROOM, _THREAD)
         # Vocabulary upkeep still ran, and nothing wrote tag state.
-        assert load_tag_vocabulary_snapshot(self.rp, _ROOM) is not None
+        assert _load_tag_vocabulary_snapshot(self.rp, _ROOM) is not None
         self.client.room_put_state.assert_not_awaited()
 
         # Explicit retitle=True bypasses finalized state, writes a fresh title, and never retags.
@@ -2547,7 +2707,7 @@ class TestMaybeGenerateThreadSummary:
 
         await self._maybe_generate(_mock_config(first_threshold=1))
 
-        assert load_tag_vocabulary_snapshot(self.rp, _ROOM) is None
+        assert _load_tag_vocabulary_snapshot(self.rp, _ROOM) is None
         assert self.room_state.tags(_THREAD) == ["bug"]
 
     async def test_raw_tag_write_failure_does_not_block_remaining_tags_or_summary(self) -> None:
@@ -2768,17 +2928,39 @@ class TestMaybeGenerateThreadSummary:
         assert self.room_state.tags(_THREAD) == ["launch"]
         assert self.baselines.is_finalized(_ROOM, _THREAD)
 
-    async def test_refreshed_vocabulary_snapshot_is_reused_for_initial_enrichment(self) -> None:
+    @pytest.mark.parametrize("confirmed_today", [False, True])
+    async def test_verified_vocabulary_snapshot_is_reused_for_initial_enrichment(self, confirmed_today: bool) -> None:
         """The vocabulary the freshness upkeep rebuilt is what the initial enrichment offers."""
         self.room_state.tag("$other1", "bug")
         self.room_state.tag("$other2", "bug")
+        config = _mock_config()
+        if confirmed_today:
+            assert await maybe_rebuild_tag_vocabulary(self.client, _ROOM, config, self.rp, now=datetime.now(UTC))
         model = self._summarizer(_ThreadEnrichment(title="Summary", tags=["bug"]))
         self._history(_make_due_second_summary_history())
 
-        await self._maybe_generate(_mock_config())
+        await self._maybe_generate(config)
 
         (request,) = model.requests
         assert "- bug (2)" in _prompt(request)
+
+    async def test_enrichment_drops_same_day_vocabulary_after_history_becomes_restricted(self) -> None:
+        """A previously confirmed rebuild is not authority to reuse a room's tags in an enrichment prompt."""
+        self.room_state.tag("$other", "formerly-public-tag")
+        config = _mock_config()
+        assert await maybe_rebuild_tag_vocabulary(self.client, _ROOM, config, self.rp, now=datetime.now(UTC))
+        assert _load_tag_vocabulary_snapshot(self.rp, _ROOM) is not None
+        self.room_state.history_visibility = "joined"
+        model = self._summarizer(_ThreadEnrichment(title="Summary", tags=["new-tag"]))
+        self._history(_make_due_second_summary_history())
+
+        await self._maybe_generate(config)
+
+        (request,) = model.requests
+        assert "formerly-public-tag" not in _prompt(request)
+        assert "(no reusable short tags in use yet)" in _prompt(request)
+        assert _load_tag_vocabulary_snapshot(self.rp, _ROOM) is None
+        assert self.room_state.tags(_THREAD) == ["new-tag"]
 
     async def test_model_resolution_failure_cools_down_untitled_thread(self) -> None:
         """Room override lookup failures on untitled threads enter cooldown without advancing the baseline."""
@@ -3054,7 +3236,7 @@ class TestMaybeGenerateThreadSummary:
     async def test_failed_first_summary_does_not_skip_to_initial_enrichment(self) -> None:
         """A failed first summary must keep the next attempt summary-only after cooldown."""
         now = [100.0]
-        self.monkeypatch.setattr(schedule.time, "monotonic", lambda: now[0])
+        self.monkeypatch.setattr(time, "monotonic", lambda: now[0])
         client = make_matrix_client_mock()
         client.user_id = None
         model = self._summarizer("", _title("🧵 Login failure investigation"))
@@ -3093,7 +3275,7 @@ class TestMaybeGenerateThreadSummary:
     async def test_untitled_generation_failure_cools_down_and_retries_after_expiry(self, failure: str) -> None:
         """An untitled thread cools down on any generation failure without advancing baseline, then retries."""
         now = [100.0]
-        self.monkeypatch.setattr(schedule.time, "monotonic", lambda: now[0])
+        self.monkeypatch.setattr(time, "monotonic", lambda: now[0])
         config = _mock_config()
         self._history(_make_thread_history(5))
 
@@ -3140,7 +3322,7 @@ class TestMaybeGenerateThreadSummary:
     async def test_retitle_bypasses_failure_cooldown_and_clears_it_on_success(self) -> None:
         """An explicit retitle bypasses an active untitled failure cooldown and clears it when it succeeds."""
         now = [100.0]
-        self.monkeypatch.setattr(schedule.time, "monotonic", lambda: now[0])
+        self.monkeypatch.setattr(time, "monotonic", lambda: now[0])
         model = self._summarizer(Await(self._unavailable), _title("Retitled promptly"))
         self._history(_make_thread_history(5))
         config = _mock_config()
@@ -4167,6 +4349,7 @@ class TestGenerateSummary:
             for model_id in (
                 "gpt-6-astra",
                 "gpt-6.1-sol",
+                "gpt-6.2_sol",
                 "gpt-6-luna",
                 "gpt-5-mini",
                 "gpt-5-nano",
@@ -4185,6 +4368,7 @@ class TestGenerateSummary:
                     "openai/gpt-5-mini",
                     "openai/gpt-5.5",
                     "anthropic/claude-fable-5.1",
+                    "anthropic/claude-fable-5.2@preset/review",
                     "anthropic/claude-fable-5",
                     "anthropic/claude-opus-5.5",
                     "anthropic/claude-sonnet-5.5",

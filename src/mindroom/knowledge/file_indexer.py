@@ -45,6 +45,8 @@ if TYPE_CHECKING:
     from mindroom.knowledge.corpus_signature import FileSignature
     from mindroom.knowledge.vector_store import KnowledgeCollection
 
+__all__ = ["FileIndexer", "max_concurrent_file_indexes"]
+
 logger = get_logger(__name__)
 
 #: Files pulled into one prepare/embed/write batch. This bounds live asyncio

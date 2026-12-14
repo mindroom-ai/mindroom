@@ -22,9 +22,9 @@ from pydantic import BaseModel
 from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
-from mindroom.budgets.pricing import model_prices, price_run_usage
+from mindroom.budgets.pricing import model_prices
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.request_size import RequestSizer
@@ -40,7 +40,8 @@ from mindroom.llm.errors import (
     WarmCacheUnavailableError,
 )
 from mindroom.llm.media import Audio, File, Image
-from mindroom.llm.messages import PRUNED_MEDIA_FOLLOW_UP_TEXT, Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import PRUNED_MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.prompt_cache import PromptCacheStatus, assess_request_prompt_cache
 from mindroom.llm.provider import (
     ModelRequest,
@@ -57,7 +58,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
-from mindroom.llm.usage import MessageMetrics, TokenCounts
+from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.loop_hooks import _prune_in_turn_tool_images_hook
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, native_compaction_route
 from mindroom.providers.anthropic import messages as claude_messages
@@ -68,6 +69,7 @@ from mindroom.providers.anthropic.wire import (
     supports_forced_tool_use,
     supports_prefill,
     supports_structured_outputs,
+    supports_thinking_binding,
 )
 from mindroom.providers.pipeline import fallback as fallback_stage
 from mindroom.providers.pipeline import retry as retry_stage
@@ -75,6 +77,7 @@ from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.token_counting.counts import count
 from mindroom.tool_system.tool_function import ToolValue
+from mindroom.usage.settlement import price_provider_calls, price_run_usage
 from tests.agent_loop.helpers import run_loop, spec, toolkit
 from tests.providers.anthropic_family_support import (
     CLAUDE_USAGE,
@@ -88,6 +91,7 @@ from tests.providers.anthropic_family_support import (
     route_provider,
     sse_reply,
 )
+from tests.providers.bare_adapter import patch_turn_clock
 from tests.providers.golden_support import (
     Wire,
     claude_stream_events,
@@ -105,6 +109,8 @@ if TYPE_CHECKING:
 # Sonnet 5.5, the model these tests default to, asks the Anthropic and Vertex routes to drop stale replayed thinking.
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 _DROP_STALE = {"prefix_mismatch_behavior": "drop_block"}
+
+_OPAQUE_BEDROCK_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/claude-haiku-4-5"
 
 
 def _user(text: str = "Hello") -> list[Message]:
@@ -238,6 +244,8 @@ async def test_stream_reports_start_usage_deltas_tool_calls_and_the_finished_mes
     )
     assert isinstance(final_usage, UsageReported)
     assert final_usage.final is True
+    for report in (events[0], delta_usage, final_usage):
+        assert report.request_tokens == (report.usage.tokens,)
     assert isinstance(completed, TurnCompleted)
     assert completed.stop_reason == "tool_use"
     message = completed.message
@@ -364,6 +372,59 @@ async def test_a_completed_stream_counts_its_usage_once(tmp_path: Path, *, cumul
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_first", [True, False], ids=["before-output", "between-output"])
+async def test_a_server_tool_invalidates_decode_timing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tool_first: bool,
+) -> None:
+    """A hosted tool's output can count toward usage without appearing in the timed text."""
+    patch_turn_clock(monkeypatch, 0, 0.25 if tool_first else 9, 10)
+    tool = {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "weather"}}
+    text = {"type": "text", "text": "Let me check. "}
+    blocks = [tool, text] if tool_first else [text, tool]
+    wire = Wire(sse_reply([*blocks, {"type": "text", "text": "Sunny."}]))
+
+    turn = await claude_turn(route_provider("anthropic", tmp_path, wire), ModelRequest(messages=_user()))
+
+    metrics = turn.message.metrics
+    assert metrics.tokens.output_tokens == CLAUDE_USAGE["output_tokens"]
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == (None, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "thinking",
+    [
+        None,
+        {"type": "thinking", "thinking": "", "signature": "sig"},
+        {"type": "redacted_thinking", "data": "opaque"},
+        {"type": "thinking", "thinking": "A summary.", "signature": "sig"},
+    ],
+    ids=["none", "omitted", "redacted", "summary"],
+)
+async def test_anthropic_only_times_a_turn_without_thinking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    thinking: dict[str, str] | None,
+) -> None:
+    """Even an empty or redacted thinking block means billed output is not attributable to the stream."""
+    text = [{"type": "text", "text": part} for part in ("I am ", "ready.")]
+    blocks = text if thinking is None else [thinking, *text]
+    events = claude_stream_events(claude_message(blocks))
+    events = [event for event in events if event.get("delta") != {"type": "thinking_delta", "thinking": ""}]
+    patch_turn_clock(monkeypatch, *([0.0] if thinking and thinking.get("thinking") else []), 1, 1.25, 2)
+    provider = route_provider("anthropic", tmp_path, Wire(sse_response(events, named=True)))
+
+    turn = await claude_turn(provider, ModelRequest(messages=_user()))
+
+    metrics = turn.message.metrics
+    assert metrics.tokens.output_tokens == 9
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == ((0.25, 9) if thinking is None else (None, 0))
+
+
+@pytest.mark.asyncio
 async def test_usage_keeps_the_token_counts_and_context_but_not_the_service_tier_or_server_tool_requests(
     tmp_path: Path,
 ) -> None:
@@ -384,15 +445,21 @@ async def test_usage_keeps_the_token_counts_and_context_but_not_the_service_tier
 @pytest.mark.asyncio
 async def test_cut_off_response_keeps_its_tool_calls_and_stops_at_the_output_limit(tmp_path: Path) -> None:
     """A call the output limit cut off is kept with the arguments that parsed, so the loop can answer it."""
+    partial_json = '{"name": "notes.md", "content": "# Not'
     truncated = {
         "type": "tool_use",
         "id": "toolu_1",
         "name": "save_file",
         "input": {},
-        "partial_json": '{"name": "notes.md", "content": "# Not',
+        "partial_json": partial_json,
     }
     wire = Wire(sse_reply([truncated], stop_reason="max_tokens"))
-    completed = await claude_turn(route_provider("anthropic", tmp_path, wire), ModelRequest(messages=_user()))
+    events = await claude_events(route_provider("anthropic", tmp_path, wire), ModelRequest(messages=_user()))
+    assert [event for event in events if isinstance(event, StreamProgress) and event.tool_args] == [
+        StreamProgress(produced_work=True, tool_args=partial_json, tool_call_key=0),
+    ]
+    completed = events[-1]
+    assert isinstance(completed, TurnCompleted)
     assert (completed.stop_reason, completed.raw_stop_reason) == ("output_limit", "max_tokens")
     assert completed.message.tool_calls == [
         {"id": "toolu_1", "type": "function", "function": {"name": "save_file", "arguments": '{"name": "notes.md"}'}},
@@ -648,6 +715,8 @@ async def test_default_sampling_models_lose_sampling_controls_everywhere(
         ("anthropic", "claude-sonnet-4-5", "2026-10-21", {}),
         ("vertexai_claude", "claude-sonnet-4-5", "2026-10-21", {}),
         ("bedrock_claude", "anthropic.claude-haiku-5-5", "2026-10-21", {}),
+        ("bedrock_claude", "anthropic.claude-mythos-preview-v1:0", "2026-10-21", {}),
+        ("bedrock_claude", _OPAQUE_BEDROCK_ARN, "2026-10-21", {}),
         # Bedrock serves 2026-10-21 for Claude 4.7 and later only, so an older model keeps 2023-06-01 and sampling.
         ("bedrock_claude", "anthropic.claude-haiku-4-5", "2023-06-01", {"temperature": 0.2, "top_k": 3, "top_p": 0.9}),
     ],
@@ -739,11 +808,43 @@ async def test_dropped_sampling_controls_are_logged_once_per_model(
     assert [(log["route"], log["names"]) for log in warnings] == [("anthropic", ["temperature", "top_k"])]
 
 
+def test_unrecognized_claude_capabilities_warn_once_for_the_sent_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only ambiguous Claude IDs warn, with the effective ID even when the config overrides it."""
+    monkeypatch.setattr(claude_messages, "_UNKNOWN_CLAUDE_WARNED", set())
+    with capture_logs() as logs:
+        for _ in range(2):
+            route_provider("bedrock_claude", tmp_path, Wire(), id=_OPAQUE_BEDROCK_ARN)
+            route_provider(
+                "anthropic",
+                tmp_path,
+                Wire(),
+                extra_kwargs={"request_params": {"model": "claude-sonnet-latest"}},
+            )
+            route_provider("anthropic", tmp_path, Wire(), id="minimax-m3")
+            route_provider("anthropic", tmp_path, Wire(), id="claude-fable-5-9")
+    warnings = [log for log in logs if log["event"] == "claude_model_capabilities_unrecognized"]
+    assert [(log["route"], log["model"], log["log_level"]) for log in warnings] == [
+        ("bedrock_claude", _OPAQUE_BEDROCK_ARN, "warning"),
+        ("anthropic", "claude-sonnet-latest", "warning"),
+    ]
+
+
 @pytest.mark.asyncio
-async def test_history_ending_with_an_assistant_turn_gets_a_trailing_user_turn(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("route", "model_id"),
+    [("anthropic", "claude-sonnet-5-5"), ("bedrock_claude", _OPAQUE_BEDROCK_ARN)],
+)
+async def test_history_ending_with_an_assistant_turn_gets_a_trailing_user_turn(
+    tmp_path: Path,
+    route: str,
+    model_id: str,
+) -> None:
     """Models without prefill, and any model with thinking on, need the request to end with a user turn."""
     wire = Wire(sse_reply([{"type": "text", "text": "More."}]))
-    provider = route_provider("anthropic", tmp_path, wire)
+    provider = route_provider(route, tmp_path, wire, id=model_id)
     stored = {
         "claude_blocks": [{"type": "thinking", "thinking": "t", "signature": "s"}, {"type": "text", "text": "A"}],
     }
@@ -780,8 +881,12 @@ async def test_an_assistant_turn_with_nothing_to_replay_is_left_out(tmp_path: Pa
     ("model_id", "prefill"),
     [
         ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", True),
+        ("arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-sonnet-20241022-v2:0", True),
+        ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0", True),
+        (_OPAQUE_BEDROCK_ARN, False),
         ("global.anthropic.claude-opus-4-6-v1:0", False),
         ("claude-sonnet-4@20250514", True),
+        ("anthropic/claude-opus-4.5", True),
         ("anthropic/claude-opus-4-6", False),
         ("claude-sonnet-4-6", False),
     ],
@@ -789,6 +894,14 @@ async def test_an_assistant_turn_with_nothing_to_replay_is_left_out(tmp_path: Pa
 def test_prefill_support_reads_the_model_behind_route_decorated_ids(model_id: str, *, prefill: bool) -> None:
     """Bedrock's region prefix and version suffix, Vertex's snapshot, and a gateway's provider path hide no model."""
     assert supports_prefill(model_id) is prefill
+
+
+def test_opaque_bedrock_govcloud_profile_disables_prefill_and_forced_tools() -> None:
+    """An application profile does not identify a Claude release even if its name looks like one."""
+    model_id = "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:application-inference-profile/claude-haiku-4-5"
+
+    assert not supports_prefill(model_id)
+    assert not supports_forced_tool_use(model_id, manual_thinking=False)
 
 
 @pytest.mark.parametrize(
@@ -868,6 +981,36 @@ async def test_authored_output_config_and_stop_sequences_reach_the_request(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["settings", "request_params", "extra_body", "extra_body_format_only"])
+async def test_anthropic_plain_text_strips_only_the_effective_output_format(tmp_path: Path, source: str) -> None:
+    """Plain text removes JSON shaping but keeps the effective effort and other authored fields."""
+    fmt = {"type": "json_schema", "schema": {"type": "object"}}
+    output = {"format": fmt, "effort": "low"} if source != "extra_body_format_only" else {"format": fmt}
+    if source == "settings":
+        kwargs = {"output_config": output}
+    elif source == "request_params":
+        kwargs = {"output_config": {"effort": "high"}, "request_params": {"output_config": output}}
+    else:
+        kwargs = {
+            "output_config": {"effort": "high"},
+            "request_params": {"extra_body": {"output_config": output, "stop_sequences": ["</answer>"]}},
+        }
+    wire = Wire(sse_reply([{"type": "text", "text": "A draft."}]))
+    provider = route_provider("anthropic", tmp_path, wire, extra_kwargs=kwargs)
+    request = ModelRequest(messages=_user())
+    await claude_turn(provider, replace(request, overrides=RequestOverrides(plain_text=True)))
+    plain = wire.body()
+    await claude_turn(provider, request)
+    regular = wire.body()
+    assert regular["output_config"] == output
+    if source == "extra_body_format_only":
+        assert "output_config" not in plain
+    else:
+        assert plain["output_config"] == {"effort": "low"}
+    assert plain.get("stop_sequences") == regular.get("stop_sequences")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("route", "model_id", "extra_kwargs", "max_tokens"),
     [
@@ -932,7 +1075,9 @@ async def test_documents_ask_for_no_citations(tmp_path: Path, *, structured: boo
     ("route", "model_id"),
     [
         ("bedrock_claude", "anthropic.claude-haiku-4-5"),
+        ("bedrock_claude", "anthropic.claude-haiku-5-5"),
         ("vertexai_claude", "claude-opus-4-6"),
+        ("vertexai_claude", "publisher/opaque-model"),
         ("anthropic", "claude-3-5-haiku-latest"),
     ],
 )
@@ -964,10 +1109,13 @@ async def test_a_route_without_native_structured_output_forces_the_answer_tool(
         ("bedrock_claude", "anthropic.claude-sonnet-5-5", {}),
         ("bedrock_claude", "anthropic.claude-opus-5-5", {}),
         ("vertexai_claude", "claude-fable-5-2", {}),
+        ("vertexai_claude", "claude-fable-latest", {}),
         ("vertexai_claude", "claude-mythos-5-2", {}),
+        ("bedrock_claude", "anthropic.claude-fable-5-9-v1:0", {}),
+        ("bedrock_claude", "anthropic.claude-haiku-6-0", {}),
+        ("bedrock_claude", _OPAQUE_BEDROCK_ARN, {}),
         ("bedrock_claude", "anthropic.claude-haiku-4-5", {"thinking": {"type": "enabled", "budget_tokens": 2048}}),
     ],
-    ids=["sonnet-5-5", "opus-5-5", "fable-5-2", "mythos-5-2", "manual-thinking"],
 )
 def test_a_model_that_rejects_forced_tool_use_answers_in_json_mode(
     tmp_path: Path,
@@ -975,7 +1123,7 @@ def test_a_model_that_rejects_forced_tool_use_answers_in_json_mode(
     model_id: str,
     extra_kwargs: dict[str, Any],
 ) -> None:
-    """Some models reject forced tool use on every request, and manual extended thinking rejects it on every model."""
+    """Avoid forced tools on rejecting or unrecognized Claude models and with manual extended thinking."""
     provider = route_provider(route, tmp_path, Wire(sse_reply([])), id=model_id, extra_kwargs=extra_kwargs)
 
     assert provider.capabilities.structured_output == "json_mode"
@@ -1001,6 +1149,28 @@ async def test_vertex_route_strips_strict_and_answers_in_json_mode(tmp_path: Pat
     body = wire.body()
     assert "strict" not in body["tools"][0]
     assert "output_config" not in body
+
+
+@pytest.mark.asyncio
+async def test_gateway_claude_binds_thinking_without_prefill_or_a_forced_tool(tmp_path: Path) -> None:
+    """A gateway namespace does not hide the release that enforces the thinking prefix."""
+    model_id = "vertex_ai/claude-fable-5-2"
+    wire = Wire(sse_reply([{"type": "text", "text": '{"city":"Paris"}'}]))
+    provider = route_provider("vertexai_claude", tmp_path, wire, id=model_id)
+    request = ModelRequest(
+        messages=[*_user(), Message(role="assistant", content="First answer.")],
+        output_schema=_Answer,
+    )
+    await claude_turn(provider, request)
+
+    assert checks_thinking_prefix(model_id, "anthropic")  # Not the Vertex route's fallback for unknown models.
+    assert not supports_prefill(model_id)
+    assert provider.capabilities.structured_output == "json_mode"
+    body = wire.body()
+    assert wire.requests[0].headers["anthropic-beta"] == _THINKING_BINDING_BETA
+    assert body["thinking"] == {"type": "adaptive", "block_binding": _DROP_STALE}
+    assert body["messages"][-1]["role"] == "user"
+    assert "tool_choice" not in body
 
 
 @pytest.mark.asyncio
@@ -1390,12 +1560,19 @@ async def test_claude_sdk_workspace_preserves_warm_cache(tmp_path: Path) -> None
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("route", "bound"),
-    [("anthropic", True), ("vertexai_claude", True), ("bedrock_claude", False)],
+    ("route", "model_id", "bound"),
+    [
+        ("anthropic", "claude-sonnet-5-5", True),
+        ("anthropic", "claude-opus-5-5", True),
+        ("anthropic", "claude-opus-6-0", True),
+        ("vertexai_claude", "claude-sonnet-5-5", True),
+        ("bedrock_claude", "anthropic.claude-sonnet-5-5", False),
+    ],
 )
 async def test_replayed_thinking_whose_context_changed_is_dropped_where_the_route_takes_the_binding(
     tmp_path: Path,
     route: str,
+    model_id: str,
     *,
     bound: bool,
 ) -> None:
@@ -1406,7 +1583,7 @@ async def test_replayed_thinking_whose_context_changed_is_dropped_where_the_rout
     it sends no binding.
     """
     wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
-    await claude_turn(route_provider(route, tmp_path, wire), ModelRequest(messages=_user()))
+    await claude_turn(route_provider(route, tmp_path, wire, id=model_id), ModelRequest(messages=_user()))
     request, body = wire.requests[0], wire.body()
     if bound:
         assert request.headers["anthropic-beta"] == _THINKING_BINDING_BETA
@@ -1440,6 +1617,37 @@ def _two_turns_with_a_tool_loop() -> list[Message]:
         ),
         Message(role="tool", content="Seen.", tool_call_id="toolu_1"),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "model_id"),
+    [("anthropic", "claude-sonnet-latest"), ("vertexai_claude", "custom-vertex-model")],
+)
+@pytest.mark.parametrize("authored", [False, True])
+async def test_unrecognized_claude_replays_earlier_thinking_only_with_authored_binding(
+    tmp_path: Path,
+    route: str,
+    model_id: str,
+    *,
+    authored: bool,
+) -> None:
+    """Unknown models need conservative replay but must not receive an unproven thinking option or beta."""
+    thinking = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}
+    wire = Wire(sse_reply([{"type": "text", "text": "Done."}]))
+    extra_kwargs = {"thinking": thinking} if authored else {}
+    provider = route_provider(route, tmp_path, wire, id=model_id, extra_kwargs=extra_kwargs)
+    request = ModelRequest(messages=_two_turns_with_a_tool_loop())
+    await claude_turn(provider, request)
+
+    body = wire.body()
+    assert body.get("thinking") == (thinking if authored else None)
+    assert wire.requests[0].headers.get("anthropic-beta") == (_THINKING_BINDING_BETA if authored else None)
+    assert [block["type"] for block in body["messages"][1]["content"]] == (
+        ["thinking", "text"] if authored else ["text"]
+    )
+    assert provider.capabilities.strict_thinking_prefix is not None
+    assert provider.capabilities.strict_thinking_prefix(request)
 
 
 @pytest.mark.asyncio
@@ -1485,6 +1693,11 @@ def _two_turns_with_a_tool_loop() -> list[Message]:
         ),
         pytest.param("bedrock_claude", "anthropic.claude-sonnet-5-5", {}, False, False, id="bedrock"),
         pytest.param("bedrock_claude", "anthropic.claude-mythos-5-1", {}, False, True, id="bedrock-mythos-5-1"),
+        pytest.param("bedrock_claude", "anthropic.claude-mythos-5-10", {}, False, False, id="bedrock-mythos-5-10"),
+        pytest.param("bedrock_claude", "anthropic.claude-fable-5-9-v1:0", {}, False, False, id="bedrock-fable-5-9"),
+        pytest.param("bedrock_claude", _OPAQUE_BEDROCK_ARN, {}, False, False, id="bedrock-opaque"),
+        pytest.param("anthropic", "claude-fable-5-9", {}, True, True, id="direct-fable-5-9"),
+        pytest.param("anthropic", "minimax-m3", {}, False, True, id="third-party"),
         pytest.param(
             "bedrock_claude",
             "anthropic.claude-sonnet-5-5",
@@ -1637,6 +1850,16 @@ async def test_an_earlier_turn_of_only_thinking_is_left_out_whole(tmp_path: Path
             id="thinking-setting-omitted",
         ),
         pytest.param("claude-opus-5", {}, RequestOverrides(), None, id="unchecked-model"),
+        *(
+            pytest.param(
+                model_id,
+                {"thinking": {"type": "adaptive"}},
+                RequestOverrides(),
+                {"type": "adaptive"},
+                id=model_id,
+            )
+            for model_id in ("anthropic/claude-opus-5-20260723", "anthropic/claude-opus-5-20260723:nitro")
+        ),
     ],
 )
 async def test_the_thinking_binding_rides_on_adaptive_thinking_of_checked_models(
@@ -1693,6 +1916,9 @@ async def test_a_reply_that_dropped_replayed_thinking_says_so_in_the_log(tmp_pat
         ("anthropic", "anthropic/claude-haiku-5-5", True),
         ("bedrock_claude", "anthropic.claude-mythos-5-1", False),
         ("anthropic", "claude-fable-5", False),
+        ("anthropic", "claude-mythos-preview", False),
+        ("anthropic", "claude-nova-5-1", True),
+        ("vertexai_claude", "publisher/opaque-model", True),
         ("anthropic", "claude-sonnet-4-5", False),
     ],
 )
@@ -1710,6 +1936,25 @@ def test_the_thinking_prefix_check_reads_the_model_behind_route_decorated_ids(
 
 
 @pytest.mark.parametrize(
+    ("route", "model_id", "binding"),
+    [
+        ("anthropic", "claude-sonnet-5-5", True),
+        ("vertexai_claude", "claude-sonnet-5-5", True),
+        ("bedrock_claude", "anthropic.claude-sonnet-5-5", False),
+        ("anthropic", "claude-opus-4-6", False),
+    ],
+)
+def test_thinking_binding_requires_a_supported_route_and_release(
+    route: ClaudeRouteKind,
+    model_id: str,
+    *,
+    binding: bool,
+) -> None:
+    """Checking a thinking prefix does not imply the route accepts the binding beta."""
+    assert supports_thinking_binding(model_id, route) is binding
+
+
+@pytest.mark.parametrize(
     ("model_id", "forced"),
     [
         ("claude-fable-5-1", False),
@@ -1721,6 +1966,13 @@ def test_the_thinking_prefix_check_reads_the_model_behind_route_decorated_ids(
         ("claude-fable-5", True),
         ("claude-opus-5", True),
         ("claude-haiku-5-5", True),
+        ("arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-sonnet-20241022-v2:0", True),
+        ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0", True),
+        ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-5-5-v1:0", False),
+        (_OPAQUE_BEDROCK_ARN, False),
+        ("claude-opus-6-0", False),
+        ("claude-sonnet-6-0", False),
+        ("claude-nova-5-1", False),
     ],
 )
 def test_forced_tool_use_is_left_out_for_models_that_reject_it(model_id: str, *, forced: bool) -> None:
@@ -1853,8 +2105,8 @@ async def test_tool_choice_is_left_out_of_a_request_without_tools(tmp_path: Path
     """The API rejects a tool choice without tools, so a decision request that offers none sends no choice."""
     wire = Wire(sse_reply([{"type": "text", "text": "{}"}]))
     await claude_turn(
-        route_provider("anthropic", tmp_path, wire),
-        ModelRequest(messages=_user(), tool_choice="none"),
+        route_provider("anthropic", tmp_path, wire, extra_kwargs={"request_params": {"tool_choice": {"type": "any"}}}),
+        ModelRequest(messages=_user()).without_tools(),
     )
     assert "tool_choice" not in wire.body()
 
@@ -1879,7 +2131,7 @@ async def test_claude_native_tools_cannot_execute_during_decision(tmp_path: Path
         request_params["mcp_servers"] = [{"type": "url", "url": "https://example.com/mcp", "name": "remote"}]
         extra_kwargs["betas"] = ["mcp-client-2025-04-04"]
     else:
-        request_params["extra_body"] = {"tool_choice": {"type": "auto"}}
+        request_params["extra_body"] = {"tool_choice": {"type": "any"}}
         tools = [
             ToolSpec(
                 name="lookup",
@@ -1895,8 +2147,16 @@ async def test_claude_native_tools_cannot_execute_during_decision(tmp_path: Path
 
     decision, reply = wire.body(0), wire.body(1)
     assert decision["tool_choice"] == {"type": "none"}
-    assert reply["tool_choice"] == {"type": "auto"}
+    assert reply["tool_choice"] == {"type": "any" if native_source == "function_extra_body" else "auto"}
     assert (decision.get("tools"), decision.get("mcp_servers")) == (reply.get("tools"), reply.get("mcp_servers"))
+
+    await claude_turn(provider, ModelRequest(messages=_user(), tools=tools).without_tools())
+    draft = wire.body(2)
+    if native_source == "function_extra_body":
+        assert not draft.get("tools")
+        assert "tool_choice" not in draft
+    else:
+        assert draft["tool_choice"] == {"type": "none"}
 
 
 @pytest.mark.asyncio
@@ -1931,32 +2191,54 @@ async def test_claude_mcp_url_path_reaches_the_wire_but_not_diagnostics(tmp_path
     assert record["model_params"] == adapter.model_params
 
 
+_COMPACTION_USAGE = {
+    **CLAUDE_USAGE,
+    "iterations": [
+        {
+            "type": "compaction",
+            "input_tokens": 60_000,
+            "output_tokens": 900,
+            "cache_read_input_tokens": 600,
+            "cache_creation_input_tokens": 0,
+        },
+        {
+            "type": "message",
+            "model": "claude-sonnet-5-5",
+            "input_tokens": 2_000,
+            "output_tokens": 9,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 50,
+        },
+    ],
+}
+
+
 @pytest.mark.asyncio
-async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpoint(tmp_path: Path) -> None:
+async def test_ephemeral_input_cannot_create_a_native_checkpoint(tmp_path: Path) -> None:
+    """A live goal disables the edit and even an unexpected summary cannot enter the stored blocks."""
+    checkpoint = {"type": "compaction", "content": "Turn-only goal.", "encrypted_content": "opaque"}
+    wire = Wire(sse_reply([checkpoint, {"type": "text", "text": "Done."}], usage=_COMPACTION_USAGE))
+    provider = route_provider("anthropic", tmp_path, wire, extra_kwargs={"base_url": "https://openrouter.ai/api"})
+    replay = native_settings(provider)
+    assert replay is not None
+    request = ModelRequest(messages=(Message(role="user", content="goal", ephemeral=True),), native_compaction=replay)
+    turn = await claude_turn(provider, request)
+    assert "context_management" not in wire.body(0)
+    assert turn.message.meta.native_compaction is None
+    assert checkpoint not in (turn.message.provider_data or {})["claude_blocks"]
+
+
+@pytest.mark.asyncio
+async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The request asks Claude to compact; the checkpoint it returns replaces the earlier prefix next time."""
     checkpoint = {"type": "compaction", "content": "Summary so far.", "encrypted_content": "opaque"}
-    usage = {
-        **CLAUDE_USAGE,
-        "iterations": [
-            {
-                "type": "compaction",
-                "input_tokens": 60000,
-                "output_tokens": 900,
-                "cache_read_input_tokens": 0,
-                "cache_creation_input_tokens": 0,
-            },
-            {
-                "type": "message",
-                "model": "claude-sonnet-5-5",
-                "input_tokens": 40,
-                "output_tokens": 9,
-                "cache_read_input_tokens": 5,
-                "cache_creation_input_tokens": 3,
-            },
-        ],
-    }
+    text = [{"type": "text", "text": part} for part in ("Do", "ne.")]
+    patch_turn_clock(monkeypatch, 0, 0.25, 1, 2, 3)
     wire = Wire(
-        sse_reply([checkpoint, {"type": "text", "text": "Done."}], usage=usage),
+        sse_reply([checkpoint, *text], usage=_COMPACTION_USAGE),
         sse_reply([{"type": "text", "text": "Next."}]),
     )
     provider = route_provider("anthropic", tmp_path, wire, extra_kwargs={"base_url": "https://openrouter.ai/api"})
@@ -1985,14 +2267,15 @@ async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpo
     state = first.message.meta.native_compaction
     assert isinstance(state, dict)
     assert (state["route"], state["threshold"], state["checkpoint_prefix"]) == (replay.route, 60000, True)
-    assert state["items"] == [checkpoint, {"type": "text", "text": "Done."}]
+    assert state["items"] == [checkpoint, *text]
     metrics = first.message.metrics
     assert (metrics.tokens.input_tokens, metrics.tokens.output_tokens, metrics.tokens.total_tokens) == (
-        60040,
+        62_000,
         909,
-        60949,
+        62_909,
     )
-    assert metrics.context == TokenCounts(input_tokens=40, cache_read_tokens=5, cache_write_tokens=3)
+    assert metrics.context == TokenCounts(input_tokens=2_000, cache_write_tokens=50)
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == (None, 0)
 
     messages = [*_user("Long history."), first.message, Message(role="user", content="Continue.")]
     second = await claude_turn(provider, ModelRequest(messages=messages, native_compaction=replay))
@@ -2007,6 +2290,45 @@ async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpo
     # The canonical history is untouched: the stored message still starts with its compaction block.
     assert (first.message.provider_data or {})["claude_blocks"][0]["type"] == "compaction"
     assert messages[0].content == "Be brief."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["anthropic", "vertexai_claude"])
+async def test_native_compaction_prices_each_iteration_live_and_at_completion(tmp_path: Path, route: str) -> None:
+    """Neither the 60,600-token nor the 2,050-token iteration crosses the tier on its own."""
+    checkpoint = {"type": "compaction", "content": "Summary so far.", "encrypted_content": "opaque"}
+    wire = Wire(sse_reply([checkpoint, {"type": "text", "text": "Done."}], usage=_COMPACTION_USAGE))
+    options = {"base_url": "https://openrouter.ai/api"} if route == "anthropic" else {}
+    adapter = route_provider(route, tmp_path, wire, extra_kwargs=options)
+    provider = pipeline_provider(adapter)
+    attempts: list[ProviderCall] = []
+    request = ModelRequest(
+        messages=_user("Long history."),
+        native_compaction=native_settings(adapter),
+        provider_call_sink=ProviderCallSink(record=attempts.append),
+    )
+    pricing = ModelPricing(input=1, output=0, tiers=[ModelPricingTier(above_input_tokens=62_000, input=5, output=0)])
+    model = ModelConfig(provider=route, id=provider.identity.id, pricing=pricing)
+    prices = model_prices(Config(models={"default": model}))
+
+    with isolated_provider_environment():
+        events = [event async for event in provider.stream(request)]
+    live = [event.in_flight_call for event in events if isinstance(event, UsageReported) and not event.final]
+    assert live
+    for call in live:
+        assert call is not None
+        (priced,), unknown = price_provider_calls((call,), prices)
+        assert (priced.cost_usd, unknown) == (pytest.approx(0.06265), False)
+    finished = events[-1]
+    assert isinstance(finished, TurnCompleted)
+    cost, unknown, _ = price_run_usage(
+        RunMetrics(tokens=finished.message.metrics.tokens),
+        attempts,
+        model_provider=provider.identity.provider,
+        model_id=model.id,
+        prices=prices,
+    )
+    assert (cost, unknown) == (pytest.approx(0.06265), False)
 
 
 @pytest.mark.asyncio
@@ -2067,7 +2389,11 @@ async def test_direct_claude_compacts_without_streaming_or_reshaping_the_cached_
         tools=(ToolSpec(name="lookup", description="Look up a fact", parameters={"type": "object"}, strict=None),),
     )
     await claude_turn(provider, request)
-    compacted = await claude_turn(provider, replace(request, compact_on_demand=True, on_send=shows))
+    events = await claude_events(provider, replace(request, compact_on_demand=True, on_send=shows))
+    [reported] = [event for event in events if isinstance(event, UsageReported)]
+    assert reported.request_tokens == (reported.usage.tokens,)
+    compacted = events[-1]
+    assert isinstance(compacted, TurnCompleted)
     normal, compact = wire.body(0), wire.body(1)
     assert wire.requests[1].headers["anthropic-beta"].split(",").count("compact-2026-09-04") == 1
     assert wire.requests[1].extensions["timeout"]["read"] == 600.0
@@ -2291,6 +2617,30 @@ async def test_native_compaction_eligibility_uses_the_sent_model_id(
         assert replay is None
 
 
+@pytest.mark.asyncio
+async def test_openrouter_messages_does_not_infer_capabilities_from_a_preset_name(tmp_path: Path) -> None:
+    """A preset can reroute the request, even if its name looks like a Claude release."""
+    model_id = "anthropic/claude-opus-4.5@preset/claude-opus-5-5"
+    wire = Wire(sse_reply([{"type": "text", "text": "Ok."}]))
+    provider = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        id=model_id,
+        extra_kwargs={"base_url": "https://openrouter.ai/api", "thinking": {"type": "adaptive"}},
+    )
+    replay = native_settings(provider)
+    await claude_turn(provider, ModelRequest(messages=_user(), native_compaction=replay))
+    body = wire.body()
+    assert body["model"] == model_id
+    assert provider.capabilities.native_compaction is False
+    assert replay is None
+    assert "context_management" not in body
+    assert body["thinking"] == {"type": "adaptive"}
+    assert _THINKING_BINDING_BETA not in wire.requests[0].headers.get("anthropic-beta", "")
+    assert body["max_tokens"] == 8192
+
+
 def test_null_model_override_keeps_the_configured_checkpoint_id(tmp_path: Path) -> None:
     """A raw null cannot become a literal model name in the checkpoint route."""
     wire = Wire(sse_reply([]))
@@ -2298,6 +2648,49 @@ def test_null_model_override_keeps_the_configured_checkpoint_id(tmp_path: Path) 
     override = route_provider("anthropic", tmp_path, wire, extra_kwargs={"request_params": {"model": None}})
     assert native_settings(direct) is not None
     assert native_settings(override) == native_settings(direct)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "sent"),
+    [
+        ("claude-opus-4-0", "claude-opus-6-0"),
+        ("claude-opus-4-0", "claude-opus-4-6"),
+        ("claude-sonnet-6-0", "anthropic/claude-opus-4.0"),
+        ("claude-sonnet-6-0", "anthropic/claude-opus-4.1"),
+    ],
+)
+async def test_sent_model_controls_claude_capabilities_and_wire_defaults(
+    tmp_path: Path,
+    configured: str,
+    sent: str,
+) -> None:
+    """Overriding the model in the body applies the same capabilities and wire defaults as configuring it directly."""
+    reply = sse_reply([{"type": "text", "text": "Hi."}])
+    wire = Wire(reply)
+    provider = route_provider(
+        "anthropic",
+        tmp_path,
+        wire,
+        id=configured,
+        extra_kwargs={"request_params": {"model": sent}},
+    )
+    direct_wire = Wire(reply)
+    direct = route_provider("anthropic", tmp_path, direct_wire, id=sent)
+    request = ModelRequest(messages=[*_user(), Message(role="assistant", content="First answer.")])
+    await claude_turn(provider, request)
+    await claude_turn(direct, request)
+
+    body, direct_body = wire.body(), direct_wire.body()
+    assert body["model"] == direct_body["model"] == sent
+    assert body["max_tokens"] == direct_body["max_tokens"]
+    assert body["messages"][-1]["role"] == direct_body["messages"][-1]["role"]
+    assert wire.requests[0].headers.get("anthropic-beta") == direct_wire.requests[0].headers.get("anthropic-beta")
+    caps, direct_caps = provider.capabilities, direct.capabilities
+    assert caps.native_compaction is direct_caps.native_compaction
+    assert caps.structured_output == direct_caps.structured_output
+    assert caps.native_tool_search is direct_caps.native_tool_search
+    assert (caps.strict_thinking_prefix is not None) == (direct_caps.strict_thinking_prefix is not None)
 
 
 @pytest.mark.asyncio
@@ -3142,6 +3535,10 @@ def test_strict_thinking_prefix_capability_matches_route_and_request_binding(tmp
 
     bedrock_unchecked = route_provider("bedrock_claude", tmp_path, wire, id="anthropic.claude-mythos-5-1")
     assert bedrock_unchecked.capabilities.strict_thinking_prefix is None
+
+    opus_4_6 = route_provider("anthropic", tmp_path, wire, id="claude-opus-4-6")
+    assert opus_4_6.capabilities.native_compaction
+    assert opus_4_6.capabilities.strict_thinking_prefix is None
 
     direct = route_provider("anthropic", tmp_path, wire, id="claude-sonnet-5-5")
     assert direct.capabilities.strict_thinking_prefix is not None

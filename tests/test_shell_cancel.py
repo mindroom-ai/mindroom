@@ -257,12 +257,8 @@ async def test_run_shell_command_cancellation_after_foreground_exit_does_not_ter
     grace_entered = asyncio.Event()
     release_grace = asyncio.Event()
 
-    async def blocked_reader_grace(
-        self: ActiveCommand,
-        *,
-        grace_seconds: float = 0.5,
-    ) -> None:
-        del self, grace_seconds
+    async def blocked_reader_grace(self: ActiveCommand) -> None:
+        del self
         grace_entered.set()
         await release_grace.wait()
 

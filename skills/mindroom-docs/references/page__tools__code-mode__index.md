@@ -62,7 +62,8 @@ guides = parallel([
 PYTHON
 ```
 
-Use `list_tools()` or `search_tools("website")` to find a function the current grant allows, then use `describe_tool()` to read its input schema before calling it.
+Use `list_tools()`, `list_tools("website")` to filter by toolkit, or `search_tools("website")` to find a function the current grant allows.
+`describe_tool("website.website_read_url")` reads one function's schema; passing only the toolkit returns a descriptor for a single-function toolkit or a list of descriptors for a multi-function toolkit.
 Search prefers exact names and uses BM25 scoring for text matches.
 `describe_tool()` returns `input_schema` and includes `output_schema` and `returns` when the tool declares them.
 
@@ -154,14 +155,15 @@ Background scripts and durable workflows import the shared helpers they use expl
 | `agent()`, `spawn()`, `ask_user()`, `sleep()`, `sleep_until()`, `phase()`, `log()`, `now()`, `random()`, `send()`, `inbox()`, `state`, `run()` | No | No | Yes, see the [workflow helper reference](https://docs.mindroom.chat/tools/workflows/#what-the-script-can-call) |
 | Error classes | `ToolError`, `PartialFailure`, `WorkflowError` | Same | Same, plus `AgentError` for agent calls |
 
-Use `tool(toolkit, function, **arguments)` in all three modes or `tool("toolkit.function", **arguments)` in CLI Code Mode.
+Both `tool(toolkit, function, **arguments)` and `tool("toolkit.function", **arguments)` work in all three modes.
+A bare single-function toolkit name works only in CLI Code Mode.
 The `cached=` keyword controls durable replay; pass a literal tool parameter named `cached` in a third positional mapping, as in `tool(toolkit, function, {"cached": False})`.
 For inline tool errors, `ToolError.call_id` and `ToolError.status` identify the call and its execution status when known, not whether the result was delivered.
 `shell()` returns a command's final nonzero exit code without raising for that exit, but can raise `ToolError` if the shell call fails or does not report a final exit status.
 The default is `tail=2000` with up to 50 KiB of inline output per stream (stdout and stderr separately); redirect to a file if you need the full output.
 Both fan-out helpers take `max_concurrent` by keyword and return results in input order.
 If an item fails, the other items finish before the helper raises `PartialFailure`, whose `.results` and `.errors` identify the results and exceptions by position.
-`describe_tool()` accepts `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`; omit the function only for a single-function toolkit, including a deferred one.
+`describe_tool()` accepts `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`.
 Scheduled `watch_script` checks use pre-bound `tool()` and `state` in `def check():` instead of this SDK, and `python_sandbox` has no MindRoom tool bridge.
 
 ## Limits, Approvals, And Security
@@ -178,10 +180,11 @@ For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals
 Unlike `mindroom-agent python`, [`code_mode(code, reset_state=False)`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs snippets in a Monty sandbox without a shell grant.
 The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
 Discover tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
-Use `describe_tool(toolkit, function=None)` to see compact schemas.
+Use `describe_tool(toolkit, function=None)` to see compact schemas; shell-free `code_mode` returns a list for a toolkit-only selector, even for a single-function toolkit.
 Call one with `tool("toolkit.function", **arguments)`, or call several with `batch(calls, max_concurrent=8)`, which clamps concurrency to 8.
-Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct shell or filesystem access.
-The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated tools, and tools that wait for human input.
+Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct OS access, including shell or filesystem access.
+The guest catalog excludes `shell`, code-execution tools, approval-gated tools, and tools that wait for human input.
+If the agent has `filesystem`, the snippet can call its ungated functions under the agent's [`file_access` rules](https://docs.mindroom.chat/architecture/security-posture/#file-access).
 Variables, functions, imports, and the pre-initialized `state` dict carry over between calls within the turn.
 Pass `reset_state=True` to start a call with a fresh namespace.
 Media returned by successful inner tool calls attaches natively to the `code_mode` result.

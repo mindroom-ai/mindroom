@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.ai_run_metadata import prior_usage_by_run
-from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.hooks import after_delegation
-from mindroom.delegation.lifecycle import finish_child_turn, price_child, settle_child_response
+from mindroom.delegation.lifecycle import (
+    DelegationPendingError,
+    finish_child_turn,
+    price_child,
+    record_child_budget_stop,
+    settle_child_response,
+)
 from mindroom.delegation.sessions import (
     SUBAGENT_BUSY,
     SubagentSessionError,
@@ -30,26 +33,50 @@ from mindroom.delegation.state import (
     child_scope,
     interrupted_by_restart,
 )
-from mindroom.delegation.storage import delegation_storage_config, open_child_storage
-from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_run
+from mindroom.delegation.storage import (
+    delegation_storage_config,
+    open_child_storage,
+    probe_child_storage,
+    read_child_predecessor_calls,
+    read_child_record,
+)
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
+from mindroom.history.run_checkpoint import checkpoint_has_settled_usage, is_recovered_run, recover_interrupted_run
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.usage import Decoded
+from mindroom.session_storage.checkpoint import checkpoint_read_errors, retry_checkpoint_read
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
-from mindroom.tool_jobs.runtime import TERMINAL_STATUSES, get_background_runtime
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
+from mindroom.usage.turn import predecessor_run_ids
 
 if TYPE_CHECKING:
+    from mindroom.budgets.run_budget import BudgetLimit
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.cost import DirectChildRun
-    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "ChildToolEvidence",
+    "cancel_approval_delegations",
+    "confirmation_call_ids",
+    "interrupt_child",
+    "interrupt_stopped_child",
+    "load_settled_subagent",
+    "paused_for_approval",
+    "read_child_checkpoint",
+    "read_child_evidence",
+    "read_child_run",
+    "settled_subagent",
+]
 
 type ChildToolEvidence = dict[str, list[ToolExecution]]
 
@@ -109,33 +136,41 @@ def _job_still_runs(child: DelegationChild, runtime_paths: RuntimePaths) -> bool
     )
 
 
-def _with_child_evidence(
-    storage: ConversationStore,
-    run: RunRecord,
-    session_id: str,
-    tools: ChildToolEvidence,
-) -> RunRecord:
-    """Keep predecessor tools in their own run, even when providers repeat a call ID."""
-    tools[run.run_id] = run.tools or []
-    prior = tuple(key for key in prior_usage_by_run(run.metadata) if key != LEGACY_COST_ID)
-    for run_id in prior:
-        if (
-            run_id not in tools
-            and (earlier := storage.get_run(run_id)) is not None
-            and earlier.session_id == session_id
-        ):
-            tools[run_id] = earlier.tools or []
-    calls = storage.run_provider_calls(session_id, prior, include_members=False) if prior else ()
-    return replace(run, provider_calls=[*calls, *run.provider_calls]) if calls else run
+async def read_child_checkpoint(
+    child: DelegationChild,
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    latest: bool,
+) -> tuple[DelegationChild, Decoded[RunRecord | None]]:
+    """Read the billable record, deferring recovery on contention."""
+    try:
+        with retry_checkpoint_read(DelegationPendingError):
+            if latest:
+                child = await load_retained_subagent_turn(child, paths) or child
+            return child, await read_child_evidence(child, config, paths, retry_as=DelegationPendingError)
+    except checkpoint_read_errors():
+        return child, Decoded(None, False)
 
 
 async def read_child_run(
     child: DelegationChild | DirectChildRun,
     config: Config,
     paths: RuntimePaths,
+) -> RunRecord | None:
+    """Read the exact child replay record without its predecessor evidence."""
+    return (await read_child_evidence(child, config, paths, include_predecessor_calls=False)).value
+
+
+async def read_child_evidence(
+    child: DelegationChild | DirectChildRun,
+    config: Config,
+    paths: RuntimePaths,
     *,
     tool_evidence: ChildToolEvidence | None = None,
-) -> RunRecord | None:
+    include_predecessor_calls: bool = True,
+    retry_as: type[Exception] | None = None,
+) -> Decoded[RunRecord | None]:
     """Read one exact child run, optionally collecting tool evidence by originating run id."""
     if isinstance(child, DelegationChild):
         identity, bindings, run_id = child_execution_identity(child), child.storage_bindings, child.run_id
@@ -146,19 +181,30 @@ async def read_child_run(
     if session_id is None:
         msg = "Delegation execution identity has no session"
         raise RuntimeError(msg)
-    storage = partial(open_child_storage, delegation_storage_config(config, bindings), paths, identity)
+    store = await asyncio.to_thread(probe_child_storage, delegation_storage_config(config, bindings), paths, identity)
+    if store is None:
+        return Decoded(None)
 
-    def read(storage: ConversationStore) -> RunRecord | None:
-        # Each turn owns its exact run even after later follow-ups reuse the session.
-        response = storage.get_run(run_id)
-        if not isinstance(response, RunRecord):
-            return None
-        if not response.run_id or response.session_id != session_id or response.user_id != identity.requester_id:
-            msg = "Delegation session contains an outcome outside its requester identity"
-            raise RuntimeError(msg)
-        return response if tool_evidence is None else _with_child_evidence(storage, response, session_id, tool_evidence)
+    def read(storage: ConversationStore) -> Decoded[RunRecord | None]:
+        current = read_child_record(storage, run_id, identity)
+        run = current.value
+        if run is None or not include_predecessor_calls:
+            return current
+        if tool_evidence is not None:
+            tool_evidence[run_id] = run.tools or []
+            for prior in predecessor_run_ids(run.metadata) - tool_evidence.keys():
+                earlier = storage.get_run(prior)
+                if earlier is not None and earlier.session_id == session_id:
+                    tool_evidence[prior] = earlier.tools or []
+        calls = read_child_predecessor_calls(storage, run, retry_as=retry_as)
+        run.prior_provider_calls = calls
+        return Decoded(run, current.complete and calls.complete)
 
-    return await run_session_storage_operation(storage, read)
+    try:
+        return await run_session_storage_operation(lambda: store, read, session_id=session_id)
+    except FileNotFoundError:
+        # SQLite may disappear after the probe, including while this read waits for its lane.
+        return Decoded(None)
 
 
 async def paused_for_approval(child: DelegationChild, config: Config, paths: RuntimePaths) -> RunRecord | None:
@@ -168,6 +214,12 @@ async def paused_for_approval(child: DelegationChild, config: Config, paths: Run
     waits = [tool for tool in (run.tools or ()) if tool.is_paused] if run is not None else []
     paused = run is not None and run.status == RunStatus.paused and bool(waits)
     return run if paused and not any(tool.external_execution_required for tool in waits) else None
+
+
+def confirmation_call_ids(run: RunRecord | None) -> frozenset[str]:
+    """Identify calls in the checkpoint that were still waiting for confirmation."""
+    tools = (run.tools or ()) if run is not None else ()
+    return frozenset(tool.tool_call_id for tool in tools if tool.requires_confirmation)
 
 
 async def _recover_subagent_turn(child: DelegationChild, *, config: Config, runtime_paths: RuntimePaths) -> None:
@@ -215,15 +267,20 @@ async def interrupt_stopped_child(
         child.status, child.result = "cancelled", cancel_reason
 
 
-async def interrupt_child(
+async def interrupt_child(  # noqa: C901 - persist the exact run before settling its handle
     child: DelegationChild,
     *,
     config: Config,
     runtime_paths: RuntimePaths,
     reason: str,
     status: Literal["cancelled", "failed"] = "cancelled",
-) -> None:
+    budget_stop: BudgetLimit | None = None,
+    workflow_budget_stop: bool = False,
+    undispatched_call_ids: frozenset[str] = frozenset(),
+) -> RunRecord | None:
     """Settle retained descendants and preserve any already completed child outcome."""
+    if budget_stop is not None:
+        status = "cancelled"
     retained = await load_retained_subagent_turn(child, runtime_paths)
     if retained is not None:
         child.adopt_retained_attempt(retained)
@@ -234,46 +291,69 @@ async def interrupt_child(
         if retained.status in TERMINAL_CHILD_STATUSES:
             # A settlement saved before a crash stands; only finish projecting it.
             child.status, child.result = retained.status, retained.result
+            child.runtime_facts = retained.runtime_facts
             await finish_child_turn(child, config=config, runtime_paths=runtime_paths)
-            return
+            return None
     config = delegation_storage_config(config, child.storage_bindings)
     response = await read_child_run(child, config, runtime_paths)
     # A run recovery already finished did not complete: only its handle is left to settle.
     recovered = response is not None and is_recovered_run(response)
-    if response is not None and response.status == RunStatus.completed and not recovered:
+    if response is not None and (
+        (response.child_budget_stop == "stop" and response.status != RunStatus.paused)
+        or (response.status == RunStatus.completed and not recovered)
+    ):
         await settle_child_response(child, response, config=config, runtime_paths=runtime_paths)
-        return
-    if response is not None and not recovered:
+        return response
+    if response is not None and (not recovered or budget_stop is not None):
         await _cancel_delegations(response, config=config, runtime_paths=runtime_paths, reason=reason)
 
         def persist(storage: ConversationStore) -> None:
             # The run exists; this rewrites its row through a stand-in session.
             stand_in = new_scope_session(session_id=child.session_id, scope=child_scope(child))
             # A run a restart or a stop cut short keeps its work as a turn the child's follow-ups replay.
-            if recover_interrupted_run(storage, stand_in, response):
+            if budget_stop is None and recover_interrupted_run(storage, stand_in, response):
                 return
-            # Any other run keeps what the child wrote without replaying; why it stopped is its error, which is what
-            # it hands over, and the usage ledger stays as it is.
+            # Keep non-replayable runs hidden, but record any settled usage their checkpoint left out.
+            record_usage = checkpoint_has_settled_usage(response)
             response.status = RunStatus.cancelled if status == "cancelled" else RunStatus.error
             response.error = reason
+            if budget_stop is not None:
+                record_child_budget_stop(response, "stop", budget_stop, workflow_scope=workflow_budget_stop)
             for tool in response.tools or ():
+                if (
+                    tool.tool_call_id in undispatched_call_ids
+                    and tool.requires_confirmation
+                    and tool.confirmed is None
+                    and tool.result is None
+                    and not tool.external_execution_required
+                ):
+                    tool.never_started = True
                 if tool.is_paused:
                     tool.result = reason
                     tool.is_error = True
                 tool.requires_confirmation = False
                 tool.external_execution_required = False
-            storage.save_run(stand_in, response, record_usage=False)
+            storage.save_run(stand_in, response, record_usage=record_usage)
 
         # The save runs in the parent's context; the child's run keeps its own stored cost, not the parent's.
         with receiving_subagent_cost(SubagentCost()):
             await run_session_storage_operation(
                 partial(open_child_storage, config, runtime_paths, child_execution_identity(child)),
                 persist,
+                session_id=child.session_id,
             )
     if response is not None:
         # What the cut-short turn spent stands as its cost, which the turn that receives its job's result adds.
         await price_child(child, response, config, runtime_paths)
-    await finish_child_turn(child, config=config, runtime_paths=runtime_paths, status=status, reason=reason)
+    await finish_child_turn(
+        child,
+        config=config,
+        runtime_paths=runtime_paths,
+        status=status,
+        reason=reason,
+        interrupted_run=response,
+    )
+    return response
 
 
 async def _cancel_delegations(
@@ -327,6 +407,7 @@ async def cancel_approval_delegations(
             execution_identity=continuation.execution_identity,
         ),
         lambda opened: (opened, opened.get_run(continuation.run_id)),
+        session_id=continuation.session_id,
     )
     if response is not None and bool((response.metadata or {}).get(DELEGATION_STATE_KEY)):
         await _cancel_delegations(response, config=config, runtime_paths=runtime_paths, reason=reason)
@@ -335,4 +416,5 @@ async def cancel_approval_delegations(
         await run_session_storage_operation(
             lambda: storage,
             lambda opened: opened.patch_run_metadata(continuation.session_id, run_id, changes),
+            session_id=continuation.session_id,
         )

@@ -23,58 +23,16 @@ final class EmbeddedWebTabsTests: XCTestCase {
     }
 
     func testSeparateWebsiteDataStores() {
-        let tabs = EmbeddedWebTabs(desktop: DesktopControlStore(), preferences: ChatWebsitePreferences())
+        let tabs = EmbeddedWebTabs(preferences: ChatWebsitePreferences())
         XCTAssertTrue(tabs.chat.configuration.websiteDataStore === WKWebsiteDataStore.default())
         XCTAssertFalse(tabs.dashboard.configuration.websiteDataStore.isPersistent)
         XCTAssertFalse(tabs.chat.configuration.websiteDataStore === tabs.dashboard.configuration.websiteDataStore)
     }
 
-    func testDashboardConfigurationUsesPrivateRequestWithoutPublishingSecret() async throws {
-        var requested: [String] = []
-        let store = DesktopControlStore(request: { action, parameters, _ in
-            requested.append(action)
-            XCTAssertTrue(parameters.isEmpty)
-            return ["url": "http://127.0.0.1:8877", "api_key": "test-secret"]
-        })
-        let config = try await store.dashboardConfiguration()
-        XCTAssertEqual(requested, ["dashboard_configuration"])
-        XCTAssertEqual(config.url.absoluteString, "http://127.0.0.1:8877")
-        XCTAssertEqual(config.apiKey, "test-secret")
-        XCTAssertFalse(store.diagnosticsText.contains("test-secret"))
-        XCTAssertFalse((store.errorMessage ?? "").contains("test-secret"))
-    }
-
-    func testDashboardConfigurationAcceptsJSONNullKey() async throws {
-        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(
-            #"{"url":"http://127.0.0.1:8877","api_key":null}"#.utf8
-        )) as? [String: Any])
-        let store = DesktopControlStore(request: { _, _, _ in payload })
-        let configuration = try await store.dashboardConfiguration()
-        XCTAssertNil(configuration.apiKey)
-        XCTAssertNil(configuration.loginRequest)
-    }
-
-    func testDashboardConfigurationMapsTypedInvalidErrorWithoutLeakingHelperText() async {
-        let store = DesktopControlStore(request: { _, _, _ in
-            throw DesktopBridgeProcessError.helper(DesktopBridgeErrorPayload(
-                code: "dashboard_configuration_invalid", message: "secret URL and key", recovery: nil, retryable: false
-            ))
-        })
-        do {
-            _ = try await store.dashboardConfiguration()
-            XCTFail("Invalid helper configuration must fail")
-        } catch {
-            XCTAssertEqual(error.localizedDescription, LocalDashboardError.invalidConfiguration.localizedDescription)
-            XCTAssertFalse(error.localizedDescription.contains("secret"))
-        }
-    }
-
     func testDashboardReloadRetiresOldCookieStoreBeforeNewPortWithoutKey() async throws {
-        let response = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(
-            #"{"url":"http://127.0.0.1:8878","api_key":null}"#.utf8
-        )) as? [String: Any])
-        let desktop = DesktopControlStore(request: { _, _, _ in response })
-        let tabs = EmbeddedWebTabs(desktop: desktop, preferences: ChatWebsitePreferences())
+        let tabs = EmbeddedWebTabs(preferences: ChatWebsitePreferences(), loadDashboardConfiguration: {
+            try LocalDashboardConfiguration(url: "http://127.0.0.1:8878", apiKey: nil)
+        })
         let oldView = tabs.dashboard
         let oldStore = oldView.configuration.websiteDataStore
         let cookie = try XCTUnwrap(HTTPCookie(properties: [
@@ -95,11 +53,10 @@ final class EmbeddedWebTabsTests: XCTestCase {
 
     func testDashboardFailureIsBoundedAndRetryRequestsFreshConfiguration() async {
         var requests = 0
-        let desktop = DesktopControlStore(request: { _, _, _ in
+        let tabs = EmbeddedWebTabs(preferences: ChatWebsitePreferences(), loadDashboardConfiguration: {
             requests += 1
             throw NSError(domain: "sensitive-token-in-error", code: 1)
         })
-        let tabs = EmbeddedWebTabs(desktop: desktop, preferences: ChatWebsitePreferences())
         tabs.openDashboard()
         for _ in 0 ..< 100 where tabs.dashboardError == nil { await Task.yield() }
         XCTAssertEqual(requests, 1)
@@ -111,7 +68,7 @@ final class EmbeddedWebTabsTests: XCTestCase {
     }
 
     func testChatFailureOffersRetryState() {
-        let tabs = EmbeddedWebTabs(desktop: DesktopControlStore(), preferences: ChatWebsitePreferences())
+        let tabs = EmbeddedWebTabs(preferences: ChatWebsitePreferences())
         tabs.webView(tabs.chat, didFail: nil, withError: NSError(domain: "private-network-error", code: 1))
         XCTAssertEqual(tabs.chatError, "Cannot load Chat. Check your connection or Chat website, then retry.")
         tabs.openChat(force: true)
@@ -160,7 +117,7 @@ final class EmbeddedWebTabsTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let preferences = ChatWebsitePreferences(defaults: defaults)
         XCTAssertTrue(preferences.save("https://custom-chat.example.org"))
-        let tabs = EmbeddedWebTabs(desktop: DesktopControlStore(), preferences: preferences)
+        let tabs = EmbeddedWebTabs(preferences: preferences)
         let approval = URL(string: "https://chat.example.org/connect?code=ABCD-EFGH")!
         let login = URL(string: "https://matrix.example.net/_matrix/client/v3/login/sso/redirect?redirectUrl=https%3A%2F%2Fchat.example.org%2Flogin")!
         tabs.openChat(url: approval)

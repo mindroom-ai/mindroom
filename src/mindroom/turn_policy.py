@@ -21,6 +21,7 @@ from mindroom.contacts.turns import contact_room, unmentioned_message_answerer
 from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.room_claims import COMMAND_CLAIM_PURPOSE
 from mindroom.managed_room_notice import managed_room_notice, responder_display_names
 from mindroom.matrix.room_membership import cached_joined_member_ids
 from mindroom.matrix.rooms import is_dm_room
@@ -49,6 +50,7 @@ from mindroom.thread_utils import (
     thread_requires_explicit_agent_targeting,
 )
 from mindroom.timing import timed
+from mindroom.turn_record import SourceDisposition
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -62,11 +64,12 @@ if TYPE_CHECKING:
     from mindroom.config.agent import RoomReplyMode
     from mindroom.config.participation import ParticipationConfig
     from mindroom.conversation_resolver import MessageContext
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget
-    from mindroom.turn_record import SourceDisposition
+
+__all__ = ["DispatchPlan", "PreparedDispatch", "ResponseAction", "TurnPolicy", "TurnPolicyDeps"]
 
 # Ends the saved owner of a command that addressed MindRoom itself, which `router.access` gates on every replay.
 _UNTARGETED = " untargeted"
@@ -175,28 +178,28 @@ class TurnPolicy:
             observed_room=observed_room,
         )
 
-    def _is_ambient_multi_human_thread(
+    @staticmethod
+    def _is_unmentioned(context: MessageContext) -> bool:
+        return not (context.am_i_mentioned or context.mentioned_agents or context.has_non_agent_mentions)
+
+    def _is_multi_human_thread(
         self,
         context: MessageContext,
         requester_user_id: str,
         *,
         room_id: str,
-        explicit_team: bool,
     ) -> bool:
-        """Recognize proven untagged multi-human context, independently of this agent's settings."""
+        """Recognize proven multi-human context, independently of this agent's settings."""
         return (
-            not explicit_team
-            and context.is_thread
+            context.is_thread
             and not context.planning_thread_history_unavailable
-            and not context.mentioned_agents
-            and not context.am_i_mentioned
-            and not context.has_non_agent_mentions
             and has_multiple_non_agent_users_in_thread(
                 context.planning_thread_history,
                 self.deps.runtime.config,
                 self.deps.runtime_paths,
                 current_sender_id=requester_user_id,
                 room_id=room_id,
+                command_event_ids=context.command_event_ids,
             )
         )
 
@@ -219,6 +222,25 @@ class TurnPolicy:
             self.deps.agent_reply_memberships,
         )
 
+    def may_use_adaptive_participation_before_history(
+        self,
+        *,
+        context: MessageContext,
+        room: nio.MatrixRoom,
+        requester_user_id: str,
+    ) -> ParticipationConfig | None:
+        """Check mention intent and responder eligibility without reading conversation history."""
+        participation = agent_participation(self.deps.runtime.config, self.deps.agent_name)
+        if (
+            participation is None
+            or not self._is_unmentioned(context)
+            or self._context_team_mentions(context, requester_user_id, room_id=room.room_id) is not None
+        ):
+            return None
+        candidates = self._classify_candidates(room, requester_user_id)
+        available = self._filter_materializable_responders(candidates.allowed, self._responder_availability())
+        return participation if self.deps.matrix_id in available else None
+
     def adaptive_participation(
         self,
         *,
@@ -227,21 +249,18 @@ class TurnPolicy:
         requester_user_id: str,
     ) -> ParticipationConfig | None:
         """Select an authorized existing agent for a proven multi-human thread."""
-        participation = agent_participation(self.deps.runtime.config, self.deps.agent_name)
+        participation = self.may_use_adaptive_participation_before_history(
+            context=context,
+            room=room,
+            requester_user_id=requester_user_id,
+        )
         if (
             participation is None
-            or not self._is_ambient_multi_human_thread(
-                context,
-                requester_user_id,
-                room_id=room.room_id,
-                explicit_team=self._context_team_mentions(context, requester_user_id, room_id=room.room_id) is not None,
-            )
+            or not self._is_multi_human_thread(context, requester_user_id, room_id=room.room_id)
             or not self._is_participating_thread_agent(context, room_id=room.room_id)
         ):
             return None
-        candidates = self._classify_candidates(room, requester_user_id)
-        available = self._filter_materializable_responders(candidates.allowed, self._responder_availability())
-        return participation if self.deps.matrix_id in available else None
+        return participation
 
     def _responder_availability(self) -> _ResponderAvailability:
         """Snapshot in-memory responder liveness for one decision flow.
@@ -559,6 +578,11 @@ class TurnPolicy:
             allow_direct_private_agents=not dispatch.routed_team,
         )
 
+    async def has_command_claim(self, room_id: str, event_id: str) -> bool:
+        """An existing room-wide claim identifies a command even if its spelling no longer parses."""
+        journal = self.deps.runtime.orchestrator.event_journal_store()
+        return await journal.room_event_owner(room_id, event_id, COMMAND_CLAIM_PURPOSE) is not None
+
     async def aims_command_at_me(
         self,
         room: nio.MatrixRoom,
@@ -620,10 +644,10 @@ class TurnPolicy:
         owner = self._select_response_owner(aimed_at)
         journal = self.deps.runtime.orchestrator.event_journal_store()
         if owner is None:
-            saved = await journal.room_event_owner(room.room_id, source_event_id, "command") or ""
+            saved = await journal.room_event_owner(room.room_id, source_event_id, COMMAND_CLAIM_PURPOSE) or ""
         else:
             claim = owner.full_id + (_UNTARGETED if is_untargeted else "")
-            saved = await journal.claim_room_event(room.room_id, source_event_id, "command", claim)
+            saved = await journal.claim_room_event(room.room_id, source_event_id, COMMAND_CLAIM_PURPOSE, claim)
         if saved.removesuffix(_UNTARGETED) != me.full_id or me not in (owner, *candidates):
             return False
         return not saved.endswith(_UNTARGETED) or self._routing_admits(
@@ -707,6 +731,7 @@ class TurnPolicy:
             membership_index=self.deps.agent_reply_memberships,
             available_responders_in_room=available_responders,
             room_id=room.room_id,
+            command_event_ids=context.command_event_ids,
         ):
             self.deps.logger.info("Skipping routing: thread already requires explicit responder targeting")
             return ignore
@@ -754,6 +779,8 @@ class TurnPolicy:
 
         A bot answers by its own rules first; a turn they leave unanswered is routed by the room's steward alone.
         """
+        if dispatch.source_disposition is SourceDisposition.GOAL_RESUME:
+            return await self._plan_goal_resume(room, dispatch)
         is_router = self.deps.agent_name == ROUTER_AGENT_NAME
         if await self._reply_mode_awaits_mention(
             dispatch,
@@ -781,6 +808,29 @@ class TurnPolicy:
             if action.kind != "skip":
                 return DispatchPlan(kind="respond", response_action=action)
         return await self._plan_routing(room, dispatch, has_explicit_team_request=explicit_members is not None)
+
+    async def _plan_goal_resume(self, room: nio.MatrixRoom, dispatch: PreparedDispatch) -> DispatchPlan:
+        """Address resume to the saved owner, not the model router."""
+        store = self.deps.runtime.orchestrator.event_journal_store()
+        goal = await store.goals.get(room.room_id, dispatch.target.resolved_thread_id)
+        requester = dispatch.requester_user_id
+        is_router = self.deps.agent_name == ROUTER_AGENT_NAME
+        addressed = (
+            goal.owner_entity == self.deps.agent_name and self._listed_for_room(room)
+            if goal
+            else self.is_room_steward(room.room_id)
+        )
+        observed = room if is_router else None
+        if not addressed or not self.can_reply_to_sender_in_room(requester, room.room_id, observed_room=observed):
+            return DispatchPlan(kind="ignore")
+        if not goal or goal.requester_id != requester:
+            return DispatchPlan(
+                kind="respond",
+                response_action=ResponseAction(kind="reject", rejection_message="No goal you can resume here."),
+            )
+        if is_router:
+            return DispatchPlan(kind="ignore")
+        return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
 
     async def _reply_mode_awaits_mention(
         self,
@@ -920,8 +970,7 @@ class TurnPolicy:
 
         That agent answers whatever access lets the writer use; mentions and every other room keep the candidates.
         """
-        context = dispatch.context
-        if context.am_i_mentioned or context.mentioned_agents or context.has_non_agent_mentions:
+        if not self._is_unmentioned(dispatch.context):
             return candidates
         answerer_id = unmentioned_message_answerer(
             self.deps.runtime.config,
@@ -951,11 +1000,15 @@ class TurnPolicy:
         config = self.deps.runtime.config
         participation = agent_participation(config, self.deps.agent_name)
         fixed_reply = dispatch.source_disposition is not None and dispatch.source_disposition.fixed_reply is not None
-        if (participation is None and not fixed_reply) or not self._is_ambient_multi_human_thread(
-            dispatch.context,
-            dispatch.requester_user_id,
-            room_id=dispatch.target.room_id,
-            explicit_team=explicit_team,
+        if (
+            (participation is None and not fixed_reply)
+            or explicit_team
+            or not self._is_unmentioned(dispatch.context)
+            or not self._is_multi_human_thread(
+                dispatch.context,
+                dispatch.requester_user_id,
+                room_id=dispatch.target.room_id,
+            )
         ):
             return None
         if fixed_reply:
@@ -1025,13 +1078,7 @@ class TurnPolicy:
             candidates.allowed,
             availability,
         )
-        if (
-            context.planning_thread_history_unavailable
-            and not context.am_i_mentioned
-            and not context.mentioned_agents
-            and not context.has_non_agent_mentions
-            and explicit_members is None
-        ):
+        if context.planning_thread_history_unavailable and self._is_unmentioned(context) and explicit_members is None:
             should_continue_active_thread = (
                 agent_is_responder_candidate
                 and self._should_queue_follow_up_in_active_response_thread(
@@ -1099,6 +1146,7 @@ class TurnPolicy:
             available_responders_in_room=available_responders_in_room,
             agents_in_thread=agents_in_thread,
             require_resolved_membership=True,
+            command_event_ids=context.command_event_ids,
         )
         if not agent_response_decision.should_respond and agent_is_responder_candidate:
             if (
@@ -1121,6 +1169,10 @@ class TurnPolicy:
             return rejection
         return ResponseAction(kind="individual" if agent_response_decision.should_respond else "skip")
 
+    def _listed_for_room(self, room: nio.MatrixRoom) -> bool:
+        configured = configured_responder_entities_for_room(room, self.deps.runtime.config, self.deps.runtime_paths)
+        return configured is None or self.deps.matrix_id in configured
+
     def _unlisted_room_mention_rejection(
         self,
         context: MessageContext,
@@ -1131,12 +1183,7 @@ class TurnPolicy:
         """Explain a direct mention that the configured room's responder boundary excludes."""
         if not context.am_i_mentioned or agent_response_decision.skip_reason != "agent_not_available":
             return None
-        configured_responders = configured_responder_entities_for_room(
-            room,
-            self.deps.runtime.config,
-            self.deps.runtime_paths,
-        )
-        if configured_responders is None or self.deps.matrix_id in configured_responders:
+        if self._listed_for_room(room):
             return None
         self.deps.logger.info("Rejecting mention: agent is not configured for this room", room_id=room.room_id)
         return ResponseAction(

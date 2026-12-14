@@ -36,7 +36,7 @@ from mindroom.llm.events import ReportedCall, ToolCallOrigin
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
-from mindroom.memory import search_agent_memories
+from mindroom.memory.functions import search_agent_memories
 from mindroom.prompts import INTERACTIVE_QUESTION_PROMPT
 from mindroom.response_turn import (
     PausedAnswer,
@@ -60,11 +60,13 @@ from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from mindroom.turn_continuation import continuation_decision_from_tools
 from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import answered_calls, approval_continuation
-from tests.conftest import bind_runtime_paths, live_turn_tools_for_test, seed_session_row
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths, registered_report_tool
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.minimal_agent_fixtures import cli_window, run_bash_batch, settled_receipt
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.sessions import seed_session_row
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_tool_calls import _catalog, _toolkit
 from tests.test_compact_context import _make_config
 from tests.turn_model_helpers import turn_model
@@ -326,7 +328,9 @@ async def test_hidden_delegation_uses_native_child_owner(
     assert receipt["status"] == ("completed" if allowed else "failed"), receipt
     assert len(children) == int(allowed)
     if allowed:
-        assert receipt["outcome"].startswith("child done\n\nDelegation")
+        delivery = json.loads(receipt["outcome"])
+        assert delivery["result"] == "child done"
+        assert delivery["receipt"].startswith("Delegation ")
         child = children[0]
         assert child.model_name == (model or "default")
         assert child.parent_tool_call_id == str(call_id)
@@ -755,7 +759,6 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
                     ),
                     runtime_context=runtime,
                     tool_trace_collector=[],
-                    refresh_scheduler=None,
                     authorize=authorize_binding,
                     run_child=child_response,
                     progress=None,
@@ -963,8 +966,8 @@ async def test_generated_skills_and_deferred_upstream_mcp_keep_live_catalog(tmp_
     skill = Skill(
         name="local-guide",
         description="Local guide",
-        instructions="Use the original session.",
-        source_path=skill_dir / "SKILL.md",
+        content="Use the original session.",
+        source_path=skill_dir,
     )
     skills = adapt_toolkit(SkillsToolkit({skill.name: skill}, workspace_roots={}))
     catalog = await _catalog(tmp_path, [skills], owners={})
@@ -974,7 +977,7 @@ async def test_generated_skills_and_deferred_upstream_mcp_keep_live_catalog(tmp_
         async for event in execute_agent_tool_call(
             binding,
             "skill-read",
-            {"action": "instructions", "name": "local-guide"},
+            {"name": "local-guide"},
         )
     ]
     assert "Use the original session." in events[-1].call.result

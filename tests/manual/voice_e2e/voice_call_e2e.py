@@ -39,11 +39,8 @@ from analyze import SAMPLE_RATE, VOICED_RMS, delegation_answered
 from google.protobuf.json_format import MessageToDict
 from livekit import rtc
 
-from mindroom.matrix_rtc.events import (
-    CALL_MEMBER_EVENT_TYPE,
-    build_membership_content,
-    membership_state_key,
-)
+from mindroom.matrix.event_types import CALL_MEMBER_EVENT_TYPE
+from mindroom.matrix_rtc.events import build_membership_content, membership_state_key
 from mindroom.matrix_rtc.focus import OpenIDToken, request_sfu_grant
 
 ROOT = Path(os.environ.get("MINDROOM_VOICETEST_ROOT", Path.home() / ".mindroom-voicetest"))

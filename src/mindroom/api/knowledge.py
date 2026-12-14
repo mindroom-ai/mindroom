@@ -17,6 +17,7 @@ from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.constants import resolve_config_relative_path
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.file_listing import (
@@ -49,6 +50,16 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
+
+__all__ = [
+    "delete_knowledge_file",
+    "knowledge_status",
+    "list_knowledge_bases",
+    "list_knowledge_files",
+    "reindex_knowledge",
+    "router",
+    "upload_knowledge_files",
+]
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
 logger = get_logger(__name__)
@@ -190,7 +201,7 @@ async def _list_managed_file_paths(
 
 
 def _request_refresh_scheduler(request: Request) -> KnowledgeRefreshScheduler:
-    return config_lifecycle.app_state(request.app).runtime.knowledge_refresh_scheduler
+    return app_state(request.app).runtime.knowledge_refresh_scheduler
 
 
 def _schedule_refreshes(

@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["handle_reply_mode_command"]
+
 _LIST_ARGUMENTS = frozenset({"list", "show", "status"})
 _RESET_ARGUMENTS = frozenset({"reset", "clear"})
 _USAGE = "Usage: `/reply_mode [auto|mentions|reset|show]`"

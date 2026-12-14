@@ -16,11 +16,11 @@ from nio.exceptions import ProtocolError
 from pydantic import BaseModel, ConfigDict, Field
 
 from mindroom.api import config_lifecycle
-from mindroom.api.app_state import ensure_app_state
+from mindroom.api.app_state import app_state, ensure_app_state
 from mindroom.api.client_sessions import allowed_client_origin, offered_credential
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.logging_config import get_logger
-from mindroom.matrix_openid import MatrixOpenIDError, MatrixOpenIDToken, verify_matrix_openid
+from mindroom.matrix_openid import MatrixOpenIDError, MatrixOpenIDToken, verify_bound_matrix_openid
 from mindroom.runtime_env_policy import WORKER_COMPUTER_ENABLED_ENV
 from mindroom.worker_computer.client import computer_request, computer_stream
 from mindroom.worker_computer.sessions import ComputerError, ComputerSession, ComputerSessionStore, ComputerTarget
@@ -35,6 +35,19 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.worker_computer.protocol import ComputerStatus
     from mindroom.workers.models import WorkerHandle
+
+__all__ = [
+    "ComputerRuntime",
+    "active_computer_worker_keys",
+    "control",
+    "create_session",
+    "delete_session",
+    "router",
+    "session_status",
+    "stream",
+    "stream_ticket",
+    "withdraw_computer_runtime",
+]
 
 # Busy runtimes can take several seconds to finish one authorization/manager/status
 # check. Starting checks every 15 seconds and allowing each 15 seconds keeps an
@@ -97,7 +110,7 @@ def _store(app: FastAPI) -> ComputerSessionStore:
 
 
 def _runtime(connection: Request | WebSocket) -> ComputerRuntime:
-    state = config_lifecycle.app_state(connection.app)
+    state = app_state(connection.app)
     snapshot = config_lifecycle.require_api_state(connection.app).snapshot
     runtime = state.computer_runtime
     if runtime is None or not snapshot.runtime_paths.env_flag(WORKER_COMPUTER_ENABLED_ENV):
@@ -195,11 +208,16 @@ def _public_status(session: ComputerSession, status: ComputerStatus) -> dict[str
 
 @router.post("/sessions")
 async def create_session(payload: _CreateSession, request: Request) -> dict[str, str | float]:
-    """Exchange configured-homeserver OpenID for a requester-bound computer viewer."""
+    """Exchange deployment-bound Matrix OpenID for a requester-bound computer viewer."""
     runtime = _runtime(request)
     paths = config_lifecycle.require_api_state(request.app).snapshot.runtime_paths
     try:
-        requester_id = await verify_matrix_openid(payload.openid_token, paths, request_origin=str(request.base_url))
+        requester_id = await verify_bound_matrix_openid(
+            payload.openid_token,
+            paths,
+            binding_required_detail="Computer sessions need a homeserver that binds OpenID tokens to this deployment.",
+            request_origin=str(request.base_url),
+        )
     except MatrixOpenIDError as error:
         raise ComputerError(error.status_code, error.detail) from None
     target = await _authorized_target(runtime, requester_id, payload.room_id, payload.agent_user_id)
@@ -288,7 +306,7 @@ def withdraw_computer_runtime(app: FastAPI) -> None:
 
 def active_computer_worker_keys(app: FastAPI) -> frozenset[str]:
     """Collect live Computer worker keys on the app's owning event loop."""
-    sessions = config_lifecycle.app_state(app).computer_sessions
+    sessions = app_state(app).computer_sessions
     return sessions.active_worker_keys() if sessions is not None else frozenset()
 
 
@@ -366,6 +384,7 @@ async def stream(websocket: WebSocket, session_id: str) -> None:
         session.stream = stream_closed
         assert session.handle is not None
         assert session.generation is not None
+        # Closing the upstream stream releases its exact worker-side ownership.
         async with computer_stream(session.handle, session.session_id, session.generation) as upstream:
             await websocket.accept(subprotocol="binary", headers=[(b"cache-control", b"no-store")])
             accepted = True
@@ -402,12 +421,17 @@ async def stream(websocket: WebSocket, session_id: str) -> None:
     except Exception as error:
         logger.warning("Computer stream failed", error_type=type(error).__name__)
     finally:
-        stream_closed.set()
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        if session is not None and session.stream is stream_closed:
-            session.stream = None
-        # Closing the upstream stream releases its exact worker-side ownership.
-        with suppress(RuntimeError, OSError):
-            await websocket.close(code=1008)
+
+        async def cleanup() -> None:
+            stream_closed.set()
+            try:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                if session is not None and session.stream is stream_closed:
+                    session.stream = None
+                with suppress(RuntimeError, OSError):
+                    await websocket.close(code=1008)
+
+        await run_coroutine_until_complete(cleanup())

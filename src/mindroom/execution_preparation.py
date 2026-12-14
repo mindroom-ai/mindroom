@@ -20,16 +20,8 @@ from mindroom.background_tasks import run_blocking_until_complete, run_coroutine
 from mindroom.config.resolution import entity_timezone
 from mindroom.constants import (
     DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
-    NON_TURN_META_NOTICE_CONTENT_KEYS,
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_CANCELLED,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
-    STREAM_STATUS_INTERRUPTED,
-    STREAM_STATUS_PENDING,
-    STREAM_STATUS_STREAMING,
-    THREAD_SUMMARY_CONTENT_KEY,
     RuntimePaths,
 )
 from mindroom.dispatch_source import hook_source_from_content
@@ -46,14 +38,25 @@ from mindroom.history.runtime import (
 from mindroom.history.storage import read_scope_seen_event_ids
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import NO_STORED_HISTORY
-from mindroom.llm.messages import EMPTY_META, Message, MessageMeta
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
-from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import replace_visible_message
+from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
+from mindroom.matrix_content_keys import (
+    NON_TURN_META_NOTICE_CONTENT_KEYS,
+    STREAM_STATUS_CANCELLED,
+    STREAM_STATUS_COMPLETED,
+    STREAM_STATUS_ERROR,
+    STREAM_STATUS_INTERRUPTED,
+    STREAM_STATUS_PENDING,
+    STREAM_STATUS_STREAMING,
+    THREAD_SUMMARY_CONTENT_KEY,
+)
 from mindroom.media_inputs import MediaInputs
-from mindroom.memory import strip_user_turn_time_prefix
+from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.prompt_message_tags import render_msg_tag
-from mindroom.streaming import (
+from mindroom.reply_presentation import (
     PROGRESS_PLACEHOLDER,
     TEAM_PROGRESS_PLACEHOLDER,
     clean_partial_reply_text,
@@ -63,6 +66,7 @@ from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.timing import timed
 from mindroom.token_counting.requests import file_tokens_within_budget
 from mindroom.tool_jobs.execution import offered_definitions
+from mindroom.tool_system.context_scope import turn_disallows_tools
 from mindroom.tool_system.events import has_tool_trace, strip_visible_tool_markers
 
 if TYPE_CHECKING:
@@ -88,7 +92,14 @@ if TYPE_CHECKING:
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.turn_model import TurnModel
 
-logger = get_logger(__name__)
+__all__ = [
+    "ThreadHistoryRenderLimits",
+    "prepare_agent_execution_context",
+    "prepare_bound_team_run_context",
+    "render_current_prompt",
+    "render_prepared_messages_text",
+    "transient_turn_messages",
+]
 
 _NO_MEMBER_DISPLAY_NAMES: Mapping[str, str] = MappingProxyType({})
 
@@ -98,10 +109,11 @@ _HOOK_OUTPUT_LABEL = "[posted automatically by hook {hook_source}, not written b
 _AUTHORSHIP_CLAIM_KEYS = (ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY)
 # Notices that are not turns: lifecycle notices describe the runtime, a Chat UI request is a tool
 # call's fallback text for other clients (answers and error reports name the canvas themselves),
-# and a thread summary is the thread's title.
+# a thread summary is the thread's title, and workflow run cards are live status views of runs the agent inspects via tools.
 _NON_TURN_NOTICE_CONTENT_KEYS = (
     *NON_TURN_META_NOTICE_CONTENT_KEYS,
     THREAD_SUMMARY_CONTENT_KEY,
+    WORKFLOW_RUN_CONTENT_KEY,
 )
 
 
@@ -879,8 +891,6 @@ async def _prepare_execution_context_common(
     held = set(ctx.prompt_source_event_ids) - {history_boundary_event_id}
     thread_history = thread_history and [message for message in thread_history if message.event_id not in held]
     active_event_ids = ctx.active_event_ids
-    # Compacted history's seen ids are read from the summary rows; keep that SQLite read off the loop.
-    seen_event_ids = await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
     scheduled_history_budget = ctx.scheduled_history_budget
     if scheduled_history_budget is not None:
         thread_history = _thread_history_with_scheduled_budget(
@@ -889,6 +899,12 @@ async def _prepare_execution_context_common(
             source_event_id=scheduled_history_budget.source_event_id,
             history_limit=scheduled_history_budget.limit,
         )
+    # Compacted history's seen ids are read from the summary rows; keep that SQLite read off the loop.
+    seen_event_ids = (
+        set()
+        if scheduled_history_budget is not None and scheduled_history_budget.limit <= 0
+        else await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
+    )
 
     def turn_messages(seen_event_ids: set[str]) -> tuple[TurnMessages, list[str]]:
         """Return the turn, with the thread's unseen context when it has a history boundary, and the unseen ids."""
@@ -924,7 +940,13 @@ async def _prepare_execution_context_common(
             member_display_names=member_display_names,
         )
 
-    provisional_messages, _ = turn_messages(seen_event_ids)
+    raw_provisional_messages, provisional_unseen_event_ids = turn_messages(seen_event_ids)
+    scheduled_persisted_limit = (
+        max(0, scheduled_history_budget.limit - len(raw_provisional_messages.context))
+        if scheduled_history_budget is not None
+        else None
+    )
+    replays_scope_history = scheduled_persisted_limit is None or scheduled_persisted_limit > 0
     raw_media = ctx.media or MediaInputs()
     limit = resolved_inputs.execution_plan.limit_tokens
     media, omission_note, replay_frame = await asyncio.to_thread(
@@ -932,30 +954,37 @@ async def _prepare_execution_context_common(
         sizer.model,
         frame,
         raw_media,
-        provisional_messages,
+        raw_provisional_messages,
         limit,
-        scope_context,
+        scope_context if replays_scope_history else None,
     )
-    provisional_messages = _with_prompt_note(provisional_messages, omission_note)
+    provisional_messages = _with_prompt_note(raw_provisional_messages, omission_note)
     prepared_scope_history = await prepare_scope_history(
         sizer=sizer,
         frame=replay_frame(provisional_messages),
         resolved_inputs=resolved_inputs,
         runtime_paths=runtime_paths,
         config=config,
-        scope_context=scope_context,
+        scope_context=scope_context if replays_scope_history else None,
         compaction_lifecycle=compaction_lifecycle,
         pipeline_timing=pipeline_timing,
         allow_native_compaction=scheduled_history_budget is None,
         allow_tool_output_pruning=scheduled_history_budget is None,
         pruned_tool_output_version=pruned_tool_output_version,
+        max_persisted_messages=scheduled_persisted_limit,
     )
-    raw_final_messages, unseen_event_ids = turn_messages(
-        await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
-        if history_boundary_event_id and thread_history
-        else set(),
+    raw_final_messages, unseen_event_ids = (
+        turn_messages(
+            await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
+            if history_boundary_event_id and thread_history
+            else set(),
+        )
+        if replays_scope_history
+        else (raw_provisional_messages, provisional_unseen_event_ids)
     )
-    final_messages = _with_prompt_note(raw_final_messages, omission_note)
+    final_messages = (
+        _with_prompt_note(raw_final_messages, omission_note) if replays_scope_history else provisional_messages
+    )
 
     prepared_history = await _finalize_prepared_history(
         prepared_scope_history=prepared_scope_history,
@@ -1020,7 +1049,7 @@ async def _prepare_execution_context_common(
         pipeline_timing.mark("prompt_assembly_ready")
 
     return _PreparedExecutionContext(
-        turn=final_messages,
+        turn=final_messages.with_history_prompt(ctx.prompt if ctx.preserve_raw_prompt else None),
         unseen_event_ids=unseen_event_ids,
         prepared_history=prepared_history,
         media=media,
@@ -1045,7 +1074,6 @@ async def prepare_agent_execution_context(
     current_timestamp_ms: float | None,
     current_event_id: str | None,
     current_prompt_is_structured: bool,
-    outside_matrix: bool,
     pipeline_timing: DispatchPipelineTiming | None,
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
 ) -> _PreparedExecutionContext:
@@ -1056,12 +1084,18 @@ async def prepare_agent_execution_context(
     """
     agent_name = ctx.entity_label
     response_sender = None
-    if not outside_matrix:
+    if ctx.outside_matrix:
+        current_sender_id = None
+    else:
         response_sender_id = entity_identity_registry(config, runtime_paths).current_ids.get(agent_name)
         response_sender = response_sender_id.full_id if response_sender_id is not None else None
-    offered = PreparedTools(functions=build.spec.model_functions).specs()
-    tools = offered_definitions(build.tool_jobs, offered) if build.tool_jobs is not None else offered
-    frame = partial(RequestFrame, replace(build.request_template, tools=tools), tuple(system_messages))
+    if turn_disallows_tools():
+        request = build.request_template.without_tools()
+    else:
+        offered = PreparedTools(functions=build.spec.model_functions).specs()
+        tools = offered_definitions(build.tool_jobs, offered) if build.tool_jobs is not None else offered
+        request = replace(build.request_template, tools=tools)
+    frame = partial(RequestFrame, request, tuple(system_messages))
     sizer = request_sizer(build.spec.model, config, resolved_runtime_model.model_name)
     return await _prepare_execution_context_common(
         ctx,
@@ -1129,7 +1163,10 @@ async def prepare_bound_team_run_context(
     the run adds is among them. ``history_settings`` are the built team's, whose replay policy and compaction config
     the scope follows.
     """
-    frame = partial(RequestFrame, ModelRequest(messages=(), tools=tuple(leader_tools)), tuple(leader_system_messages))
+    request = ModelRequest(messages=(), tools=tuple(leader_tools))
+    if turn_disallows_tools():
+        request = request.without_tools()
+    frame = partial(RequestFrame, request, tuple(leader_system_messages))
     sizer = request_sizer(model, config, active_model_name)
     return await _prepare_execution_context_common(
         ctx,

@@ -41,18 +41,17 @@ from mindroom.tool_system.toolkit_connections import (
     toolkit_call_lifetime,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
+from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    install_model_providers,
     make_conversation_reader_mock,
     make_relation_lookup,
-    make_turn_context,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
-from tests.identity_helpers import persist_entity_accounts
 from tests.scripted_agent_helpers import raising, registered_toolkit, streamed_text
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -431,6 +430,27 @@ async def test_a_call_whose_connect_fails_closes_the_toolkit_and_raises_the_conn
     assert raised.value is connect_error
     assert raised.value.__cause__ is close_error
     assert EVENTS == ["database connect", "database close"]
+
+
+@pytest.mark.asyncio
+async def test_retaining_a_task_twice_adopts_and_logs_its_failure_once() -> None:
+    """Concurrent cleanup owners can hand off the same task without duplicating its completion callback."""
+    adopt = MagicMock()
+    cleanups = RetainedToolkitCleanups(failure_event="test_cleanup_failed", adopt=adopt)
+
+    async def receipt() -> str:
+        msg = "private receipt detail"
+        raise RuntimeError(msg)
+
+    task = asyncio.create_task(receipt())
+    with capture_logs() as logs:
+        cleanups.retain(task)
+        cleanups.retain(task)
+        assert await cleanups.drain(5)
+
+    adopt.assert_called_once_with(task)
+    assert cleanups.tasks == set()
+    assert logs == [{"error_type": "RuntimeError", "event": "test_cleanup_failed", "log_level": "warning"}]
 
 
 @pytest.mark.asyncio

@@ -21,24 +21,29 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.authorization import is_sender_allowed_for_responder
-from mindroom.config.agent import AgentConfig, TeamConfig, ToolConfigEntry
+from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.config.models import BackgroundToolJobsConfig
+from mindroom.config.models import BackgroundToolJobsConfig, ToolConfigEntry
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
+from mindroom.hooks.context import HookBindings, ToolBeforeBatchContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
 from mindroom.llm.events import ToolCompleted, ToolProgress
 from mindroom.llm.messages import is_continuation_notice, system_text
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.redaction import REDACTED
-from mindroom.response_turn import CollectedStreamPresentation, collect_streamed_response_content
+from mindroom.response_turn import collect_streamed_response_content
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system import toolkit_builder
-from mindroom.tool_system.authoring import Toolkit, current_call
-from mindroom.tool_system.events import build_tool_trace_content
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_call
+from mindroom.tool_system.events import CollectedStreamPresentation, build_tool_trace_content
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -47,9 +52,9 @@ from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.access_schema_support import with_responder_access
 from tests.agent_tool_helpers import toolkit_offers
-from tests.conftest import test_runtime_paths
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.goal_helpers import goal_context
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (
     ScriptedProvider,
@@ -58,6 +63,8 @@ from tests.minimal_agent_fixtures import (
     settled_receipt,
     shell_cli_owner,
 )
+from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
+from tests.support.plugins import publish_hook_plugin
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.tool_job_helpers import tool_job_runtime
@@ -160,14 +167,20 @@ async def test_standard_shell_python_discovers_and_calls_code_mode_only_tools(
     runtime.config.agents["helper"].tools = ["shell", {"calculator": {"defer": "code_mode"}}]
     if monty_enabled:
         runtime.config.agents["helper"].tools.extend(
-            [ToolConfigEntry(name="code_mode"), ToolConfigEntry(name="filesystem", defer="code_mode")],
+            [
+                ToolConfigEntry(name="code_mode"),
+                ToolConfigEntry(name="filesystem", defer="code_mode"),
+                ToolConfigEntry(name="python_sandbox", defer="code_mode"),
+            ],
         )
-    filesystem_probe = (
-        'assert describe_tool("filesystem.read_file")["function"] == "read_file"; ' if monty_enabled else ""
+    sandbox_probe = (
+        'assert describe_tool("python_sandbox.python_sandbox")["function"] == "python_sandbox"; '
+        if monty_enabled
+        else ""
     )
     command = (
         "mindroom-agent python -c 'import json; "
-        f"{filesystem_probe}"
+        f"{sandbox_probe}"
         'assert describe_tool("calculator.calculate")["function"] == "calculate"; '
         'json.loads(tool("calculator.calculate", action="add", a=20, b=22))["result"]'
         "'"
@@ -179,21 +192,82 @@ async def test_standard_shell_python_discovers_and_calls_code_mode_only_tools(
         assert "done" in await _respond(runtime)
 
     first = provider.requests[0]
-    assert {"calculate", "tool_search", "read_file"}.isdisjoint(offered_tools(first))
+    assert {"calculate", "read_file", "tool_search", "python_sandbox"}.isdisjoint(offered_tools(first))
     prefix = "Discover and call these toolkits only through "
     blocks = [block for block in system_text(first.messages).split("\n\n") if block.startswith(prefix)]
     entries = builtin_tool_registry().entries
-    calculator = f"- calculator - {entries['calculator'].description}"
+    calculator = f"- calculator [calculate] - {entries['calculator'].description}"
+    filesystem = (
+        f"- filesystem [read_file, edit_file, write_file, grep, find_files, ls] - {entries['filesystem'].description}"
+    )
     if monty_enabled:
+        sandbox = f"- python_sandbox [python_sandbox] - {entries['python_sandbox'].description}"
         assert blocks == [
             f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`) "
-            f"or `mindroom-agent python` in the shell:\n{calculator}",
-            f"{prefix}`mindroom-agent` in the shell:\n- filesystem - {entries['filesystem'].description}",
+            f"or `mindroom-agent python` in the shell:\n{calculator}\n{filesystem}",
+            f"{prefix}`mindroom-agent` in the shell:\n{sandbox}",
         ]
     else:
         assert blocks == [f"{prefix}`mindroom-agent` in the shell:\n{calculator}"]
     assert not any(log["event"] == "code_mode_deferred_tools_unreachable" for log in logs)
     assert _tool_output(provider) == "42.0"
+
+
+def test_mixed_route_nested_toolkit_partitions_functions_by_actual_route(
+    tmp_path: Path,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Mixed-route toolkits split functions across headings so no route advertises a rejected function."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    desktop_desc = builtin_tool_registry().entries["desktop"].description
+    prefix = "Discover and call these toolkits only through "
+
+    def _route_blocks(tools: list[str | ToolConfigEntry], *, agent_cli_in_shell: bool) -> list[str]:
+        runtime.config.agents["helper"].tools = tools
+        build = agents.create_agent(
+            "helper",
+            runtime.config,
+            runtime.runtime_paths,
+            execution_identity=runtime.execution_identity,
+            knowledge=None,
+            model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
+            provider=ScriptedModel([]),
+            plugins=config_plugins(runtime.config, runtime.runtime_paths),
+            agent_cli_in_shell=agent_cli_in_shell,
+        )
+        return [block for block in system_text(prompt_for_turn(build)).split("\n\n") if block.startswith(prefix)]
+
+    mixed_blocks = _route_blocks(
+        ["shell", "code_mode", ToolConfigEntry(name="desktop", defer="code_mode")],
+        agent_cli_in_shell=True,
+    )
+    assert mixed_blocks == [
+        f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`) "
+        f"or `mindroom-agent python` in the shell:\n"
+        "- desktop [desktop_read, desktop_control]",
+        f"{prefix}`mindroom-agent` in the shell:\n- desktop [run_desktop_shell]",
+    ]
+    assert "run locally approved shell commands" not in mixed_blocks[0]
+
+    monty_only_blocks = _route_blocks(
+        ["code_mode", ToolConfigEntry(name="desktop", defer="code_mode")],
+        agent_cli_in_shell=False,
+    )
+    assert monty_only_blocks == [
+        f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`):\n- desktop [desktop_read, desktop_control]",
+    ]
+    assert all("run_desktop_shell" not in block for block in monty_only_blocks)
+    assert all("run locally approved shell commands" not in block for block in monty_only_blocks)
+
+    cli_only_blocks = _route_blocks(
+        ["shell", ToolConfigEntry(name="desktop", defer="code_mode")],
+        agent_cli_in_shell=True,
+    )
+    assert cli_only_blocks == [
+        f"{prefix}`mindroom-agent` in the shell:\n"
+        f"- desktop [desktop_read, desktop_control, run_desktop_shell] - {desktop_desc}",
+    ]
+    assert "run locally approved shell commands" in cli_only_blocks[0]
 
 
 @pytest.mark.asyncio
@@ -395,6 +469,7 @@ async def test_nested_shell_exception_is_masked_before_the_cli_receipt_and_call_
     expected = f"launch failed: T{REDACTED}/W{REDACTED}"
     assert (receipt["status"], receipt["outcome"]) == ("failed", expected)
     assert _tool_output(provider) == expected
+    flush_tool_call_logs()
     path = runtime.runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in path.read_text().splitlines()]
     assert (record["error_type"], record["error_message"]) == ("RuntimeError", expected)
@@ -459,6 +534,43 @@ async def test_a_backgrounded_native_shell_masks_cli_secrets_in_job_handle_and_r
         assert f"W{REDACTED}" in surface
         assert token not in surface
         assert window not in surface
+
+
+@pytest.mark.asyncio
+async def test_minimal_bash_runs_provider_batch_in_planned_stages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """The minimal projection plans provider-facing Bash calls, not the shell entrypoints that run them."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    planned: list[list[str]] = []
+    executed: list[str] = []
+
+    @hook(EVENT_TOOL_BEFORE_BATCH, agents=("helper",))
+    async def plan(ctx: ToolBeforeBatchContext) -> None:
+        assert (ctx.room_id, ctx.thread_id, ctx.requester_id) == (
+            runtime.room_id,
+            runtime.resolved_thread_id,
+            runtime.requester_id,
+        )
+        planned.append([call.tool_name for call in ctx.calls])
+        ctx.calls[0].set_stage(1)
+
+    async def run_shell_command(args: str) -> str:
+        executed.append(args)
+        return args
+
+    plugins = publish_hook_plugin(runtime.config, runtime.runtime_paths, "bash-planner", [plan])
+    runtime = replace(runtime, plugins=plugins, hooks=HookBindings(registry=plugins.hooks))
+    install_scripted_shell(monkeypatch, run_shell_command)
+    provider = ScriptedProvider(steps=[[("bash", {"command": "later"}), ("bash", {"command": "first"})], "done"])
+    provider.install(monkeypatch)
+
+    assert "done" in await _respond(runtime, agent_mode="minimal")
+    assert planned == [["bash", "bash"]]
+    assert executed == ["first", "later"]
+    assert _tool_outputs(provider) == ["later", "first"]
 
 
 @pytest.mark.asyncio
@@ -806,6 +918,7 @@ async def test_team_only_workflow_child_runs_shell_without_code_mode(
             agent_cli_registry=running_api,
             budgets=None,
             agent_bots={},
+            workflow_engine=None,
         ),
     )
     config, paths, owner = runtime.config, runtime.runtime_paths, runtime.execution_identity
@@ -897,7 +1010,7 @@ async def test_subagent_shell_gets_its_own_cli_and_closes_with_its_run(
         finally:
             stopped.set()
 
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def build(name: str, *args: object, **kwargs: object) -> object:
         if name != "calculator":
@@ -975,10 +1088,10 @@ async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_o
     first, completing, _final = root.requests
     assert "complete_goal" in offered_tools(first)
     assert "complete_goal" in offered_tools(completing)
-    assert GOAL_INSTRUCTIONS in system_text(first.messages)
+    assert GOAL_INSTRUCTIONS in goal_context(first.messages)
     for provider in (middle, grandchild):
         assert "complete_goal" not in offered_tools(provider.requests[0])
-        assert GOAL_INSTRUCTIONS not in system_text(provider.requests[0].messages)
+        assert GOAL_INSTRUCTIONS not in goal_context(provider.requests[0].messages)
     assert "middle done" in _tool_output(root)
     assert "grandchild done" in _tool_output(middle)
     output = _tool_output(grandchild)
@@ -1013,7 +1126,7 @@ async def test_cli_calls_share_state_with_the_run_a_subagent_result_continues(
         assert call is not None
         return f"recalled:{call.session_state.get('remembered')}"
 
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def build(name: str, *args: object, **kwargs: object) -> object:
         if name != "calculator":
@@ -1061,7 +1174,7 @@ async def test_a_timer_cancelled_during_a_reply_does_not_keep_its_agent_alive(
         timers.append(timer)
         return "waited"
 
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def build(name: str, *args: object, **kwargs: object) -> object:
         if name != "calculator":

@@ -7,19 +7,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-from mindroom.constants import (
-    COPIED_MENTIONS_KEY,
-    INLINE_MEDIA_CONTENT_KEY,
-    ORIGINAL_SENDER_KEY,
-    SKIP_MENTIONS_KEY,
-    TOOL_TRACE_CONTENT_KEY,
-    UNFINISHED_REPLY_STATUSES,
-)
+from aiohttp import ClientError
+
+from mindroom.constants import COPIED_MENTIONS_KEY, ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY
 from mindroom.custom_tools.attachment_helpers import (
     resolve_current_room_thread_root,
     resolve_requested_room_id,
     room_access_allowed,
 )
+from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.client_delivery import (
@@ -34,15 +30,31 @@ from mindroom.matrix.inline_media import copy_referenced_inline_media, register_
 from mindroom.matrix.media import is_matrix_media_msgtype
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.message_builder import build_thread_relation
+from mindroom.matrix.polls import format_poll_context_summary, parse_poll_start_content
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.sidecar_content import holds_unresolved_sidecar
-from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tags, set_thread_tag
+from mindroom.matrix_content_keys import (
+    INLINE_MEDIA_CONTENT_KEY,
+    MEMBER_NOTIFICATION_CONTENT_KEY,
+    TOOL_TRACE_CONTENT_KEY,
+    UNFINISHED_REPLY_STATUSES,
+    UNREADABLE_EDIT_NOTICE,
+    is_member_notification,
+)
+from mindroom.requester_identity import is_historical_managed_entity_id
+from mindroom.thread_tags import (
+    RESOLVED_THREAD_TAG,
+    SNOOZED_THREAD_TAG,
+    ThreadTagsError,
+    remove_thread_tag,
+    set_thread_tag,
+)
 from mindroom.thread_utils import history_mentioned_user_ids
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import is_visible_tool_marker_line
 from mindroom.turn_restrictions import (
     TurnRestrictions,
-    turn_restrictions_from_trusted_content,
+    authenticated_content_denials,
 )
 
 if TYPE_CHECKING:
@@ -52,6 +64,8 @@ if TYPE_CHECKING:
 
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+__all__ = ["ThreadMoveTools"]
 
 # Everything else on a message is run, stream, delivery, relation, or relay
 # state that belongs to the original event and would mislead the runtime or
@@ -72,10 +86,41 @@ _COPIED_CONTENT_KEYS = (
 )
 
 
+def _copy_message_content(
+    message: ResolvedVisibleMessage,
+    *,
+    mentioned_user_ids: Callable[[dict[str, Any]], list[str]],
+    carry_inline_media: bool,
+) -> dict[str, Any] | None:
+    if message.is_poll:
+        # A moved poll is a definition snapshot, not a second live poll in the target room.
+        start = parse_poll_start_content(message.content, message.event_type)
+        if start is None:
+            return {"msgtype": "m.text", "body": message.body}
+        notice = f"\n\n{UNREADABLE_EDIT_NOTICE}" if message.body.endswith(UNREADABLE_EDIT_NOTICE) else ""
+        return {"msgtype": "m.text", "body": format_poll_context_summary(start) + notice}
+    if message.content.get("msgtype") == "m.notice" or message.stream_status in UNFINISHED_REPLY_STATUSES:
+        return None
+    content = {key: message.content[key] for key in _COPIED_CONTENT_KEYS if key in message.content}
+    if carry_inline_media:
+        copy_referenced_inline_media(message.content, content)
+    if is_member_notification(message.content):
+        content[MEMBER_NOTIFICATION_CONTENT_KEY] = True
+    elif mentioned := mentioned_user_ids(message.content):
+        # The copy keeps counting them as mentioned earlier in the thread, so a team the thread formed carries on.
+        content[COPIED_MENTIONS_KEY] = mentioned
+    trace = content.get(TOOL_TRACE_CONTENT_KEY)
+    if isinstance(trace, dict) and trace.get("version") == 3:
+        # No read put this trace's calls back in the text, so nothing vouches for where it puts them.
+        del content[TOOL_TRACE_CONTENT_KEY]
+    return content
+
+
 def _plan_thread_copy(
     messages: Sequence[ResolvedVisibleMessage],
     *,
     entity_name_for_sender: Callable[[str], str | None],
+    is_historical_sender: Callable[[str], bool],
     mover_id: str,
     display_names: Mapping[str, str],
     mentioned_user_ids: Callable[[dict[str, Any]], list[str]],
@@ -88,25 +133,24 @@ def _plan_thread_copy(
     so it still sees its earlier replies as its own turns. It re-posts
     everyone else's with their name visible.
     """
+
+    def authenticates_denials(sender: str) -> bool:
+        return entity_name_for_sender(sender) is not None or is_historical_sender(sender)
+
     plan: list[tuple[dict[str, Any], TurnOutput]] = []
     for message in messages:
-        if message.content.get("msgtype") == "m.notice" or message.stream_status in UNFINISHED_REPLY_STATUSES:
+        content = _copy_message_content(
+            message,
+            mentioned_user_ids=mentioned_user_ids,
+            carry_inline_media=carry_inline_media,
+        )
+        if content is None:
             continue
-        content = {key: message.content[key] for key in _COPIED_CONTENT_KEYS if key in message.content}
-        if carry_inline_media:
-            copy_referenced_inline_media(message.content, content)
         # Copies are history, never requests: no mention in them may wake an agent.
         content[SKIP_MENTIONS_KEY] = True
         content["m.mentions"] = {}
-        if mentioned := mentioned_user_ids(message.content):
-            # The copy keeps counting them as mentioned earlier in the thread, so a team the thread formed carries on.
-            content[COPIED_MENTIONS_KEY] = mentioned
-        trace = content.get(TOOL_TRACE_CONTENT_KEY)
-        if isinstance(trace, dict) and trace.get("version") == 3:
-            # No read put this trace's calls back in the text, so nothing vouches for where it puts them.
-            del content[TOOL_TRACE_CONTENT_KEY]
         trusted_sender = entity_name_for_sender(message.sender) is not None
-        original = turn_restrictions_from_trusted_content(message.content) if trusted_sender else None
+        original = authenticated_content_denials(message.sender, message.content, authenticates_denials)
         restrictions = TurnRestrictions.combine((turn_restrictions, original))
         named = message.sender == mover_id
         speaks_for = message.content.get(ORIGINAL_SENDER_KEY)
@@ -165,11 +209,11 @@ class ThreadMoveTools(Toolkit):
     async def move_thread(self, room_id: str, thread_id: str | None = None) -> str:
         """Move the current or specified thread in the current room into another room.
 
-        Copies the thread's messages into a new thread in the target room and copies its tags.
-        The original thread gets a link to the copy and is marked resolved.
+        Copies the thread's messages into a new thread in the target room without copying its tags.
+        Posts a link to the copy in the original thread, marks it resolved, and ends any active snooze there.
 
         Args:
-            room_id: Target room ID, alias, or configured room name.
+            room_id: Target room ID, alias, configured room key, or joined-room display name.
             thread_id: Thread root or reply event ID in the current room.
                 Omit to move the active thread.
 
@@ -215,7 +259,6 @@ class ThreadMoveTools(Toolkit):
         # failing the move: a retry would only duplicate the thread.
         link = _permalink(prepared.target_room_id, new_root_id, via)
         warnings: list[str] = []
-        tags_copied = await _copy_tags(context, prepared, new_root_id, warnings)
         await _mark_source_moved(context, prepared, link, warnings)
         return self._payload(
             "ok",
@@ -224,7 +267,7 @@ class ThreadMoveTools(Toolkit):
             link=link,
             copied=len(prepared.plan),
             skipped=prepared.skipped,
-            tags_copied=tags_copied,
+            tags_copied=[],
             warnings=warnings,
         )
 
@@ -235,7 +278,12 @@ async def _prepare_move(  # noqa: PLR0911
     thread_id: str | None,
 ) -> _PreparedMove | str:
     """Check every precondition before anything is written, or return why the move is refused."""
-    root_id, thread_error = await resolve_current_room_thread_root(context, thread_id)
+    window = await read_room_history_window(context, context.room_id)
+    root_id, thread_error = await resolve_current_room_thread_root(
+        context,
+        thread_id,
+        read_event_info=None if window.is_unrestricted else window.readable_event_info,
+    )
     if thread_error is not None:
         return thread_error
     assert root_id is not None
@@ -253,7 +301,7 @@ async def _prepare_move(  # noqa: PLR0911
     if not await room_access_allowed(context, target_room_id):
         return "Not authorized to access the target room."
     history = await complete_thread_history(context.conversation_reader, context.room_id, root_id)
-    if not history.is_full_history:
+    if not history.is_full_history or not await window.allows_thread(root_id, history, allow_redacted_root=True):
         return "This thread could not be read in full, so it cannot be moved."
     carry_inline_media = await _check_move_encryption(context.client, context.room_id, target_room_id)
     if isinstance(carry_inline_media, str):
@@ -264,6 +312,11 @@ async def _prepare_move(  # noqa: PLR0911
             context.current_config,
             context.runtime_paths,
         ).current_entity_name_for_user_id,
+        is_historical_sender=lambda sender: is_historical_managed_entity_id(
+            sender,
+            context.current_config,
+            context.runtime_paths,
+        ),
         mover_id=context.client.user_id,
         display_names=room_member_display_names(context.room) if context.room is not None else {},
         mentioned_user_ids=lambda content: history_mentioned_user_ids(
@@ -296,45 +349,13 @@ async def _check_move_encryption(client: nio.AsyncClient, source_room_id: str, t
     return source_encrypted and target_encrypted
 
 
-async def _copy_tags(
-    context: ToolRuntimeContext,
-    prepared: _PreparedMove,
-    new_root_id: str,
-    warnings: list[str],
-) -> list[str]:
-    """Copy every tag of the source thread to the new thread and return the copied tag names."""
-    try:
-        state = await get_thread_tags(context.client, context.room_id, prepared.root_id)
-    except ThreadTagsError as exc:
-        warnings.append(f"Could not read the thread's tags: {exc}")
-        return []
-    records = state.tags if state is not None else {}
-    copied: list[str] = []
-    for tag in sorted(records):
-        try:
-            await set_thread_tag(
-                context.client,
-                prepared.target_room_id,
-                new_root_id,
-                tag,
-                set_by=context.requester_id,
-                note=records[tag].note,
-                data=records[tag].data,
-            )
-        except ThreadTagsError as exc:
-            warnings.append(f"Could not copy tag {tag}: {exc}")
-            continue
-        copied.append(tag)
-    return copied
-
-
 async def _mark_source_moved(
     context: ToolRuntimeContext,
     prepared: _PreparedMove,
     link: str,
     warnings: list[str],
 ) -> None:
-    """Point the original thread to its copy and mark it resolved."""
+    """Point the original thread to its copy, resolve it, and end its snooze."""
     notice = {
         "msgtype": "m.notice",
         "body": f"Moved to {link}",
@@ -354,7 +375,7 @@ async def _mark_source_moved(
     ):
         warnings.append("Could not post the move notice in the original thread.")
     try:
-        await set_thread_tag(
+        state = await set_thread_tag(
             context.client,
             context.room_id,
             prepared.root_id,
@@ -363,8 +384,26 @@ async def _mark_source_moved(
         )
     except ThreadTagsError as exc:
         warnings.append(f"Could not mark the original thread resolved: {exc}")
-    else:
-        context.resolved_thread_ids.add(prepared.root_id)
+        return
+    context.resolved_thread_ids.add(prepared.root_id)
+    if state is None or SNOOZED_THREAD_TAG not in state.tags:
+        return
+    try:
+        removed_state = await remove_thread_tag(
+            context.client,
+            context.room_id,
+            prepared.root_id,
+            SNOOZED_THREAD_TAG,
+            requester_user_id=context.requester_id,
+        )
+    except ThreadTagsError as exc:
+        warnings.append(f"Could not end the snooze in the original thread: {exc}")
+        return
+    except (ClientError, TimeoutError):
+        warnings.append("Could not end the snooze in the original thread: Matrix request failed.")
+        return
+    if context.orchestrator is not None and SNOOZED_THREAD_TAG not in removed_state.tags:
+        context.orchestrator.thread_snooze.unsnoozed(context.room_id, prepared.root_id)
 
 
 def _lost_content(content: dict[str, Any], content_sent: dict[str, Any]) -> bool:

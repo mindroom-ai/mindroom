@@ -21,6 +21,7 @@ from mindroom.agent_loop import run as agent_loop_run
 from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.config.models import ModelConfig
 from mindroom.custom_tools import delegate as delegate_tools
 from mindroom.custom_tools.triggers import _require_script_check_authoring
 from mindroom.delegation import execution as delegation_execution
@@ -28,14 +29,19 @@ from mindroom.delegation import lifecycle as delegation_lifecycle
 from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.continuation import _calls_account
+from mindroom.delegation.hooks import before_delegation as hooks_before_delegation
+from mindroom.delegation.lifecycle import reserve_child_turn
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.sessions import SUBAGENT_BUSY, SubagentSessionError
 from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, TERMINAL_CHILD_STATUSES
-from mindroom.event_journal import ApprovalDecisionMetadata, BackgroundApprovalDecision, CallKey, tool_job_run_id
+from mindroom.delegation.targets import resolve_follow_up_target
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey, tool_job_run_id
+from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.replies import ReplyStopped
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT
 from mindroom.live_frames.subagents import _run_meta
-from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.orchestration import tool_job_runtime as tool_job_coordinator
 from mindroom.prompts import BACKGROUND_JOBS_CONTINUED_NOTICE, SUBAGENT_RESTART_CONTINUATION_PROMPT
 from mindroom.reactive_triggers.store import ReactiveTriggerStoreError
@@ -49,15 +55,16 @@ from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, turn_start_job_context_messages
 from mindroom.tool_jobs.runtime import _REPLY_STOPPED_REASON, describe_job, register_background_runtime
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.access_schema_support import with_responder_access
-from tests.conftest import FakeApprovalTransport, approval_manager_for_test
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths, registered_report_tool
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.reply_span_helpers import reply_span, seed_finished_reply
 from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
+from tests.support.approvals import FakeApprovalTransport, approval_manager_for_test
 from tests.tool_job_helpers import (
     DELEGATING_REQUESTER,
     JOB_BOT_PRINCIPAL,
@@ -91,7 +98,6 @@ if TYPE_CHECKING:
     from tests.tool_job_helpers import ProcessRuntime
 
 _IDENTITY = ToolExecutionIdentity("matrix", "leader", DELEGATING_REQUESTER, "!room:example.org", None, None, "parent")
-_HANDLE_KEYS = {"job_id", "subagent_id", "status", "tool", "summary", "summary_truncated"}
 
 
 def _config() -> Config:
@@ -277,7 +283,8 @@ async def test_a_released_wait_answers_with_a_handle_that_names_the_subagent(
         record = await conversation.reply(_delegate("first", background_after=0), answer("Parent free"))
         assert record.status is RunStatus.completed
         handle = json.loads(str(answer_of(record, "first").content))
-        assert set(handle) == _HANDLE_KEYS
+        assert set(handle) == {"job_id", "subagent_id", "status", "tool", "summary", "summary_truncated", "note"}
+        assert f'job(action="wait", job_id="{handle["job_id"]}")' in handle["note"]
         assert (handle["tool"], handle["status"]) == ("code", "running")
         job = await conversation.job(handle["job_id"])
         assert job.kind == "delegation"
@@ -288,9 +295,9 @@ async def test_a_released_wait_answers_with_a_handle_that_names_the_subagent(
             calls(tool_call("job", "wait", action="wait", job_id=handle["job_id"])),
             answer("Read"),
         )
-        result = str(answer_of(read, "wait").content)
-        assert "Exact child result" in result
-        assert f"Subagent ID: {handle['subagent_id']}" in result
+        delivery = json.loads(str(answer_of(read, "wait").content))
+        assert delivery["result"] == "Exact child result"
+        assert f"Subagent ID: {handle['subagent_id']}" in delivery["receipt"]
     finally:
         release.set()
         await conversation.runtime.shutdown()
@@ -305,13 +312,14 @@ async def test_a_waiting_parent_reads_the_childs_answer_and_a_follow_up_continue
     conversation = _Conversation(tmp_path, monkeypatch)
     await conversation.open(answer("First answer"), answer("Second answer"))
     try:
-        first = str(answer_of(await conversation.reply(_delegate("first"), answer("Done")), "first").content)
-        assert first.startswith("First answer")
-        subagent_id = first.rsplit("Subagent ID: ", 1)[1].strip()
+        reply = await conversation.reply(_delegate("first"), answer("Done"))
+        first = json.loads(str(answer_of(reply, "first").content))
+        assert first["result"] == "First answer"
+        subagent_id = first["receipt"].rsplit("Subagent ID: ", 1)[1].strip()
         follow_up = calls(tool_call("continue_subagent", "again", subagent_id=subagent_id, message="And now?"))
-        second = str(answer_of(await conversation.reply(follow_up, answer("Done")), "again").content)
-        assert second.startswith("Second answer")
-        assert second.endswith(f"Subagent ID: {subagent_id}")
+        second = json.loads(str(answer_of(await conversation.reply(follow_up, answer("Done")), "again").content))
+        assert second["result"] == "Second answer"
+        assert second["receipt"].endswith(f"Subagent ID: {subagent_id}")
         (_, resumed) = conversation.agents.models["code"].requests
         assert [message.content for message in resumed.messages if message.role == "assistant"][-1] == "First answer"
         jobs = conversation.runtime.retained_jobs()
@@ -359,6 +367,52 @@ async def test_a_childs_gated_call_asks_as_a_phase_of_its_subagents_job(
             if not cards.decision.done():
                 cards.decision.cancel()
             await conversation.runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_approving_a_background_child_cannot_resume_a_revoked_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hot reload can revoke the child's model while the operator is deciding on its tool call."""
+    config = _config()
+    config.models["saved"] = ModelConfig(provider="openai", id="scripted-saved")
+    config.models["replacement"] = ModelConfig(provider="openai", id="scripted-replacement")
+    config.agents["leader"].allowed_subagent_models = ["saved"]
+    config.agents["code"].model = "saved"
+    live = config
+    conversation = _Conversation(tmp_path, monkeypatch, config=config)
+    with registered_report_tool() as reports:
+        await conversation.open(calls(tool_call("write_report", "write-once")), answer("Child done"))
+        cards = JobApprovalCards(asyncio.get_running_loop().create_future(), conversation.runtime.journal)
+        monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+        context = replace(
+            _delegate_runtime_context(config, conversation.paths, execution_identity=_IDENTITY),
+            config_provider=lambda: live,
+        )
+        leader = DelegatingLeader(config, conversation.paths, _IDENTITY, conversation.agents)
+        try:
+            with tool_runtime_context(context):
+                parent = await leader.reply(_delegate("first", background_after=0), answer("Parent free"))
+            job_id = json.loads(str(answer_of(parent, "first").content))["job_id"]
+            await asyncio.wait_for(cards.posted.wait(), JOB_TEST_TIMEOUT)
+            assert (await conversation.job(job_id)).status == "awaiting_approval"
+            live = config.model_copy(deep=True)
+            live.agents["leader"].allowed_subagent_models = ["replacement"]
+            live.agents["code"].model = "replacement"
+            cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+            await wait_for_status(conversation.runtime, job_id, "failed")
+            job = await conversation.job(job_id)
+            assert delegation_child(job).status == "failed"
+            assert job.result is not None
+            assert "Cannot delegate: model is not allowed. Allowed models: replacement." in job.result
+            assert "saved" not in job.result
+            assert reports.written == []
+            assert len(conversation.agents.models["code"].requests) == 1
+        finally:
+            if not cards.decision.done():
+                cards.decision.cancel()
+            await conversation.close()
 
 
 _KEY = ConversationKey("leader", "!room:example.org", None, DELEGATING_REQUESTER, silent=False)
@@ -425,9 +479,9 @@ async def test_a_subagent_a_restart_stopped_continues_from_its_own_calls_and_its
                 calls(tool_call("job", "wait", action="wait", job_id=handle["job_id"])),
                 answer("Read"),
             )
-            result = str(answer_of(read, "wait").content)
-            assert result.startswith("Continued")
-            assert f"Subagent ID: {handle['subagent_id']}" in result
+            delivery = json.loads(str(answer_of(read, "wait").content))
+            assert delivery["result"] == "Continued"
+            assert f"Subagent ID: {handle['subagent_id']}" in delivery["receipt"]
         finally:
             await conversation.close()
 
@@ -663,7 +717,7 @@ async def test_a_continued_subagent_is_told_its_calls_when_its_history_limits_le
     config = delegating_config(child_tools=[PROBE_TOOL])
     config.agents["code"].max_tool_calls_from_history = 0
     hooked: list[dict] = []
-    before_delegation = delegation_execution.before_delegation
+    before_delegation = hooks_before_delegation
 
     async def hook(**call: Any) -> object:  # noqa: ANN401
         hooked.append(call["arguments"])
@@ -696,6 +750,39 @@ async def test_a_continued_subagent_is_told_its_calls_when_its_history_limits_le
             assert "contents of a" not in json.dumps(asdict(replace(job, adapter={"child": job.adapter["child"]})))
         finally:
             await conversation.close()
+
+
+@pytest.mark.parametrize("target", ["sharing_write", " sharing.sharing_write "])
+def test_subagent_continuation_recovers_bounded_previews_for_retired_calls(target: str) -> None:
+    """The child account keeps outcomes even when full tool history is disabled."""
+    config = delegating_config()
+    config.agents["code"].max_tool_calls_from_history = 0
+    config.defaults.tool_trace_preview.max_result_chars = 64
+    run = RunRecord(
+        run_id="child",
+        tools=[
+            ToolExecution(
+                tool_call_id="read",
+                tool_name="sharing_read",
+                tool_args={"action": "get_item", "item_id": "fixture-input"},
+                result="x" * 100,
+            ),
+            ToolExecution(
+                tool_call_id="write",
+                tool_name="call_tool",
+                tool_args={"name": target, "arguments": {"action": "stage_item", "title": "fixture-input"}},
+                result="fixture-validation-error",
+                is_error=True,
+            ),
+        ],
+    )
+
+    account = _calls_account(run, config)
+    assert f'finished with input preview "action=get_item" and output preview "{"x" * 63}…"' in account
+    assert "failed with input preview" in account
+    assert "stage_item" in account
+    assert 'error preview "Private sharing call failed; details are hidden."' in account
+    assert "fixture-" not in account
 
 
 @pytest.mark.asyncio
@@ -1369,7 +1456,7 @@ async def test_a_subagent_is_busy_while_its_job_has_yet_to_reserve_the_continuat
     started, held = _held_child()
     conversation = _Conversation(tmp_path, monkeypatch)
     await conversation.open(held, answer("Continued"), answer("Manual turn ran"))
-    reserve, reserving, release = delegation_execution.reserve_child_turn, asyncio.Event(), asyncio.Event()
+    reserve, reserving, release = reserve_child_turn, asyncio.Event(), asyncio.Event()
 
     async def reserve_late(*args: object, **kwargs: object) -> None:
         reserving.set()
@@ -1908,7 +1995,7 @@ async def test_subagent_calls_of_one_step_run_together(
             ),
             answer("Both done"),
         )
-        assert {str(answer_of(record, call_id).content).split("\n")[0] for call_id in ("first", "second")} == {
+        assert {json.loads(str(answer_of(record, call_id).content))["result"] for call_id in ("first", "second")} == {
             "One",
             "Two",
         }
@@ -1924,8 +2011,8 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
 ) -> None:
     """Of two follow-ups to one subagent in one step, the one whose job finds the other's turn running fails as busy."""
     both_resolved, release = asyncio.Barrier(2), asyncio.Event()
-    resolve = delegate_tools.resolve_follow_up_target
-    reserve = delegation_execution.reserve_child_turn
+    resolve = resolve_follow_up_target
+    reserve = reserve_child_turn
 
     async def resolve_together(
         arguments: Mapping[str, object],
@@ -1952,8 +2039,9 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
     conversation = _Conversation(tmp_path, monkeypatch)
     await conversation.open(answer("First answer"), [Await(release.wait), *answer("Follow-up answer")], answer("Never"))
     try:
-        first = str(answer_of(await conversation.reply(_delegate("first"), answer("Done")), "first").content)
-        subagent_id = first.rsplit("Subagent ID: ", 1)[1].strip()
+        reply = await conversation.reply(_delegate("first"), answer("Done"))
+        first = json.loads(str(answer_of(reply, "first").content))
+        subagent_id = first["receipt"].rsplit("Subagent ID: ", 1)[1].strip()
         monkeypatch.setattr(delegate_tools, "resolve_follow_up_target", resolve_together)
         monkeypatch.setattr(delegation_execution, "reserve_child_turn", reserve_new)
         record = await conversation.reply(
@@ -1963,8 +2051,8 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
             ),
             answer("Done"),
         )
-        answers = [str(answer_of(record, "again").content), str(answer_of(record, "twice").content)]
-        assert sum(answer.startswith("Follow-up answer") for answer in answers) == 1
+        answers = [json.loads(str(answer_of(record, call_id).content))["result"] for call_id in ("again", "twice")]
+        assert answers.count("Follow-up answer") == 1
         assert sum(answer.startswith(f"Delegation to 'code' failed: {SUBAGENT_BUSY}") for answer in answers) == 1
         assert len(conversation.agents.models["code"].requests) == 2
     finally:
@@ -1983,7 +2071,7 @@ async def test_a_copied_subagent_call_never_starts_a_second_child(
     try:
         record = await conversation.reply(_delegate("same"), _delegate("same"), answer("Done"))
         answered = [str(message.content) for message in record.messages or () if message.tool_call_id == "same"]
-        assert answered[0].startswith("Only answer")
+        assert json.loads(answered[0])["result"] == "Only answer"
         assert answered[1] == "Tool job is not available in this conversation."
         assert len(conversation.agents.models["code"].requests) == 1
         assert len(conversation.runtime.retained_jobs()) == 1

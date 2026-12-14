@@ -16,7 +16,8 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
-from mindroom.hooks import (
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_CANCELLED,
     EVENT_TURN_ENDED,
@@ -24,11 +25,7 @@ from mindroom.hooks import (
     EVENT_TURN_RESOLVE_PLAN,
     EVENT_TURN_RESUMED,
     EVENT_TURN_STARTED,
-    AfterResponseContext,
-    CancelledResponseContext,
-    TurnLifecycleContext,
     TurnPlan,
-    hook,
 )
 from mindroom.llm.errors import AuthenticationFailed, ProviderUnavailable
 from mindroom.llm.provider import ModelIdentity, StreamProgress, UsageReported
@@ -36,12 +33,13 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.session_storage.agent_storage import create_session_storage
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
 from tests.fakes.scripted_model import answer, calls, tool_call, usage
 from tests.providers.gemini_ollama_support import gemini_without_final_usage, priced_gemini_model
 from tests.providers.golden_support import pipeline_provider
 from tests.response_runner_helpers import _plain_request, _target
 from tests.scripted_agent_helpers import raising
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_mocks import install_model_providers
 from tests.test_reply_endings_characterization import (  # noqa: F401 - echo_tool is a pytest fixture
     _ECHO_TOOL,
     _require_echo_approval,
@@ -60,7 +58,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.hooks import TurnPlanContext
+    from mindroom.hooks.context import (
+        AfterResponseContext,
+        CancelledResponseContext,
+        TurnLifecycleContext,
+        TurnPlanContext,
+    )
     from mindroom.run_telemetry import RunTelemetry
     from tests.test_reply_endings_characterization import _Turn
 

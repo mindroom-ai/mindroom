@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom.hooks.enrichment import render_transient_context
-from mindroom.llm.messages import Message, system_text
-from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec, TurnCompleted
+from mindroom.hooks.enrichment import render_transient_context, runtime_enrichment_message
+from mindroom.llm.errors import WarmCacheUnavailableError
+from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, system_text
+from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec, TurnCompleted, complete
+from mindroom.providers.openai.chat import ChatAdapter
 from tests.providers.openai_family_support import golden_provider
 
 if TYPE_CHECKING:
@@ -158,6 +161,55 @@ async def test_a_tool_loop_request_extends_the_previous_boundary(tmp_path: Path)
         {"type": "text", "text": "Look something up.", "cache_control": _ONE_HOUR},
     ]
     assert "cache_control" not in json.dumps(payload["messages"][2])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "override", "ladder"),
+    [
+        ("anthropic/claude-fable-5.2", None, True),
+        ("openrouter/auto", "~anthropic/claude-sonnet-latest", False),
+        ("anthropic/claude-fable-5.2", "deepseek/deepseek-v4.1-flash-1017", True),
+    ],
+    ids=["claude", "claude-override", "configured-claude-ladder"],
+)
+async def test_openrouter_claude_keeps_a_meter_outside_the_tool_breakpoint(
+    tmp_path: Path,
+    model_id: str,
+    override: str | None,
+    ladder: bool,
+) -> None:
+    """Only the result takes the breakpoint, and toggling caching does not move the meter into the tool result."""
+    extra_kwargs: dict[str, Any] = {"api_key": "test-key"}
+    if override is not None:
+        extra_kwargs["extra_body"] = {"model": override}
+    model_config = {"provider": "openrouter", "id": model_id, "extra_kwargs": extra_kwargs}
+    reply = {"status": 200, "headers": {"content-type": "text/event-stream"}, "sse": _STREAM}
+    built = golden_provider({"input": {"model_config": model_config}, "response_raw": reply}, tmp_path)
+    adapter = built.adapter
+    assert isinstance(adapter, ChatAdapter)
+    meter = runtime_enrichment_message(CONTEXT_GAUGE_KEY, "[meter] ctx ~2k | step 4", event="notice")
+    prefix = [Message(role="system", content=_SHARED), Message(role="user", content="Look something up.")]
+    request = ModelRequest(messages=[*prefix, *_lookup("call_1"), meter])
+    uncached = replace(request, overrides=RequestOverrides(prompt_cache=False))
+
+    for attempt, marked in ((request, ladder), (uncached, False)):
+        await complete(adapter, attempt)
+        payload = json.loads(built.requests[-1].content)
+        assert payload["messages"][-2:] == [
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [{"type": "text", "text": "Lookup result.", "cache_control": _ONE_HOUR}]
+                if marked
+                else "Lookup result.",
+            },
+            {"role": "user", "content": [{"type": "text", "text": meter.content}] if marked else meter.content},
+        ]
+        assert adapter.takes_system_update(attempt) is marked
+    assert (adapter.context_key(request) != adapter.context_key(uncached)) is ladder
+    for start in (0, 2):
+        assert adapter.request_tokens(request, start=start) == adapter.request_tokens(uncached, start=start)
 
 
 @pytest.mark.asyncio
@@ -377,3 +429,64 @@ async def test_tool_schema_cache_control_property_preserves_automatic_markers(tm
     payload, _ = await _send(tmp_path, _conversation(), tools=[tool], overrides=RequestOverrides(warm_cache_only=True))
     assert payload["tools"][0]["function"]["parameters"] == schema
     assert payload["tools"][0]["cache_control"] == _ONE_HOUR
+
+
+@pytest.mark.asyncio
+async def test_prewarm_keeps_the_openrouter_prefix_and_changes_only_output_controls(tmp_path: Path) -> None:
+    """The non-streaming request preserves the exact Claude prefix, even with a tool call in history."""
+    messages = _conversation()
+    settings = {"request_params": {"max_tokens": 400, "extra_body": {"stream": True, "max_completion_tokens": 800}}}
+    model_id = "~anthropic/claude-haiku-4.5"
+    regular, _ = await _send(tmp_path / "normal", messages, tools=_TOOLS, model_id=model_id, **settings)
+    root = tmp_path / "prewarm"
+    root.mkdir()
+    model_config = {"provider": "openrouter", "id": model_id, "extra_kwargs": {"api_key": "test-key", **settings}}
+    reply = {
+        "status": 200,
+        "headers": {"content-type": "application/json"},
+        "json": {
+            **_CHUNK,
+            "model": model_id,
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": None}, "finish_reason": "length"}],
+            "usage": {**_USAGE, "completion_tokens": 0, "total_tokens": 5000},
+        },
+    }
+    built = golden_provider({"input": {"model_config": model_config}, "response_raw": reply}, root)
+    assert built.adapter.capabilities.prompt_cache_prewarm
+    request = ModelRequest(messages=messages, tools=_TOOLS, prewarm=True)
+    events = [event async for event in built.adapter.stream(request)]
+    assert isinstance(completed := events[-1], TurnCompleted)
+    assert (completed.stop_reason, completed.message.metrics.tokens.cache_read_tokens) == ("output_limit", 4000)
+    assert len(built.requests) == 1
+    for key in ("max_completion_tokens", "stream_options"):
+        regular.pop(key, None)
+    assert json.loads(built.requests[0].content) == {**regular, "max_tokens": 0, "stream": False}
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ({"cache_control": _ONE_HOUR}, "authored_cache_markers"),
+        ({"thinking": {"type": "enabled", "budget_tokens": 2048}}, "prewarm_unsupported"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_openrouter_prewarm_rejects_incompatible_authored_body(
+    tmp_path: Path,
+    body: dict[str, Any],
+    reason: str,
+) -> None:
+    """Reject incompatible raw overrides before sending any HTTP request."""
+    model_config = {
+        "provider": "openrouter",
+        "id": "anthropic/claude-haiku-4.5",
+        "extra_kwargs": {"api_key": "test-key", "request_params": {"extra_body": body}},
+    }
+    reply = {"status": 200, "headers": {"content-type": "text/event-stream"}, "sse": _STREAM}
+    built = golden_provider({"input": {"model_config": model_config}, "response_raw": reply}, tmp_path)
+    assert not built.adapter.capabilities.prompt_cache_prewarm
+    request = ModelRequest(messages=_conversation(), prewarm=True)
+    with pytest.raises(WarmCacheUnavailableError, match=reason):
+        _ = [event async for event in built.adapter.stream(request)]
+    assert not built.requests

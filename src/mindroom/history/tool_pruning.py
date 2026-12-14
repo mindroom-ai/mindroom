@@ -22,14 +22,12 @@ if TYPE_CHECKING:
 __all__ = [
     "PRUNED_TOOL_OUTPUT_VERSION",
     "SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS",
-    "TOOL_OUTPUT_PRUNE_MIN_BYTES",
     "apply_pruned_tool_outputs",
     "can_prune_tool_outputs",
     "is_inline_prunable_tool_output",
     "is_prunable_tool_output",
     "live_tool_output_ids",
     "log_tool_output_pruning",
-    "render_pruned_tool_output",
     "select_cold_turn_prune_ids",
     "select_mid_turn_tier1_prune_ids",
     "select_pre_reply_tier1_prune_ids",
@@ -41,7 +39,7 @@ logger = get_logger(__name__)
 
 PRUNED_TOOL_OUTPUT_VERSION = 2
 SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS = frozenset({1, 2})
-TOOL_OUTPUT_PRUNE_MIN_BYTES = 2_048
+_TOOL_OUTPUT_PRUNE_MIN_BYTES = 2_048
 _SAVED_OUTPUT_KEY = "mindroom_tool_output"
 _PROTECTED_TOOL_NAMES = frozenset({"tool_search", "read_tool_output"})
 _PLACEHOLDER = "[Earlier tool output omitted from replay ("
@@ -96,7 +94,7 @@ def _looks_like_saved_output(text: str) -> bool:
     )
 
 
-def _prunable_text(message: Message, *, min_bytes: int = TOOL_OUTPUT_PRUNE_MIN_BYTES) -> str | None:
+def _prunable_text(message: Message, *, min_bytes: int = _TOOL_OUTPUT_PRUNE_MIN_BYTES) -> str | None:
     text = message.content
     if (
         message.role == "tool"
@@ -125,7 +123,7 @@ def is_prunable_tool_output(message: Message) -> bool:
 
 def is_inline_prunable_tool_output(message: Message, *, folded: bool = False) -> bool:
     """Return whether this is recallable inline text; folded results need not meet the pruning size floor."""
-    text = _prunable_text(message, min_bytes=0 if folded else TOOL_OUTPUT_PRUNE_MIN_BYTES)
+    text = _prunable_text(message, min_bytes=0 if folded else _TOOL_OUTPUT_PRUNE_MIN_BYTES)
     return text is not None and _tool_output_source(text) == "inline"
 
 
@@ -179,7 +177,7 @@ def _render_saved_output(path: str, size: int, envelope: dict[str, object]) -> s
     return f"{status}{_PLACEHOLDER}{saved}); inspect in parts with read_file if needed.]"
 
 
-def render_pruned_tool_output(
+def _render_pruned_tool_output(
     message: Message,
     *,
     version: int = PRUNED_TOOL_OUTPUT_VERSION,
@@ -220,7 +218,7 @@ def apply_pruned_tool_outputs(messages: Sequence[Message], pruned_versions: Mapp
     if not pruned_versions:
         return list(messages)
     return [
-        replace(message, content=render_pruned_tool_output(message, version=version), compressed_content=None)
+        replace(message, content=_render_pruned_tool_output(message, version=version), compressed_content=None)
         if (version := pruned_versions.get(message.id)) is not None
         and version in SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS
         and is_prunable_tool_output(message)

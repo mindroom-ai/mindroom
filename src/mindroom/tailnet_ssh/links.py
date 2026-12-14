@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 
     type ReadConfig = Callable[[], tuple[Config, RuntimePaths]]
 
+__all__ = ["GatewayStatus", "StatusReport", "active_worker_keys", "connect", "desired_links", "record_status"]
+
 logger = get_logger(__name__)
 
 _NO_SHELL = "This agent has no shell tool."

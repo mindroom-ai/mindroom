@@ -9,7 +9,7 @@ import nio
 import pytest
 
 import mindroom.matrix.media as media_module
-from tests.conftest import serve_media_from_download
+from tests.runtime_fixture_helpers import serve_media_from_download
 
 _SYNTHETIC_FILE_KEY = "SYNTHETIC_FILE_JWK_KEY_DO_NOT_USE"
 _SYNTHETIC_FILE_IV = "SYNTHETIC_FILE_IV_DO_NOT_USE"

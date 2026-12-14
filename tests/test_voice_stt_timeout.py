@@ -11,7 +11,7 @@ import pytest
 from mindroom.config.main import Config
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig
 from mindroom.voice import handler as voice_handler
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -44,7 +44,7 @@ def _patch_stt_transport(
     def client_factory(*, timeout: httpx.Timeout) -> httpx.AsyncClient:
         return async_client_type(transport=httpx.MockTransport(record_request), timeout=timeout)
 
-    monkeypatch.setattr(voice_handler.httpx, "AsyncClient", client_factory)
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
     return requests
 
 

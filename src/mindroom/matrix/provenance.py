@@ -16,6 +16,16 @@ if TYPE_CHECKING:
     from mindroom.matrix.source_provenance import TurnSource
     from mindroom.turn_restrictions import TurnRestrictions
 
+__all__ = [
+    "PROVENANCE_CONTENT_KEYS",
+    "UNRESTRICTED_OUTPUT",
+    "FrozenContent",
+    "OutboundProvenance",
+    "TurnOutput",
+    "read_acting_requester",
+    "stamped",
+]
+
 PROVENANCE_CONTENT_KEYS = frozenset({ACTING_REQUESTER_KEY, TURN_RESTRICTIONS_KEY})
 
 
@@ -35,6 +45,12 @@ UNRESTRICTED_OUTPUT = TurnOutput(UNRESTRICTED)
 
 type OutboundProvenance = TurnOutput | TurnSource
 FrozenContent = NewType("FrozenContent", dict[str, Any])
+
+
+def read_acting_requester(content: Mapping[str, object]) -> str | None:
+    """Read the claimed requester; the caller must establish trust in the event's sender."""
+    requester = content.get(ACTING_REQUESTER_KEY)
+    return requester if isinstance(requester, str) else None
 
 
 def stamped(

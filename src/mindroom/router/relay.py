@@ -15,16 +15,15 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    ROUTE_DISPOSITION_KEY,
     SOURCE_KIND_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
 )
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import (
-    SILENT_SCHEDULE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     automation_origin_from_content,
     content_owns_per_fire_thread_root,
+    is_silent_wake_content,
     source_kind_from_content,
 )
 from mindroom.entity_resolution import entity_identity_registry
@@ -33,6 +32,12 @@ from mindroom.matrix.media import is_matrix_media_dispatch_event
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.source_provenance import TurnSource
+from mindroom.matrix_content_keys import (
+    ROUTE_DISPOSITION_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SUPPRESS_PUSH_KEY,
+)
 from mindroom.mid_turn import MidTurnMode
 from mindroom.router.route_event import build_route_content
 from mindroom.routing import suggest_responder_for_message
@@ -66,6 +71,8 @@ if TYPE_CHECKING:
     from mindroom.turn_restrictions import TurnRestrictions
     from mindroom.turn_store import TurnStore
     from mindroom.visible_response_reconciliation import VisibleResponseReconciler
+
+__all__ = ["execute_router_relay"]
 
 
 class _RouterRelaySupport(Protocol):
@@ -116,30 +123,50 @@ async def _select_responder(
     requester_user_id: str,
     *,
     fixed_reply: bool,
+    command_event_ids: frozenset[str],
+    current_source_ids: set[str],
+    requires_model_history_refresh: bool,
 ) -> ResponderSelection:
     """Return the solo responder or thread team selected to answer one turn."""
     if not responder_candidates:
         deps.logger.debug("No responders to route to in this room for sender", sender=requester_user_id)
         return ResponderSelection()
+
+    def before_sources(history: Sequence[ResolvedVisibleMessage]) -> Sequence[ResolvedVisibleMessage]:
+        # Hydrated history can already contain the physical events of this turn, including all parts of a batch.
+        end = next((i for i, item in enumerate(history) if item.event_id in current_source_ids), len(history))
+        return history[:end]
+
+    planning_history = before_sources(thread_history)
+
+    async def history_for_ai() -> Sequence[ResolvedVisibleMessage]:
+        if thread_id is not None and requires_model_history_refresh:
+            return before_sources(
+                await deps.resolver.fetch_thread_history(room.room_id, thread_id, requester_id=requester_user_id),
+            )
+        return planning_history
+
     with bound_log_context(room_id=room.room_id, thread_id=thread_id):
         config, paths = deps.runtime.config, deps.runtime_paths
         if thread_id is not None and not has_multiple_non_agent_users_in_thread(
-            thread_history,
+            planning_history,
             config,
             paths,
             current_sender_id=requester_user_id,
             room_id=room.room_id,
+            command_event_ids=command_event_ids,
         ):
             eligible = set(responder_candidates)
-            participants = get_agents_in_thread(thread_history, config, paths, room_id=room.room_id)
+            participants = get_agents_in_thread(planning_history, config, paths, room_id=room.room_id)
             thread_candidates = [agent for agent in participants if agent in eligible]
             if len(participants) >= 2 and thread_candidates:
                 responder_candidates = thread_candidates
                 if len(thread_candidates) >= 2 and not fixed_reply:
+                    ai_history = await history_for_ai()
                     registry = entity_identity_registry(config, paths)
                     names = [registry.entity_name_or_username(agent) for agent in thread_candidates]
                     last_responder = get_last_thread_responder(
-                        thread_history,
+                        ai_history,
                         config,
                         paths,
                         room_id=room.room_id,
@@ -151,7 +178,7 @@ async def _select_responder(
                         last_responder,
                         config,
                         paths,
-                        thread_history,
+                        ai_history,
                         room_id=room.room_id,
                         thread_id=thread_id,
                     )
@@ -162,7 +189,7 @@ async def _select_responder(
                 responder_candidates,
                 deps.runtime.config,
                 deps.runtime_paths,
-                thread_history,
+                await history_for_ai(),
                 room_id=room.room_id,
                 thread_id=thread_id,
             )
@@ -275,11 +302,17 @@ def _router_handoff_extra_content(
 ) -> dict[str, Any]:
     """Return router relay metadata normalized through the handoff origin policy."""
     routed_extra_content = dict(extra_content) if extra_content is not None else {}
-    routed_extra_content.pop(PER_FIRE_THREAD_ROOT_EVENT_ID_KEY, None)
-    routed_extra_content.pop(PER_FIRE_THREAD_ROOT_KEY, None)
-    routed_extra_content.pop(AUTOMATION_ORIGIN_KEY, None)
-    routed_extra_content.pop(HOOK_SOURCE_KEY, None)
-    routed_extra_content.pop(MID_TURN_MODE_KEY, None)
+    for key in (
+        PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
+        PER_FIRE_THREAD_ROOT_KEY,
+        AUTOMATION_ORIGIN_KEY,
+        HOOK_SOURCE_KEY,
+        MID_TURN_MODE_KEY,
+        SILENT_SCHEDULE_CLEARTEXT_KEY,
+        SILENT_SCHEDULE_RUN_CONTENT_KEY,
+        SUPPRESS_PUSH_KEY,
+    ):
+        routed_extra_content.pop(key, None)
     if mid_turn_mode is not MidTurnMode.AUTO:
         routed_extra_content[MID_TURN_MODE_KEY] = mid_turn_mode.value
     inherited_original_sender = routed_extra_content.get(ORIGINAL_SENDER_KEY)
@@ -308,10 +341,13 @@ def _router_handoff_extra_content(
             routed_extra_content[PER_FIRE_THREAD_ROOT_EVENT_ID_KEY] = thread_event_id
     if (automation_origin := automation_origin_from_content(event_content)) is not None:
         routed_extra_content[AUTOMATION_ORIGIN_KEY] = automation_origin
-    if source_kind_from_content(event_content) == SILENT_SCHEDULE_SOURCE_KIND:
-        # A silent schedule's route stays one, so its responder runs it as a trigger that named it: quiet, for
-        # whoever the task runs as, and in reply to nothing where the hidden trigger stands in the room.
-        routed_extra_content[SOURCE_KIND_KEY] = SILENT_SCHEDULE_SOURCE_KIND
+    if is_silent_wake_content(event_content):
+        # The responder runs the same automation, quietly and without replying to the hidden wake.
+        routed_extra_content[SOURCE_KIND_KEY] = source_kind_from_content(event_content)
+        routed_extra_content[SILENT_SCHEDULE_CLEARTEXT_KEY] = True
+        routed_extra_content[SUPPRESS_PUSH_KEY] = True
+        if SILENT_SCHEDULE_RUN_CONTENT_KEY in event_content:
+            routed_extra_content[SILENT_SCHEDULE_RUN_CONTENT_KEY] = event_content[SILENT_SCHEDULE_RUN_CONTENT_KEY]
         routed_extra_content[ORIGINAL_SENDER_KEY] = requester_user_id
     return routed_extra_content
 
@@ -369,6 +405,8 @@ async def execute_router_relay(  # noqa: PLR0911
     *,
     requester_user_id: str,
     restrictions: TurnRestrictions,
+    command_event_ids: frozenset[str] = frozenset(),
+    requires_model_history_refresh: bool = False,
     extra_content: dict[str, Any] | None = None,
     media_events: list[MediaDispatchEvent] | None = None,
     handled_turn: TurnRecord | None = None,
@@ -383,22 +421,19 @@ async def execute_router_relay(  # noqa: PLR0911
         return replayed if replayed is not False else None
 
     responder_pool = await deps.turn_policy.responder_candidates_for_room(room, requester_user_id)
-    current_ids = {*source_turn.source_event_ids, event.event_id}
-    # Hydrated history can already contain this turn's physical events, including all parts of a batch.
-    history_end = next(
-        (i for i, item in enumerate(thread_history) if item.event_id in current_ids),
-        len(thread_history),
-    )
     selection = await _select_responder(
         deps,
         room,
         event,
-        thread_history[:history_end],
+        thread_history,
         responder_pool,
         thread_id,
         message,
         requester_user_id,
         fixed_reply=disposition is not None and disposition.fixed_reply is not None,
+        command_event_ids=command_event_ids,
+        current_source_ids={*source_turn.source_event_ids, event.event_id},
+        requires_model_history_refresh=requires_model_history_refresh,
     )
     selected_team = _selected_team(deps, selection.team_members, responder_pool) if selection.team_members else None
     if selected_team is not None:

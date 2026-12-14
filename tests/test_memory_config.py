@@ -34,13 +34,14 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config, config_validation_issues
 from mindroom.config.memory import MemoryConfig, _MemoryEmbedderConfig, _MemoryLLMConfig
 from mindroom.config.models import EmbedderConfig, ModelConfig, RouterConfig
-from mindroom.config.resolution import memory_search
+from mindroom.config.personal_agents import PersonalAgentRosterEntry, expand_personal_agents
+from mindroom.config.resolution import memory_plugin_selectors, memory_search
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.credentials.sync import _EMBEDDER_KEYLESS_PLACEHOLDER_API_KEY
-from mindroom.embeddings.embedder_health import capture_embedder_health_recorder
 from mindroom.embeddings.errors import EmbedderRequestError, openai_embedder_error
 from mindroom.embeddings.factory import create_configured_embedder, resolve_embedder_settings
+from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 from mindroom.memory.config import (
     _get_memory_config,
@@ -52,21 +53,21 @@ from mindroom.memory.config import (
     recorded_embedder_failures,
 )
 from mindroom.model_defaults import (
+    _OPENAI_GPT_LUNA,
+    _OPENAI_GPT_SOL,
+    _OPENROUTER_OPENAI_EMBEDDING_SMALL,
+    _OPENROUTER_OPENAI_LUNA,
     ANTHROPIC_BASE_URL_DEFAULT,
     MEMORY_OLLAMA_LLM,
     OLLAMA_HOST_DEFAULT,
     OPENAI_BASE_URL_DEFAULT,
-    OPENAI_GPT_LUNA,
-    OPENAI_GPT_SOL,
     OPENROUTER_BASE_URL_DEFAULT,
-    OPENROUTER_OPENAI_EMBEDDING_SMALL,
-    OPENROUTER_OPENAI_LUNA,
 )
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.path_globs import matches_root_glob
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
 from mindroom.tool_system.dependencies import optional_dependency_environment
-from tests.conftest import orchestrator_runtime_paths
+from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -91,6 +92,63 @@ def _runtime_paths(tmp_path: Path, process_env: dict[str, str] | None = None) ->
         storage_path=tmp_path / "mindroom_data",
         process_env=process_env,
     )
+
+
+@pytest.mark.parametrize("selector", ["plugin:notes-v2", "plugin:my_notes", "plugin:file"])
+def test_plugin_selectors_need_no_registration_for_pure_config(selector: str) -> None:
+    """Manifest names, including names shared with built-ins, are valid without loading plugins."""
+    assert MemoryConfig(backend=selector).backend == selector
+    assert AgentConfig(display_name="Writer", memory_backend=selector).memory_backend == selector
+
+
+@pytest.mark.parametrize(
+    "selector",
+    ["plugin:", "plugin:Bad", " plugin:x", "plugin: x", "plugin:x ", "plugin:x:y", "plugin:__headless__", "unknown"],
+)
+def test_plugin_selectors_reject_invalid_spelling(selector: str) -> None:
+    """Neither selector is trimmed, case folded or interpreted as an alias."""
+    with pytest.raises(ValidationError):
+        MemoryConfig.model_validate({"backend": selector})
+    with pytest.raises(ValidationError):
+        AgentConfig.model_validate({"display_name": "Writer", "memory_backend": selector})
+
+
+def test_personal_plugin_team_defers_missing_member_until_expansion() -> None:
+    """Expansion checks the actual user's choice, not the global or template default."""
+    entry = PersonalAgentRosterEntry(
+        template="pet",
+        user_id="@a:example.org",
+        username="a",
+        agent_name="pet_a",
+        matrix_username=None,
+        user_display_name="A",
+        source_room_id="!lobby:example.org",
+    )
+    overrides = {entry.user_id: {"memory_backend": "plugin:notes"}, "@b:example.org": {"memory_backend": None}}
+    data = {
+        "memory": {"backend": "plugin:global"},
+        "agents": {"writer": {"display_name": "Writer", "memory_backend": "plugin:notes"}},
+        "personal_agents": {
+            "pet": {"agent": {"display_name": "Pet", "memory_backend": "plugin:pet"}, "users": overrides},
+        },
+        "teams": {"research": {"display_name": "R", "role": "Help", "agents": ["writer", "pet_a"]}},
+    }
+    offline = Config.model_validate(data, context={"allow_unexpanded_personal_agents": True})
+    assert offline.team_has_unexpanded_members(offline.teams["research"])
+    expanded = Config.model_validate(expand_personal_agents(data, [entry]).data)
+    assert memory_plugin_selectors(expanded) == {
+        "memory.backend": "global",
+        "agents.writer.memory_backend": "notes",
+        "agents.pet_a.memory_backend": "notes",
+        "personal_agents.pet.agent.memory_backend": "pet",
+        "personal_agents.pet.users[@a:example.org].memory_backend": "notes",
+    }
+    overrides[entry.user_id]["memory_backend"] = "file"
+    with pytest.raises(ValidationError, match=r"research.*writer=plugin:notes.*pet_a=file"):
+        Config.model_validate(expand_personal_agents(data, [entry]).data)
+    overrides[entry.user_id]["memory_backend"] = "plugin:Bad"
+    with pytest.raises(ValidationError, match=r"personal_agents.pet.users.*memory_backend"):
+        Config.model_validate(data, context={"allow_unexpanded_personal_agents": True})
 
 
 class TestMemoryConfig:
@@ -155,7 +213,7 @@ class TestMemoryConfig:
         )
         llm_config = _MemoryLLMConfig(
             provider="openai",
-            config={"model": OPENAI_GPT_LUNA},
+            config={"model": _OPENAI_GPT_LUNA},
         )
         memory = MemoryConfig(embedder=embedder_config, llm=llm_config)
         config = Config(memory=memory, router=RouterConfig(model="default"))
@@ -171,7 +229,7 @@ class TestMemoryConfig:
 
         # Verify LLM config
         assert result["llm"]["provider"] == "openai"
-        assert result["llm"]["config"]["model"] == OPENAI_GPT_LUNA
+        assert result["llm"]["config"]["model"] == _OPENAI_GPT_LUNA
         assert result["llm"]["config"]["api_key"] == "test-key"
 
     @pytest.mark.parametrize(
@@ -188,7 +246,7 @@ class TestMemoryConfig:
         """An explicit memory.llm.config.api_key must not be replaced by the provider's shared key."""
         runtime_paths = _runtime_paths(tmp_path)
         get_runtime_shared_credentials_manager(runtime_paths).save_credentials("openai", {"api_key": "sk-shared"})
-        llm_settings: dict[str, object] = {"model": OPENAI_GPT_LUNA}
+        llm_settings: dict[str, object] = {"model": _OPENAI_GPT_LUNA}
         if configured_api_key is not None:
             llm_settings["api_key"] = configured_api_key
         memory = MemoryConfig(llm=_MemoryLLMConfig(provider="openai", config=llm_settings))
@@ -203,8 +261,8 @@ class TestMemoryConfig:
         ("model_id", "expected_temperature", "expected_top_p", "sends_max_tokens", "expected_reasoning_effort"),
         [
             ("gpt-6-astra", None, None, False, "low"),
-            (OPENAI_GPT_LUNA, None, None, False, "low"),
-            (OPENAI_GPT_SOL, None, None, False, "low"),
+            (_OPENAI_GPT_LUNA, None, None, False, "low"),
+            (_OPENAI_GPT_SOL, None, None, False, "low"),
             ("gpt-5.6-luna", None, None, False, "low"),
             ("gpt-5.6-terra", None, None, False, "low"),
             ("gpt-5.4-mini", None, None, False, "low"),
@@ -285,7 +343,7 @@ class TestMemoryConfig:
         [
             ("openrouter", {"model": "openai/gpt-6-luna"}, True),
             ("openrouter", {"model": "anthropic/claude-sonnet-5.5"}, None),
-            ("openai", {"model": OPENAI_GPT_LUNA, "is_reasoning_model": False}, False),
+            ("openai", {"model": _OPENAI_GPT_LUNA, "is_reasoning_model": False}, False),
         ],
         ids=["openrouter-gpt-6", "openrouter-claude", "authored-false"],
     )
@@ -904,7 +962,7 @@ class TestMemoryConfig:
         config = Config(
             memory={
                 "embedder": {"provider": "openai", "config": embedder},
-                "llm": {"provider": "openai", "config": {"model": OPENAI_GPT_LUNA, "api_key": "key"}},
+                "llm": {"provider": "openai", "config": {"model": _OPENAI_GPT_LUNA, "api_key": "key"}},
             },
             router=RouterConfig(model="default"),
         )
@@ -933,7 +991,7 @@ class TestMemoryConfig:
         """A memory LLM's own `openai_base_url` wins, and a blank or null one falls back to `OPENAI_BASE_URL`."""
         (tmp_path / ".env").write_text("OPENAI_BASE_URL=http://runtime.local/v1\n", encoding="utf-8")
         runtime_paths = _runtime_paths(tmp_path, {})
-        llm = {"model": OPENAI_GPT_LUNA, "api_key": "key", "openai_base_url": configured_url}
+        llm = {"model": _OPENAI_GPT_LUNA, "api_key": "key", "openai_base_url": configured_url}
         config = Config(memory={"llm": {"provider": "openai", "config": llm}}, router=RouterConfig(model="default"))
 
         llm_config = _get_memory_config(tmp_path / "memory", config, runtime_paths)["llm"]["config"]
@@ -1007,13 +1065,13 @@ class TestMemoryConfig:
                 "embedder": {
                     "provider": "openai",
                     "config": {
-                        "model": OPENROUTER_OPENAI_EMBEDDING_SMALL,
+                        "model": _OPENROUTER_OPENAI_EMBEDDING_SMALL,
                         "host": OPENROUTER_BASE_URL_DEFAULT,
                         "credentials_service": "openrouter",
                         "dimensions": 1536,
                     },
                 },
-                "llm": {"provider": "openrouter", "config": {"model": OPENROUTER_OPENAI_LUNA, "temperature": 0.1}},
+                "llm": {"provider": "openrouter", "config": {"model": _OPENROUTER_OPENAI_LUNA, "temperature": 0.1}},
             },
             router=RouterConfig(model="default"),
         )
@@ -1023,7 +1081,7 @@ class TestMemoryConfig:
         assert result["llm"] == {
             "provider": "openai",
             "config": {
-                "model": OPENROUTER_OPENAI_LUNA,
+                "model": _OPENROUTER_OPENAI_LUNA,
                 "temperature": 0.1,
                 "api_key": "openrouter-key",
                 "openai_base_url": OPENROUTER_BASE_URL_DEFAULT,
@@ -1035,7 +1093,7 @@ class TestMemoryConfig:
         assert mem0_llm.client.api_key == "openrouter-key"
 
         assert result["embedder"]["config"] == {
-            "model": OPENROUTER_OPENAI_EMBEDDING_SMALL,
+            "model": _OPENROUTER_OPENAI_EMBEDDING_SMALL,
             "api_key": "openrouter-key",
             "openai_base_url": OPENROUTER_BASE_URL_DEFAULT,
             "embedding_dims": 1536,
@@ -1487,7 +1545,7 @@ class TestMemoryConfig:
                     provider="openai",
                     config=EmbedderConfig(model="text-embedding-3-small", api_key="sk-test"),
                 ),
-                llm=_MemoryLLMConfig(provider="openai", config={"model": OPENAI_GPT_LUNA, "api_key": "sk-test"}),
+                llm=_MemoryLLMConfig(provider="openai", config={"model": _OPENAI_GPT_LUNA, "api_key": "sk-test"}),
             ),
             router=RouterConfig(model="default"),
         )

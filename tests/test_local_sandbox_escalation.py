@@ -12,20 +12,16 @@ import pytest
 from mindroom.agent_cli.lifetime import response_cli_lifetime
 from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems, minimal_subagent_candidates
 from mindroom.agent_cli.shell_access import minimal_shell_problems
-from mindroom.agents import _is_schedulable_gated_function, apply_tool_approval_capability
+from mindroom.agents import _apply_tool_approval_capability, _is_schedulable_gated_function
 from mindroom.approval.auto_approve_windows import start_auto_approve
 from mindroom.approval.response import plan_approval_calls, publish_generation, timed_grant_operation
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager, save_scoped_credentials
-from mindroom.event_journal import (
-    ApprovalDecision,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-)
+from mindroom.event_journal.approval_calls import ApprovalDecision
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.message_target import MessageTarget
 from mindroom.response_sources import ResponseSources
 from mindroom.tool_jobs.control import JobControl, job_control_context
@@ -86,7 +82,7 @@ def test_escalation_visibility(
     )
     toolkit = shell_tools()(base_dir=tmp_path, local_sandbox=mode, runtime_paths=paths, runs_in_worker=routed)
     adapted = adapt_toolkit(toolkit, key="shell")
-    governed = apply_tool_approval_capability(
+    governed = _apply_tool_approval_capability(
         adapted,
         toolkit,
         Config(),
@@ -352,7 +348,7 @@ async def test_job_hides_escalation_after_configured_include_tools_are_built(tmp
             tool_init_overrides={"base_dir": tmp_path},
         )
         assert toolkit_function_names(toolkit) == (_SHELL, _ESCALATE)
-        return apply_tool_approval_capability(
+        return _apply_tool_approval_capability(
             adapt_toolkit(toolkit, key="shell"),
             toolkit,
             config,

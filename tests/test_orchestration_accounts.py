@@ -22,14 +22,9 @@ from mindroom.orchestration.config_updates import configured_entity_names
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.requester_identity import mindroom_user_id
 from mindroom.startup_errors import PermanentStartupError
-from tests.conftest import (
-    TEST_ACCESS_TOKEN,
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import TEST_ACCESS_TOKEN, bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
 

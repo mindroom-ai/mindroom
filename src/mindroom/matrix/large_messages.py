@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 from contextlib import nullcontext
+from copy import deepcopy
 from functools import partial
 from html import unescape as html_unescape
 from time import monotonic
@@ -18,28 +19,14 @@ import nio
 from aiohttp import ClientConnectionError
 
 from mindroom.constants import (
-    AI_RUN_METADATA_KEY,
     ATTACHMENT_IDS_KEY,
-    CALL_TRANSCRIPT_CONTENT_KEY,
-    EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
     HOOK_SOURCE_KEY,
-    INLINE_MEDIA_CONTENT_KEY,
-    NONTERMINAL_STREAM_STATUSES,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    REASONING_CONTENT_KEY,
-    SCHEDULED_HISTORY_LIMIT_KEY,
-    SCHEDULED_MODEL_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_VISIBLE_BODY_KEY,
-    STREAM_WARMUP_SUFFIX_KEY,
-    SUPPRESS_PUSH_KEY,
-    TODO_POKE_CONTENT_KEY,
-    TOOL_TRACE_CONTENT_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_SOURCE_EVENT_ID_KEY,
@@ -60,11 +47,44 @@ from mindroom.matrix.media import (
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.utf16 import utf16_length
+from mindroom.matrix_content_keys import (
+    CALL_TRANSCRIPT_CONTENT_KEY,
+    EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
+    INLINE_MEDIA_CONTENT_KEY,
+    NONTERMINAL_STREAM_STATUSES,
+    REASONING_CONTENT_KEY,
+    SCHEDULED_HISTORY_LIMIT_KEY,
+    SCHEDULED_MODEL_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    STREAM_STATUS_KEY,
+    STREAM_VISIBLE_BODY_KEY,
+    STREAM_WARMUP_SUFFIX_KEY,
+    SUPPRESS_PUSH_KEY,
+    TODO_POKE_CONTENT_KEY,
+    TOOL_TRACE_CONTENT_KEY,
+)
 from mindroom.matrix_identifiers import has_agent_username
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.events import has_placeholder_body, html_block_spans, tool_markers_out_of_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+
+__all__ = [
+    "EDIT_MESSAGE_SIZE_LIMIT",
+    "MatrixEventTooLargeError",
+    "MatrixSidecarUploadError",
+    "calculate_event_size",
+    "content_fits_normal_event",
+    "fit_reasoning_to_ordinary_event",
+    "fit_silent_run_content",
+    "fits_one_event",
+    "is_edit_message",
+    "prepare_large_message",
+    "should_send_oversized_nonterminal_streaming_edit",
+    "sidecar_upload_is_usable",
+    "upload_json_sidecar",
+]
 
 logger = get_logger(__name__)
 
@@ -239,6 +259,7 @@ def _calculate_delivery_event_size(
     room_id: str,
     room_encrypted: bool,
     device_id: str | None,
+    message_type: str = "m.room.message",
 ) -> int:
     """Estimate the complete event size after nio's optional Megolm wrapping.
 
@@ -254,7 +275,7 @@ def _calculate_delivery_event_size(
     plaintext = nio.Api.to_json(
         {
             "content": content,
-            "type": "m.room.message",
+            "type": message_type,
             "room_id": room_id,
         },
     )
@@ -291,6 +312,7 @@ def _delivery_event_size_calculator(
     *,
     room_id: str,
     room_encrypted: bool,
+    message_type: str = "m.room.message",
 ) -> Callable[[dict[str, Any]], int]:
     """Bind the currently observed delivery fields for size estimation."""
     device_id: str | None = None
@@ -305,12 +327,20 @@ def _delivery_event_size_calculator(
             room_id=room_id,
             room_encrypted=room_encrypted,
             device_id=device_id,
+            message_type=message_type,
         )
 
     return calculate
 
 
-def fits_one_event(client: nio.AsyncClient, room_id: str, content: dict[str, Any], *, room_encrypted: bool) -> bool:
+def fits_one_event(
+    client: nio.AsyncClient,
+    room_id: str,
+    content: dict[str, Any],
+    *,
+    room_encrypted: bool,
+    message_type: str = "m.room.message",
+) -> bool:
     """Return whether a message goes out as it is: within the limit of its kind, and one event once it is encrypted.
 
     An event without text, such as a hidden route, has nothing a sidecar could carry: only the event limit binds it.
@@ -318,10 +348,81 @@ def fits_one_event(client: nio.AsyncClient, room_id: str, content: dict[str, Any
     is_edit = is_edit_message(content)
     source_content = content["m.new_content"] if is_edit and "m.new_content" in content else content
     size_limit = EDIT_MESSAGE_SIZE_LIMIT if is_edit else _NORMAL_MESSAGE_LIMIT
-    delivery_size = _delivery_event_size_calculator(client, room_id=room_id, room_encrypted=room_encrypted)
+    delivery_size = _delivery_event_size_calculator(
+        client,
+        room_id=room_id,
+        room_encrypted=room_encrypted,
+        message_type=message_type,
+    )
     if "body" in source_content and calculate_event_size(content) > size_limit:
         return False
     return delivery_size(content) <= _MATRIX_EVENT_HARD_LIMIT
+
+
+def fit_silent_run_content(
+    content: dict[str, Any],
+    *,
+    fits_wire: Callable[[dict[str, Any]], bool] | None = None,
+) -> dict[str, Any]:
+    """Keep one audit under both budgets, preferring call identities to optional detail."""
+
+    def fits(candidate: dict[str, Any]) -> bool:
+        size = len(nio.Api.to_json(candidate).encode())
+        return size <= 48 * 1024 and (fits_wire is None or fits_wire(candidate))
+
+    if fits(content):
+        return content
+    fitted = deepcopy(content)
+    metadata = fitted[SILENT_SCHEDULE_RUN_CONTENT_KEY]
+    metadata["content_truncated"] = True
+    trace = fitted.get(TOOL_TRACE_CONTENT_KEY, {})
+    for field_name in ("result_preview", "args_preview"):
+        _trim_audit_trace_field(trace, field_name)
+        if fits(fitted):
+            return fitted
+
+    metadata.pop("prompt_preview", None)
+    if "description" in metadata:
+        metadata["description"] = metadata["description"][:40]
+    if fits(fitted):
+        return fitted
+    _trim_audit_trace_field(trace, "tool_call_id")
+    if not fits(fitted):
+        _limit_audit_trace(fitted, fits)
+    return fitted
+
+
+def _trim_audit_trace_field(trace: dict[str, Any], field_name: str) -> None:
+    """Remove optional detail without discarding the calls it describes."""
+    for entry in trace.get("events", ()):
+        if field_name in entry:
+            del entry[field_name]
+            entry["truncated"] = trace["content_truncated"] = True
+
+
+def _limit_audit_trace(content: dict[str, Any], fits: Callable[[dict[str, Any]], bool]) -> None:
+    """Keep the longest ordered prefix that still fits, or keep only the run metadata."""
+    metadata = content[SILENT_SCHEDULE_RUN_CONTENT_KEY]
+    metadata["truncated"] = True
+    trace = content.get(TOOL_TRACE_CONTENT_KEY, {})
+    trace["content_truncated"] = True
+    events = trace.get("events", [])
+    low, high = 0, len(events)
+    while low < high:
+        keep = (low + high + 1) // 2
+        trace["events"] = events[:keep]
+        if fits(content):
+            low = keep
+        else:
+            high = keep - 1
+    if low:
+        trace["events"] = events[:low]
+        return
+    content.pop(TOOL_TRACE_CONTENT_KEY, None)
+    if not fits(content):
+        metadata.pop("description", None)
+        if isinstance(ai_run := content.get(AI_RUN_METADATA_KEY), dict):
+            content[AI_RUN_METADATA_KEY] = {key: ai_run[key] for key in ("version", "status") if key in ai_run}
 
 
 def is_edit_message(content: dict[str, Any]) -> bool:
@@ -361,18 +462,25 @@ def should_send_oversized_nonterminal_streaming_edit(
     if not isinstance(source_content, dict) or not _is_nonterminal_stream_content(source_content):
         return True
 
-    event_size = calculate_event_size(edit_content)
-    if event_size <= EDIT_MESSAGE_SIZE_LIMIT:
-        return True
-    if REASONING_CONTENT_KEY in source_content:
-        # Reasoning is cut to fit an edit that is ordinary without it, so only the rest can make one oversized. An
-        # oversized edit carries a bounded part of it, which its size paces as the upload it is.
-        without_reasoning = {key: value for key, value in edit_content.items() if key != REASONING_CONTENT_KEY}
-        without_reasoning["m.new_content"] = {
+    has_reasoning = REASONING_CONTENT_KEY in source_content
+    measured_content = edit_content
+    if has_reasoning:
+        # Delivery cuts reasoning to fit an edit that is ordinary without it.
+        measured_content = {key: value for key, value in edit_content.items() if key != REASONING_CONTENT_KEY}
+        measured_content["m.new_content"] = {
             key: value for key, value in source_content.items() if key != REASONING_CONTENT_KEY
         }
-        if calculate_event_size(without_reasoning) <= EDIT_MESSAGE_SIZE_LIMIT:
-            return True
+    event_size = calculate_event_size(measured_content)
+    if event_size <= EDIT_MESSAGE_SIZE_LIMIT:
+        return True
+
+    key = (room_id, original_event_id)
+    now = monotonic()
+    _prune_expired_oversized_nonterminal_streaming_edit_rate_limits(now)
+    if key in _oversized_nonterminal_streaming_edit_next_allowed_at:
+        return False
+
+    if has_reasoning:
         reasoning = source_content[REASONING_CONTENT_KEY]
         text = reasoning.get("text") if isinstance(reasoning, dict) else None
         if isinstance(text, str) and len(text) > _PROGRESS_SIDECAR_REASONING_CHARACTERS:
@@ -383,14 +491,9 @@ def should_send_oversized_nonterminal_streaming_edit(
             if isinstance(segments, list):
                 end = utf16_length(kept)
                 reasoning["segments"] = [segment for segment in segments if segment["start"] < end]
-        without_reasoning["m.new_content"][REASONING_CONTENT_KEY] = reasoning
-        event_size = calculate_event_size(without_reasoning)
+        measured_content["m.new_content"][REASONING_CONTENT_KEY] = reasoning
+        event_size = calculate_event_size(measured_content)
 
-    key = (room_id, original_event_id)
-    now = monotonic()
-    _prune_expired_oversized_nonterminal_streaming_edit_rate_limits(now)
-    if key in _oversized_nonterminal_streaming_edit_next_allowed_at:
-        return False
     # Each allowed oversized edit uploads a fresh full-content sidecar, so the
     # wait grows with its size and bounds the average upload rate per stream.
     min_interval = max(

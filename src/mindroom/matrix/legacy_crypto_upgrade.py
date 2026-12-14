@@ -15,6 +15,8 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from pathlib import Path
 
+__all__ = ["retire_legacy_crypto_recovery"]
+
 logger = get_logger(__name__)
 
 _LEGACY_TRANSPORT_TABLES = ("pendingtimelineevents", "syncrecoverygaps", "syncrecoveryabandonedrooms", "synctokens")

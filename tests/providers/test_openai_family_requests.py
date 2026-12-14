@@ -10,25 +10,25 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
-from openai.types.chat import ChatCompletionChunk
-from openai.types.responses import Response, ResponseStreamEvent, ResponseUsage
+from openai.types.responses import Response, ResponseUsage
 from openai.types.responses.response_input_item_param import ResponseInputItemParam
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec
-from mindroom.approval.receipt import approval_receipt_hook, build_approval_receipt
+from mindroom.approval.receipt import _build_approval_receipt, approval_receipt_hook
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.attachments.media import attachment_records_to_media
 from mindroom.attachments.storage import AttachmentRecord
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.event_journal import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request, scope_history_messages
 from mindroom.history.types import HistoryScope
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, RequestOverrides, TurnCompleted
 from mindroom.llm.runs import RunRecord
 from mindroom.media_inputs import MediaInputs
@@ -42,9 +42,9 @@ from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.openai.responses_wire import (
     ResponsesStream,
+    _responses_input,
+    _responses_replay,
     conversation_digest,
-    responses_input,
-    responses_replay,
     responses_request_kwargs,
 )
 from mindroom.providers.openai.schema import strict_response_schema
@@ -126,9 +126,6 @@ def _response(output: list[dict[str, Any]], *, status: str = "completed") -> Res
     )
 
 
-_STREAM_EVENT = TypeAdapter(ResponseStreamEvent)
-
-
 def _streamed(
     response: Response,
     *,
@@ -145,7 +142,7 @@ def _streamed(
         conversation_digest=conversation_digest([]),
     )
     for event in responses_events(response.model_dump(mode="json", exclude_none=True)):
-        stream.add(_STREAM_EVENT.validate_python(event))
+        stream.add(event)
     assert stream.ended
     return stream.finish()
 
@@ -171,8 +168,8 @@ def _parsed(adapter: ResponsesAdapter, output: list[dict[str, Any]], **message: 
 
 
 def _input(messages: list[Message], *, store: bool | None = False, portable: bool = False, **kwargs: Any) -> list[Any]:  # noqa: ANN401
-    return responses_input(
-        responses_replay(
+    return _responses_input(
+        _responses_replay(
             messages,
             store=store,
             portable_replay=portable,
@@ -744,6 +741,7 @@ def _request(adapter: ResponsesAdapter, messages: list[Message], **request: Any)
         settings=adapter.settings,
         wire=adapter.wire,
         provider=adapter.identity.provider,
+        codex_home=adapter.settings.codex_home,
     )
     return {**kwargs.pop("extra_body", {}), **kwargs}
 
@@ -1125,7 +1123,7 @@ async def test_a_turn_after_an_approved_run_finished_continues_the_chain_it_left
     assert resumed["input"] == [
         {"type": "function_call_output", "call_id": "call_lookup", "output": "Found it"},
         # The receipt names the call by the ``call_id`` its result references.
-        {"role": "user", "content": build_approval_receipt((replace(approval, tool_call_id="call_lookup"),))},
+        {"role": "user", "content": _build_approval_receipt((replace(approval, tool_call_id="call_lookup"),))},
     ]
     assert later["previous_response_id"] == "resp_2"
     assert later["input"] == [{"role": "user", "content": "And the next one?"}]
@@ -1709,7 +1707,7 @@ def _chat_usage(adapter: ChatAdapter, usage: dict[str, Any]) -> MessageMetrics |
     report = {"x_groq": {"usage": usage}} if adapter.wire.route == "groq" else {"usage": usage}
     chunk = {"id": "chatcmpl_test", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": []}
     stream = ChatStream(adapter.wire)
-    stream.add(ChatCompletionChunk.model_validate({**chunk, **report}))
+    stream.add({**chunk, **report})
     stream.finish()
     return stream.parts.usage
 

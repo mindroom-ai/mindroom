@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom import interactive
 from mindroom import reply_lifecycle as rl
 from mindroom.ai_run_metadata import (
     build_ai_run_metadata_content,
@@ -28,44 +27,34 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.cold_cache import ColdCacheConfig
 from mindroom.config.models import ModelPricing
-from mindroom.constants import (
-    ACTING_REQUESTER_KEY,
-    AI_RUN_METADATA_KEY,
-    ATTACHMENT_IDS_KEY,
+from mindroom.constants import ACTING_REQUESTER_KEY, ATTACHMENT_IDS_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.delivery_gateway import FinalDeliveryRequest
+from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.event_journal.approval_calls import CallKey
+from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.interactive_models import InteractiveSelection
+from mindroom.llm.errors import STREAM_STALLED, ProviderUnavailable
+from mindroom.llm.provider import TextDelta
+from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.matrix_content_keys import (
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_ERROR,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
-    TURN_RESTRICTIONS_KEY,
 )
-from mindroom.delivery_gateway import FinalDeliveryRequest
-from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import (
-    ApprovalDecisionMetadata,
-    CallKey,
-    EventClass,
-    EventKind,
-    InboundEvent,
-)
-from mindroom.llm.errors import STREAM_STALLED, ProviderUnavailable
-from mindroom.llm.provider import TextDelta
-from mindroom.llm.runs import RunStatus
-from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.providers.identity import model_identity
-from mindroom.reply_presentation import (
-    AGENT_PLACEHOLDER,
-    TEAM_PLACEHOLDER,
-    NoteKind,
-    Presentation,
-    decode_presentation,
-)
+from mindroom.reply_lifecycle import NoteKind
+from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation, decode_presentation
 from mindroom.reply_scope import SpanHandle
 from mindroom.response_sources import Owned, ResponseSources
-from mindroom.streaming import send_streaming_response
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.streaming import StreamCompletion, send_streaming_response
 from mindroom.tool_system.events import FailedReply
 from mindroom.turn_model import resolve_turn_model
 from mindroom.turn_policy import ResponseAction
@@ -78,14 +67,9 @@ from mindroom.turn_restrictions import (
 )
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.budget_helpers import budget_monitor_with_spend
-from tests.conftest import (
-    make_ingress_facts,
-    make_matrix_client_mock,
-    runtime_paths_for,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.response_runner_helpers import _plain_request, _target
+from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for
 from tests.scripted_agent_helpers import raising
 from tests.streaming_helpers import FakeReplyRecords
 from tests.streaming_metadata_helpers import (
@@ -107,6 +91,9 @@ from tests.streaming_metadata_helpers import (
     streaming_metadata_config,
     visible_content,
 )
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import make_ingress_facts
+from tests.test_streaming_finalize import _delivery_gateway, _reply_span, _stream_request
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
@@ -114,7 +101,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.final_delivery import FinalDeliveryOutcome
     from mindroom.history.types import PreparedHistoryState
     from mindroom.reply_turn.request import ResponseRequest
@@ -237,15 +225,11 @@ def test_streaming_and_terminal_note_ai_run_metadata_helpers(tmp_path: Path) -> 
         AI_RUN_METADATA_KEY: {"version": 1, "status": "error", "model": expected_model, "error": sample_error},
     }
     full_error = build_ai_run_metadata_content(
+        record=RunRecord(run_id="run-1", model="gpt-primary", model_provider="OpenAI"),
         config=config,
         model_name="default",
-        run_id="run-1",
         session_id="sess-1",
         status=RunStatus.error,
-        model="gpt-primary",
-        model_provider="OpenAI",
-        prices={},
-        tool_count=0,
         error_info=sample_error,
     )
     assert full_error[AI_RUN_METADATA_KEY]["error"] == sample_error
@@ -256,8 +240,27 @@ def test_streaming_and_terminal_note_ai_run_metadata_helpers(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 
 
+async def _finish_stream(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    client: AsyncMock,
+    completion: StreamCompletion,
+    *,
+    model: dict[str, str] | None,
+    extra_content: dict[str, Any] | None = None,
+) -> None:
+    principal = journal_store.principal("code@alice")
+    gateway = _delivery_gateway(tmp_path, principal, client=client)
+    async with _reply_span(principal, placeholder_event_id=completion.event_id) as handle:
+        handle.reply_model = model
+        await gateway.deliver_final(replace(_stream_request(completion), extra_content=extra_content))
+
+
 @pytest.mark.asyncio
-async def test_streaming_initial_send_progress_switch_and_final_settled_metadata(tmp_path: Path) -> None:
+async def test_streaming_initial_send_progress_switch_and_final_settled_metadata(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
     """Initial send without placeholder and progress edits carry active_model; final uses settled metadata."""
     config = _config(tmp_path)
     config.defaults.streaming.update_interval = 0.0
@@ -299,7 +302,15 @@ async def test_streaming_initial_send_progress_switch_and_final_settled_metadata
         active_model=lambda: active_model[0],
         **records.hooks(),
     )
-    assert outcome.visible_body_state == "visible_body"
+    await _finish_stream(
+        tmp_path,
+        journal_store,
+        client,
+        outcome,
+        model=active_model[0],
+        extra_content=run_metadata_content,
+    )
+    assert outcome.acknowledged_visible_state == "visible_body"
     assert len(homeserver.writes) >= 3
 
     initial_write = homeserver.writes[0]
@@ -330,46 +341,44 @@ async def test_streaming_initial_send_progress_switch_and_final_settled_metadata
 
 
 @pytest.mark.asyncio
-async def test_streaming_final_snapshots_read_only_metadata_and_stamps_terminal_status(tmp_path: Path) -> None:
-    """Final edits snapshot a read-only mapping and stamp status when settled metadata omits it."""
+@pytest.mark.parametrize("prepared", [False, True], ids=["model-only", "prepared-context"])
+async def test_streaming_final_snapshots_read_only_metadata_and_stamps_terminal_status(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    prepared: bool,
+) -> None:
+    """Progress reads a read-only mapping; terminal delivery stamps status without mutating that metadata."""
     config = _config(tmp_path)
     config.defaults.streaming.update_interval = 0.0
     config.defaults.streaming.min_update_interval = 0.0
     config.defaults.streaming.max_idle = 0.0
     model = model_payload(config, "default")
+    context = {"prepared_context": {"tokens": 42}} if prepared else {}
+    extra_content = {AI_RUN_METADATA_KEY: {"version": 1, **context}} if prepared else {}
+    client = make_matrix_client_mock(user_id="@mindroom_general:localhost")
+    homeserver = _Homeserver()
+    client.room_send = AsyncMock(side_effect=homeserver.room_send)
 
-    for extra_content, expected_ai_run in [
-        (
-            {},
-            {"version": 1, "status": "completed", "model": model},
-        ),
-        (
-            {AI_RUN_METADATA_KEY: {"version": 1, "prepared_context": {"tokens": 42}}},
-            {"version": 1, "prepared_context": {"tokens": 42}, "model": model, "status": "completed"},
-        ),
-    ]:
-        client = make_matrix_client_mock(user_id="@mindroom_general:localhost")
-        homeserver = _Homeserver()
-        client.room_send = AsyncMock(side_effect=homeserver.room_send)
-        records = FakeReplyRecords()
+    async def chunks() -> AsyncIterator[str]:
+        yield "Done"
 
-        async def chunks() -> AsyncIterator[str]:
-            yield "Done"
-
-        await send_streaming_response(
-            client,
-            MessageTarget.resolve(_ROOM, None, None, room_mode=True),
-            config,
-            runtime_paths_for(config),
-            chunks(),
-            provenance=UNRESTRICTED_OUTPUT,
-            extra_content=MappingProxyType(extra_content),
-            active_model=lambda: model,
-            **records.hooks(),
-        )
-        final_write = homeserver.writes[-1]
-        assert _stream_status(final_write) == STREAM_STATUS_COMPLETED
-        assert _ai_run(final_write) == expected_ai_run
+    completion = await send_streaming_response(
+        client,
+        MessageTarget.resolve(_ROOM, None, None, room_mode=True),
+        config,
+        runtime_paths_for(config),
+        chunks(),
+        provenance=UNRESTRICTED_OUTPUT,
+        extra_content=MappingProxyType(extra_content),
+        active_model=lambda: model,
+        **FakeReplyRecords().hooks(),
+    )
+    await _finish_stream(tmp_path, journal_store, client, completion, model=model, extra_content=extra_content)
+    final_write = homeserver.writes[-1]
+    assert _stream_status(final_write) == STREAM_STATUS_COMPLETED
+    assert _ai_run(final_write) == {"version": 1, "status": "completed", "model": model, **context}
+    if prepared:
+        assert extra_content[AI_RUN_METADATA_KEY] == {"version": 1, **context}
 
 
 # ---------------------------------------------------------------------------
@@ -564,7 +573,7 @@ async def test_interactive_selection_acknowledgement_names_the_model_from_its_fi
         budget_monitor_with_spend(turn.bot.runtime_paths, {_REQUESTER: 15.0 if over_budget else 0.0}),
     )
     selections = turn.bot._interactive_selections
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question",
         question_text="Proceed?",
         selection_key="1",
@@ -767,7 +776,11 @@ async def test_mid_turn_switch_to_a_model_that_fails_to_build_reports_the_error_
         assert "status" not in (_ai_run(write) or {})
     assert "no provider installed for model 'large'" in str(_visible_content(writes[-1]).get("body", ""))
     assert _stream_status(writes[-1]) == STREAM_STATUS_COMPLETED
-    assert _ai_run(writes[-1]) == {
+    final_ai_run = _ai_run(writes[-1])
+    assert final_ai_run is not None
+    assert final_ai_run["prepared_context"]["tokens"] > 0
+    assert final_ai_run["compaction"]["reason"] == "missing_session"
+    assert {key: final_ai_run[key] for key in ("version", "status", "model", "error")} == {
         "version": 1,
         "status": "error",
         "model": model_payload(turn.bot.config, "large"),
@@ -1015,13 +1028,12 @@ async def test_terminal_notes_always_carry_terminal_ai_run_status(
         },
     }
 
-    # (c) Post-crash restart owed note (_flush_owed_write with write.handle=None)
+    # (c) Post-crash owed note via settle_reply_debt, without a live span handle.
     turn_owed = await _setup_turn(
         tmp_path / "owed",
         monkeypatch,
         scripts={"default": [answer("unused")]},
     )
-    gateway_owed = unwrap_extracted_collaborator(turn_owed.bot._delivery_gateway)
     request = _plain_request(_target())
     async with turn_owed.bot._reply_runtime.span_scope() as slot:
         handle = await turn_owed.bot._reply_runtime.claim(
@@ -1046,12 +1058,12 @@ async def test_terminal_notes_always_carry_terminal_ai_run_status(
         assert placeholder_id is not None
         reply_id = handle.reply_id
         span = handle.span
-    # Simulate a crash leaving an owed note on the reply, then flush with no running span handle (write.handle=None).
+    # Simulate a crash leaving an owed note on the reply.
     await turn_owed.bot.journal_principal().replies.update(
         reply_id,
         lambda current: rl.dispatch_failed(current, span, error_text="Crash before delivery", now_ns=time.time_ns()),
     )
-    await gateway_owed._flush_owed_write(reply_id)
+    assert await turn_owed.bot._delivery_gateway.settle_reply_debt(reply_id)
 
     owed_write = turn_owed.homeserver.writes[-1]
     assert _stream_status(owed_write) == STREAM_STATUS_ERROR
@@ -1695,6 +1707,7 @@ async def test_collected_failure_after_preparation_keeps_prepared_context_and_co
 @pytest.mark.parametrize("with_model", [True, False], ids=["with-model", "without-model"])
 async def test_streaming_response_failed_reply_chunk_sets_error_ai_run_status(
     tmp_path: Path,
+    journal_store: EventJournalStore,
     *,
     with_model: bool,
 ) -> None:
@@ -1718,7 +1731,7 @@ async def test_streaming_response_failed_reply_chunk_sets_error_ai_run_status(
         yield FailedReply("\n\n[general] ⚠️ Error: prep failed", RuntimeError("prep failed"))
         await asyncio.sleep(0.02)
 
-    await send_streaming_response(
+    completion = await send_streaming_response(
         client,
         MessageTarget.resolve(_ROOM, None, None, room_mode=True),
         config,
@@ -1728,6 +1741,14 @@ async def test_streaming_response_failed_reply_chunk_sets_error_ai_run_status(
         extra_content=run_metadata_content,
         active_model=(lambda: model) if with_model else None,
         **records.hooks(),
+    )
+    await _finish_stream(
+        tmp_path,
+        journal_store,
+        client,
+        completion,
+        model=model,
+        extra_content=run_metadata_content,
     )
     writes = homeserver.writes
     expected: dict[str, Any] = {
@@ -1797,7 +1818,10 @@ async def test_full_run_stream_stalled_emits_structured_ai_run_error_and_omits_a
 
 
 @pytest.mark.asyncio
-async def test_streaming_response_failed_reply_without_extra_content_populates_ai_run_error(tmp_path: Path) -> None:
+async def test_streaming_response_failed_reply_without_extra_content_populates_ai_run_error(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
     """A FailedReply stream with no caller metadata collector still emits terminal ai_run.error on its final write."""
     config = _config(tmp_path)
     config.defaults.streaming.update_interval = 0.0
@@ -1823,7 +1847,7 @@ async def test_streaming_response_failed_reply_without_extra_content_populates_a
             stall,
         )
 
-    await send_streaming_response(
+    completion = await send_streaming_response(
         client,
         MessageTarget.resolve(_ROOM, None, None, room_mode=True),
         config,
@@ -1835,6 +1859,13 @@ async def test_streaming_response_failed_reply_without_extra_content_populates_a
         **records.hooks(),
     )
 
+    await _finish_stream(
+        tmp_path,
+        journal_store,
+        client,
+        completion,
+        model=model,
+    )
     writes = homeserver.writes
     assert _ai_run(writes[-1]) == {
         "version": 1,
@@ -1857,7 +1888,10 @@ async def test_streaming_response_failed_reply_without_extra_content_populates_a
 
 
 @pytest.mark.asyncio
-async def test_streaming_response_empty_failed_reply_omits_error_fallback(tmp_path: Path) -> None:
+async def test_streaming_response_empty_failed_reply_omits_error_fallback(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
     """An empty FailedReply omits io.mindroom.ai_run.error.fallback instead of synthesizing plain_text."""
     config = _config(tmp_path)
     config.defaults.streaming.update_interval = 0.0
@@ -1880,7 +1914,7 @@ async def test_streaming_response_empty_failed_reply_omits_error_fallback(tmp_pa
         await asyncio.sleep(0.02)
         yield FailedReply("", stall)
 
-    await send_streaming_response(
+    completion = await send_streaming_response(
         client,
         MessageTarget.resolve(_ROOM, None, None, room_mode=True),
         config,
@@ -1892,6 +1926,13 @@ async def test_streaming_response_empty_failed_reply_omits_error_fallback(tmp_pa
         **records.hooks(),
     )
 
+    await _finish_stream(
+        tmp_path,
+        journal_store,
+        client,
+        completion,
+        model=model,
+    )
     writes = homeserver.writes
     assert _visible_content(writes[-1]).get("body") == "Partial answer."
     assert _ai_run(writes[-1]) == {
@@ -2012,7 +2053,6 @@ async def test_delivery_gateway_error_notes_override_fallback_with_rendered_note
 
     # (b) Owed NoteKind.ERROR overrides stale fallback with the rendered owed note text.
     turn_owed = await _setup_turn(tmp_path / "owed", monkeypatch, scripts={"default": [answer("unused")]})
-    gateway_owed = unwrap_extracted_collaborator(turn_owed.bot._delivery_gateway)
     request = _plain_request(_target())
     async with turn_owed.bot._reply_runtime.span_scope() as slot:
         handle = await turn_owed.bot._reply_runtime.claim(
@@ -2044,7 +2084,7 @@ async def test_delivery_gateway_error_notes_override_fallback_with_rendered_note
             now_ns=time.time_ns(),
         ),
     )
-    await gateway_owed._flush_owed_write(reply_id)
+    assert await turn_owed.bot._delivery_gateway.settle_reply_debt(reply_id)
     owed_write = turn_owed.homeserver.writes[-1]
     assert _visible_content(owed_write).get("body") == "Rendered owed error note."
     assert (_ai_run(owed_write) or {})["error"] == {**stale_error, "fallback": "Rendered owed error note."}

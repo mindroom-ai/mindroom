@@ -17,6 +17,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.claude_agent import ClaudeAgentTools
 
+__all__ = ["claude_agent_tools"]
+
 
 @register_tool_with_metadata(
     name="claude_agent",

@@ -28,6 +28,7 @@ from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
     ToolOutcome,
     normalize_output_path_argument,
+    observe_raw_tool_result,
     read_tool_value,
 )
 from mindroom.workspaces import resolve_relative_path_within_root_preserving_leaf
@@ -37,6 +38,29 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.tool_function import ToolFunction
+
+__all__ = [
+    "ToolOutputFileHandled",
+    "ToolOutputFilePolicy",
+    "ToolOutputFileRequest",
+    "active_tool_output_file_request",
+    "current_tool_output_file_request",
+    "current_tool_workdir",
+    "finalize_tool_output_file",
+    "finalize_tool_output_file_async",
+    "output_delivery_succeeded",
+    "output_error_receipt",
+    "prepare_tool_output_file",
+    "publish_output_stream",
+    "saved_output_envelope",
+    "saved_tool_output_receipt",
+    "tool_workdir",
+    "validate_output_path",
+    "validate_output_path_syntax",
+    "with_optional_output_path",
+    "with_output_files",
+    "write_bytes_to_output_path",
+]
 
 logger = get_logger(__name__)
 
@@ -48,7 +72,10 @@ _AUTO_SAVE_ROOT = "mindroom_tool_outputs"
 _AUTO_SAVE_NAME = re.compile(
     r"(?:[A-Za-z0-9_-]{1,80}-auto-[0-9a-f]{32}\.(?:txt|json|bin)|shell-spill-[0-9a-f]{32}\.txt)",
 )
-_AUTO_SAVE_READ_HINT = "Do not read this whole file into the conversation. If you can access it, inspect only the lines or fields you need."
+_AUTO_SAVE_READ_HINT = (
+    "Do not read this whole file into the conversation. If you have file or shell tools that can access it, "
+    "inspect only the lines or fields you need (sandboxed code execution cannot open host files directly)."
+)
 _TEXT_FALLBACK_HEADER = (
     "MindRoom tool output serialized with text fallback because the result was not JSON-normalizable.\n\n"
 )
@@ -246,12 +273,18 @@ def saved_output_envelope(result: object) -> dict[str, object] | None:
     return None
 
 
+def output_delivery_succeeded(result: object, finalized: object) -> bool:
+    """Whether a finalizer kept the original result or replaced it with a saved-file receipt."""
+    saved = finalized.saved_output if isinstance(finalized, ToolOutcome) else saved_output_envelope(finalized)
+    return finalized is result or saved is not None
+
+
 def output_error_receipt(error: str, metadata: Mapping[str, object] | None = None) -> dict[str, object]:
     """Return the canonical envelope for a refused or unsuccessful publication."""
     return {"mindroom_tool_output": {**(metadata or {}), "status": "error", "error": error}}
 
 
-def _with_optional_output_path(parameters: Mapping[str, Any], *, tools_use_workdir: bool = False) -> dict[str, Any]:
+def with_optional_output_path(parameters: Mapping[str, Any], *, tools_use_workdir: bool = False) -> dict[str, Any]:
     """Return a copy of ``parameters`` offering MindRoom's reserved output-path argument as its last, optional property.
 
     With ``tools_use_workdir``, the path is described as relative to the saved tool outputs, where such a policy puts it.
@@ -580,8 +613,11 @@ def _publish_serialized(
     *,
     tail_preview: str | None = None,
 ) -> object:
+    # Enforce the size limit before attempting a write: a policy refusal is not a publication failure.
+    if request.path is None and (size := len(serialized.payload)) > request.policy.max_bytes:
+        return output_error_receipt(_output_size_error(size, request.policy.max_bytes, auto_save=True))
     try:
-        return publish_output_stream(
+        published = publish_output_stream(
             request.policy,
             request.tool_name,
             serialized.payload,
@@ -594,7 +630,11 @@ def _publish_serialized(
         if request.path is not None:
             raise
         logger.warning("tool_output_auto_save_write_failed", error_type=type(exc).__name__)
-        return original
+    else:
+        if request.path is not None or saved_output_envelope(published) is not None:
+            return published
+        logger.warning("tool_output_auto_save_write_failed", error_type="ErrorReceipt")
+    return original
 
 
 def prepare_tool_output_file(
@@ -638,6 +678,8 @@ def finalize_tool_output_file(
     """Apply the shared explicit redirect or large-result policy after execution."""
     if isinstance(result, ToolOutputFileHandled):
         return result.result
+    if isinstance(result, ToolOutcome) and result.keep_output_inline:
+        return result
     if request.path is not None and _skips_explicit_output_redirect(result):
         request = replace(request, path=None)
     serialized = (
@@ -653,10 +695,12 @@ def finalize_tool_output_file(
     return _wrap_finalized_outcome(result, finalized)
 
 
-async def _finalize_tool_output_file_async(request: ToolOutputFileRequest, result: object) -> object:
+async def finalize_tool_output_file_async(request: ToolOutputFileRequest, result: object) -> object:
     """Apply explicit redirect or large-result auto-save off the event-loop thread."""
     if isinstance(result, ToolOutputFileHandled):
         return result.result
+    if isinstance(result, ToolOutcome) and result.keep_output_inline:
+        return result
     if request.path is not None:
         return await asyncio.to_thread(finalize_tool_output_file, request, result)
     if (serialized := _auto_save_payload(result, request.policy)) is None:
@@ -676,25 +720,28 @@ def with_output_files(function: ToolFunction, policy: ToolOutputFilePolicy) -> T
     argument itself, by its entrypoint or its schema, stays as it is too. So does a function that can stop the run
     (``controls_run``): its result answers the run, and a saved one would be a receipt that no longer stops it.
     """
-    parameters = inspect.signature(function.entrypoint).parameters
+    entry_parameters = inspect.signature(function.entrypoint).parameters
     properties = function.parameters.get("properties")
     if function.strict or function.controls_run:
         return function
-    if OUTPUT_PATH_ARGUMENT in parameters or (isinstance(properties, Mapping) and OUTPUT_PATH_ARGUMENT in properties):
+    if OUTPUT_PATH_ARGUMENT in entry_parameters or (
+        isinstance(properties, Mapping) and OUTPUT_PATH_ARGUMENT in properties
+    ):
         logger.debug(
             "tool_output_path_argument_collision",
             function_name=function.name,
             argument_name=OUTPUT_PATH_ARGUMENT,
         )
         return function
-    entrypoint = _handling_output_files(function.entrypoint, policy, tool_name=function.name)
-    if not function.offer_output_path:
-        return replace(function, strict=False, entrypoint=entrypoint)
+    parameters = function.parameters
+    if function.offer_output_path:
+        parameters = with_optional_output_path(parameters, tools_use_workdir=policy.tools_use_workdir)
     return replace(
         function,
-        parameters=_with_optional_output_path(function.parameters, tools_use_workdir=policy.tools_use_workdir),
+        parameters=parameters,
         strict=False,
-        entrypoint=entrypoint,
+        entrypoint=_handling_output_files(function.entrypoint, policy, tool_name=function.name),
+        output_file_policy=policy,
     )
 
 
@@ -728,10 +775,13 @@ def _handling_output_files(
                 request = prepared
             token = _active_output_request.set(request)
             try:
-                result = await async_entrypoint(*args, **kwargs)
+                with observe_raw_tool_result(None) as observe:
+                    result = await async_entrypoint(*args, **kwargs)
+                if observe is not None and not isinstance(result, ToolOutputFileHandled):
+                    observe(result)
             finally:
                 _active_output_request.reset(token)
-            return await _finalize_tool_output_file_async(request, result)
+            return await finalize_tool_output_file_async(request, result)
 
         return async_wrapper
 
@@ -742,7 +792,10 @@ def _handling_output_files(
             return request
         token = _active_output_request.set(request)
         try:
-            result = entrypoint(*args, **kwargs)
+            with observe_raw_tool_result(None) as observe:
+                result = entrypoint(*args, **kwargs)
+            if observe is not None and not isinstance(result, ToolOutputFileHandled):
+                observe(result)
         finally:
             _active_output_request.reset(token)
         return finalize_tool_output_file(request, result)

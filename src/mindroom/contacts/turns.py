@@ -17,7 +17,7 @@ from mindroom.contacts.parties import agent_party, party_matrix_ids, party_refer
 from mindroom.contacts.policy import NO_CONTACT_RULES, effective_rules
 from mindroom.contacts.store import agent_contacts, contact_room_ids, is_contact_room, read_contacts
 from mindroom.entity_resolution import current_entity_id, entity_identity_registry
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.session_ids import session_in_room
 from mindroom.tool_system.plugins import config_plugins
@@ -29,9 +29,22 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactParty, ContactRecord, SideName
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.tool_system.registry import ToolRegistry
 
+__all__ = [
+    "CONTACT_ACCEPTANCE_HOOK_PREFIX",
+    "contact_admission",
+    "contact_counterparty_agent",
+    "contact_kickoff_item",
+    "contact_room",
+    "contact_session_check",
+    "contact_tool_choices",
+    "contact_turn_instructions",
+    "contact_turn_tools",
+    "is_active_remote_agent_in_room",
+    "unmentioned_message_answerer",
+]
 
 CONTACT_ACCEPTANCE_HOOK_PREFIX = "native:contacts:"
 
@@ -74,11 +87,29 @@ def contact_room(
     return None
 
 
+def is_active_remote_agent_in_room(config: Config, runtime_paths: RuntimePaths, room_id: str, sender_id: str) -> bool:
+    """Match the physical sender to an active federated contact with a local party that still has contacts."""
+    try:
+        contacts = read_contacts(runtime_paths).contacts
+    except (OSError, ValueError):
+        return False
+    return any(
+        remote.kind == "remote_agent"
+        and remote.id == sender_id
+        and local.kind == "agent"
+        and agent_party(config, local.id) is not None
+        for record in contacts
+        if record.room_id == room_id and record.status == "active"
+        for remote, local in ((record.requester, record.target), (record.target, record.requester))
+    )
+
+
 @dataclass(frozen=True)
 class _ContactAdmission:
     """The owner a turn in a contact room runs as, or None when nobody may start it."""
 
     requester_id: str | None
+    remote_agent_id: str | None = None
 
 
 def contact_admission(
@@ -115,9 +146,14 @@ def contact_admission(
     if record.status != "active":
         return _ContactAdmission(None)
     owner = record.party(side).owner
-    allowed = party_matrix_ids(record.counterparty(side), runtime_paths) | {owner}
+    other = record.counterparty(side)
+    allowed = party_matrix_ids(other, runtime_paths) | {owner}
     resolved = {resolve_human_requester_alias(sender_id, config, runtime_paths) for sender_id in sender_ids}
-    return _ContactAdmission(owner if not allowed.isdisjoint(resolved) else None)
+    admitted = not allowed.isdisjoint(resolved)
+    return _ContactAdmission(
+        owner if admitted else None,
+        other.id if admitted and other.kind == "remote_agent" else None,
+    )
 
 
 def contact_session_check(config: Config, runtime_paths: RuntimePaths, agent_name: str) -> Callable[[str], bool]:

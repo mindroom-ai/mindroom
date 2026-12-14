@@ -33,6 +33,7 @@ from mindroom.matrix.state_failures import (
     response_http_status,
     state_failure,
 )
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 
 if TYPE_CHECKING:
@@ -429,17 +430,21 @@ def _with_room_admin_power_levels(
 ) -> dict[str, Any]:
     """Return power-level content with users promoted to room admin, never lowering anyone.
 
-    Privileged creators already have unlimited power, and listing them would be rejected.
+    Use effective power so admins who inherit it need no override. Privileged creators
+    already have unlimited power, and listing them would be rejected.
     """
-    next_content = dict(power_levels_content)
+    promotions = {
+        user_id: ROOM_ADMIN_POWER_LEVEL
+        for user_id in sorted(set(user_ids))
+        if user_power_level(power_levels_content, user_id, creators) < ROOM_ADMIN_POWER_LEVEL
+    }
+    if not promotions:
+        return power_levels_content
     existing_users = power_levels_content.get("users")
-    next_users = dict(existing_users) if isinstance(existing_users, dict) else {}
-    for user_id in sorted(set(user_ids) - creators):
-        current_level = next_users.get(user_id)
-        if not isinstance(current_level, int) or current_level < ROOM_ADMIN_POWER_LEVEL:
-            next_users[user_id] = ROOM_ADMIN_POWER_LEVEL
-    next_content["users"] = next_users
-    return next_content
+    return {
+        **power_levels_content,
+        "users": {**(existing_users if isinstance(existing_users, dict) else {}), **promotions},
+    }
 
 
 async def room_admin_power_user(  # noqa: PLR0911 - each unsafe Matrix state is a separate fail-closed exit
@@ -789,19 +794,32 @@ async def add_room_to_space(
     room_id: str,
     via_server_name: str,
     *,
-    suggested: bool = True,
     snapshot: RoomStateSnapshot | None = None,
+    personal_room: bool = False,
+    write_allowed: Callable[[], bool] | None = None,
 ) -> bool:
-    """Ensure a room is linked as a child of a root Space."""
+    """Reconcile a managed Space link or create a non-suggested personal link without replacing valid state."""
     desired_content = {
         "via": [via_server_name],
-        "suggested": suggested,
+        "suggested": not personal_room,
     }
 
     current_response = await read_state_event(client, space_id, "m.space.child", room_id, snapshot=snapshot)
-    if isinstance(current_response, nio.RoomGetStateEventResponse) and current_response.content == desired_content:
-        logger.debug("Room already linked under root space", space_id=space_id, room_id=room_id)
-        return True
+    if isinstance(current_response, nio.RoomGetStateEventResponse):
+        via = current_response.content.get("via")
+        if current_response.content == desired_content or (
+            personal_room
+            and isinstance(via, list)
+            and via
+            and all(isinstance(server, str) and server for server in via)
+        ):
+            logger.debug("Room already linked under root space", space_id=space_id, room_id=room_id)
+            return True
+    elif personal_room and state_failure(current_response) is not StateFailure.MISSING:
+        return False
+
+    if write_allowed is not None and not write_allowed():
+        return False
 
     response = await client.room_put_state(
         room_id=space_id,
@@ -924,7 +942,7 @@ async def get_room_name(client: nio.AsyncClient, room_id: str) -> str:
     if isinstance(response, nio.RoomGetStateEventResponse) and response.content.get("name"):
         return str(response.content["name"])
 
-    response = await client.room_get_state(room_id)
+    response = await read_filtered_room_state(client, room_id, ("m.room.name", "m.room.member"))
     if not isinstance(response, nio.RoomGetStateResponse):
         return "Unnamed Room"
 

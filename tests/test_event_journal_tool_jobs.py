@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import time
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING
@@ -11,19 +14,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from mindroom.event_journal import (
-    JOB_ENDED_REASON,
-    ApprovalCardReservation,
-    BackgroundApprovalDecision,
-    CallKey,
-    DeliveryStage,
-    ToolJobExistsError,
-    ToolJobOwnershipLostError,
-    ToolJobSnapshotUpdate,
-    tool_job_run_id,
-)
 from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
+from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, CallKey, tool_job_run_id
+from mindroom.event_journal.approval_cards import ApprovalCardReservation
 from mindroom.event_journal.schema import TOOL_JOB_METADATA_COLUMNS
+from mindroom.event_journal.store import ToolJobStore
+from mindroom.event_journal.tool_jobs import ToolJobExistsError, ToolJobSnapshotUpdate, _ToolJobOwnershipLostError
+from mindroom.event_journal.write_queue import CLOSED_MESSAGE
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_jobs.runtime import ToolJobRuntime
 from tests.approval_card_helpers import pending_card, terminal_edit
 from tests.journal_helpers import PlanRecorder, sqlite_plan_database
@@ -32,8 +30,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.store import EventJournalStore
 
 
 @pytest.mark.asyncio
@@ -81,7 +79,7 @@ async def test_a_newer_runtime_fences_the_older_one(journal_database: Callable[[
         older.save("job", '{"status": "completed"}', '{"value": "late"}', approval_end_reason=JOB_ENDED_REASON),
         older.delete("job"),
     ):
-        with pytest.raises(ToolJobOwnershipLostError):
+        with pytest.raises(_ToolJobOwnershipLostError):
             await write
     assert [(job.job_id, job.job_json) for job in await newer.load_all()] == [("job", '{"status": "running"}')]
     assert await newer.load_payload("job") is None
@@ -92,7 +90,7 @@ async def test_a_newer_runtime_fences_the_older_one(journal_database: Callable[[
 @pytest.mark.asyncio
 async def test_writes_need_ownership(journal_store: EventJournalStore) -> None:
     """A runtime that never took ownership cannot write."""
-    with pytest.raises(ToolJobOwnershipLostError, match=r"Another tool job runtime took over this journal\."):
+    with pytest.raises(_ToolJobOwnershipLostError, match=r"Another tool job runtime took over this journal\."):
         await journal_store.tool_jobs("unowned").accept("job", "{}")
 
 
@@ -189,7 +187,7 @@ async def test_save_many_updates_atomically_respects_ownership_and_denies_ended_
         ToolJobSnapshotUpdate("job-a", '{"status": "completed", "consumed": true}', '{"value": "a"}', JOB_ENDED_REASON),
         ToolJobSnapshotUpdate("job-b", '{"status": "awaiting_approval"}', None, None),
     )
-    with pytest.raises(ToolJobOwnershipLostError):
+    with pytest.raises(_ToolJobOwnershipLostError):
         await older.save_many(updates)
     assert [(job.job_id, job.job_json) for job in await newer.load_all()] == [
         ("job-a", '{"status": "running"}'),
@@ -231,6 +229,103 @@ def _legacy_row(job_id: str, **overrides: object) -> tuple[str, str]:
         **overrides,
     }
     return job_id, json.dumps(payload)
+
+
+@pytest.mark.asyncio
+async def test_private_memory_store_owns_and_updates_its_jobs_atomically() -> None:
+    """In-memory jobs honor ownership, preserve payloads and roll back a failed batch."""
+    job_id, completed = _legacy_row("job")
+    async with ToolJobStore.private_memory("owner") as store:
+        with pytest.raises(_ToolJobOwnershipLostError):
+            await store.accept(job_id, "{}")
+        await store.take_ownership()
+        await store.require_ownership()
+        await store.accept(job_id, '{"status": "running"}')
+        with pytest.raises(ToolJobExistsError):
+            await store.accept(job_id, completed)
+
+        await store.save(job_id, completed, '"first"', approval_end_reason=JOB_ENDED_REASON)
+        await store.save(job_id, completed, approval_end_reason=None)
+        assert await store.load_payload(job_id) == '"first"'
+        await store.save(job_id, completed, '"updated"', approval_end_reason=None)
+        with pytest.raises(UnicodeEncodeError):
+            await store.save_many(
+                (
+                    ToolJobSnapshotUpdate(job_id, "{}", '"rolled back"', None),
+                    ToolJobSnapshotUpdate(job_id, completed, "\ud800", None),
+                ),
+            )
+        assert await store.load_payload(job_id) == '"updated"'
+        [listed] = await store.load_listable(recipient="code", room_id="!hot:test", session_id="session")
+        assert (listed.job_id, listed.job_json) == (job_id, completed)
+        await store.delete(job_id)
+        assert await store.load_all() == ()
+        assert await store.load_payload(job_id) is None
+
+
+@pytest.mark.asyncio
+async def test_private_memory_stores_do_not_share_jobs_or_ownership() -> None:
+    """The same job ID can be accepted independently by two live stores."""
+    async with ToolJobStore.private_memory("first") as first, ToolJobStore.private_memory("second") as second:
+        await first.take_ownership()
+        await first.accept("job", '{"status": "running"}')
+        assert await second.load_all() == ()
+        await second.take_ownership()
+        await second.accept("job", '{"status": "completed"}')
+        await first.require_ownership()
+        assert [job.job_json for job in await first.load_all()] == ['{"status": "running"}']
+        assert [job.job_json for job in await second.load_all()] == ['{"status": "completed"}']
+
+
+@pytest.mark.asyncio
+async def test_private_memory_close_drains_serial_reads_and_writes() -> None:
+    """A blocked read holds the worker while a write and a read queue; close drains all three."""
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def held_read(tx: Transaction) -> None:
+        event_journal_tool_jobs.accept(tx, "owner", "discarded", "{}")
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+
+    async with AsyncExitStack() as stack:
+        store = await stack.enter_async_context(ToolJobStore.private_memory("owner"))
+        await store.take_ownership()
+        backend = store._backend
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(backend.read(held_read))
+            try:
+                async with asyncio.timeout(5):
+                    await entered.wait()
+                tasks.create_task(store.accept("kept", "{}"))
+                queued_read = tasks.create_task(store.load_all())
+                closing = tasks.create_task(stack.aclose())
+                await asyncio.sleep(0)  # Let the queued transactions and close register in order.
+                assert not closing.done()
+                assert not queued_read.done()
+                for transact in (backend.read, backend.write):
+                    with pytest.raises(RuntimeError, match=CLOSED_MESSAGE):
+                        await transact(lambda _: None)
+            finally:
+                release.set()
+        assert [job.job_id for job in queued_read.result()] == ["kept"]
+        for transact in (backend.read, backend.write):
+            with pytest.raises(RuntimeError, match=CLOSED_MESSAGE):
+                await transact(lambda _: None)
+
+
+@pytest.mark.asyncio
+async def test_load_cold_ids_filters_by_length_and_includes_inline_jobs(journal_store: EventJournalStore) -> None:
+    """The recovery projection includes cold legacy keys even if their results were returned inline."""
+    jobs = journal_store.tool_jobs("owner")
+    await jobs.take_ownership()
+    legacy_inline, legacy_detached = "a" * 64, "b" * 64
+    await jobs.accept(*_legacy_row("c" * 16))
+    await jobs.accept(*_legacy_row("d" * 64, consumed=False))
+    assert await jobs.load_cold_ids(length=64) == set()
+    await jobs.accept(*_legacy_row(legacy_inline, returned_inline=True))
+    await jobs.accept(*_legacy_row(legacy_detached))
+    assert await jobs.load_cold_ids(length=64) == {legacy_inline, legacy_detached}
 
 
 def _create_legacy_tool_jobs_table(tx: Transaction) -> None:
@@ -480,14 +575,15 @@ def test_tool_jobs_cold_queries_use_targeted_indexes_without_stat1(tmp_path: Pat
     """Every targeted tool_jobs query uses its index on an un-ANALYZEd SQLite journal, and prefix bounds are exact."""
     ej = event_journal_tool_jobs
     now = datetime(2026, 11, 27, 12, 0, tzinfo=UTC)
-    pk_idx = "USING INDEX sqlite_autoindex_tool_jobs_1"
+    pk_idx = "sqlite_autoindex_tool_jobs_1"
     cases: tuple[tuple[str, Callable[[Transaction], object], str, int], ...] = (
-        ("load_startup", ej.load_startup, "USING INDEX tool_jobs_startup", 1),
-        ("load_ended_rooms", ej.load_ended_rooms, "USING INDEX tool_jobs_ended_rooms", 1),
+        ("load_startup", ej.load_startup, "tool_jobs_startup", 1),
+        ("load_cold_ids", partial(ej.load_cold_ids, length=64), "tool_jobs_expiry", 1),
+        ("load_ended_rooms", ej.load_ended_rooms, "tool_jobs_ended_rooms", 1),
         (
             "list_room",
             lambda tx: ej.load_listable(tx, recipient="agent", room_id="!r:test", session_id="session", limit=20),
-            "USING INDEX tool_jobs_list_session",
+            "tool_jobs_list_session",
             1,
         ),
         (
@@ -501,7 +597,7 @@ def test_tool_jobs_cold_queries_use_targeted_indexes_without_stat1(tmp_path: Pat
                 after_updated_at_us=1,
                 after_job_id="a",
             ),
-            "USING INDEX tool_jobs_list_session",
+            "tool_jobs_list_session",
             1,
         ),
         (
@@ -511,11 +607,11 @@ def test_tool_jobs_cold_queries_use_targeted_indexes_without_stat1(tmp_path: Pat
                 inline_before=now - timedelta(days=1),
                 ended_before=now - timedelta(days=30),
             ),
-            "USING INDEX tool_jobs_expiry",
+            "tool_jobs_expiry",
             2,
         ),
-        ("deleg", lambda tx: ej.load_by_delegation_ids(tx, ("d-5", "d-10")), "USING INDEX tool_jobs_delegation", 1),
-        ("prefix", lambda tx: ej.load_by_prefix(tx, "abcdef01"), "USING INDEX tool_jobs_prefix", 1),
+        ("deleg", lambda tx: ej.load_by_delegation_ids(tx, ("d-5", "d-10")), "tool_jobs_delegation", 1),
+        ("prefix", lambda tx: ej.load_by_prefix(tx, "abcdef01"), "tool_jobs_prefix", 1),
         ("by_id", lambda tx: ej.load_by_id(tx, "abcdef010001"), pk_idx, 1),
         ("by_id_cold", lambda tx: ej.load_by_id(tx, "abcdef010001", cold_only=True), pk_idx, 1),
         ("backfill", lambda tx: tx.fetchall(ej._BACKFILL_NEXT_PAGE_SQL, ("abcdef010001", 10)), pk_idx, 1),
@@ -527,7 +623,11 @@ def test_tool_jobs_cold_queries_use_targeted_indexes_without_stat1(tmp_path: Pat
         for name, query, expected_index, expected_count in cases:
             captured = recorder.record(query)
             assert len(captured) == expected_count, (name, captured)
-            assert all(expected_index in plan and "USE TEMP B-TREE" not in plan for plan in captured), (name, captured)
+            assert all(
+                f"USING INDEX {expected_index}" in plan or f"USING COVERING INDEX {expected_index}" in plan
+                for plan in captured
+            ), (name, captured)
+            assert all("USE TEMP B-TREE" not in plan for plan in captured), (name, captured)
             if name == "list_null":
                 assert "updated_at_us<?" in captured[0]
 

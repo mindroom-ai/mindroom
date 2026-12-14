@@ -19,72 +19,66 @@ from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.constants import (
-    COMPACTIONS_CONTENT_KEY,
-    STREAM_STATUS_APPROVAL_PENDING,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_STREAMING,
-    TURN_RESTRICTIONS_KEY,
-)
+from mindroom.config.models import ModelConfig
+from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import (
-    ApprovalFailure,
-    DeliveryStage,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-    approval_signals,
-)
+from mindroom.event_journal import approval_signals
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.approval_signals import PausedReply
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.replies import ReplyStore
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.storage import new_scope_session, read_scope_state
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookRegistry, ToolBeforeCallContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
-from mindroom.reply_lifecycle import ApprovalFailureKind
-from mindroom.reply_presentation import (
-    NoteKind,
-    Segment,
-    decode_presentation,
-    encode_presentation,
-    note_segment,
-    render_body,
+from mindroom.matrix_content_keys import (
+    COMPACTIONS_CONTENT_KEY,
+    STREAM_STATUS_APPROVAL_PENDING,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
 )
+from mindroom.memory.contracts import MemoryExposure
+from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.reply_presentation import Segment, decode_presentation, encode_presentation, note_segment, render_body
 from mindroom.reply_scope import current_span
 from mindroom.response_sources import Unclaimed, UnclaimedReason
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt, ResponsePausedForApproval
-from mindroom.streaming import StreamingResponse
+from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
+from mindroom.streaming import _StreamingResponse
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     StructuredStreamChunk,
     ToolTraceEntry,
     message_tool_trace,
 )
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
+from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY
 from tests.agent_tool_helpers import tool_policy
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    initialize_approval_store_for_test,
-    install_model_providers,
-    message_origin,
-    patch_response_runner_module,
-    publish_hook_plugin,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import ScriptedModel, calls, tool_call
 from tests.history_helpers import seed_pending_idle_compaction
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
 from tests.streaming_metadata_helpers import stream_status, visible_content
+from tests.support.approvals import initialize_approval_store_for_test
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.plugins import publish_hook_plugin
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import message_origin
+from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.test_reply_records_turns import (
     _admit_edit,
+    _answer,
     _coalesced_turn,
     _FlakyHomeserver,
     _model_stream,
@@ -101,8 +95,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import MatrixDelivery
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.hooks.context import ToolBeforeCallContext
     from mindroom.message_target import MessageTarget
     from mindroom.reply_presentation import Presentation
     from mindroom.reply_turn.request import ResponseRequest
@@ -255,6 +250,44 @@ async def test_an_approved_resume_completes_the_reply_it_paused(tmp_path: Path) 
         assert await bot.journal_principal().approvals.approval_continuation_for_source("$event") is None
         assert not await bot._reply_runtime.store.is_pending("$event")
         assert _sent_bodies(bot) == ["Thinking...", "Reading document", "Approved answer."]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_an_empty_model_budget_stop_completes_the_approved_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+) -> None:
+    """A resumed turn with hidden tool calls and no prose ends the paused reply with the budget notice."""
+    async with _approval_bot(tmp_path, requires_human=False) as bot:
+        agent = bot.config.agents[bot.agent_name]
+        agent.tools = ["calculator", "thread_model", "sleep"]
+        agent.max_model_calls_per_turn = 3
+        bot.config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+        bot.config.background_tool_jobs.enabled = False
+        bot.config.tool_approval = ToolApprovalConfig(
+            rules=[ApprovalRuleConfig(match="calculate", action="require_approval")],
+        )
+        model = ScriptedModel(
+            [
+                calls(tool_call("calculate", "add", action="add", a=2, b=3)),
+                calls(
+                    tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall"),
+                ),
+                calls(tool_call("sleep", "wait", seconds=0)),
+            ],
+        )
+        install_model_providers(monkeypatch, {"default": model, "alternate": model})
+        with patch_response_runner_module(should_use_streaming=AsyncMock(return_value=streaming)):
+            await bot._response_runner.generate_response(_plain_request(_target(thread_id="$thread")))
+
+        assert len(model.requests) == 3
+        assert (await _reply(bot)).state is rl.ReplyState.COMPLETED
+        assert await _span_kinds(bot) == [
+            (rl.SpanKind.TURN, rl.SpanOutcome.PAUSED),
+            (rl.SpanKind.APPROVAL_RESUME, rl.SpanOutcome.COMPLETED),
+        ]
+        assert _sent_bodies(bot)[-1] == "Stopped after reaching the model-call limit."
 
 
 @pytest.mark.parametrize("ending", ["approved", "failed"])
@@ -414,6 +447,43 @@ async def test_stop_on_a_paused_reply_cancels_it_through_its_approval(tmp_path: 
     assert ended.payload["resolution_reason"] == "Tool approval request ended because the reply was stopped."
 
 
+@pytest.mark.parametrize("edit", [True, False])
+async def test_goal_approval_stop_survives_note_replay(tmp_path: Path, *, edit: bool) -> None:
+    """The cancellation note can commit before the journal retries the continuation's finish."""
+    async with _approval_bot(tmp_path, requires_human=True) as bot:
+        request = replace(_plain_request(_target()), prompt="/goal reveiw", disposition=SourceDisposition.GOAL)
+        await _respond(bot, request=request)
+        principal = bot.journal_principal()
+        original = await principal.goals.get(request.room_id, None)
+        assert original
+        await principal.replies.stop(original.bound_reply_id, receipt_order=5, now_ns=100, superseded_by_edit=edit)
+        with patch.object(bot._reply_runtime, "finish_approval", AsyncMock(return_value=False)):
+            await _run_approval_wakes(bot, [("$event",)])
+        assert "Response cancelled" in _sent_bodies(bot)[-1]
+        assert not (await _reply(bot)).unapplied_stop
+        assert await principal.approvals.approval_continuation_for_source("$event")
+        await _run_approval_wakes(bot, [("$event",)])
+        assert not await principal.approvals.approval_continuation_for_source("$event")
+        saved = await principal.goals.get(request.room_id, None)
+        assert saved
+        if not edit:
+            assert saved.reason == "stopped_by_user"
+            return
+        assert saved == original
+        await _admit_edit(bot)
+        corrected = replace(
+            _regeneration(answer_event_id="$sent1"),
+            prompt="/goal review",
+            disposition=SourceDisposition.GOAL,
+            matrix_run_metadata={MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$event": [2, "$edit"]}},
+        )
+        await _answer(bot, corrected, AsyncMock(return_value="Reviewing."))
+        updated = await principal.goals.get(request.room_id, None)
+        assert updated
+        assert updated.goal_id != original.goal_id
+        assert updated.objective == "review"
+
+
 async def test_a_pending_approval_keeps_its_conversation_busy_until_it_ends(tmp_path: Path) -> None:
     """Later messages of the conversation wait while the approval is pending, as behind a running reply."""
     async with _approval_bot(tmp_path, requires_human=True) as bot:
@@ -556,20 +626,19 @@ async def test_a_message_in_another_conversation_is_answered_while_an_approval_w
 
 
 async def test_a_restart_keeps_the_conversation_of_a_pending_approval_busy(tmp_path: Path) -> None:
-    """The bot that takes over holds the conversation of every approval still pending, before it replays anything."""
+    """A restarted bot holds pending approvals before replay but doesn't publish them as Working."""
     async with _approval_bot(tmp_path, requires_human=True) as bot:
         await _respond(bot)
+        target = _target()
+        assert target.resolved_thread_id not in bot.active_working_thread_ids_for_room(target.room_id)
         # A restart replaces the bot inside the runtime that owns the journal.
         restarted = make_test_agent_bot(bot.agent_user, orchestrator=cast("ReadyRuntime", bot.orchestrator))
-        assert not restarted._response_runner.lifecycle_coordinator.approval_holds(
-            _target().room_id,
-            _target().resolved_thread_id,
-        )
+        coordinator = restarted._response_runner.lifecycle_coordinator
+        assert not coordinator.approval_holds(target.room_id, target.resolved_thread_id)
         await restarted._take_over_replies()
-        assert restarted._response_runner.lifecycle_coordinator.approval_holds(
-            _target().room_id,
-            _target().resolved_thread_id,
-        )
+        assert coordinator.approval_holds(target.room_id, target.resolved_thread_id)
+        assert target.resolved_thread_id in restarted.active_thread_ids_for_room(target.room_id)
+        assert target.resolved_thread_id not in restarted.active_working_thread_ids_for_room(target.room_id)
 
 
 async def test_a_stopped_bot_holds_no_conversation_for_an_approval_that_pauses_later(tmp_path: Path) -> None:
@@ -723,6 +792,8 @@ async def test_a_turn_approved_in_place_settles_through_its_approval(tmp_path: P
     async with _approval_bot(tmp_path, requires_human=False) as bot:
         runner = unwrap_extracted_collaborator(bot._response_runner)
 
+        read = MemoryExposure("plugin:notes", "read")
+
         async def approved_in_place(*_args: object, **_kwargs: object) -> str:
             context = get_tool_runtime_context()
             assert context is not None
@@ -734,12 +805,18 @@ async def test_a_turn_approved_in_place_settles_through_its_approval(tmp_path: P
             if not answers:
                 msg = "model down"
                 raise RuntimeError(msg)
+            assert context._memory_exposures is not None
+            context._memory_exposures.append(read)
             return "Done reading."
 
-        with patch_response_runner_module(
-            stream_agent_response=_model_stream(AsyncMock(side_effect=approved_in_place)),
-            should_use_streaming=AsyncMock(return_value=False),
-            typing_indicator=_noop_typing,
+        store = runner.deps.approval_store
+        with (
+            patch.object(type(store), "checkpoint_memory_exposures", wraps=store.checkpoint_memory_exposures) as save,
+            patch_response_runner_module(
+                stream_agent_response=_model_stream(AsyncMock(side_effect=approved_in_place)),
+                should_use_streaming=AsyncMock(return_value=False),
+                typing_indicator=_noop_typing,
+            ),
         ):
             # A model error ends the reply rather than raising out of the turn.
             await runner.generate_response(_plain_request(_target()))
@@ -753,6 +830,8 @@ async def test_a_turn_approved_in_place_settles_through_its_approval(tmp_path: P
         assert await bot.journal_principal().approvals.approval_continuation_for_source("$event") is None
         assert not await bot._reply_runtime.store.is_pending("$event")
         if answers:
+            save.assert_awaited_once()
+            assert save.await_args.args[1] == (("plugin:notes", "read"),)
             assert _sent_bodies(bot)[-1] == "Done reading."
         else:
             assert "model down" in _sent_bodies(bot)[-1]
@@ -865,12 +944,13 @@ async def test_a_failed_resume_shows_its_failure_and_ends_the_reply(tmp_path: Pa
         assert "tool exploded" in _sent_bodies(bot)[-1]
 
 
-async def test_a_chained_pause_pauses_the_resume_span_and_the_next_resume_answers(tmp_path: Path) -> None:
+@pytest.mark.parametrize("suffix", ["", '\n\n```interactive\n{"question": "unfinished'])
+async def test_a_chained_pause_pauses_the_resume_span_and_the_next_resume_answers(tmp_path: Path, suffix: str) -> None:
     """Each generation is one resume span; the chained pause is written with the continuation's advance."""
     async with _approval_bot(tmp_path, requires_human=False) as bot:
         resume = AsyncMock(
             side_effect=[
-                _paused(run_id="run-2", text="Reading the second document"),
+                _paused(run_id="run-2", text=f"Reading the second document{suffix}"),
                 CompletedApprovalRun("Both read.", {}),
             ],
         )
@@ -930,9 +1010,9 @@ async def test_a_resume_records_each_edit_below_earlier_work(tmp_path: Path) -> 
             release_first.set()
         return CompletedApprovalRun("Approved answer.", {})
 
-    direct_transport_allowed = StreamingResponse._direct_transport_allowed
+    direct_transport_allowed = _StreamingResponse._direct_transport_allowed
 
-    async def hold_first_captured_edit(streaming: StreamingResponse) -> bool:
+    async def hold_first_captured_edit(streaming: _StreamingResponse) -> bool:
         if resuming and not first_captured.is_set():
             first_captured.set()
             await asyncio.wait_for(release_first.wait(), timeout=5)
@@ -977,7 +1057,7 @@ async def test_a_resume_records_each_edit_below_earlier_work(tmp_path: Path) -> 
             ),
             patch.object(type(runner.approvals), "_continue_entity_call", AsyncMock(side_effect=resume_with_progress)),
             patch.object(ReplyStore, "write_ahead", record_write_ahead),
-            patch.object(StreamingResponse, "_direct_transport_allowed", hold_first_captured_edit),
+            patch.object(_StreamingResponse, "_direct_transport_allowed", hold_first_captured_edit),
         ):
             await runner.generate_response(_plain_request(_target()))
 

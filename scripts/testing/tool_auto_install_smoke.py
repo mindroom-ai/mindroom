@@ -22,13 +22,14 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
-from mindroom.tool_system.catalog import ToolStatus, builtin_tool_registry, get_tool_by_name
+from mindroom.tool_system.declarations import ToolStatus
 from mindroom.tool_system.dependencies import _pip_name_to_import, check_deps_installed
+from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.registry import builtin_tool_registry
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = Path(__file__).resolve()
 REPO_VENV = (PROJECT_ROOT / ".venv").resolve()
-IGNORED_OPTIONAL_DEP_GROUPS = {"supabase"}
 METADATA_ONLY_TOOLS = {"memory"}
 
 
@@ -141,11 +142,7 @@ def _available_tool_extras() -> set[str]:
     pyproject_path = PROJECT_ROOT / "pyproject.toml"
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     optional = data.get("project", {}).get("optional-dependencies", {})
-    return {
-        group_name
-        for group_name in optional
-        if group_name not in IGNORED_OPTIONAL_DEP_GROUPS and group_name not in METADATA_ONLY_TOOLS
-    }
+    return (optional.keys() & builtin_tool_registry().entries.keys()) - METADATA_ONLY_TOOLS
 
 
 def _select_tools(

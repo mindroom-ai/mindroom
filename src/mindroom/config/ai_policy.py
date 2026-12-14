@@ -8,9 +8,16 @@ from typing import Annotated, Literal, Self, get_args
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
+from mindroom.config.legacy_fields import retired_tool_message
 from mindroom.config.tool_aliases import canonical_tool_name
 
-__all__ = ["AI_PURPOSES", "AIPolicyConfig", "AIPurpose", "AITagAllowlist", "AITags", "canonical_tool_name"]
+__all__ = [
+    "AI_PURPOSES",
+    "AIPolicyConfig",
+    "AIPurpose",
+    "AITagAllowlist",
+    "AITags",
+]
 
 AIPurpose = Literal["chat", "routing", "judgment", "summary", "memory", "embedding", "rerank", "speech", "ai_tool"]
 AI_PURPOSES: tuple[AIPurpose, ...] = get_args(AIPurpose)
@@ -58,6 +65,9 @@ class AIPolicyConfig(BaseModel):  # noqa: PLW1641 - the policy is mutable
     @field_validator("tool_tags")
     @classmethod
     def _canonical_tool_tags(cls, value: dict[str, AITags]) -> dict[str, AITags]:
+        for name in value:
+            if guidance := retired_tool_message(name):
+                raise ValueError(guidance)
         canonical = {canonical_tool_name(name): tags for name, tags in value.items()}
         if len(canonical) != len(value):
             msg = "Duplicate AI policy tool names after canonicalization"

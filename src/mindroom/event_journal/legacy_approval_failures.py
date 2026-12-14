@@ -8,6 +8,8 @@ if TYPE_CHECKING:
     from .backend import Transaction
     from .upgrades import SchemaInspector
 
+__all__ = ["upgrade_failure_kind"]
+
 # LEGACY_COMPAT: Free-text failure reasons of failing approval continuations.
 # Legacy format: approval_continuations.failure_reason TEXT, the reason a failing continuation failed: the cancellation
 # codes cancelled_by_user, sync_restart_cancelled, and interrupted, the fixed text a resume a shutdown cut short

@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["run_direct_child_turn"]
+
 logger = get_logger(__name__)
 
 
@@ -36,6 +38,7 @@ class _DirectChildResult:
     text: str
     receipt: str
     completed: bool
+    handoff: str
 
 
 async def run_direct_child_turn(
@@ -109,13 +112,11 @@ async def run_direct_child_turn(
                 status="failed",
                 reason="Delegated run ended without a retained terminal outcome.",
             )
-            text, completed = (
-                response or "Agent completed the task but returned no content.",
-                child.status == "completed",
-            )
-        if observation is not None:
-            text = parent_channel_result(observation.parent_channel, text)
-        return _DirectChildResult(text, receipt, completed)
+            text, completed = child.result or response, child.status == "completed"
+            if observation.current_record() is None and response:
+                text += f"\n\nPartial text (not a final answer):\n{redact_sensitive_text(response)}"
+        handoff = parent_channel_result(observation.parent_channel, "") if observation is not None else ""
+        return _DirectChildResult(text, receipt, completed, handoff)
 
 
 async def _settle_cancelled(child: DelegationChild, *, config: Config, runtime_paths: RuntimePaths) -> None:

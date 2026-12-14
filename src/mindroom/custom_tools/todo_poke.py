@@ -48,7 +48,6 @@ __all__ = [
     "TodoPokePolicy",
     "TodoPokeRequesterKind",
     "TodoPokeWorker",
-    "scan_todo_pokes",
     "todo_poke_policy",
 ]
 
@@ -776,7 +775,7 @@ async def _deliver_pokes(
     return delivered
 
 
-async def scan_todo_pokes(
+async def _scan_todo_pokes(
     policy: TodoPokePolicy,
     deps: TodoPokeDeps,
     *,
@@ -853,7 +852,7 @@ class TodoPokeWorker:
             if self._stop_event.is_set():
                 return
             try:
-                await scan_todo_pokes(
+                await _scan_todo_pokes(
                     self.policy,
                     self.deps,
                     session_poke_records=self._session_poke_records,

@@ -10,21 +10,24 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import nio
 
 from mindroom.bot import AgentBot
-from mindroom.constants import ROUTER_AGENT_NAME, SCHEDULED_TASK_EVENT_TYPE, resolve_runtime_paths
-from mindroom.hooks import HookRegistry, HookRegistryState
+from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.matrix.identity import MatrixID, managed_account_key
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
 from mindroom.scheduling import runtime as scheduling_runtime
+from mindroom.scheduling.recurring_schedule import complete_recurring_occurrence
 from mindroom.scheduling.runtime import ScheduledTaskRuntime, _TaskRunner
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import HookMatrixAdmin, HookRegistryLifetime
+    from mindroom.hooks.registry import HookRegistryLifetime
+    from mindroom.hooks.types import HookMatrixAdmin
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.scheduling.tasks import ScheduledTaskRecord, ScheduledWorkflow
 
@@ -274,6 +277,7 @@ async def run_cron_task(
     *,
     config_provider: Callable[[], Config] | None = None,
     hooks: HookRegistryLifetime | None = None,
+    complete_occurrence: Callable[..., Awaitable[None]] = complete_recurring_occurrence,
 ) -> None:
     """Run one recurring task on a ready router bot until it ends or completes its first fire."""
     assert workflow.room_id is not None
@@ -288,10 +292,9 @@ async def run_cron_task(
         config_provider=config_provider,
         hooks=hooks,
     )
-    complete = scheduling_runtime.complete_recurring_occurrence
 
     async def complete_then_stop(*args: object, **kwargs: object) -> None:
-        await complete(*args, **kwargs)
+        await complete_occurrence(*args, **kwargs)
         raise _FiredOnceError
 
     with (

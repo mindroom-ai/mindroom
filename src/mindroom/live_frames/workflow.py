@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 
     import nio
 
+__all__ = ["publish_run"]
+
 # A snapshot this often lets a client that missed frames, or opened the room during the run, catch up.
 _SNAPSHOT_INTERVAL_SECONDS = 10.0
 

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom.event_journal import EventJournalStore, journal, turn_rows
+from mindroom.event_journal import journal, turn_rows
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.turn_rows import Answered, PendingTurn, Refused
 from mindroom.history.types import HistoryScope
@@ -25,6 +25,8 @@ from tests.turn_state_oracle.adapter import checked_pending_write
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+
+    from mindroom.event_journal.store import EventJournalStore
 
 
 pytestmark = pytest.mark.asyncio

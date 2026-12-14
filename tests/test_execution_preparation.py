@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from dataclasses import replace
 from functools import partial
@@ -49,36 +50,47 @@ from mindroom.history.conversation_text import _own_thread_message_text
 from mindroom.history.policy import _resolve_history_execution_plan
 from mindroom.history.request_size import RequestFrame, request_sizer
 from mindroom.history.runtime import PreparedScopeHistory
+from mindroom.history.session_context import ScopeSessionContext
+from mindroom.history.storage import read_scope_state, set_force_compaction
 from mindroom.history.types import (
     CompactionDecision,
     HistoryPolicy,
     HistoryPreparationInputs,
+    HistoryScope,
     PreparedHistoryState,
     ResolvedReplayPlan,
 )
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, TokenCounter
+from mindroom.llm.provider import DeferredTools, ModelRequest, TokenCounter, ToolSpec
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.timestamp_formatting import format_timestamp_ms
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import DetachedRequesterContext
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
-from tests.conftest import (
-    bind_runtime_paths,
-    build_unseen_context_messages_for_test,
-    make_turn_context,
-    make_visible_message,
-    unstored_team_scope_context,
-)
+from mindroom.turn_restrictions import TurnRestrictions
+from tests.authorization_helpers import isolated_membership_index
 from tests.fakes.scripted_model import ScriptedModel
+from tests.fakes.summary_model import summary_model
 from tests.fakes.token_counter import quarter_tokens
 from tests.history_helpers import _runtime_paths, replay_settings
+from tests.providers.gemini_ollama_support import build_adapter as build_gemini_adapter
+from tests.providers.gemini_ollama_support import gemini_sse
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.sessions import seed_session, unstored_team_scope_context
+from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
+from tests.support.turn_preparation import build_unseen_context_messages_for_test
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
+    from contextlib import AbstractContextManager
+
+    import httpx
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.history.request_messages import TurnMessages
@@ -146,6 +158,20 @@ def _bound_agent_config(tmp_path: Path, *, tools: tuple[str, ...] = ()) -> tuple
     return bind_runtime_paths(config, runtime_paths), runtime_paths
 
 
+def _turn_scope(config: Config, runtime_paths: RuntimePaths, *, no_tools: bool) -> AbstractContextManager[None]:
+    return detached_requester_context(
+        DetachedRequesterContext(
+            "@alice:localhost",
+            config,
+            runtime_paths,
+            isolated_membership_index(),
+            lambda: config,
+            None,
+            turn_restrictions=TurnRestrictions(no_tools=no_tools),
+        ),
+    )
+
+
 def _build(config: Config, runtime_paths: RuntimePaths) -> AgentBuild:
     """Build the test agent as a reply does."""
     return create_agent(
@@ -175,7 +201,6 @@ async def _prepare_agent_execution_context_for_test(
         "current_timestamp_ms": None,
         "current_event_id": None,
         "current_prompt_is_structured": False,
-        "outside_matrix": False,
         "pipeline_timing": None,
     }
     return await prepare_agent_execution_context(ctx, **(turn_options | options))
@@ -305,7 +330,6 @@ async def test_prepare_agent_execution_context_uses_supplied_runtime_model_snaps
         runtime_paths=runtime_paths,
         config=config,
         resolved_runtime_model=snapshot,
-        outside_matrix=True,
     )
 
     assert result is prepared
@@ -351,7 +375,6 @@ async def test_prepare_agent_execution_context_caps_fallback_at_replay_window(
             context_window=6_000,
             overridden=False,
         ),
-        outside_matrix=True,
     )
 
     assert prepare_common.await_args.kwargs["resolved_inputs"].execution_plan.limit_tokens == 4_000
@@ -756,6 +779,269 @@ async def test_scheduled_history_limit_zero_yields_prompt_only_context() -> None
 
 
 @pytest.mark.asyncio
+async def test_no_tools_turn_forces_compaction_without_gemini_grounding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The portable summary keeps the draft-only policy even on a model configured to search."""
+    runtime_paths = _runtime_paths(tmp_path)
+    model_config = {
+        "provider": "google",
+        "id": "gemini-3.1-pro-preview",
+        "api_key": "test-key",
+        "context_window": 16_000,
+        "extra_kwargs": {"search": True},
+    }
+    config = bind_runtime_paths(
+        Config.model_validate(
+            {
+                "agents": {"test_agent": {"display_name": "Test Agent", "tools": []}},
+                "defaults": {"tools": [], "compaction": {"enabled": True, "reserve_tokens": 200}},
+                "models": {"default": model_config},
+            },
+        ),
+        runtime_paths,
+    )
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return gemini_sse(
+            {
+                "candidates": [
+                    {
+                        "index": 0,
+                        "content": {"role": "model", "parts": [{"text": "Release notes discussed."}]},
+                        "finishReason": "STOP",
+                    },
+                ],
+            },
+        )
+
+    install_model_providers(monkeypatch, {"default": build_gemini_adapter(model_config, tmp_path, respond)})
+    storage = create_agent_state_storage("test_agent", tmp_path)
+    scope = HistoryScope(kind="agent", scope_id="test_agent")
+    run = RunRecord(
+        run_id="history-1",
+        agent_id="test_agent",
+        session_id="session-1",
+        status=RunStatus.completed,
+        messages=[Message(role="user", content="Release notes?"), Message(role="assistant", content="In progress.")],
+    )
+    session = seed_session(
+        storage,
+        ConversationSession(session_id="session-1", kind="agent", owner_id="test_agent", runs=[run]),
+    )
+    set_force_compaction(storage, session=session, forced=True)
+    scope_context = ScopeSessionContext(scope, storage, session, "session-1", lambda: storage)
+    build = _build(config, runtime_paths)
+    with _turn_scope(config, runtime_paths, no_tools=True):
+        prepared = await _prepare_agent_execution_context_for_test(
+            make_turn_context("test_agent", reply_to_event_id="$draft"),
+            scope_context=scope_context,
+            build=build,
+            system_messages=prompt_for_turn(build),
+            prompt="Draft a PR update.",
+            thread_history=None,
+            runtime_paths=runtime_paths,
+            config=config,
+            resolved_runtime_model=resolve_turn_model(config, runtime_paths, ModelScope(entity="test_agent"), None),
+        )
+
+    assert prepared.prepared_history.compaction_reply_outcome == "success"
+    [summary_request] = requests
+    assert "tools" not in summary_request
+    assert "toolConfig" not in summary_request
+    assert "responseMimeType" not in summary_request.get("generationConfig", {})
+    persisted = storage.load_session("session-1")
+    assert persisted is not None
+    assert persisted.summary is not None
+    assert persisted.summary.text == "Release notes discussed."
+
+
+@pytest.mark.asyncio
+async def test_scheduled_history_limit_zero_skips_durable_compaction_and_preserves_manual_force(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A scheduled history_limit=0 turn against a populated store does not compact or clear a manual force flag."""
+    runtime_paths = _runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config.model_validate(
+            {
+                "agents": {"test_agent": {"display_name": "Test Agent", "tools": []}},
+                "defaults": {
+                    "tools": [],
+                    "compaction": {"enabled": True, "threshold_tokens": 1_000, "reserve_tokens": 200},
+                },
+                "models": {
+                    "default": {"provider": "openai", "id": "test-model", "context_window": 4_000},
+                },
+            },
+        ),
+        runtime_paths,
+    )
+    install_model_providers(monkeypatch, {"default": summary_model()})
+    storage = create_agent_state_storage("test_agent", tmp_path)
+    scope = HistoryScope(kind="agent", scope_id="test_agent")
+    oversized_runs = [
+        RunRecord(
+            run_id=f"run-{index}",
+            agent_id="test_agent",
+            session_id="session-1",
+            status=RunStatus.completed,
+            messages=[
+                Message(role="user", content=f"Large request {index} " + ("word " * 1_500)),
+                Message(role="assistant", content=f"Large answer {index} " + ("detail " * 1_500)),
+            ],
+        )
+        for index in range(3)
+    ]
+    session = seed_session(
+        storage,
+        ConversationSession(session_id="session-1", kind="agent", owner_id="test_agent", runs=oversized_runs),
+    )
+    set_force_compaction(
+        storage,
+        session=session,
+        forced=True,
+        focus="Keep release notes",
+        intent_id="intent-keep",
+    )
+    scope_context = ScopeSessionContext(scope, storage, session, "session-1", lambda: storage)
+    build = _build(config, runtime_paths)
+    summarize_mock = AsyncMock(return_value="Unexpected summary")
+
+    with patch("mindroom.history.summarizer.generate_compaction_summary", new=summarize_mock):
+        prepared = await _prepare_agent_execution_context_for_test(
+            make_turn_context(
+                "test_agent",
+                reply_to_event_id="$current",
+                scheduled_history_budget=ScheduledHistoryBudget(limit=0, source_event_id="$current"),
+            ),
+            scope_context=scope_context,
+            build=build,
+            system_messages=prompt_for_turn(build),
+            prompt="Scheduled check",
+            thread_history=[
+                make_visible_message(sender="@alice:localhost", body="older context", event_id="$older"),
+                make_visible_message(sender="@alice:localhost", body="Scheduled check", event_id="$current"),
+            ],
+            runtime_paths=runtime_paths,
+            config=config,
+            resolved_runtime_model=TurnModel(
+                model_name="default",
+                requested_model_name="default",
+                context_window=4_000,
+                overridden=False,
+            ),
+        )
+
+    summarize_mock.assert_not_called()
+    assert prepared.prepared_history.replays_persisted_history is False
+    assert prepared.prepared_history.compaction_decision.mode == "none"
+    assert prepared.prepared_history.compaction_reply_outcome == "none"
+    assert prepared.turn.context == ()
+    stored = storage.load_session("session-1")
+    assert stored is not None
+    assert stored.summary is None
+    assert len(stored.runs) == 3
+    state = read_scope_state(stored)
+    assert state.force_compact_before_next_run is True
+    assert state.compaction_focus == "Keep release notes"
+    assert state.compaction_intent_id == "intent-keep"
+
+
+@pytest.mark.asyncio
+async def test_scheduled_history_positive_limit_sizes_only_replayed_messages_before_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A positive scheduled history limit sizes only the capped persisted messages instead of older unplayed runs."""
+    runtime_paths = _runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config.model_validate(
+            {
+                "agents": {"test_agent": {"display_name": "Test Agent", "tools": []}},
+                "defaults": {
+                    "tools": [],
+                    "compaction": {"enabled": True, "threshold_tokens": 1_000, "reserve_tokens": 200},
+                },
+                "models": {
+                    "default": {"provider": "openai", "id": "test-model", "context_window": 4_000},
+                },
+            },
+        ),
+        runtime_paths,
+    )
+    install_model_providers(monkeypatch, {"default": summary_model()})
+    storage = create_agent_state_storage("test_agent", tmp_path)
+    scope = HistoryScope(kind="agent", scope_id="test_agent")
+    runs = [
+        RunRecord(
+            run_id="run-old-huge",
+            agent_id="test_agent",
+            session_id="session-1",
+            status=RunStatus.completed,
+            messages=[
+                Message(role="user", content="Older huge prompt " + ("word " * 3_000)),
+                Message(role="assistant", content="Older huge answer " + ("detail " * 3_000)),
+            ],
+        ),
+        RunRecord(
+            run_id="run-recent-small",
+            agent_id="test_agent",
+            session_id="session-1",
+            status=RunStatus.completed,
+            messages=[
+                Message(role="user", content="Small recent question"),
+                Message(role="assistant", content="Small recent answer"),
+            ],
+        ),
+    ]
+    session = seed_session(
+        storage,
+        ConversationSession(session_id="session-1", kind="agent", owner_id="test_agent", runs=runs),
+    )
+    scope_context = ScopeSessionContext(scope, storage, session, "session-1", lambda: storage)
+    build = _build(config, runtime_paths)
+    summarize_mock = AsyncMock(return_value="Unexpected summary")
+
+    with patch("mindroom.history.summarizer.generate_compaction_summary", new=summarize_mock):
+        prepared = await _prepare_agent_execution_context_for_test(
+            make_turn_context(
+                "test_agent",
+                reply_to_event_id="$current",
+                scheduled_history_budget=ScheduledHistoryBudget(limit=2, source_event_id="$current"),
+            ),
+            scope_context=scope_context,
+            build=build,
+            system_messages=prompt_for_turn(build),
+            prompt="Scheduled check",
+            thread_history=[
+                make_visible_message(sender="@alice:localhost", body="Scheduled check", event_id="$current"),
+            ],
+            runtime_paths=runtime_paths,
+            config=config,
+            resolved_runtime_model=TurnModel(
+                model_name="default",
+                requested_model_name="default",
+                context_window=4_000,
+                overridden=False,
+            ),
+        )
+
+    summarize_mock.assert_not_called()
+    assert prepared.prepared_history.replays_persisted_history is True
+    assert prepared.prepared_history.compaction_decision.mode == "none"
+    assert prepared.prepared_history.replay_plan is not None
+    assert prepared.prepared_history.replay_plan.num_history_messages == 2
+    stored = storage.load_session("session-1")
+    assert stored is not None
+    assert stored.summary is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("history_limit", "expected_context"),
     [
@@ -849,9 +1135,12 @@ async def test_prepare_agent_execution_context_sizes_history_against_the_model_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("no_tools", [False, True])
 async def test_prepare_agent_execution_context_sizes_history_by_the_requests_static_cost(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    no_tools: bool,
 ) -> None:
     """History is sized by the request's system message and offered tools, the same estimate the prepared turn records."""
     config, runtime_paths = _bound_agent_config(tmp_path, tools=("calculator",))
@@ -865,27 +1154,28 @@ async def test_prepare_agent_execution_context_sizes_history_by_the_requests_sta
         lambda **_kwargs: PreparedHistoryState(replays_persisted_history=False, native_history=None),
     )
 
-    prepared = await _prepare_agent_execution_context_for_test(
-        make_turn_context(
-            "test_agent",
-            room_id="!room:localhost",
-            thread_id="$thread",
-            reply_to_event_id="$current",
-            active_event_ids=frozenset(),
-        ),
-        scope_context=None,
-        build=build,
-        system_messages=system_messages,
-        prompt="Current request",
-        thread_history=[
-            make_visible_message(sender="@alice:localhost", body="Earlier context", event_id="$older"),
-            make_visible_message(sender="@alice:localhost", body="Current request", event_id="$current"),
-        ],
-        runtime_paths=runtime_paths,
-        config=config,
-        current_sender_id="@alice:localhost",
-        resolved_runtime_model=resolve_turn_model(config, runtime_paths, ModelScope(entity="test_agent"), None),
-    )
+    with _turn_scope(config, runtime_paths, no_tools=no_tools):
+        prepared = await _prepare_agent_execution_context_for_test(
+            make_turn_context(
+                "test_agent",
+                room_id="!room:localhost",
+                thread_id="$thread",
+                reply_to_event_id="$current",
+                active_event_ids=frozenset(),
+            ),
+            scope_context=None,
+            build=build,
+            system_messages=system_messages,
+            prompt="Current request",
+            thread_history=[
+                make_visible_message(sender="@alice:localhost", body="Earlier context", event_id="$older"),
+                make_visible_message(sender="@alice:localhost", body="Current request", event_id="$current"),
+            ],
+            runtime_paths=runtime_paths,
+            config=config,
+            current_sender_id="@alice:localhost",
+            resolved_runtime_model=resolve_turn_model(config, runtime_paths, ModelScope(entity="test_agent"), None),
+        )
 
     tools = PreparedTools(functions=build.spec.functions).specs()
     assert tools
@@ -895,11 +1185,18 @@ async def test_prepare_agent_execution_context_sizes_history_by_the_requests_sta
     assert kwargs["sizer"].model is model
     frame = kwargs["frame"]
     assert frame.system_messages == tuple(system_messages)
-    assert {tool.name for tool in frame.template.tools} >= {tool.name for tool in tools}
+    if no_tools:
+        assert frame.template.tools == ()
+        assert frame.template.deferred_tools == DeferredTools()
+        assert frame.template.tool_choice == "none"
+        assert frame.template.prompt_hold is None
+    else:
+        assert {tool.name for tool in frame.template.tools} >= {tool.name for tool in tools}
     # The prepared turn records the size of a request holding the system message, the offered tools, and the turn.
     sent = replace(frame.template, messages=(*system_messages, *prepared.turn.in_request_order()))
     assert prepared.prepared_history.prepared_context_tokens == model.request_tokens(sent)
-    assert model.request_tokens(sent) > model.request_tokens(replace(sent, tools=()))
+    if not no_tools:
+        assert model.request_tokens(sent) > model.request_tokens(replace(sent, tools=()))
 
 
 @pytest.mark.asyncio
@@ -947,10 +1244,13 @@ async def test_reply_preparation_counts_tokens_off_the_event_loop(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replays_persisted_history", [True, False])
+@pytest.mark.parametrize("no_tools", [False, True])
 async def test_bound_team_execution_context_estimates_the_messages_as_sent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     replays_persisted_history: bool,
+    *,
+    no_tools: bool,
 ) -> None:
     """A team turn's history is sized by the messages the leader receives, as an agent turn's is."""
     config, runtime_paths = _bound_agent_config(tmp_path)
@@ -966,40 +1266,46 @@ async def test_bound_team_execution_context_estimates_the_messages_as_sent(
     monkeypatch.setattr(execution_preparation, "finalize_history_preparation", finalize_history_preparation)
     team_id = "@mindroom_team:localhost"
 
-    prepared = await prepare_bound_team_run_context(
-        make_turn_context(
-            "test_agent",
-            room_id="!room:localhost",
-            thread_id="$thread",
-            reply_to_event_id="$current",
-            active_event_ids=frozenset(),
-        ),
-        scope_context=unstored_team_scope_context(config, ["test_agent"], team_name=None),
-        leader_system_messages=leader_system_messages,
-        leader_tools=(),
-        model=model,
-        prompt="Current request",
-        thread_history=[
-            make_visible_message(sender="@alice:localhost", body="Earlier question", event_id="$older"),
-            make_visible_message(sender=team_id, body="Earlier team answer", event_id="$answer"),
-            make_visible_message(sender="@alice:localhost", body="Current request", event_id="$current"),
-        ],
-        runtime_paths=runtime_paths,
-        config=config,
-        timezone="UTC",
-        history_settings=config.resolve_scope(None).history_settings,
-        active_model_name="default",
-        active_context_window=None,
-        response_sender_id=team_id,
-        current_sender_id="@alice:localhost",
-    )
+    leader_tool = ToolSpec(name="delegate", description="Delegate", parameters={}, strict=False)
+    with _turn_scope(config, runtime_paths, no_tools=no_tools):
+        prepared = await prepare_bound_team_run_context(
+            make_turn_context(
+                "test_agent",
+                room_id="!room:localhost",
+                thread_id="$thread",
+                reply_to_event_id="$current",
+                active_event_ids=frozenset(),
+            ),
+            scope_context=unstored_team_scope_context(config, ["test_agent"], team_name=None),
+            leader_system_messages=leader_system_messages,
+            leader_tools=(leader_tool,),
+            model=model,
+            prompt="Current request",
+            thread_history=[
+                make_visible_message(sender="@alice:localhost", body="Earlier question", event_id="$older"),
+                make_visible_message(sender=team_id, body="Earlier team answer", event_id="$answer"),
+                make_visible_message(sender="@alice:localhost", body="Current request", event_id="$current"),
+            ],
+            runtime_paths=runtime_paths,
+            config=config,
+            timezone="UTC",
+            history_settings=config.resolve_scope(None).history_settings,
+            active_model_name="default",
+            active_context_window=None,
+            response_sender_id=team_id,
+            current_sender_id="@alice:localhost",
+        )
 
     # The team's earlier answer reaches the leader as its own thread message, which is no assistant turn.
     assert [(message.role, _own_thread_message_text(message)) for message in prepared.turn.context] == [
         ("user", None),
         ("user", "Earlier team answer"),
     ]
-    sent = ModelRequest(messages=(*leader_system_messages, *prepared.turn.in_request_order()))
+    sent = ModelRequest(messages=(*leader_system_messages, *prepared.turn.in_request_order()), tools=(leader_tool,))
+    if no_tools:
+        sent = sent.without_tools()
+    assert frames[0].template.tool_choice == ("none" if no_tools else None)
+    assert frames[0].template.tools == (() if no_tools else (leader_tool,))
     # Persisted replay is fitted around a request holding the turn as sent; fallback replay records that request's size.
     sized = (
         model.request_tokens(frames[0].request())

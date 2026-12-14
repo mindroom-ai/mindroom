@@ -36,7 +36,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
-from tests.conftest import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

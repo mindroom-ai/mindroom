@@ -29,7 +29,6 @@ from mindroom.delegation.parent_updates import (
     can_wake_for_blocker,
     grant_parent_attachments,
     has_unseen_blocker,
-    latest_blocker_seq,
     mark_blocker_woke,
     mark_delivered,
     parse_parent_channel,
@@ -38,9 +37,8 @@ from mindroom.delegation.parent_updates import (
     undelivered_updates,
 )
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import (
-    JOB_ENDED_REASON,
-    REPLY_STOPPED_REASON,
+from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, REPLY_STOPPED_REASON
+from mindroom.event_journal.tool_jobs import (
     TERMINAL_STATUSES,
     ToolJobExistsError,
     ToolJobSnapshotUpdate,
@@ -61,11 +59,17 @@ from mindroom.tool_jobs.control import (
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import get_background_runtime, tool_job_instance
 from mindroom.tool_jobs.resources import execution_resources
+from mindroom.tool_jobs.wait_note import work_job_wait_note
 from mindroom.tool_system.call_record import recording_tool_calls
-from mindroom.tool_system.progress import cap_progress, tool_progress_reporter
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.progress import LatestProgress, shown_progress, tool_progress_reporter
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, parse_tool_execution_identity_payload
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
+from mindroom.workflow_constants import (
+    JOB_ACKNOWLEDGED_BY_KEY,
+    WORKFLOW_RECEIPT_PREFIX,
+    WORKFLOW_SCOPE_RECEIPT_PREFIX,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
@@ -73,8 +77,58 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.parent_updates import ParentChannelState, ParentUpdate
-    from mindroom.event_journal import EventJournalStore, SavedToolJob, ToolJobStore
+    from mindroom.event_journal.store import EventJournalStore, ToolJobStore
+    from mindroom.event_journal.tool_jobs import SavedToolJob
     from mindroom.tool_jobs.execution_authority import JobTool
+
+__all__ = [
+    "CLOSED_DETACHED_ADMISSION",
+    "DESKTOP_PAIRING_REF_KEY",
+    "DETACHED_WORKFLOW_ADMISSION",
+    "FOLLOW_UP_ID_PREFIX",
+    "JOB_ID_LENGTH",
+    "JOB_TURN_RESTRICTIONS_KEY",
+    "PRE_EXECUTION_APPROVAL_KEY",
+    "SOURCE_TURN_FIELDS",
+    "SOURCE_TURN_KEY",
+    "AcknowledgeWait",
+    "BackgroundJob",
+    "BackgroundOutcome",
+    "EncodedResultPayload",
+    "JobAccessError",
+    "JobClaim",
+    "JobGrant",
+    "JobRecoveryBlockedError",
+    "JobSpec",
+    "JobUnavailableError",
+    "JobWaitingOn",
+    "ManagedJobToolkit",
+    "ToolJobRuntime",
+    "call_job_id",
+    "describe_job",
+    "format_job_handle",
+    "is_workflow_node_job",
+    "job_summary",
+    "job_turn_restrictions",
+    "job_visible_to_current_follow_up",
+    "legacy_call_job_id",
+    "no_retained_cleanup",
+    "parent_channel",
+    "register_background_runtime",
+    "saved_jobs",
+    "undelivered_workflow_jobs",
+    "validate_job_list_bounds",
+    "validate_source_turn",
+    "waited_for_approval",
+    "waited_for_user",
+    "workflow_job_admission",
+    "workflow_job_standing",
+]
+
+# Detached workflow binding and progress are published only after admission.
+DETACHED_WORKFLOW_ADMISSION = "detached_workflow_admission"
+CLOSED_DETACHED_ADMISSION = "This headless send no longer accepts background jobs."
+
 
 type _HumanWaitKind = Literal["secret", "desktop", "user"]
 type JobWaitingOn = Literal["approval", "secret", "desktop", "user"]
@@ -83,8 +137,21 @@ type _OutcomeStatus = Literal["completed", "failed", "cancelled", "denied", "int
 type _BackgroundStatus = Literal["running", "awaiting_approval", "cancel_requested"] | _OutcomeStatus
 
 
+JOB_ID_LENGTH = 16
+
+
 def call_job_id(owner: ToolExecutionIdentity, run_id: str, call_id: str) -> str:
     """Return the deterministic job ID for one tool call of *owner* in *run_id*."""
+    return legacy_call_job_id(owner, run_id, call_id)[:JOB_ID_LENGTH]
+
+
+# LEGACY_COMPAT: Full-digest tool call IDs.
+# Legacy format: tool calls used SHA-256 hex digests as job IDs.
+# Last legacy release: v2026.12.351; this branch uses the first 16 hex characters for new jobs.
+# Handling: keep the full digest for reattachment, in-job review, and stable inline workflow origins.
+# Coverage: tests/test_tool_job_execution.py and tests/test_workflow_tool.py.
+def legacy_call_job_id(owner: ToolExecutionIdentity, run_id: str, call_id: str) -> str:
+    """Return the full digest historically used for a tool call's job ID."""
     identity = {"owner": asdict(owner), "run_id": run_id, "tool_call_id": call_id}
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
@@ -94,6 +161,7 @@ _UNAVAILABLE = "Tool job is not available in this conversation."
 _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
 _JOB_SUMMARY_MAX_CHARS = 500
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
+DESKTOP_PAIRING_REF_KEY = "desktop_pairing_ref"
 SOURCE_TURN_KEY = "source_turn"
 # A distinct key makes the hook_source in a normalized source_turn provenance only.
 JOB_TURN_RESTRICTIONS_KEY = "job_turn_restrictions"
@@ -177,7 +245,8 @@ class JobSpec:
     to cleanup. ``cancel`` settles the job's own work after a cancellation or shutdown in this process, before the
     runtime's cleanup for its kind. ``refused`` undoes what preparing the job wrote when the runtime refuses the job
     and holds none with its ID, and ``handle`` words what a call that stops waiting for the job returns, the job's
-    summary when None.
+    summary when None. ``pre_execution_approval`` identifies an operation that checks approval before doing work.
+    ``progress_revision`` is the workflow cursor at admission, before the job starts.
     """
 
     tool_name: str
@@ -188,6 +257,8 @@ class JobSpec:
     cancel: _Cleanup | None = None
     refused: Callable[[], Awaitable[object]] | None = None
     handle: Callable[[BackgroundJob], str] | None = None
+    pre_execution_approval: bool = False
+    progress_revision: int | None = None
 
 
 class ManagedJobToolkit:
@@ -196,6 +267,10 @@ class ManagedJobToolkit:
     A toolkit opts in by this class, which only the framework's own toolkits have: a method that a plugin happens
     to name `managed_job` opts nothing in.
     """
+
+    async def has_job_reservation(self, function_name: str, arguments: Mapping[str, Any], *, job_id: str) -> bool:  # noqa: ARG002 - Most toolkits do not reserve work before admission.
+        """Whether the toolkit has a durable reservation or claim for this call under *job_id*."""
+        return False
 
     async def managed_job(
         self,
@@ -222,6 +297,7 @@ class BackgroundJob:
     # The admitted turn whose run started this job, and that turn's ingress source kind; None outside a turn.
     source_event_id: str | None = None
     source_kind: str | None = None
+    silent: bool = False
     adapter: dict[str, Any] = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     updated_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
@@ -241,6 +317,27 @@ class BackgroundJob:
     reply_stop_order: int | None = None
     # The latest progress its running tool reported, as of this snapshot; live state that is never saved.
     progress: str | None = None
+    # Workflow settlement cursor; persisted so recovery continues from the last issued revision.
+    progress_revision: int | None = None
+
+    @property
+    def is_terminal(self) -> bool:
+        """Whether the job has reached an ended state."""
+        return self.status in TERMINAL_STATUSES
+
+    # LEGACY_COMPAT: Silent schedule jobs encoded quiet delivery in the source kind.
+    # Legacy format: `source_kind="silent_scheduled"` without `silent` (Last legacy release: v2026.12.166).
+    # Handling: Treat the legacy source kind as silent even without the unreleased explicit `silent` flag.
+    # Coverage: tests/test_tool_job_silent_schedules.py::test_quiet_and_visible_results_stay_with_their_own_replies[True].
+    def __post_init__(self) -> None:
+        """Legacy jobs have no silent flag; their schedule source still identifies the quiet bucket."""
+        if self.source_kind == SILENT_SCHEDULE_SOURCE_KIND:
+            object.__setattr__(self, "silent", True)
+
+    @property
+    def is_service(self) -> bool:
+        """Whether the running process, not its eventual result, was the deliverable."""
+        return self.adapter.get("service") is True
 
 
 def job_turn_restrictions(job: BackgroundJob) -> TurnRestrictions:
@@ -288,10 +385,14 @@ def job_visible_to_current_follow_up(job: BackgroundJob) -> bool:
 
 
 def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
-    """A reattaching call matches the operation, not its provenance or approval phase."""
+    """A reattaching call matches the operation, not metadata added by the running job."""
     ignored = _JOB_POLICY_KEYS | {SOURCE_TURN_KEY}
     if job.kind == "tool":
-        ignored.add(PRE_EXECUTION_APPROVAL_KEY)
+        ignored.update((PRE_EXECUTION_APPROVAL_KEY, DESKTOP_PAIRING_REF_KEY))
+    elif job.kind == "workflow":
+        ignored.add(JOB_ACKNOWLEDGED_BY_KEY)
+        if DETACHED_WORKFLOW_ADMISSION in job.adapter:
+            ignored.update(("workflow", "workflow_owner", "title"))
     adapter = {key: value for key, value in job.adapter.items() if key not in ignored}
     return (job.tool_name, job.toolkit_name, job.kind, job.source_event_id, job.source_kind, adapter)
 
@@ -361,7 +462,8 @@ def _redacted_job(job: BackgroundJob) -> BackgroundJob:
     """Hide the result and live updates of a job whose access is still pending."""
     adapter = job.adapter.copy()
     adapter.pop(PARENT_CHANNEL_KEY, None)
-    return replace(job, adapter=adapter, result=None, summary_truncated=False, progress=None)
+    adapter.pop("workflow", None)
+    return replace(job, adapter=adapter, result=None, summary_truncated=False, progress=None, progress_revision=None)
 
 
 def _parse_saved_job(saved: SavedToolJob) -> BackgroundJob:
@@ -379,6 +481,8 @@ def _parse_saved_job(saved: SavedToolJob) -> BackgroundJob:
         or "adapter" not in payload
         or not isinstance(job.adapter, dict)
         or not all(isinstance(value, str | None) for value in sources)
+        or not isinstance(payload.get("silent", False), bool)
+        or (job.progress_revision is not None and (type(job.progress_revision) is not int or job.progress_revision < 0))
     ):
         raise ValueError(msg)
     if SOURCE_TURN_KEY in job.adapter:
@@ -401,7 +505,10 @@ def _parse_saved_jobs(saved_jobs: Sequence[SavedToolJob], *, skip_invalid: bool 
 
 
 def _encoded(job: BackgroundJob, payload: EncodedResultPayload | None) -> tuple[str, str | None]:
-    return json.dumps(asdict(job)), None if payload is None else json.dumps(payload)
+    fields = asdict(job)
+    if job.progress_revision is None:
+        fields.pop("progress_revision")
+    return json.dumps(fields), None if payload is None else json.dumps(payload)
 
 
 @dataclass(frozen=True, slots=True)
@@ -455,6 +562,17 @@ def parent_channel(job: BackgroundJob) -> ParentChannelState:
     return parse_parent_channel(job.adapter.get(PARENT_CHANNEL_KEY))
 
 
+async def no_retained_cleanup(_job: BackgroundJob) -> None:
+    """Leave cleanup to the live job specs of a runtime with no continuation of saved work."""
+
+
+def validate_job_list_bounds(limit: int, offset: int) -> None:
+    """Reject an invalid page even when there are no jobs yet."""
+    if not 1 <= limit <= 100 or offset < 0:
+        msg = "Job listing requires a limit from 1 to 100 and a non-negative offset."
+        raise ValueError(msg)
+
+
 def job_summary(job: BackgroundJob) -> dict[str, Any]:
     """Describe a job for the caller, including unread notes and any artifact IDs it can open."""
     summary: dict[str, Any] = {
@@ -464,6 +582,8 @@ def job_summary(job: BackgroundJob) -> dict[str, Any]:
         "summary": job.result,
         "summary_truncated": job.summary_truncated,
     }
+    if job.is_service:
+        summary["service"] = True
     if job.kind == "delegation":
         summary["subagent_id"] = job.adapter["child"]["subagent_id"]
         state = parent_channel(job)
@@ -473,6 +593,11 @@ def job_summary(job: BackgroundJob) -> dict[str, Any]:
             ]
         if ids := grant_parent_attachments(state.attachment_ids):
             summary["attachment_ids"] = list(ids)
+    if job.kind == "workflow":
+        if job.progress_revision is not None:
+            summary["progress_revision"] = job.progress_revision
+        if (run_id := job.adapter.get("workflow")) is not None:
+            summary["run_id"] = run_id
     if job.progress is not None and job.status not in TERMINAL_STATUSES:
         summary["progress"] = job.progress
     return summary
@@ -509,13 +634,41 @@ _ACCESS_PENDING_NOTE = (
     "Access is still being verified. Do not repeat the underlying call or poll; once access is confirmed, "
     'uncollected results are reported here or you can retrieve a saved result with job(action="wait").'
 )
+_SERVICE_ACCESS_PENDING_NOTE = (
+    "Access is still being verified. Do not repeat the underlying call or poll; once access is confirmed, "
+    'you can retrieve a saved result with job(action="wait").'
+)
 
 
-def format_job_handle(job: BackgroundJob, *, access_pending: bool = False) -> str:
+def _work_job_wait_note(job: BackgroundJob) -> str | None:
+    """Give timed-out running work jobs guidance without promising follow-up for turn-bounded jobs."""
+    if job.status != "running" or job.is_service or DETACHED_WORKFLOW_ADMISSION in job.adapter:
+        return None
+    return work_job_wait_note(job.job_id)
+
+
+def format_job_handle(
+    job: BackgroundJob,
+    *,
+    access_pending: bool = False,
+    wake_reason: str | None = None,
+    wait_guidance: bool = False,
+) -> str:
     """Return the job's summary as the machine-readable handle a detached or queued call returns."""
     summary = job_summary(job)
-    if access_pending:
-        summary.update(access="pending", note=_ACCESS_PENDING_NOTE)
+    if wake_reason is not None:
+        summary["wake_reason"] = wake_reason
+    elif access_pending:
+        summary.update(access="pending", note=_SERVICE_ACCESS_PENDING_NOTE if job.is_service else _ACCESS_PENDING_NOTE)
+    elif job.is_service and job.status == "running":
+        summary["note"] = (
+            "Running service: the job was accepted, but readiness is not yet verified. "
+            "It will not automatically report back on exit. "
+            f'Check with job(action="wait", job_id="{job.job_id}", wait_timeout=0) '
+            f'or stop with job(action="cancel", job_id="{job.job_id}").'
+        )
+    elif wait_guidance and (note := _work_job_wait_note(job)) is not None:
+        summary["note"] = note
     return json.dumps(summary)
 
 
@@ -526,17 +679,26 @@ class _JobWait:
     job: BackgroundJob
     claim: JobClaim | None = None
     access_pending: bool = False
+    wake_reason: str | None = None
+    wait_guidance: bool = False
 
     def handle(self, custom: Callable[[BackgroundJob], str] | None = None) -> str:
         """Render the waited snapshot using the job's custom handle or the default summary."""
-        return (
-            custom(self.job) if custom is not None else format_job_handle(self.job, access_pending=self.access_pending)
+        if custom is not None:
+            return custom(self.job)
+        return format_job_handle(
+            self.job,
+            access_pending=self.access_pending,
+            wake_reason=self.wake_reason,
+            wait_guidance=self.wait_guidance,
         )
 
 
 @dataclass
 class _Entry:
     job: BackgroundJob
+    # Only an allowed revocation check stamps an entry; pending and denied checks always retry.
+    revocation_epoch: object | None = None
     control: JobControl = field(init=False)
     task: asyncio.Task[None] | None = None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -551,8 +713,11 @@ class _Entry:
     stopped_outcome: BackgroundOutcome | None = None
     # The one in-flight cancellation drain; a cancel and revocation do not await it, so a done callback logs its failure.
     drain: asyncio.Task[BackgroundJob] | None = None
-    # The latest progress its running tool reported, which snapshots of the running job carry.
-    progress: str | None = None
+    # The running tool's latest bounded raw report; snapshots redact it and terminal outcomes discard it.
+    progress: LatestProgress | None = None
+    provisional_handle: bool = False
+    # The caller opted in to waiting for the operation's initial approval gate. This is not a saved job status.
+    pre_execution_approval_pending: bool = False
     # Whether the job's approval cards wait for decisions (`set_awaiting_approval`), and how many other human decisions
     # its calls wait for at once (`human_decision_wait`); the job is `awaiting_approval` while either is set.
     approval_cards_open: bool = False
@@ -565,17 +730,31 @@ class _Entry:
         """Give the job's control its ID, which a call running in the job reads (`current_job_id`)."""
         self.control = JobControl(job_id=self.job.job_id)
 
+    @property
+    def progress_revision(self) -> int:
+        """Use zero before the first settlement or when a saved row has no cursor."""
+        return self.job.progress_revision or 0
+
     def notify_changed(self) -> None:
         """Wake existing state waiters while keeping the next wait fresh."""
         self.changed.set()
         self.changed = asyncio.Event()
 
-    def claim_for(self, claim: JobClaim | None) -> JobClaim | None:
-        """Keep a waiter's claim or claim an unclaimed outcome for it; None while another waiter holds it."""
-        if self.claim is None:
-            self.claim = JobClaim(uuid4().hex)
-            return self.claim
-        return self.claim if self.claim == claim else None
+    def finish_pre_execution_approval(self) -> None:
+        """Wake work-budget waiters once the initial gate has passed or the operation has ended."""
+        if self.pre_execution_approval_pending:
+            self.pre_execution_approval_pending = False
+            self.notify_changed()
+
+
+def _copy_display_job(job: BackgroundJob, raw_progress: str | None) -> BackgroundJob:
+    """Deep-copy the captured job with a redacted tail, never carrying progress onto a terminal job."""
+    progress = (
+        shown_progress(raw_progress, limit=2_000)
+        if job.status not in TERMINAL_STATUSES and raw_progress is not None
+        else None
+    )
+    return deepcopy(replace(job, progress=progress))
 
 
 def _entry_waiting_on(entry: _Entry) -> JobWaitingOn | None:
@@ -613,6 +792,7 @@ def _follow_up_candidate_key(job: BackgroundJob | None) -> ConversationKey | Non
         or job.status not in TERMINAL_STATUSES
         or job.depth != 0
         or job.consumed
+        or job.is_service
         or is_workflow_node_job(job)
     ):
         return None
@@ -638,8 +818,7 @@ def _follow_up_key(job: BackgroundJob) -> ConversationKey | None:
     owner = job.owner
     if owner.room_id is None or owner.requester_id is None:
         return None
-    silent = job.source_kind == SILENT_SCHEDULE_SOURCE_KIND
-    return ConversationKey(owner.recipient, owner.room_id, owner.resolved_thread_id, owner.requester_id, silent)
+    return ConversationKey(owner.recipient, owner.room_id, owner.resolved_thread_id, owner.requester_id, job.silent)
 
 
 def _owner_bucket(key: ConversationKey) -> tuple[str, str, str | None, str]:
@@ -652,15 +831,30 @@ def _report_failed_drain(job_id: str, drain: asyncio.Task[BackgroundJob]) -> Non
         logger.error("Tool job cancellation drain failed", job_id=job_id, exc_info=error)
 
 
+def _partition_receipt_ids(ids: Sequence[str]) -> tuple[list[str], list[str]]:
+    delegations, workflows = [], []
+    for receipt in dict.fromkeys(ids):
+        if receipt.startswith(WORKFLOW_RECEIPT_PREFIX):
+            workflows.append(receipt.removeprefix(WORKFLOW_RECEIPT_PREFIX))
+        elif not receipt.startswith(WORKFLOW_SCOPE_RECEIPT_PREFIX):
+            delegations.append(receipt)
+    return delegations, workflows
+
+
 async def saved_jobs(
     journal: EventJournalStore,
     *,
-    delegation_ids: Sequence[str] | None = None,
+    receipt_ids: Sequence[str] | None = None,
 ) -> list[BackgroundJob]:
-    """Read the saved jobs that parse, owning none: an instance that runs no jobs keeps them for one that does."""
+    """Read the saved jobs that parse, owning none; only a receipt lookup resolves workflow IDs."""
     store = journal.tool_jobs("reader")
-    rows = await store.load_all() if delegation_ids is None else await store.load_by_delegation_ids(delegation_ids)
-    return list(_parse_saved_jobs(rows, skip_invalid=True))
+    if receipt_ids is None:
+        return list(_parse_saved_jobs(await store.load_all(), skip_invalid=True))
+    delegations, workflows = _partition_receipt_ids(receipt_ids)
+    jobs = list(_parse_saved_jobs(await store.load_by_delegation_ids(delegations), skip_invalid=True))
+    workflow_rows = [row for job_id in workflows if (row := await store.load_by_id(job_id)) is not None]
+    jobs.extend(job for job in _parse_saved_jobs(workflow_rows, skip_invalid=True) if job.kind == "workflow")
+    return jobs
 
 
 def workflow_job_standing(runtime_paths: RuntimePaths, job_id: str) -> str:
@@ -705,18 +899,24 @@ def _approval_deadline(
 
 @dataclass
 class _WorkAllowance:
-    """The seconds of a job's work a wait still waits for; time the job spends awaiting approval does not count."""
+    """The remaining work time and the separate time limit for evaluating initial approval policy."""
 
     left: float
     since: float
+    evaluation_deadline: float | None
     paused: bool = False
 
-    def deadline(self, job: BackgroundJob, now: float) -> float | None:
-        """Spend the work since the last look; return when the allowance ends, None while the job awaits approval."""
+    def deadline(self, entry: _Entry, now: float) -> float | None:
+        """Spend time outside human waits and any opted-in initial approval check."""
         if not self.paused:
             self.left -= now - self.since
-        self.since, self.paused = now, job.status == "awaiting_approval"
-        return None if self.paused else now + self.left
+        awaiting = entry.job.status == "awaiting_approval"
+        checking = entry.pre_execution_approval_pending and entry.job.status == "running"
+        self.since, self.paused = now, awaiting or checking
+        if awaiting:
+            self.evaluation_deadline = None  # The policy has resolved; never apply its deadline after this card.
+            return None
+        return self.evaluation_deadline if checking else now + self.left
 
 
 class _HumanWaitPause:
@@ -745,19 +945,22 @@ async def _changed_or_released(
     message: asyncio.Future[None] | None,
     *,
     timeout: float | None,  # noqa: ASYNC109
+    endings: asyncio.Event | None = None,
+    release: asyncio.Event | None = None,
 ) -> bool:
-    """Wait until the job changes, ``message`` returns, or ``timeout`` passes; return whether the message came."""
-    change = asyncio.ensure_future(changed.wait())
+    """Wait for a change, an early release, a message, or timeout; report whether the message arrived."""
+    changes = [asyncio.create_task(event.wait()) for event in (changed, endings, release) if event is not None]
     try:
         await asyncio.wait(
-            [change] if message is None else [change, message],
+            changes if message is None else [*changes, message],
             timeout=timeout,
             return_when=asyncio.FIRST_COMPLETED,
         )
         return message is not None and message.done()
     finally:
-        change.cancel()
-        await asyncio.gather(change, return_exceptions=True)
+        for change in changes:
+            change.cancel()
+        await asyncio.gather(*changes, return_exceptions=True)
 
 
 class ToolJobRuntime:
@@ -773,6 +976,7 @@ class ToolJobRuntime:
         continues: _Continues = lambda _job: False,
         source_turn: Callable[[], dict[str, Any] | None] = lambda: None,
         reply_stopped: Callable[[BackgroundJob], Awaitable[bool]] | None = None,
+        workflow_cost: Callable[[BackgroundJob], Awaitable[tuple[float | None, bool] | None]] | None = None,
     ) -> None:
         # Saves land only while this runtime's generation owns the jobs, which its creator takes before recovery.
         self._store = store
@@ -784,11 +988,14 @@ class ToolJobRuntime:
         self._source_turn = source_turn
         # Reads whether a job's reply recorded a Stop since the job began; the reply's record is a Stop's authority.
         self._reply_stopped = reply_stopped
+        self._workflow_cost = workflow_cost
         self._entries: dict[str, _Entry] = {}
         # Conversation lookups read this instead of scanning every entry; `_add_entry` and `_remove_entry` keep it.
         # Jobs are keyed by their recipient, room, thread, and requester.
         self._by_conversation: dict[tuple[str, str | None, str | None, str | None], dict[str, _Entry]] = {}
         self._live: dict[str, _Entry] = {}
+        self._revocation_snapshot: tuple[object, ...] = ()
+        self._revocation_epoch = object()
         self._claimed: set[str] = set()
         self._follow_up_candidates: dict[ConversationKey, dict[str, _Entry]] = {}
         self._follow_up_revisions: dict[ConversationKey, int] = {}
@@ -796,11 +1003,18 @@ class ToolJobRuntime:
         self._ended_room_counts: dict[tuple[str, str], int] = {}
         # Refreshed after deletions; expire_ended is the sole delete path for cold rows.
         self._cold_ended_rooms: frozenset[tuple[str, str]] = frozenset()
+        self._cold_legacy_ids: set[str] = set()
         self._lock = asyncio.Lock()
         self._admissions: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._closed = False
         self._shutdown_task: asyncio.Task[None] | None = None
         self.changed = asyncio.Event()
+        self._endings = asyncio.Event()
+
+    def signal_endings(self) -> None:
+        """Pulse waiters when a terminal record may have become available to announce."""
+        self._endings.set()
+        self._endings = asyncio.Event()
 
     @staticmethod
     def _canonical_owner(owner: ToolExecutionIdentity) -> ToolExecutionIdentity:
@@ -811,6 +1025,10 @@ class ToolJobRuntime:
         if self._closed or (accepting and self._shutdown_task is not None):
             msg = "Tool job runtime is closed." if self._closed else "Tool job runtime is shutting down."
             raise JobAccessError(msg)
+
+    async def workflow_job_cost(self, job: BackgroundJob) -> tuple[float | None, bool] | None:
+        """Read priced spend and completeness for a claimed workflow result, without owning its ledger."""
+        return await self._workflow_cost(job) if self._workflow_cost is not None else None
 
     def retained_jobs(self) -> tuple[BackgroundJob, ...]:
         """Return every job this runtime retains, unfiltered by access, for the coordinator's own passes."""
@@ -827,7 +1045,7 @@ class ToolJobRuntime:
 
     def live_jobs(self) -> tuple[BackgroundJob, ...]:
         """Return every non-terminal job this runtime retains, unfiltered by access."""
-        return tuple(entry.job for entry in self._live.values() if entry.job.status not in TERMINAL_STATUSES)
+        return tuple(entry.job for entry in self._live.values())
 
     def ended_rooms(self) -> frozenset[tuple[str, str]]:
         """Return every ``(recipient, room_id)`` pair that currently retains at least one terminal job."""
@@ -857,6 +1075,19 @@ class ToolJobRuntime:
                 if (entry := self._entries.get(saved.job_id)) is not None:
                     results[saved.job_id] = entry.job
         return tuple(results.values())
+
+    async def receipt_jobs(self, receipt_ids: Sequence[str]) -> tuple[BackgroundJob, ...]:
+        """Return jobs named by a reply's delegation or workflow receipts without hydrating cold rows."""
+        delegations, workflows = _partition_receipt_ids(receipt_ids)
+        jobs = list(await self.delegation_jobs(delegations))
+        for job_id in workflows:
+            job = self.retained_job(job_id)
+            if job is None and (row := await self._store.load_by_id(job_id)) is not None:
+                parsed = await self._parse_cold_rows((row,))
+                job = self.retained_job(job_id) or next(iter(parsed), None)
+            if job is not None and job.kind == "workflow":
+                jobs.append(job)
+        return tuple(jobs)
 
     def follow_up_candidate_revisions(self) -> dict[ConversationKey, int]:
         """Return the current revision for every conversation with unconsumed depth-0 terminal candidates."""
@@ -933,22 +1164,32 @@ class ToolJobRuntime:
     ) -> None:
         previous = entry.job
         entry.job, entry.saved, entry.unsaved_payload = job, saved, payload
-        if saved and job.status in TERMINAL_STATUSES:
-            # A durable terminal outcome ends execution; drop what only running work needed.
-            entry.cancel, entry.task = None, None
+        if job.status in TERMINAL_STATUSES:
+            self.signal_endings()
+            if (slot := entry.progress) is not None:
+                slot.seal()
+                slot.take()
+                entry.progress = None
+            if saved:
+                # A durable terminal outcome ends execution; drop what only running work needed.
+                entry.cancel, entry.task = None, None
         if job.job_id in self._entries:
             self._sync_indexes(entry, previous)
         entry.notify_changed()
 
     def _claim_for(self, entry: _Entry, claim: JobClaim | None) -> JobClaim | None:
-        claimed = entry.claim_for(claim)
-        if entry.claim is not None and self._entries.get(entry.job.job_id) is entry:
+        """Keep a waiter's claim or claim an unclaimed outcome; return None if another waiter holds it."""
+        if entry.claim is None:
+            claim = entry.claim = JobClaim(uuid4().hex)
+        if self._entries.get(entry.job.job_id) is entry:
             self._claimed.add(entry.job.job_id)
-        return claimed
+        return claim if entry.claim == claim else None
 
     def _clear_claim(self, entry: _Entry) -> None:
         entry.claim = None
         self._claimed.discard(entry.job.job_id)
+        if entry.job.status in TERMINAL_STATUSES:
+            self.signal_endings()
 
     def _claim_waited_entry(self, entry: _Entry, *, readable: bool, claim: JobClaim | None) -> JobClaim | None:
         """Hydrate and claim a readable entry, or release any previously held claim when unreadable."""
@@ -1119,6 +1360,8 @@ class ToolJobRuntime:
                 job.adapter.update(snapshot.adapter)
             elif patch:
                 job.adapter.update(patch)
+            if adapter is not None or adapter_patch:
+                entry.revocation_epoch = None
             self._apply_published(entry, job)
             self.changed.set()
 
@@ -1171,6 +1414,13 @@ class ToolJobRuntime:
             await self._store.require_ownership()
             self._cold_ended_rooms = await self._store.load_ended_rooms()
             pending = [saved for saved in await self._store.load_startup() if saved.job_id not in self._entries]
+            # LEGACY_COMPAT: Cold full-digest job rows.
+            # Legacy format: retained cold jobs have 64-hex IDs.
+            # Last legacy release: v2026.12.351; this branch uses 16-hex IDs for new tool calls.
+            # Handling: read only legacy IDs during recovery so replays use the saved key without point
+            # lookups on fresh admissions.
+            # Coverage: tests/test_tool_job_execution.py::test_managed_call_reattaches_to_consumed_legacy_job_after_restart.
+            self._cold_legacy_ids = await self._store.load_cold_ids(length=64)
             if not pending:
                 return
             for job in await asyncio.to_thread(_parse_saved_jobs, pending):
@@ -1305,6 +1555,7 @@ class ToolJobRuntime:
         owner: ToolExecutionIdentity,
         depth: int,
         source_kind: str | None = None,
+        silent: bool = False,
     ) -> tuple[BackgroundJob, JobClaim | None]:
         """Start a prepared *spec* as *job_id* for *owner* at *depth*, passing the live adapter reference."""
         return await self.start(
@@ -1314,10 +1565,13 @@ class ToolJobRuntime:
             kind=spec.kind,
             toolkit_name=spec.toolkit_name,
             source_kind=source_kind,
+            silent=silent,
             adapter=spec.adapter,
             owner=owner,
             operation=spec.operation,
             cancel=spec.cancel,
+            pre_execution_approval=spec.pre_execution_approval,
+            progress_revision=spec.progress_revision,
         )
 
     def _reattach_entry(
@@ -1342,6 +1596,7 @@ class ToolJobRuntime:
         toolkit_name: str | None = None,
         source_event_id: str | None = None,
         source_kind: str | None = None,
+        silent: bool = False,
         adapter: dict[str, Any],
         owner: ToolExecutionIdentity,
         operation: _Operation,
@@ -1350,6 +1605,8 @@ class ToolJobRuntime:
         reply_id: str | None = None,
         reply_stop_order: int | None = None,
         span_stopped: Callable[[], bool] | None = None,
+        pre_execution_approval: bool = False,
+        progress_revision: int | None = None,
     ) -> tuple[BackgroundJob, JobClaim | None]:
         """Durably accept exact operation ownership before spawning execution, claiming its outcome for the caller.
 
@@ -1367,10 +1624,12 @@ class ToolJobRuntime:
                 toolkit_name=toolkit_name,
                 source_event_id=source_event_id,
                 source_kind=source_kind,
+                silent=silent,
                 # A subagent job updates this exact mapping; owns_execution verifies its identity.
                 adapter=adapter,
                 reply_id=reply_id,
                 reply_stop_order=reply_stop_order,
+                progress_revision=progress_revision,
             )
             readable = True
             existing = self._entries.get(job_id)
@@ -1386,7 +1645,9 @@ class ToolJobRuntime:
             else:
                 entry = _Entry(job, cancel=cancel)
                 try:
-                    await run_coroutine_until_complete(self._admit(entry, operation, span_stopped))
+                    await run_coroutine_until_complete(
+                        self._admit(entry, operation, span_stopped, pre_execution_approval=pre_execution_approval),
+                    )
                 except ToolJobExistsError:
                     if not reattach or (cold := await self._find_exact_entry(job_id)) is None:
                         raise
@@ -1396,8 +1657,17 @@ class ToolJobRuntime:
                 snapshot = _redacted_job(snapshot)
             return snapshot, self._claim_waited_entry(entry, readable=readable, claim=None)
 
-    async def _admit(self, entry: _Entry, operation: _Operation, span_stopped: Callable[[], bool] | None) -> None:
+    async def _admit(
+        self,
+        entry: _Entry,
+        operation: _Operation,
+        span_stopped: Callable[[], bool] | None,
+        *,
+        pre_execution_approval: bool,
+    ) -> None:
         """Publish accepted ownership, then launch it unless its reply span was stopped; callers finish this first."""
+        if span_stopped is not None and span_stopped() and DETACHED_WORKFLOW_ADMISSION in entry.job.adapter:
+            raise JobAccessError(CLOSED_DETACHED_ADMISSION)
         job = entry.job
         inherited = None if (context := get_tool_runtime_context()) is None else context.turn_restrictions
         source = self._source_turn() if self._continues(job) else None
@@ -1408,7 +1678,17 @@ class ToolJobRuntime:
         if span_stopped is not None and span_stopped():
             await self._request_cancel(entry)
             return
+        entry.pre_execution_approval_pending = pre_execution_approval
         entry.task = asyncio.create_task(self._run(entry, operation), name=f"tool-job:{entry.job.job_id}")
+        if pre_execution_approval:
+            # Also wake the waiter if the task is cancelled before its operation can signal.
+            entry.task.add_done_callback(lambda _task: entry.finish_pre_execution_approval())
+
+    def admission_job_id(self, job_id: str, *, legacy_id: str) -> str:
+        """Keep an accepted legacy ID on replay, including one whose consumed snapshot stayed cold."""
+        if job_id not in self._entries and (legacy_id in self._entries or legacy_id in self._cold_legacy_ids):
+            return legacy_id
+        return job_id
 
     def admission(self, job_id: str) -> asyncio.Lock:
         """Return the lock one delivery of a call holds from preparing its job until the runtime answered its start.
@@ -1421,6 +1701,10 @@ class ToolJobRuntime:
         """Recognize exact accepted adapter ownership even if its former waiter was cancelled."""
         entry = self._entries.get(job_id)
         return entry is not None and entry.job.adapter is adapter and entry.task is not None
+
+    def finish_pre_execution_approval(self, job_id: str) -> None:
+        """Tell the foreground wait that the admitted operation passed its initial approval gate."""
+        self._entries[job_id].finish_pre_execution_approval()
 
     async def record_parent_update(
         self,
@@ -1481,8 +1765,7 @@ class ToolJobRuntime:
                 [
                     await self._snapshot(entry)
                     for entry in _active_parent_entries(entries.values(), include)
-                    if (entry.job.source_kind == SILENT_SCHEDULE_SOURCE_KIND) == key.silent
-                    and self._grant(entry.job) == "allowed"
+                    if entry.job.silent == key.silent and self._grant(entry.job) == "allowed"
                 ],
             )
 
@@ -1576,9 +1859,11 @@ class ToolJobRuntime:
     ) -> None:
         """Publish the status and reason for a running job's human wait; the caller holds the lock."""
         waiting_on = _entry_waiting_on(entry)
-        status = "awaiting_approval" if waiting_on is not None else "running"
-        if entry.job.status not in _RUNNING_STATUSES:
+        running = entry.job.status in _RUNNING_STATUSES
+        entry.control.set_human_waiting(waiting_on is not None and running)
+        if not running:
             return
+        status = "awaiting_approval" if waiting_on is not None else "running"
         if entry.job.status != status or adapter_patch:
             await self._publish(entry, _updated(entry.job, status=status), adapter_patch=adapter_patch)
         elif prev_waiting_on != waiting_on:
@@ -1592,19 +1877,60 @@ class ToolJobRuntime:
             if entry.job.status not in TERMINAL_STATUSES:
                 await self._publish(entry, _updated(entry.job), adapter_patch=changes)
 
-    async def _run(self, entry: _Entry, operation: _Operation) -> None:  # noqa: C901
+    async def bind_workflow_run(
+        self,
+        job_id: str,
+        run_id: str,
+        owner: str | None,
+        title: str | None,
+        *,
+        progress_revision: int = 0,
+    ) -> None:
+        """Publish the run binding and its starting cursor in one snapshot."""
+        async with self._lock:
+            entry = self._entries[job_id]
+            if not entry.job.is_terminal:
+                await self._publish(
+                    entry,
+                    _updated(entry.job, progress_revision=max(entry.progress_revision, progress_revision)),
+                    adapter_patch={"workflow": run_id, "workflow_owner": owner, "title": title},
+                )
+
+    def workflow_progress_revision(self, job_id: str) -> int:
+        """Read the starting cursor for an owned workflow operation, including after recovery."""
+        return self._entries[job_id].progress_revision
+
+    async def publish_progress_revision(self, job_id: str, revision: int) -> None:
+        """Persist a workflow settlement cursor so it remains monotonic across room runtime restarts."""
+        async with self._lock:
+            entry = self._entries[job_id]
+            if not entry.job.is_terminal and revision > entry.progress_revision:
+                await self._publish(entry, replace(entry.job, progress_revision=revision))
+
+    async def wait_for_workflow_binding(
+        self,
+        job_id: str,
+        *,
+        deadline: float | None,
+        release: asyncio.Event | None = None,
+    ) -> BackgroundJob:
+        """Rendezvous with a binding or terminal outcome, or make the job available provisionally."""
+        clock = asyncio.get_running_loop().time
+        while True:
+            async with self._lock:
+                entry = self._entries[job_id]
+                if entry.job.adapter.get("workflow") is not None or entry.job.is_terminal:
+                    return await self._snapshot(entry)
+                remaining = None if deadline is None else deadline - clock()
+                if (release is not None and release.is_set()) or (remaining is not None and remaining <= 0):
+                    entry.provisional_handle = True
+                    return await self._snapshot(entry)
+                changed = entry.changed
+            await _changed_or_released(changed, None, timeout=remaining, release=release)
+
+    async def _run(self, entry: _Entry, operation: _Operation) -> None:
+        slot = entry.progress = LatestProgress()
         outcome = None
-        returned = False
-        loop = asyncio.get_running_loop()
-
-        def record_progress(text: str) -> None:
-            # A thread that outlives the call cannot report for it.
-            if not returned:
-                entry.progress = cap_progress(text)
-
-        def report_progress(text: str) -> None:
-            loop.call_soon_threadsafe(record_progress, text)
-
         try:
             try:
                 with (
@@ -1613,7 +1939,6 @@ class ToolJobRuntime:
                     # The job is not part of an approval continuation that starts it: a run the job resumes with
                     # approvals of its own never reads that continuation's receipt.
                     without_approval_receipt(),
-                    tool_progress_reporter(report_progress, forward=True),
                     # The reply span that started the job may end first; the job owns its calls' outcome.
                     recording_tool_calls(None),
                     job_control_context(entry.control),
@@ -1621,12 +1946,10 @@ class ToolJobRuntime:
                     bind_shell_background_scope(None),
                     # A run the job makes is told of no newer message: the reply that waits for the job is.
                     queued_message_signal_context(None),
+                    tool_progress_reporter(slot.report, forward=True),
                 ):
-                    try:
-                        async with execution_resources():
-                            outcome = await operation()
-                    finally:
-                        returned = True
+                    async with execution_resources():
+                        outcome = await operation()
             except Exception as error:
                 outcome = BackgroundOutcome("failed", failure_text(error))
             except asyncio.CancelledError:
@@ -1637,6 +1960,8 @@ class ToolJobRuntime:
                     raise
                 # The operation raised cancellation itself; settle it so waiters and delivery see an outcome.
                 outcome = BackgroundOutcome("cancelled", _CANCELLED_REASON)
+            finally:
+                slot.seal()
             async with self._lock:
                 if not entry.control.cancelled and entry.job.status not in TERMINAL_STATUSES:
                     try:
@@ -1647,17 +1972,27 @@ class ToolJobRuntime:
                             job_id=entry.job.job_id,
                         )
         finally:
+            if outcome is None and entry.progress is slot:
+                slot.take()
+                entry.progress = None
             # Runtime-owned cancellation and shutdown settle with this outcome; external teardown leaves it to recovery.
             if entry.control.cancelled:
                 entry.stopped_outcome = outcome
 
     @staticmethod
-    async def _snapshot(entry: _Entry) -> BackgroundJob:
-        """Copy a job's metadata, with the latest progress while it runs."""
-        job = await run_blocking_until_complete(deepcopy, entry.job)
-        if entry.progress is None or job.status in TERMINAL_STATUSES:
-            return job
-        return replace(job, progress=entry.progress)
+    def _snapshot_fields(entry: _Entry) -> BackgroundJob:
+        job = entry.job
+        # Adapter patches replace top-level keys. Deep-copy only the snapshot the caller will see.
+        return replace(
+            job,
+            adapter=job.adapter.copy(),
+            progress_revision=entry.progress_revision if job.kind == "workflow" else None,
+        )
+
+    async def _snapshot(self, entry: _Entry) -> BackgroundJob:
+        """Copy a job's metadata, with its latest redacted progress while it runs."""
+        raw_progress = None if entry.progress is None else entry.progress.read()
+        return await run_blocking_until_complete(_copy_display_job, self._snapshot_fields(entry), raw_progress)
 
     async def _unclaimed_wait(self, entry: _Entry, *, readable: bool) -> _JobWait:
         job = await self._snapshot(entry)
@@ -1718,10 +2053,8 @@ class ToolJobRuntime:
         offset: int = 0,
     ) -> list[BackgroundJob]:
         """Discover authorized jobs, active first then recent outcomes, without consuming them."""
-        if not 1 <= limit <= 100 or offset < 0:
-            msg = "Job listing requires a limit from 1 to 100 and a non-negative offset."
-            raise ValueError(msg)
-        hot_active: list[BackgroundJob] = []
+        validate_job_list_bounds(limit, offset)
+        hot_active: list[tuple[BackgroundJob, str | None]] = []
         hot_terminal: list[BackgroundJob] = []
         async with self._lock:
             self._ensure_open()
@@ -1733,13 +2066,13 @@ class ToolJobRuntime:
                 if _returned_inline(entry) or is_workflow_node_job(entry.job) or not self._visible(entry, owner, depth):
                     continue
                 job = entry.job
-                ended = job.status in TERMINAL_STATUSES
-                progress = entry.progress if not ended and entry.progress is not None else job.progress
-                # Adapter patches replace top-level keys; copy those now and deep-copy only the final page.
-                snapshot = replace(job, adapter=job.adapter.copy(), progress=progress)
-                (hot_terminal if ended else hot_active).append(snapshot)
+                snapshot = self._snapshot_fields(entry)
+                if job.status in TERMINAL_STATUSES:
+                    hot_terminal.append(snapshot)
+                else:
+                    hot_active.append((snapshot, None if entry.progress is None else entry.progress.read()))
         end = offset + limit
-        hot_active.sort(key=lambda job: (-tool_job_updated_at_us(job.updated_at), job.job_id))
+        hot_active.sort(key=lambda item: (-tool_job_updated_at_us(item[0].updated_at), item[0].job_id))
         ordered = hot_active
         if len(hot_active) < end:
             needed = end - len(hot_active)
@@ -1752,11 +2085,11 @@ class ToolJobRuntime:
                 raise
             self._ensure_open()
             terminal.sort(key=lambda item: (-item[0], item[1].job_id))
-            ordered = [*hot_active, *(job for _, job in terminal)]
+            ordered = [*hot_active, *((job, None) for _, job in terminal)]
         page = ordered[offset:end]
-        return await asyncio.to_thread(lambda: deepcopy(page))
+        return await asyncio.to_thread(lambda: [_copy_display_job(job, raw) for job, raw in page])
 
-    async def wait(
+    async def wait(  # noqa: C901, PLR0911, PLR0912, PLR0915 - Wake priorities are ordered under one lock.
         self,
         job_id: str,
         *,
@@ -1768,29 +2101,45 @@ class ToolJobRuntime:
         work_timeout: float | None = None,
         while_waiting_on: str | None = None,
         pause_on_human_wait: Callable[[], AbstractContextManager[None]] | None = None,
+        after_revision: int | None = None,
+        release: asyncio.Event | None = None,
+        has_unnoticed_endings: Callable[[tuple[BackgroundJob, ...]], bool] | None = None,
     ) -> _JobWait:
         """Wait without cancelling execution, keeping or taking the outcome's claim unless another waiter has.
 
+        An unread blocker releases the wait even if it predates the wait or already triggered an idle follow-up.
         ``approval_timeout`` bounds how long the wait lasts once the job awaits approval, from when this wait sees it
         ask, however long the job ran before; ``work_timeout`` bounds the time the job spends not awaiting approval
-        during this wait; ``timeout`` bounds it all. ``while_waiting_on`` returns early if the live reason for an
-        ongoing human wait does not match the supplied reason.
+        during this wait. A default service wait also gives the initial approval check its own ``approval_timeout``
+        so the zero work budget cannot detach the caller before policy is evaluated. ``timeout`` bounds it all.
+        ``while_waiting_on`` returns early if the live reason for an ongoing human wait does not match.
         """
         timeout = validate_wait_seconds(timeout, argument="wait_timeout")
         started = asyncio.get_running_loop().time()
         deadline = None if timeout is None else started + timeout
         approval_deadline: float | None = None
-        work = None if work_timeout is None else _WorkAllowance(work_timeout, started)
+        work = (
+            None
+            if work_timeout is None
+            else _WorkAllowance(work_timeout, started, None if approval_timeout is None else started + approval_timeout)
+        )
         retained = False
-        already_claimed = claim is not None
         async with self._lock:
             entry, readable = await self._waited_entry(job_id, owner, depth)
             job_id = entry.job.job_id
+            if readable and after_revision is not None:
+                if entry.job.kind != "workflow":
+                    msg = "after_revision is only supported for workflow jobs."
+                    raise ValueError(msg)
+                if not entry.job.is_terminal and after_revision > entry.progress_revision:
+                    msg = (
+                        f"after_revision is ahead of the workflow job's current progress_revision ({entry.progress_revision}). "
+                        "Retry with the current revision."
+                    )
+                    raise ValueError(msg)
             claim = self._claim_waited_entry(entry, readable=readable, claim=claim)
             if claim is None:
                 return await self._unclaimed_wait(entry, readable=readable)
-            # A starting call owns its claim before entering this loop, so a blocker in that gap also releases it.
-            start_blocker_seq = 0 if already_claimed else latest_blocker_seq(parent_channel(entry.job))
         # A newer human message in the waiting reply's own conversation releases the wait unless the mid-turn judge
         # lets it wait; the job runs on.
         human = current_pending_human_messages()
@@ -1811,27 +2160,51 @@ class ToolJobRuntime:
                         retained = claim is not None
                         return _JobWait(snapshot, claim)
                     state = parent_channel(entry.job)
-                    if has_unseen_blocker(state, after_seq=start_blocker_seq):
+                    if has_unseen_blocker(state):
                         snapshot = await self._snapshot(entry)
                         await self._publish(entry, entry.job, parent_channel=mark_delivered(state, state.next_seq - 1))
-                        return _JobWait(snapshot)
+                        return _JobWait(snapshot, wake_reason="blocker" if after_revision is not None else None)
+                    if after_revision is not None and entry.progress_revision > after_revision:
+                        return _JobWait(await self._snapshot(entry), wake_reason="progress")
+                    if has_unnoticed_endings is not None and has_unnoticed_endings(
+                        self._ended_for_owner(owner, depth, exclude=job_id),
+                    ):
+                        # The next model request delivers the notice independently of this tool result.
+                        return _JobWait(await self._snapshot(entry), wake_reason="jobs_ended")
                     now = asyncio.get_running_loop().time()
                     approval_deadline = _approval_deadline(entry.job, approval_timeout, approval_deadline, now)
-                    work_deadline = None if work is None else work.deadline(entry.job, now)
+                    work_deadline = None if work is None else work.deadline(entry, now)
                     ends = [end for end in (deadline, approval_deadline, work_deadline) if end is not None]
                     remaining = min(ends) - now if ends else None
                     awaiting = entry.job.status == "awaiting_approval"
-                    if (
+                    early = (
                         released
-                        or (remaining is not None and remaining <= 0)
+                        or (release is not None and release.is_set())
                         or (while_waiting_on is not None and awaiting and _entry_waiting_on(entry) != while_waiting_on)
-                    ):
-                        return _JobWait(await self._snapshot(entry))
+                    )
+                    if early or (remaining is not None and remaining <= 0):
+                        reason = (
+                            ("released" if early else "timeout")
+                            if after_revision is not None or release is not None
+                            else None
+                        )
+                        return _JobWait(
+                            await self._snapshot(entry),
+                            wake_reason=reason,
+                            wait_guidance=not early and reason is None,
+                        )
                     changed = entry.changed
+                    endings = self._endings if has_unnoticed_endings is not None else None
                 human_wait_pause.update(awaiting=awaiting)
                 if message is None and human is not None:
                     message = asyncio.ensure_future(human.wait())
-                released = await _changed_or_released(changed, message, timeout=remaining)
+                released = await _changed_or_released(
+                    changed,
+                    message,
+                    timeout=remaining,
+                    endings=endings,
+                    release=release,
+                )
         finally:
             human_wait_pause.close()
             if message is not None:
@@ -1921,33 +2294,103 @@ class ToolJobRuntime:
                 await run_coroutine_until_complete(publish_batch())
             return tuple(errors)
 
-    async def request_cancel(self, job_id: str) -> None:
-        """Ask a live job to stop without waiting for it to settle, for a cancel its caller already authorized."""
+    async def request_cancel(self, job_id: str, *, adapter_patch: Mapping[str, Any] | None = None) -> None:
+        """Ask a live job to stop without waiting for it to settle, for a cancel its caller already authorized.
+
+        Save the adapter patch only with a new cancellation request, never over one already made.
+        """
         async with self._lock:
             self._ensure_open()
             entry = self._entries.get(job_id)
             if entry is not None and entry.job.status not in TERMINAL_STATUSES:
-                await self._request_cancel(entry)
+                await self._request_cancel(entry, adapter_patch=adapter_patch)
 
-    async def cancel(self, job_id: str, *, owner: ToolExecutionIdentity, depth: int) -> BackgroundJob:
-        """Ask a job its caller may see to stop, and return it as requested; the runtime drains it to its outcome."""
+    async def cancel(
+        self,
+        job_id: str,
+        *,
+        owner: ToolExecutionIdentity,
+        depth: int,
+        drain: bool = False,
+        before_cancel: Callable[[BackgroundJob], None] | None = None,
+    ) -> BackgroundJob:
+        """Request cancellation; optionally join its drain before returning the settled job."""
         async with self._lock:
             self._ensure_open(accepting=True)
             entry = await self._entry(job_id, owner, depth)
-            # A job that already ended still drains when its outcome failed to save; a durably terminal one is done.
+            if before_cancel is not None:
+                before_cancel(entry.job)
+            pending = entry.drain
+            # A durably terminal job no longer has execution to cancel.
             if entry.job.status not in TERMINAL_STATUSES or not entry.saved:
-                await self._request_cancel(entry)
-            return await self._snapshot(entry)
+                pending = await self._request_cancel(entry)
+            if not drain or pending is None:
+                return await self._snapshot(entry)
+        return await wait_for_future_until_complete(pending)
 
-    async def cancel_revoked(self) -> None:
+    async def cancel_and_drain_owned(self, *, owner: ToolExecutionIdentity) -> None:
+        """Join this exact owner's root jobs without closing or quiescing its runtime."""
+
+        async def cancel_owned(entry: _Entry) -> None:
+            try:
+                await self.cancel(entry.job.job_id, owner=owner, depth=0, drain=True)
+            except BaseException as error:
+                # Turn teardown must stop execution even if the journal refused the cancellation request.
+                try:
+                    async with self._lock:
+                        if entry.drain is None:
+                            self._cancel_execution(entry)
+                        drain = self._cancel_drain(entry)
+                    await wait_for_future_until_complete(drain)
+                except BaseException as cleanup_error:
+                    msg = "Could not cancel and settle the owned tool job"
+                    raise BaseExceptionGroup(msg, [error, cleanup_error]) from None
+                raise
+
+        async with self._lock:
+            entries = [
+                entry
+                for entry in self._entries.values()
+                if (
+                    entry.job.owner == owner
+                    and entry.job.depth == 0
+                    and self._grant(entry.job) == "allowed"
+                    and (entry.job.status not in TERMINAL_STATUSES or entry.drain is not None or not entry.saved)
+                )
+            ]
+        outcomes = await asyncio.gather(*(cancel_owned(entry) for entry in entries), return_exceptions=True)
+        if failures := [outcome for outcome in outcomes if isinstance(outcome, BaseException)]:
+            msg = "Could not drain all owned tool jobs"
+            raise BaseExceptionGroup(msg, failures)
+
+    async def cancel_revoked(
+        self,
+        *,
+        grant_snapshot: Callable[[], tuple[object, ...]] | None = None,
+        cache_allowed: Callable[[BackgroundJob], bool] = lambda _job: True,
+    ) -> None:
         """Withdraw execution whose grant is proven revoked, retaining owned cleanup; a failed job retries next pass."""
         async with self._lock:
             self._ensure_open(accepting=True)
-            revoked = [
-                entry
-                for entry in self._live.values()
-                if entry.job.status not in TERMINAL_STATUSES and self._grant(entry.job) == "denied"
-            ]
+            if not self._live:
+                return
+            # Read the live authority after acquiring the lock, not before waiting for a concurrent job save.
+            snapshot = grant_snapshot() if grant_snapshot is not None else ()
+            if len(snapshot) != len(self._revocation_snapshot) or any(
+                a is not b for a, b in zip(snapshot, self._revocation_snapshot, strict=True)
+            ):
+                self._revocation_snapshot = snapshot
+                self._revocation_epoch = object()
+            epoch = self._revocation_epoch if snapshot else None
+            revoked = []
+            for entry in self._live.values():
+                if epoch is not None and entry.revocation_epoch is epoch:
+                    continue
+                grant = self._grant(entry.job)
+                if grant == "denied":
+                    revoked.append(entry)
+                elif grant == "allowed" and epoch is not None and cache_allowed(entry.job):
+                    entry.revocation_epoch = epoch
             for entry in revoked:
                 # One failed job must not block the rest; it retries on the next pass.
                 try:
@@ -1971,22 +2414,34 @@ class ToolJobRuntime:
                 if entry.job.status == "awaiting_approval" and not self._closed and self._shutdown_task is None:
                     await self._request_cancel(entry)
 
-    async def _request_cancel(self, entry: _Entry) -> asyncio.Task[BackgroundJob]:
+    async def _request_cancel(
+        self,
+        entry: _Entry,
+        *,
+        adapter_patch: Mapping[str, Any] | None = None,
+    ) -> asyncio.Task[BackgroundJob]:
         """Durably request cancellation and return its one drain; the caller holds the runtime lock."""
 
         async def request() -> asyncio.Task[BackgroundJob]:
             if entry.job.status in _RUNNING_STATUSES:
-                await self._publish(entry, _updated(entry.job, status="cancel_requested"))
-                entry.control.cancel()
-                if entry.task is not None:
-                    entry.task.cancel()
-            if entry.drain is None:
-                entry.drain = asyncio.create_task(self._drain_cancel(entry), name=f"tool-job-cancel:{entry.job.job_id}")
-                entry.drain.add_done_callback(partial(_report_failed_drain, entry.job.job_id))
-            return entry.drain
+                await self._publish(entry, _updated(entry.job, status="cancel_requested"), adapter_patch=adapter_patch)
+                self._cancel_execution(entry)
+            return self._cancel_drain(entry)
 
         # A cancelled caller cannot separate a durable request from stopping execution and starting its drain.
         return await run_coroutine_until_complete(request())
+
+    @staticmethod
+    def _cancel_execution(entry: _Entry) -> None:
+        entry.control.cancel()
+        if entry.task is not None and not entry.task.done():
+            entry.task.cancel()
+
+    def _cancel_drain(self, entry: _Entry) -> asyncio.Task[BackgroundJob]:
+        if entry.drain is None:
+            entry.drain = asyncio.create_task(self._drain_cancel(entry), name=f"tool-job-cancel:{entry.job.job_id}")
+            entry.drain.add_done_callback(partial(_report_failed_drain, entry.job.job_id))
+        return entry.drain
 
     async def _drain_cancel(self, entry: _Entry) -> BackgroundJob:
         """Await requested execution, settle it, and return the settled job."""
@@ -2041,6 +2496,37 @@ class ToolJobRuntime:
             outcome = stopped
         return outcome if outcome is not None and outcome.status in TERMINAL_STATUSES else default
 
+    def _ended_for_owner(
+        self,
+        owner: ToolExecutionIdentity,
+        depth: int,
+        *,
+        exclude: str | None = None,
+    ) -> tuple[BackgroundJob, ...]:
+        ended = (
+            self._snapshot_fields(entry)
+            for entry in self._entries.values()
+            if (job := entry.job).job_id != exclude
+            and job.owner == owner
+            and job.depth == depth
+            and job.status in TERMINAL_STATUSES
+            and not job.consumed
+            and not job.returned_inline
+            and entry.claim is None
+            and not job.is_service
+            and not is_workflow_node_job(job)
+            and self._grant(job) == "allowed"
+            and (
+                DETACHED_WORKFLOW_ADMISSION not in job.adapter or "workflow" in job.adapter or entry.provisional_handle
+            )
+        )
+        return tuple(sorted(ended, key=lambda job: (job.created_at, job.job_id)))
+
+    async def ended_for_owner(self, owner: ToolExecutionIdentity) -> tuple[BackgroundJob, ...]:
+        """Read the exact owner's unclaimed endings without relying on a Matrix conversation key."""
+        async with self._lock:
+            return () if self._closed else self._ended_for_owner(owner, 0)
+
     async def ended_jobs(self, key: ConversationKey, *, include_cancelled: bool = True) -> tuple[BackgroundJob, ...]:
         """Return one conversation's ended top-level jobs that nobody acknowledged or reads now, oldest first.
 
@@ -2066,7 +2552,7 @@ class ToolJobRuntime:
 
         Any matching job waiting on approval (including a workflow-node child) marks
         ``awaiting_approval=True`` immediately so the conversation surfaces in Needs You.
-        Only non-workflow-node depth-0 jobs count toward active work or follow-ups.
+        Only non-service, non-workflow-node depth-0 jobs count toward active work or follow-ups.
         """
         async with self._lock:
             if self._closed:
@@ -2074,18 +2560,33 @@ class ToolJobRuntime:
             has_active = False
             ended: list[BackgroundJob] = []
             for entry in self._by_conversation.get(_owner_bucket(key), {}).values():
-                if (entry.job.source_kind == SILENT_SCHEDULE_SOURCE_KIND) != key.silent:
+                if entry.job.silent != key.silent:
                     continue
                 status = entry.job.status
                 if status == "awaiting_approval":
                     return _ConversationWorkingState(awaiting_approval=True)
-                if entry.job.depth != 0 or is_workflow_node_job(entry.job):
+                if entry.job.depth != 0 or entry.job.is_service or is_workflow_node_job(entry.job):
                     continue
                 if status not in TERMINAL_STATUSES:
                     has_active = True
                 elif not entry.job.consumed and entry.claim is None and self._grant(entry.job) == "allowed":
                     ended.append(entry.job)
             return _ConversationWorkingState(has_active=has_active, ended_jobs=tuple(ended))
+
+    async def active_job_count(self, key: ConversationKey) -> int:
+        """Count this conversation's visible, non-terminal top-level background work without claiming it."""
+        async with self._lock:
+            return sum(
+                entry.job.silent == key.silent
+                and entry.job.status not in TERMINAL_STATUSES
+                and entry.job.depth == 0
+                and not entry.job.is_service
+                and not _returned_inline(entry)
+                and not is_workflow_node_job(entry.job)
+                and self._grant(entry.job) == "allowed"
+                and job_visible_to_current_follow_up(entry.job)
+                for entry in self._by_conversation.get(_owner_bucket(key), {}).values()
+            )
 
     async def expire_ended(
         self,
@@ -2128,6 +2629,7 @@ class ToolJobRuntime:
 
                     async def delete_job(job_id: str = job.job_id) -> None:
                         await self._store.delete(job_id)
+                        self._cold_legacy_ids.discard(job_id)
                         if job_id in self._entries:
                             self._remove_entry(job_id)
 

@@ -7,6 +7,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -14,12 +15,14 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
+from mindroom.ai_policy import agent_ai_policy_scope, require_tags_allowed
 from mindroom.attachments.storage import (
     AttachmentRecord,
     format_attachment_annotation,
     format_attachments_prompt,
     format_omitted_inline_files_note,
 )
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.participation import ParticipationConfig
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
@@ -28,19 +31,27 @@ from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.hooks.enrichment import render_transient_context
 from mindroom.judgment.observation import bind_judgment_observer
+from mindroom.judgment.state import JudgmentMessage
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.llm.media import File, Image
-from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
-from mindroom.participation import ParticipationGate
+from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.participation_hook import participation_hook
 from mindroom.participation_judgment import create_participation_decider
+from mindroom.providers import registry as provider_registry
+from mindroom.reply_turn.request import ResponseRequest
+from mindroom.response_runner import _participation_for_request
+from mindroom.response_sources import ResponseSources
 from mindroom.tool_system.events import ToolTraceEntry
 from tests.agent_loop.helpers import collect, context, spec
-from tests.conftest import install_model_providers, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids, persist_entity_accounts
 from tests.judgment_helpers import install_judgment_post
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.turn_inputs import request_envelope
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -359,6 +370,110 @@ async def test_dedicated_llm_uses_same_gate_without_calling_reply_model_for_deci
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "change",
+    ["model-id", "remove-backend", "remove-agent", "disable", "narrow-caps", "initially-unconfigured"],
+)
+async def test_configured_participation_judge_uses_live_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A gate with a config provider resolves its judge at decision time, even if initially unconfigured."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(
+        {
+            "agents": {"helper": {"display_name": "Helper", "participation": {}}},
+            "models": {"cheap": {"provider": "synthetic", "id": "old-judge", "tags": ["cloud"]}},
+            "judgments": {"default": {"provider": "llm", "model": "cheap"}},
+        },
+    )
+    persist_entity_accounts(config, paths)
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["cheap"].id = "new-judge"
+    reloaded.agents["helper"].display_name = "Reloaded Helper"
+    if change == "remove-backend":
+        reloaded.judgments.clear()
+    elif change == "remove-agent":
+        del reloaded.agents["helper"]
+    elif change == "disable":
+        reloaded.agents["helper"].participation = ParticipationConfig(enabled=False)
+    elif change == "narrow-caps":
+        reloaded.agents["helper"].allow_ai_tags = ["local"]
+    elif change == "initially-unconfigured":
+        config.judgments.clear()
+    current = config
+    judge = ScriptedModel([answer('{"decision": true}')])
+    build = Mock(return_value=judge)
+    monkeypatch.setattr(provider_registry, "_build_adapter", build)
+    with agent_ai_policy_scope(config, "helper"):
+        decide = create_participation_decider(
+            ParticipationConfig(),
+            config,
+            paths,
+            agent_name="helper",
+            config_provider=lambda: current,
+        )
+    current = reloaded
+
+    assert decide is not None
+    outcome = await decide((JudgmentMessage("user", "Any ideas?"),))
+    if change in {"model-id", "initially-unconfigured", "remove-agent"}:
+        assert isinstance(outcome, ParticipationDecision)
+        assert outcome.action == "respond"
+        [adapter_call] = build.call_args_list
+        assert adapter_call.args[0].id == "new-judge"
+        assert len(judge.requests) == 1
+        display_name = "Helper" if change == "remove-agent" else "Reloaded Helper"
+        assert f"The assistant is {display_name}." in str(judge.requests[0].messages)
+    else:
+        expected = {
+            "disable": ParticipationDecision(action="error", reason="participation_disabled"),
+            "narrow-caps": "policy_blocked",
+            "remove-backend": "no_judgment_backend",
+        }
+        assert outcome == expected[change]
+        build.assert_not_called()
+        assert not judge.requests
+
+
+@pytest.mark.asyncio
+async def test_participation_judge_uses_live_alias_threshold_and_instructions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The effective participation settings are resolved again, including inherited defaults."""
+    paths = replace(test_runtime_paths(tmp_path), process_env={"TYPESAFE_API_KEY": "test-secret"})
+    initial = ParticipationConfig(judgment="disabled", threshold=0.5, instructions="Old guidance.")
+    config = Config.model_validate(
+        {
+            "agents": {"helper": {"display_name": "Helper"}},
+            "defaults": {"participation": initial},
+            "judgments": {"strict": {"provider": "typesafe"}},
+        },
+    )
+    persist_entity_accounts(config, paths)
+    current = config
+    decider = create_participation_decider(initial, config, paths, agent_name="helper", config_provider=lambda: current)
+    assert decider is not None
+
+    async def post(_client: JudgmentClient, body: bytes) -> bytes:
+        assert b"Live guidance." in body
+        assert b"Old guidance." not in body
+        return _response(0.75)
+
+    install_judgment_post(monkeypatch, post)
+    current = config.model_copy(deep=True)
+    current.defaults.participation = ParticipationConfig(
+        judgment="strict",
+        threshold=0.8,
+        instructions="Live guidance.",
+    )
+    outcome = await decider((JudgmentMessage("user", "Any ideas?"),))
+    assert outcome == ParticipationDecision(action="stay_silent", reason="judgment_backend=typesafe;decision=False")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "turn",
     [
         answer('{"decision": null}'),
@@ -419,6 +534,8 @@ def _decisions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     probability: float,
+    *,
+    ai_policy: AIPolicyConfig | None = None,
 ) -> tuple[ParticipationGate, dict[str, str], list[dict[str, Any]]]:
     """Return a gate judged by OpenAI Decisions, the agents' Matrix IDs, and the request bodies it posts."""
     paths = test_runtime_paths(tmp_path)
@@ -427,7 +544,8 @@ def _decisions(
         {
             "agents": _AGENTS,
             "models": {"default": {"provider": "openai", "id": "reply"}},
-            "judgments": {"decisions": {"provider": "openai_decisions"}},
+            "judgments": {"decisions": {"provider": "openai_decisions", "tags": ["judge"]}},
+            "ai_policy": ai_policy,
         },
     )
     ids = {name: matrix_id.full_id for name, matrix_id in entity_ids(config, paths).items()}
@@ -706,6 +824,223 @@ async def test_interrupted_tool_context_and_summaries_reach_the_judge_without_to
     assert [message["content"] for message in posted[0]["input"]] == [
         "assistant: Reading it now.\n\n(turn stopped before completion; 1 tool call(s) had finished)\n\n[used tools: read_file]",
         'user: <msg from="speaker_1"><![CDATA[Did that finish?]]></msg>',
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", ["summary_only", "older_reply", "runtime_followups"])
+async def test_compaction_without_a_new_assistant_reply_falls_back_to_the_reply_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    history: str,
+) -> None:
+    """Without a reply after the summary, the external judge cannot see what the assistant already said."""
+    gate, _ids, posted = _decisions(tmp_path, monkeypatch, 0.05)
+    summary = compaction_summary_message("The assistant found the handbook.", run_local=False)
+    messages = [summary]
+    if history == "older_reply":
+        messages.insert(0, Message(role="assistant", content="I can look for it."))
+    if history == "runtime_followups":
+        messages.extend(
+            [
+                Message(role="user", content="Check the job status.", meta=MessageMeta(runtime_event="wake")),
+                Message(role="user", content=MEDIA_FOLLOW_UP_TEXT, images=[Image(content=b"mockup")]),
+            ],
+        )
+    else:
+        messages.append(Message(role="user", content=_msg("@alice:example.org", "Where did you find it?")))
+    model = ScriptedModel([answer(_RESPOND), answer("On the wiki.")])
+
+    with capture_logs() as logs:
+        record = await _reply(model, gate, messages)
+
+    assert posted == []
+    assert record.content == "On the wiki."
+    assert len(model.requests) == 2
+    assert model.requests[0].tool_choice == "none"
+    assert any(message.content == summary.content for message in model.requests[0].messages)
+    judged = [entry for entry in logs if entry["event"] == "Participation judged"]
+    assert [(entry["judge"], entry["fallback"]) for entry in judged] == [("reply_model", "compacted_history")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("instructions", ["Use the current edition.", "", None], ids=["updated", "cleared", "disabled"])
+async def test_compacted_participation_uses_reloaded_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    instructions: str | None,
+) -> None:
+    """An admitted gate picks up edited guidance or an opt-out before making any judgment request."""
+    old_guidance = "Use the printed edition."
+    config = Config.model_validate(
+        {
+            "agents": {"helper": {"display_name": "Helper", "participation": {"instructions": old_guidance}}},
+            "models": {"cheap": {"provider": "openai", "id": "cheap"}},
+            "judgments": {"default": {"provider": "llm", "model": "cheap"}},
+        },
+    )
+    paths = test_runtime_paths(tmp_path)
+    persist_entity_accounts(config, paths)
+    envelope = request_envelope(agent_name="helper", thread_id="$thread", prompt="Where is the handbook?")
+    request = ResponseRequest(
+        thread_history=(),
+        prompt=envelope.body,
+        response_envelope=envelope,
+        sources=ResponseSources((envelope.source_event_id,), (envelope.source_event_id,)),
+        participation=config.agents["helper"].participation,
+    )
+    current = config
+    gate = _participation_for_request(request, config, paths, config_provider=lambda: current)
+    assert gate is not None
+    assert gate.decider is not None
+    current = config.model_copy(deep=True)
+    current.agents["helper"].participation = ParticipationConfig(
+        enabled=instructions is not None,
+        instructions=instructions or "",
+    )
+    judge = ScriptedModel([answer('{"decision": true}')])
+    install_model_providers(monkeypatch, {"cheap": judge})
+    model = ScriptedModel([answer(_RESPOND), answer("On the wiki.")])
+    messages = [
+        compaction_summary_message("The assistant checked the handbook.", run_local=False),
+        Message(role="user", content=_msg("@alice:example.org", envelope.body)),
+    ]
+
+    record = await _reply(model, gate, messages)
+
+    assert judge.requests == []
+    if instructions is None:
+        assert not record.content
+        assert gate.decision == ParticipationDecision(action="error", reason="participation_disabled")
+        assert model.requests == []
+    else:
+        assert record.content == "On the wiki."
+        decision_request, _reply_request = model.requests
+        assert decision_request.tool_choice == "none"
+        prompt = str(decision_request.messages[-1].content)
+        assert old_guidance not in prompt
+        if instructions:
+            assert f"Agent participation guidance:\n{instructions}" in prompt
+        else:
+            assert "Agent participation guidance:" not in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allowed_judgment_tags", "reply_failure"),
+    [(["reply", "judge"], "decision_failed"), (["judge"], "policy_blocked"), ([], "policy_blocked")],
+    ids=["provider-rejected", "reply-model-denied", "both-denied"],
+)
+async def test_compaction_can_retry_a_failed_check_with_the_external_judge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allowed_judgment_tags: list[str],
+    reply_failure: str,
+) -> None:
+    """The external judge enforces its own judgment allowlist after either kind of reply-model failure."""
+    policy = AIPolicyConfig(default=["reply"], purposes={"judgment": allowed_judgment_tags})
+    gate, _ids, posted = _decisions(tmp_path, monkeypatch, 0.9, ai_policy=policy)
+
+    async def reject_check() -> None:
+        require_tags_allowed(policy, purpose="judgment", destination="models.default", tags={"reply"})
+        msg = "This provider does not support tool_choice=none."
+        raise ValueError(msg)
+
+    summary = "The assistant found a copy of the handbook."
+    messages = [
+        Message(role="assistant", content="I'll look for a copy."),
+        compaction_summary_message(summary, run_local=False),
+        Message(role="user", content=_msg("@alice:example.org", "Where did you find it?")),
+    ]
+    model = ScriptedModel([[Await(reject_check)], answer("On the wiki.")])
+
+    with capture_logs() as logs:
+        record = await _reply(model, gate, messages)
+
+    assert model.requests[0].tool_choice == "none"
+    judged = [(entry["judge"], entry["fallback"]) for entry in logs if entry["event"] == "Participation judged"]
+    if "judge" not in allowed_judgment_tags:
+        assert not record.content
+        assert gate.decision == ParticipationDecision(action="error", reason="policy_blocked")
+        assert len(model.requests) == 1
+        assert posted == []
+        assert judged == [("reply_model", "compacted_history")]
+        assert [entry["failure"] for entry in logs if entry["event"] == "Judgment evaluated"] == ["policy_blocked"]
+    else:
+        assert record.content == "On the wiki."
+        assert gate.decision == ParticipationDecision(
+            action="respond",
+            reason="judgment_backend=openai_decisions;decision=True",
+        )
+        assert len(model.requests) == 2
+        [wire] = posted
+        assert summary not in json.dumps(wire)
+        assert [message["content"] for message in wire["input"]] == [
+            'user: <msg from="speaker_1"><![CDATA[Where did you find it?]]></msg>',
+        ]
+        assert judged == [("reply_model", "compacted_history"), ("decisions", reply_failure)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "fallback"),
+    [
+        (None, "compacted_history"),
+        ([{"type": "text", "text": "Can you find it?"}], "unreadable_content"),
+        ("Please check [Inline file attachment omitted] handbook.pdf", "unreadable_reference"),
+    ],
+)
+async def test_compaction_does_not_retry_with_empty_or_unreadable_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str | list[dict[str, str]] | None,
+    fallback: str,
+) -> None:
+    """Without readable conversation after compaction, a failed reply-model check is final."""
+    gate, _ids, posted = _decisions(tmp_path, monkeypatch, 0.9)
+    messages = [
+        Message(role="assistant", content="I'll look for the handbook."),
+        compaction_summary_message("The assistant started looking.", run_local=False),
+    ]
+    if content is not None:
+        messages.append(Message(role="user", content=content))
+
+    with capture_logs() as logs:
+        record = await _reply(ScriptedModel([[Await(_fail_judge)]]), gate, messages)
+
+    assert not record.content
+    assert gate.decision == ParticipationDecision(action="error", reason="decision_failed")
+    assert posted == []
+    judged = [(entry["judge"], entry["fallback"]) for entry in logs if entry["event"] == "Participation judged"]
+    assert judged == [("reply_model", fallback)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tagged", [False, True], ids=["assistant", "own-thread-reply"])
+async def test_external_judgment_resumes_once_the_assistant_replies_after_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tagged: bool,
+) -> None:
+    """Both normal and tagged assistant replies restore external judgment without leaking the summary."""
+    gate, ids, posted = _decisions(tmp_path, monkeypatch, 0.9)
+    body = "The handbook is on the wiki."
+    messages = [
+        compaction_summary_message("Earlier the assistant looked for the handbook.", run_local=False),
+        own_thread_message(_msg(ids["helper"], body)) if tagged else Message(role="assistant", content=body),
+        Message(role="user", content=_msg("@bob:example.org", "Which section covers travel?")),
+    ]
+    model = ScriptedModel([answer("See the travel section.")])
+
+    record = await _reply(model, gate, messages)
+
+    assert record.content == "See the travel section."
+    assert len(model.requests) == len(posted) == 1
+    assert "Earlier the assistant looked for the handbook." not in json.dumps(posted[0])
+    assert [message["content"] for message in posted[0]["input"]] == [
+        f"assistant: {body}",
+        'user: <msg from="speaker_1"><![CDATA[Which section covers travel?]]></msg>',
     ]
 
 

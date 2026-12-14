@@ -1,4 +1,4 @@
-"""The typed run summary terminal response hooks receive."""
+"""Project live turn usage and terminal run telemetry."""
 
 from __future__ import annotations
 
@@ -8,22 +8,33 @@ from decimal import Decimal
 from math import isfinite
 from typing import TYPE_CHECKING, Any
 
-from mindroom.ai_run_metadata import ReplyUsage, prior_usage_by_run, turn_usage
-from mindroom.budgets.pricing import format_cost_usd, model_prices, price_provider_calls, price_run_usage
-from mindroom.constants import AI_RUN_METADATA_VERSION, CONTINUED_RUNS_METADATA_KEY, LEGACY_COST_ID
-from mindroom.delegation.cost import SubagentCost, received_subagent_cost_unknown, received_subagent_cost_usd
-from mindroom.llm.runs import TeamRunRecord, provider_calls_from_dicts, run_tool_executions
-from mindroom.llm.usage import TokenCounts, team_run_usage
+from mindroom.ai_run_metadata import ReplyUsage
+from mindroom.budgets.pricing import format_cost_usd, model_prices
+from mindroom.delegation.cost import descendant_receipts
+from mindroom.llm.runs import provider_calls_from_dicts, run_tool_executions
+from mindroom.llm.usage import TokenCounts
 from mindroom.logging_config import get_logger
+from mindroom.run_metadata_keys import AI_RUN_METADATA_VERSION
+from mindroom.usage.settlement import price_provider_calls
+from mindroom.usage.turn import dispatch_order, project_turn_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Sequence
 
     from mindroom.config.main import Config
+    from mindroom.delegation.cost import SubagentCost
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import ProviderCall
-    from mindroom.session_storage.store import ConversationStore
+    from mindroom.usage.turn import TurnUsage
     from mindroom.workflow_runs.store import WorkflowRunStore
+
+__all__ = [
+    "RunTelemetry",
+    "TurnTelemetry",
+    "meter_turn_usage",
+    "project_run_telemetry",
+    "workflow_reply_summary",
+]
 
 logger = get_logger(__name__)
 
@@ -51,43 +62,23 @@ class RunTelemetry:
     provider_calls: tuple[ProviderCall, ...] = ()
 
 
-async def prior_approval_provider_calls(record: AnyRunRecord, store: ConversationStore) -> tuple[ProviderCall, ...]:
-    """Recover a paused turn's spent attempts, not other turns' sends in the session."""
-    if record.parent_run_id is not None or (session_id := record.session_id) is None:
-        return ()
-    return await prior_provider_calls(
-        lambda: store,
-        session_id,
-        record.metadata,
-        include_members=isinstance(record, TeamRunRecord),
-    )
-
-
-async def prior_provider_calls(
-    store: Callable[[], ConversationStore],
-    session_id: str,
-    metadata: Mapping[str, Any] | None,
+def meter_turn_usage(
+    record: AnyRunRecord,
+    config: Config,
     *,
-    include_members: bool,
-) -> tuple[ProviderCall, ...]:
-    """Read a turn's named predecessors once, in dispatch order, within its session."""
-    try:
-        spent = prior_usage_by_run(metadata).keys() - {LEGACY_COST_ID}
-        if isinstance(continued := (metadata or {}).get(CONTINUED_RUNS_METADATA_KEY), list):
-            spent.update(run_id for run_id in continued if isinstance(run_id, str) and run_id != LEGACY_COST_ID)
-        if not spent:
-            return ()
-        # Importing hook context types must not load the session storage backend.
-        from mindroom.session_storage.lanes import run_session_storage_operation  # noqa: PLC0415
-
-        calls = await run_session_storage_operation(
-            store,
-            lambda opened: opened.run_provider_calls(session_id, tuple(spent), include_members=include_members),
-        )
-        return tuple(sorted({call.provider_attempt_id: call for call in calls}.values(), key=_dispatch_order))
-    except Exception:
-        logger.exception("prior_provider_calls_unavailable", session_id=session_id)
-        return ()
+    owns_turn: bool,
+    model_name: str | None,
+    live_elapsed_seconds: float | None,
+) -> tuple[TurnUsage, SubagentCost]:
+    """Project a live meter's own and descendant spend, scoped to the run unless it owns the turn."""
+    usage = project_turn_usage(
+        record,
+        config,
+        scope="turn" if owns_turn else "own_run",
+        model_name=model_name,
+        live_elapsed_seconds=live_elapsed_seconds,
+    )
+    return usage, descendant_receipts(record.metadata if owns_turn else None, live=owns_turn)
 
 
 def project_run_telemetry(
@@ -96,30 +87,17 @@ def project_run_telemetry(
     *,
     model_name: str | None,
     budget_fallback_from: str | None,
-    earlier_calls: tuple[ProviderCall, ...] = (),
-    subagents_usd: float | None = None,
-    subagents_cost_unknown: bool = False,
+    include_subagents: bool = False,
 ) -> RunTelemetry:
     """Summarize a root run, including its team's members and any usage carried from spent attempts."""
-    members = record.ended_member_runs if isinstance(record, TeamRunRecord) else ()
-    metrics = turn_usage(
-        tuple(prior_usage_by_run(record.metadata).values()),
-        team_run_usage(record.metrics, (member.metrics for member in members)),
-    )
     resolved_name = record.model_name or model_name
     configured = config.models.get(resolved_name) if resolved_name is not None else None
     model_id = record.model or (configured.id if configured is not None else None)
     provider = record.model_provider
-    subagents = SubagentCost.from_metadata(record.metadata)
+    receipts = descendant_receipts(record.metadata, live=include_subagents)
     tools = run_tool_executions(record)
-    cost, usage_unknown, provider_calls = price_run_usage(
-        metrics,
-        (*earlier_calls, *(call for run in (*members, record) for call in run.provider_calls)),
-        model_provider=provider,
-        model_id=model_id,
-        prices=model_prices(config),
-        zero_when_known_empty=False,
-    )
+    usage = project_turn_usage(record, config, scope="turn", model_name=model_name)
+    metrics = usage.metrics
     workflow_run_id = (record.metadata or {}).get("workflow_run_id")
     return RunTelemetry(
         run_id=record.run_id,
@@ -132,13 +110,13 @@ def project_run_telemetry(
         budget_fallback_from=budget_fallback_from,
         tokens=metrics.tokens if metrics is not None and metrics.reported else None,
         time_to_first_token_ms=_milliseconds(metrics.time_to_first_token) if metrics is not None else None,
-        duration_ms=_milliseconds(metrics.duration) if metrics is not None else None,
-        cost_usd=_usd(cost),
-        cost_unknown=usage_unknown or subagents_cost_unknown or subagents.unknown,
-        subagents_cost_usd=_usd(subagents_usd if subagents_usd is not None else subagents.usd),
+        duration_ms=_milliseconds(usage.elapsed_seconds),
+        cost_usd=_usd(usage.cost_usd),
+        cost_unknown=usage.cost_unknown or receipts.unknown,
+        subagents_cost_usd=_usd(receipts.usd),
         tool_count=len(tools),
         tool_error_count=sum(tool.is_error is True for tool in tools),
-        provider_calls=tuple(sorted(provider_calls, key=_dispatch_order)),
+        provider_calls=usage.provider_calls,
     )
 
 
@@ -153,13 +131,16 @@ def workflow_reply_summary(
     payload: dict[str, Any] = {"version": AI_RUN_METADATA_VERSION, "run_id": run_id, "session_id": session_id}
     if origin is None or (run := store.run_at_origin(origin)) is None or run.owner != origin:
         return RunTelemetry(run_id=run_id), payload
-    entries = store.tree_usage_entries(run.run_id)
+    entries, legacy_unknown = store.invocation_usage_entries(run.run_id, origin)
     tokens = sum((TokenCounts(**entry.get("tokens", {})) for entry in entries), TokenCounts())
     provider_calls, calls_unknown = _workflow_provider_calls(entries, config)
     costs = [entry["cost_usd"] for entry in entries if entry.get("cost_usd") is not None]
     spend = sum(costs) if costs else None
     cost_unknown = (
-        len(costs) != len(entries) or calls_unknown or any(entry.get("cost_unknown") is True for entry in entries)
+        legacy_unknown
+        or len(costs) != len(entries)
+        or calls_unknown
+        or any(entry.get("cost_unknown") is True for entry in entries)
     )
     end = datetime.fromisoformat(run.finished_at) if run.finished_at else datetime.now(UTC)
     duration = max(0.0, (end - datetime.fromisoformat(run.created_at)).total_seconds())
@@ -167,7 +148,7 @@ def workflow_reply_summary(
     usage = ReplyUsage(tokens, None, duration, None).to_wire()
     payload.update(workflow_run_id=run.run_id, usage=usage, tools={"count": tool_count})
     if spend is not None:
-        payload["cost"] = {"subagents_usd": format_cost_usd(spend)}
+        payload["cost"] = {"workflows_usd": format_cost_usd(spend)}
     if cost_unknown:
         payload["cost_unknown"] = True
     return RunTelemetry(
@@ -204,11 +185,7 @@ def _workflow_provider_calls(
         (call for key, call in legacy.items() if key not in settled),
         model_prices(config),
     )
-    return tuple(sorted((*settled.values(), *fallback), key=_dispatch_order)), unknown
-
-
-def _dispatch_order(call: ProviderCall) -> tuple[float, str]:
-    return call.started_at, call.provider_attempt_id
+    return tuple(sorted((*settled.values(), *fallback), key=dispatch_order)), unknown
 
 
 def _milliseconds(seconds: float | None) -> float | None:
@@ -221,19 +198,13 @@ def _usd(amount: float | None) -> Decimal | None:
 
 @dataclass(slots=True)
 class TurnTelemetry:
-    """Collect content-free terminal facts; the latest root replaces everything except earlier provider calls."""
+    """Collect content-free terminal facts from the latest root run snapshot."""
 
     config: Config
     model_name: str | None
     budget_fallback_from: str | None
     run: RunTelemetry | None = field(default=None, init=False)
     routing_metadata: dict[str, Any] | None = None
-    earlier_calls: tuple[ProviderCall, ...] = ()
-
-    async def observe_approval_resume(self, record: AnyRunRecord, store: ConversationStore) -> None:
-        """Seed a resumed turn with the earlier attempts and the run that paused."""
-        self.earlier_calls = await prior_approval_provider_calls(record, store)
-        self.observe(record)
 
     def observe(self, record: AnyRunRecord) -> None:
         """Observe a root snapshot, which already owns the team's member records."""
@@ -245,9 +216,7 @@ class TurnTelemetry:
                 self.config,
                 model_name=self.model_name,
                 budget_fallback_from=self.budget_fallback_from,
-                earlier_calls=self.run.provider_calls if self.run is not None else self.earlier_calls,
-                subagents_usd=received_subagent_cost_usd(),
-                subagents_cost_unknown=received_subagent_cost_unknown(),
+                include_subagents=True,
             )
         except Exception:
             logger.exception("run_telemetry_projection_failed", run_id=record.run_id)

@@ -10,11 +10,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import nio
 import pytest
 
-from mindroom import inbound_turn_normalizer, interactive
-from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG
+from mindroom import inbound_turn_normalizer
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG
 from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner, active_follow_up_coalescing_key
-from mindroom.coalescing.gate import CoalescingGate, IngressAdmissionClosedError, ReadyPendingEvent
-from mindroom.coalescing.ingress_lanes import IngressRetryError, ReceiptLaneKey
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
+from mindroom.coalescing.ingress_lanes import IngressRetryError, ReceiptLaneKey, _IngressAdmissionClosedError
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY, VISIBLE_ROUTER_VOICE_ECHO_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -23,7 +24,8 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.message_target import MessageTarget
@@ -35,17 +37,15 @@ from mindroom.turn_store import ClaimContended, TurnClaim
 from mindroom.turns.dispatch import TurnDispatcher
 from mindroom.voice import handler as voice_handler
 from tests.bot_helpers import dispatch_reaction_durably
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    live_turn_claim,
-    make_pending_event,
-    record_turn_answered,
+from tests.journal_helpers import admit_dispatch_event
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_deps import (
     replace_interactive_selection_handlers,
     replace_turn_deps,
-    turn_claim_is_live,
     unwrap_extracted_collaborator,
 )
-from tests.journal_helpers import admit_dispatch_event
+from tests.support.turn_inputs import live_turn_claim, make_pending_event, turn_claim_is_live
+from tests.support.turn_mocks import record_turn_answered
 from tests.test_live_message_coalescing import (
     _enqueue_for_dispatch,
     _image_event,
@@ -65,7 +65,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.coalescing.batch import PreparedTurn
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 
 def _room(room_id: str = "!room:localhost") -> nio.MatrixRoom:
@@ -406,7 +406,7 @@ async def test_enter_lane_during_bounded_drain_returns_closed_slot() -> None:
     await asyncio.sleep(0)
     slot = gate.enter_lane(ReceiptLaneKey(room_id="!room:localhost", sender_id="@user:localhost"))
     assert slot.closed
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         gate.submit_lane_slot(
             slot,
             key=key,
@@ -1123,7 +1123,7 @@ async def test_interactive_answer_during_active_turn_never_holds_sender_lane(tmp
 
     interactive_questions = MagicMock()
     interactive_questions.claim_interactive_text = AsyncMock(
-        return_value=interactive.InteractiveSelection(
+        return_value=InteractiveSelection(
             question_event_id="$question",
             question_text="Pick one",
             selection_key="1",
@@ -1222,7 +1222,7 @@ async def test_edit_and_reaction_slots_settle_before_their_execution_finishes(tm
     reaction_event.source = {"content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$question"}}}
 
     claim_interactive = AsyncMock(
-        return_value=interactive.InteractiveSelection(
+        return_value=InteractiveSelection(
             question_event_id="$question",
             question_text="Proceed?",
             selection_key="👍",
@@ -1278,7 +1278,7 @@ async def test_lane_worker_failure_at_wait_phase_does_not_poison_lane() -> None:
         await asyncio.wait_for(poisoned_slot.settled.wait(), timeout=1.0)
 
     assert poisoned_slot.released
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         gate.submit_lane_slot(
             poisoned_slot,
             key=CoalescingKey("!room:localhost", "$thread", RequesterCoalescingOwner("@user:localhost")),
@@ -1484,7 +1484,7 @@ async def test_cancelled_lane_worker_settles_remaining_slots() -> None:
     assert first_slot.settled.is_set()
     assert second_slot.settled.is_set()
     assert second_slot.released
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         gate.submit_lane_slot(
             second_slot,
             key=CoalescingKey("!room:localhost", "$thread", RequesterCoalescingOwner("@user:localhost")),
@@ -1866,7 +1866,7 @@ async def test_bounded_inbox_drain_preserves_cancel_message(tmp_path: Path) -> N
 
     assert completed is False
     assert task.cancelled()
-    assert cancelled_args == [(SYNC_RESTART_CANCEL_MSG,)]
+    assert cancelled_args == [(_SYNC_RESTART_CANCEL_MSG,)]
     await asyncio.sleep(0)
     assert not runner.inbox._inbox_response_tasks
 

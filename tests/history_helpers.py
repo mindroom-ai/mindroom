@@ -34,7 +34,6 @@ from mindroom.history.storage import (
     new_scope_session,
     read_chunk_basis,
     set_pending_idle_compaction,
-    with_force_compaction,
 )
 from mindroom.history.summarizer import Summarizer, SummaryModel
 from mindroom.history.summary_input import build_summary_input
@@ -48,12 +47,12 @@ from mindroom.history.types import (
     PendingIdleCompaction,
     ResolvedHistorySettings,
     owner_scope,
+    with_force_compaction,
 )
-from mindroom.hooks import (
-    HookBindings,
-    HookRegistry,
-)
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.hooks.context import HookBindings
+from mindroom.hooks.registry import HookRegistry
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
     ModelIdentity,
@@ -73,7 +72,7 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.message_target import MessageTarget
 from mindroom.native_compaction import native_checkpoint_state
 from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
-from mindroom.providers.assistant_turn import stamp_model
+from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -82,18 +81,12 @@ from mindroom.session_storage.types import ConversationSession
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
-    bind_runtime_paths,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    persist_session,
-    seed_session,
-    seed_session_row,
-)
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import ScriptedModel
 from tests.fakes.summary_model import summary_model
 from tests.fakes.token_counter import fake_token_counter, quarter_tokens
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
+from tests.support.sessions import persist_session, seed_session, seed_session_row
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -214,7 +207,7 @@ def _summarizer(
     """Return a summarizer for the test agent's scope, by default with the production summary prompt."""
     return Summarizer(
         model=SummaryModel(model or summary_model(), name, input_budget_tokens),
-        fallback=fallback,
+        fallbacks=(fallback,) if fallback is not None else (),
         prompt=prompt,
         timeout_seconds=timeout_seconds,
         history_settings=history_settings,
@@ -590,15 +583,20 @@ def compact_runs(
 ) -> None:
     """Append one compaction chunk folding ``run_ids`` behind ``summary`` in ``session``'s scope, as compaction does."""
     latest = summary_rows.latest_row(storage, session_id=session.session_id, scope_key=owner_scope(session).key)
+    by_id = {run.run_id: run for run in session.runs}
+    runs = [by_id.get(run_id) or storage.get_run(run_id) for run_id in run_ids]
+    assert all(run is not None for run in runs)
+    basis = read_chunk_basis(
+        storage,
+        session,
+        [run for run in runs if run is not None],
+        previous_summary=latest.summary if latest is not None else None,
+    )
+    assert basis is not None
     assert append_compaction_chunk(
         storage=storage,
         session=session,
-        basis=read_chunk_basis(
-            storage,
-            session,
-            run_ids,
-            previous_summary=latest.summary if latest is not None else None,
-        ),
+        basis=basis,
         included_run_ids=run_ids,
         summary=summary,
     )
@@ -612,8 +610,7 @@ def seed_summary(storage: ConversationStore, session: ConversationSession, scope
         storage,
         session_id=session.session_id,
         scope_key=scope.key,
-        based_on=latest.id if latest is not None else None,
-        covered=[],
+        proof=summary_rows.StoredPrefixProof(based_on=latest.id if latest is not None else None, covered=()),
         summary=summary,
         session=session,
     )
@@ -648,17 +645,14 @@ def seed_folded_tool_output(
     run.metadata = metadata
     session = new_scope_session(session_id=session_id, scope=scope)
     storage.save_run(session, run, record_usage=False)
-    assert (
-        summary_rows.append_summary(
-            storage,
-            session_id=session_id,
-            scope_key=scope.key,
-            based_on=None,
-            covered=summary_rows.covered_runs(storage, session_id=session_id, run_ids=[run_id]),
-            summary="Earlier work was summarized.",
-            session=session,
-        )
-        is not None
+    basis = read_chunk_basis(storage, session, [run], previous_summary=None)
+    assert basis is not None
+    assert append_compaction_chunk(
+        storage,
+        session=session,
+        basis=basis,
+        included_run_ids=(run_id,),
+        summary="Earlier work was summarized.",
     )
     return session
 
@@ -685,8 +679,7 @@ def store_fold(
         storage,
         session_id=session_id,
         scope_key=scope.key,
-        based_on=latest.id if latest is not None else None,
-        covered=[],
+        proof=summary_rows.StoredPrefixProof(based_on=latest.id if latest is not None else None, covered=()),
         summary="FOLD",
         fold=summary_rows.Fold(
             run=run,
@@ -797,7 +790,7 @@ class ToolLoopModel(PlainRequestSizing):
         for call in message.tool_calls or []:
             yield ToolCallReady(call)
         yield UsageReported(message.metrics)
-        stamp_model(message, self.identity)
+        _stamp_model(message, self.identity)
         yield TurnCompleted(message=message, stop_reason="tool_use" if message.tool_calls else "end")
 
 
@@ -823,7 +816,7 @@ class SummaryCalls:
         timeout_seconds: float,  # noqa: ARG002
         on_usage: SummaryUsageRecorder | None = None,
         keep_thinking_setting: bool = False,  # noqa: ARG002
-        allow_transient_fallback: bool = False,  # noqa: ARG002
+        committed_work: asyncio.Event | None = None,  # noqa: ARG002
     ) -> str:
         self.inputs.append(summary_input)
         self.prompts.append(summary_prompt)
@@ -902,8 +895,13 @@ def trace_store_statements(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     statements: list[str] = []
     connect = store_module.connect_conversation_database
 
-    def traced_connect(path: Path) -> sqlite3.Connection:
-        connection = connect(path)
+    def traced_connect(
+        path: Path,
+        *,
+        timeout: float = store_module.BUSY_TIMEOUT_SECONDS,
+        create: bool = True,
+    ) -> sqlite3.Connection:
+        connection = connect(path, timeout=timeout, create=create)
         connection.set_trace_callback(statements.append)
         return connection
 

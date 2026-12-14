@@ -18,11 +18,13 @@ from mindroom.agent_cli.turn import LiveTurnTools
 from mindroom.approval.tool_owners import authorize_prepared_tool_call, check_prepared_catalog_authority
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog, UnknownToolkitError
+from mindroom.tool_system.runtime_context import DetachedToolRuntime
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
     from mindroom.agent_cli.lifetime import CliTurnLifetime
+    from mindroom.agent_cli.turn import ContextDocument
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.spec import RunContext
     from mindroom.delegation.state import ChildResponseRunner
@@ -30,9 +32,9 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.run_storage import RunStorage
-    from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority, PreparedAgentToolBinding
+    from mindroom.tool_system.agent_tool_calls import PreparedAgentToolBinding
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.tool_system.tool_access import ToolKey
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
@@ -52,7 +54,7 @@ def tool_catalog(
     build: AgentBuild,
     *,
     run: RunContext,
-    authority: ToolRuntimeContext | HeadlessToolAuthority,
+    authority: ToolExecutionContext,
     storage: RunStorage,
     record: RunRecord | None = None,
 ) -> PreparedAgentToolCatalog:
@@ -107,6 +109,9 @@ def _build_cli_authorizer(
         current = owner.catalog
 
         def check_authority(target: ToolKey | str) -> None:
+            # An unknown bare toolkit cannot build anything; only deferred materialization needs the broad check.
+            if isinstance(target, str) and not current.is_deferred(target):
+                return
             try:
                 check_prepared_catalog_authority(current, key=target)
             except PermissionError as exc:
@@ -114,8 +119,6 @@ def _build_cli_authorizer(
                     owner.end_run_for_reload()
                 raise CliCatalogReloadedError(_RELOADED) from exc
 
-        if isinstance(key, str) and (prepared := current.prepared_single_key(key)) is not None:
-            key = prepared
         # Before binding, so a refused catalog builds no deferred toolkit.
         check_authority(key)
         binding = None if isinstance(key, str) else bindings.get((id(current), key))
@@ -139,7 +142,7 @@ def bind_response_owner(
     *,
     lifetime: CliTurnLifetime,
     response_context: ResponseTurnContext,
-    context_documents: Mapping[str, str],
+    context_documents: Mapping[str, ContextDocument],
     output_file_policy: ToolOutputFilePolicy | None,
     delegation_depth: int,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
@@ -155,7 +158,8 @@ def bind_response_owner(
     minted and no registry entry is created: Bash runs purely inside the isolated sandbox pod.
     """
     runtime = catalog.runtime_context
-    detached = catalog.detached_authority
+    authority = catalog.authority
+    detached = authority if isinstance(authority, DetachedToolRuntime) else None
     endpoint = headless_agent_cli_endpoint(detached.execution_identity) if detached is not None else None
     shell_options: _ShellEndpointOptions = {"headless_base_url": endpoint.base_url} if endpoint is not None else {}
     registry = endpoint.registry if endpoint is not None else None

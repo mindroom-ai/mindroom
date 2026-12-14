@@ -126,7 +126,7 @@ class TableNames:
         return f"{self.sessions}_log_removed"
 
 
-def log_schema_sql(names: TableNames) -> tuple[str, ...]:
+def _log_schema_sql(names: TableNames) -> tuple[str, ...]:
     """Return the idempotent DDL of a conversation database, new or converted, without its meta row.
 
     It creates the seven-column sessions table, the six log tables and their indexes, and the usage ledger, each only
@@ -199,7 +199,7 @@ def create_log_schema(connection: sqlite3.Connection, names: TableNames, owner: 
 
     A new meta row records version ``LOG_VERSION`` and ``next_seq`` 1; a database that has one keeps it.
     """
-    for statement in log_schema_sql(names):
+    for statement in _log_schema_sql(names):
         connection.execute(statement)
     connection.execute(
         f"INSERT OR IGNORE INTO {quote_identifier(names.log_meta)} (id, version, next_seq, owner_kind, owner_id) "  # noqa: S608
@@ -215,8 +215,14 @@ def layout_version(connection: sqlite3.Connection, names: TableNames) -> int | N
 
 def meta_version(connection: sqlite3.Connection, names: TableNames) -> int:
     """Return the layout version the meta row of a database in the current layout records."""
-    (version,) = connection.execute(f"SELECT version FROM {quote_identifier(names.log_meta)} WHERE id = 1").fetchone()  # noqa: S608
-    return version
+    row = connection.execute(f"SELECT version FROM {quote_identifier(names.log_meta)} WHERE id = 1").fetchone()  # noqa: S608
+    if row is None:
+        msg = f"Conversation database meta row missing in {names.log_meta}"
+        raise ValueError(msg)
+    if not isinstance(row[0], int):
+        msg = f"Invalid conversation database version in {names.log_meta}"
+        raise ValueError(msg)  # noqa: TRY004 - malformed persisted data, not an argument type error
+    return row[0]
 
 
 def table_names(connection: sqlite3.Connection) -> set[str]:
@@ -264,7 +270,6 @@ __all__ = [
     "index_sql",
     "is_current_layout",
     "layout_version",
-    "log_schema_sql",
     "meta_version",
     "quote_identifier",
     "table_columns",

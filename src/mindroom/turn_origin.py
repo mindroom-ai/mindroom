@@ -17,6 +17,16 @@ from mindroom.dispatch_source import (
 )
 from mindroom.turn_restrictions import TurnRestrictions
 
+__all__ = [
+    "SenderKind",
+    "TurnIntent",
+    "TurnOrigin",
+    "TurnTrust",
+    "classify_turn_origin",
+    "original_sender_for_router_relay",
+    "requester_id_from_trusted_original_sender",
+]
+
 
 class SenderKind(StrEnum):
     """Transport-level sender category for one inbound turn."""
@@ -66,6 +76,20 @@ class TurnOrigin:
     acts_for_requester: bool = False
     automation_origin: str | None = None
     restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
+    silent: bool = False
+
+    # LEGACY_COMPAT: Silent schedule origins encoded quiet delivery in the source kind.
+    # Legacy format: `source_kind="silent_scheduled"` without `silent` (Last legacy release: v2026.12.166).
+    # Handling: Treat the legacy source kind as silent even without the unreleased explicit `silent` flag.
+    # Coverage: tests/test_tool_job_silent_schedules.py::test_quiet_and_visible_results_stay_with_their_own_replies[True].
+    def __post_init__(self) -> None:
+        """Keep silent schedules quiet even in reconstructed origins that predate the flag."""
+        if self.source_kind == SILENT_SCHEDULE_SOURCE_KIND:
+            object.__setattr__(self, "silent", True)
+
+    def silent_reply_metadata(self, source: dict[str, str] | None) -> dict[str, str] | None:
+        """Stamp replies only for silent wakes; visible automation attribution is for audits only."""
+        return source if self.silent else None
 
     @property
     def may_dispatch_without_mention(self) -> bool:
@@ -141,6 +165,7 @@ def classify_turn_origin(
     routed: bool = False,
     automation_origin: str | None = None,
     restrictions: TurnRestrictions | None = None,
+    silent: bool = False,
 ) -> TurnOrigin:
     """Return the canonical origin policy for one inbound turn; `routed` marks one a room's steward routed."""
     sender_kind = SenderKind.MANAGED_ENTITY if sender_entity_name is not None else SenderKind.USER
@@ -172,6 +197,7 @@ def classify_turn_origin(
             else (source_kind if is_automation_source_kind(source_kind) else None)
         ),
         restrictions=restrictions if restrictions is not None else TurnRestrictions(),
+        silent=silent and sender_kind is SenderKind.MANAGED_ENTITY,
     )
 
 

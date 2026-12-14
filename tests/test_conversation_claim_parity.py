@@ -20,8 +20,8 @@ from mindroom.event_journal.approval_signals import PausedReply
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_lifecycle import response_lifecycle_reservation_context
 from mindroom.response_sources import Owned
-from tests.conftest import unwrap_extracted_collaborator
 from tests.response_runner_helpers import _bot, _envelope, _plain_request, _target
+from tests.support.turn_deps import unwrap_extracted_collaborator
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine

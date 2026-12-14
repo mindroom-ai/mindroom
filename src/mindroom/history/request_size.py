@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import NativeHistory, ScopeSummary
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
+    from mindroom.model_usage import ContextTokens
 
 __all__ = ["RequestFrame", "RequestSize", "RequestSizer", "request_sizer"]
 
@@ -75,6 +76,7 @@ class RequestSize:
         default=PromptCacheState(status=PromptCacheStatus.UNKNOWN, reason="no_history"),
         compare=False,
     )
+    anchor_context: ContextTokens | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,24 +88,36 @@ class RequestSizer:
 
     def size(self, request: ModelRequest, *, now: float | None = None) -> RequestSize:
         """Size ``request`` and assess its cache against the same replayed prefixes."""
-        current_time = time.time() if now is None else now
+        sized = self._size(request, now=now, estimate=True)
+        assert sized is not None
+        return sized
+
+    def size_from_anchor(self, request: ModelRequest, *, now: float | None = None) -> RequestSize | None:
+        """Size only from provider usage plus a delta, without estimating the whole request on a miss."""
+        return self._size(request, now=now, estimate=False)
+
+    def _size(self, request: ModelRequest, *, now: float | None, estimate: bool) -> RequestSize | None:
         prefixes = request_prefixes(self.model, request)
         route = request.native_compaction.route if request.native_compaction is not None else None
         scope = self.model.capabilities.replay_reset_scope
         replay = native_replay(request.messages, route, reset_scope=scope, stripped=request.strip_encrypted_replay)
         anchor = self._anchor(request, prefixes, replay.boundary)
+        if anchor is None and not estimate:
+            return None
         cache = assess_request_prompt_cache(
             self.model,
             request,
-            now=current_time,
+            now=time.time() if now is None else now,
             prefixes=prefixes,
             boundary=replay.boundary,
         )
         if anchor is None:
-            return RequestSize(self.model.request_tokens(request), reported=False, cache=cache)
-        index, reported = anchor
-        tokens = reported + self.model.request_tokens(request, start=index)
-        return RequestSize(tokens, reported=True, anchor_index=index, cache=cache)
+            index, context = None, None
+            tokens = self.model.request_tokens(request)
+        else:
+            index, context = anchor
+            tokens = context.tokens + self.model.request_tokens(request, start=index)
+        return RequestSize(tokens, reported=anchor is not None, anchor_index=index, anchor_context=context, cache=cache)
 
     def size_after_pruning(self, original: ModelRequest, before: RequestSize, pruned: ModelRequest) -> RequestSize:
         """Size a pruned request without crediting a lost or older usage anchor as savings."""
@@ -112,10 +126,15 @@ class RequestSizer:
             estimated_saved = max(0, self.model.request_tokens(original) - self.model.request_tokens(pruned))
             effective = max(after.tokens, before.tokens - estimated_saved)
             if effective > after.tokens:
-                return replace(after, tokens=effective, reported=True, anchor_index=None)
+                return replace(after, tokens=effective, reported=True, anchor_index=None, anchor_context=None)
         return after
 
-    def _anchor(self, request: ModelRequest, prefixes: Sequence[str | None], boundary: int) -> tuple[int, int] | None:
+    def _anchor(
+        self,
+        request: ModelRequest,
+        prefixes: Sequence[str | None],
+        boundary: int,
+    ) -> tuple[int, ContextTokens] | None:
         """Return the index and reported size of the latest answer whose request ``request`` extends.
 
         The replay's boundary bounds the search (``native_replay``): the latest native checkpoint for the request's
@@ -145,7 +164,7 @@ class RequestSizer:
                 model_id=identity.id,
             )
             if context is not None:
-                return index, context.tokens
+                return index, context
         return None
 
 

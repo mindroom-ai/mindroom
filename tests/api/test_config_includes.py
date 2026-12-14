@@ -35,11 +35,7 @@ from tests.api.conftest import (
     save_raw_config,
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    make_conversation_reader_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
-)
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, make_relation_lookup
 
 SPLIT_TOP_SOURCE = (
     "agents: !include_dir_merge_named agents/\nmodels: !include models.yaml\ndefaults:\n  markdown: true\n"

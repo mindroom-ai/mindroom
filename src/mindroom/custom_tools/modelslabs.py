@@ -18,6 +18,8 @@ from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolValue
 
+__all__ = ["ModelsLabTools"]
+
 logger = get_logger(__name__)
 
 _REQUEST_TIMEOUT_SECONDS = 60

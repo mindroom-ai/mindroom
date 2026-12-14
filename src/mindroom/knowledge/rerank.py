@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from mindroom.config.knowledge import RerankerConfig
     from mindroom.constants import RuntimePaths
 
+__all__ = ["Reranker", "build_reranker"]
+
 _COHERE_RERANK_URL = "https://api.cohere.com/v2/rerank"
 _RERANK_TIMEOUT_SECONDS = 30.0
 _VERTEX_AI_RANK_URL = (

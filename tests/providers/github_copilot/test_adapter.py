@@ -12,23 +12,30 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.agent_loop.tools import media_follow_up
+from mindroom.budgets.pricing import PricedModel
+from mindroom.config.models import ModelPricing, ModelPricingTier
 from mindroom.error_handling import describe_reply_error
 from mindroom.llm.errors import (
+    DLP_BLOCKED,
     QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
     fails_over,
 )
 from mindroom.llm.media import Image
-from mindroom.llm.messages import Message, ModelProvenance
+from mindroom.llm.message_meta import ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelRequest,
+    ProviderCallSink,
     ReasoningDelta,
+    RequestOverrides,
     TextDelta,
     ToolCallReady,
     ToolSpec,
@@ -36,20 +43,25 @@ from mindroom.llm.provider import (
     UsageReported,
     complete,
 )
-from mindroom.llm.usage import TokenCounts
+from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.providers.github_copilot.session import SESSIONS
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.media import media_fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.usage.settlement import price_run_usage
 from tests.fakes.scripted_model import ScriptedModel, answer, tool_call
-from tests.providers.bare_adapter import completed, drain, drain_into
+from tests.providers.bare_adapter import completed, drain, drain_into, patch_turn_clock
 from tests.providers.github_copilot.fake_copilot import MODEL_ID, auto_metadata
 from tests.providers.github_copilot.support import fake_cli
+from tests.providers.golden_support import pipeline_provider
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.provider import StreamEvent
+    from mindroom.llm.usage import ProviderCall
 
 pytestmark = pytest.mark.asyncio
 
@@ -80,7 +92,27 @@ def _result(call_id: str, text: str, *, error: bool = False) -> Message:
     return Message(role="tool", content=text, tool_call_id=call_id, tool_name="lookup", tool_call_error=error)
 
 
-async def test_a_reply_streams_reasoning_and_text_once_and_preserves_inclusive_input_tokens(tmp_path: Path) -> None:
+async def test_closing_a_partial_stream_releases_its_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(SESSIONS, "max_processes", 1)
+    provider = fake_cli(tmp_path, {"text": ["Hello."]}, {"text": ["Hello again."]}).provider()
+    request = ModelRequest(messages=[_user("Say hello.")])
+    events = provider.stream(request)
+
+    async with closing_async_stream(events):
+        async for event in events:
+            if isinstance(event, TextDelta):
+                break
+
+    assert isinstance(event, TextDelta)
+    assert SESSIONS._slots == 0
+    assert (await complete(provider, request)).content == "Hello again."
+
+
+async def test_a_reply_streams_reasoning_and_text_once_and_preserves_inclusive_input_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_turn_clock(monkeypatch, 0, 0.25, 8, 8.25, 9)
     cli = fake_cli(
         tmp_path,
         {
@@ -116,12 +148,51 @@ async def test_a_reply_streams_reasoning_and_text_once_and_preserves_inclusive_i
         reasoning_tokens=6,
     )
     assert turn.message.metrics.tokens == tokens
+    assert (turn.message.metrics.decode_duration, turn.message.metrics.decode_output_tokens) == (0.25, 11)
     assert [(event.final, event.usage.tokens) for event in events if isinstance(event, UsageReported)] == [
         (False, tokens),
         (True, tokens),
     ]
     [sent] = cli.rpc("session.send")
     assert sent["prompt"] == "Hi!"
+
+
+async def test_multiple_usage_events_in_one_dispatch_are_priced_as_separate_requests(tmp_path: Path) -> None:
+    usage = {"inputTokens": 60_000, "finishReason": "stop"}
+    cli = fake_cli(tmp_path, {"text": ["Hello."], "usage": usage, "final_usage": usage})
+    provider = pipeline_provider(cli.provider())
+    identity = provider.identity
+    prices = {
+        (identity.provider, identity.id): PricedModel(
+            ModelPricing(input=1, output=0, tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=0)]),
+            input_includes_cache=True,
+        ),
+    }
+    calls: list[ProviderCall] = []
+    events = await drain(
+        provider,
+        ModelRequest(messages=[_user("Hi!")], provider_call_sink=ProviderCallSink(record=calls.append)),
+    )
+    reports = [event for event in events if isinstance(event, UsageReported)]
+    assert [(event.final, event.usage.tokens.input_tokens) for event in reports] == [
+        (False, 60_000),
+        (False, 120_000),
+        (True, 120_000),
+    ]
+    [settled] = calls
+    snapshots = [(report.in_flight_call, report.usage.tokens) for report in reports]
+    snapshots.append((settled, completed(events).message.metrics.tokens))
+    for attempt, tokens in snapshots:
+        assert attempt is not None
+        cost, partial, _ = price_run_usage(
+            RunMetrics(tokens=tokens),
+            (attempt,),
+            model_provider=identity.provider,
+            model_id=identity.id,
+            prices=prices,
+        )
+        assert cost == pytest.approx(tokens.input_tokens / 1_000_000)
+        assert not partial
 
 
 async def test_auto_only_account_passes_preflight_and_streams_a_turn(tmp_path: Path) -> None:
@@ -268,6 +339,20 @@ async def test_matching_history_reuses_an_idle_session_across_provider_instances
     assert len(cli.rpc("session.create")) == 1
 
 
+async def test_an_uncached_summary_does_not_replace_or_park_an_idle_session(tmp_path: Path) -> None:
+    cli = fake_cli(tmp_path, {"text": ["One."]}, {"text": ["Summary."]})
+    provider = cli.provider(execution_identity=_CONVERSATION)
+    await complete(provider, ModelRequest(messages=[_user("Count to one.")]))
+    [idle] = SESSIONS.resting.values()
+
+    summary = ModelRequest(
+        messages=[_user("Summarize the conversation.")],
+        overrides=RequestOverrides(prompt_cache=False),
+    )
+    assert (await complete(provider, summary)).content == "Summary."
+    assert list(SESSIONS.resting.values()) == [idle]
+
+
 async def test_prompt_image_is_an_inline_sdk_blob_and_one_call_follow_up_is_a_binary_tool_result(
     tmp_path: Path,
 ) -> None:
@@ -365,14 +450,15 @@ async def test_session_refusals_do_not_retry_without_the_image(
         with pytest.raises(ProviderError, match=hint) as raised:
             await complete(provider, request)
 
-    assert type(raised.value) is ProviderError
-    assert (raised.value.status_code, raised.value.code) == (403, SAFEGUARD_REFUSAL)
-    assert fails_over(raised.value) is False
+    dlp = "dlpBlock" in fields
+    assert type(raised.value) is (ProviderError if dlp else ModelSafeguardRefusal)
+    assert (raised.value.status_code, raised.value.code) == (403, DLP_BLOCKED if dlp else SAFEGUARD_REFUSAL)
+    assert fails_over(raised.value) is not dlp
     [sent] = cli.rpc("session.send")
     assert sent["attachments"][0]["data"] == _PNG
 
 
-async def test_cyber_policy_refusal_does_not_call_fallback_model(tmp_path: Path) -> None:
+async def test_cyber_policy_refusal_calls_configured_fallback(tmp_path: Path) -> None:
     error = {
         "errorType": "query",
         "providerErrorType": "invalid_request_error",
@@ -394,12 +480,11 @@ async def test_cyber_policy_refusal_does_not_call_fallback_model(tmp_path: Path)
     )
 
     async with asyncio.timeout(10):
-        with pytest.raises(ProviderError, match="under its policy") as raised:
-            await complete(provider, ModelRequest(messages=[_user("Hello")]))
+        turn = await complete(provider, ModelRequest(messages=[_user("Hello")]))
 
-    assert raised.value.code == SAFEGUARD_REFUSAL
-    assert fails_over(raised.value) is False
-    assert fallback.requests == []
+    assert turn.content == "Fallback answered."
+    assert turn.message.meta.fallback_model == "fallback"
+    assert len(fallback.requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -409,7 +494,7 @@ async def test_cyber_policy_refusal_does_not_call_fallback_model(tmp_path: Path)
         (-32603, "missing entitlement", AuthenticationFailed, 403, None),
         (-32603, "rate_limit_error", RateLimited, 429, None),
         (429, "account quota exceeded", ProviderError, 402, QUOTA_EXHAUSTED),
-        (403, "prompt_dlp_blocked", ProviderError, 403, SAFEGUARD_REFUSAL),
+        (403, "prompt_dlp_blocked", ProviderError, 403, DLP_BLOCKED),
         (-32603, "maximum context length exceeded", ContextWindowExceeded, None, None),
         (-32602, "parameters rejected", InvalidRequest, 400, None),
         (-32603, "unrecognized RPC failure", ProviderError, None, None),

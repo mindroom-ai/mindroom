@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -40,6 +41,7 @@ from mindroom.cli.setup_matrix import (
     unconfigured_self_hosted_matrix_selection,
 )
 from mindroom.cli.setup_wizard import (
+    CODEX_CONNECTION_GUIDANCE,
     PROVIDER_CHOICES,
     StarterModelSelection,
     WizardIO,
@@ -69,8 +71,10 @@ from mindroom.model_defaults import (
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
 from mindroom.providers.names import provider_route
 from mindroom.runtime_env_policy import (
+    ALLOW_UNAUTHENTICATED_DASHBOARD_ENV,
     AWS_ENV_BY_KEY,
     AZURE_OPENAI_ENV_BY_KEY,
+    CONTROL_STATE_PATH_ENV,
     ENV_TEMPLATE_PLACEHOLDERS,
     VERTEXAI_CLAUDE_ENV_BY_KEY,
     is_unset_env_value,
@@ -83,6 +87,33 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
+
+__all__ = [
+    "CONFIG_PATH_OPTION",
+    "DEFAULT_API_HOST",
+    "DEFAULT_API_PORT",
+    "activate_cli_runtime",
+    "automation_reference_issues",
+    "check_env_keys",
+    "config_ai_policy",
+    "config_app",
+    "config_edit",
+    "config_init",
+    "config_path_cmd",
+    "config_resolve",
+    "config_show",
+    "config_use_local_model",
+    "config_validate",
+    "console",
+    "create_first_run_config",
+    "ensure_dashboard_api_key",
+    "find_missing_env_variables",
+    "format_validation_errors",
+    "load_config_quiet",
+    "print_config_search_locations",
+    "print_literal",
+    "warn_dashboard_without_key",
+]
 
 console = Console()
 # Warnings go to stderr so `config init --print` output stays valid YAML.
@@ -231,6 +262,7 @@ def _write_env_file(
     *,
     storage_root: Path,
     replace_existing: bool,
+    generate_dashboard_key: bool = True,
     preserve_matrix_settings: bool = False,
     provider_api_key: str | None = None,
     model_selection: StarterModelSelection | None = None,
@@ -244,6 +276,7 @@ def _write_env_file(
             selected_preset,
             storage_root,
             provider_api_key,
+            generate_dashboard_key=generate_dashboard_key,
             model_selection=model_selection,
             ollama_host=ollama_host,
         )
@@ -289,13 +322,17 @@ def _write_env_file(
     # `mindroom run` serves the dashboard on every interface by default, so a kept
     # .env without a dashboard key gets one; an explicitly empty key in .env is the
     # open-access opt-out, and an exported key wins over .env, but an exported blank does not.
-    if is_unset_env_value(
-        "MINDROOM_API_KEY",
-        os.environ.get("MINDROOM_API_KEY", ""),
-    ) and _append_missing_env_defaults(
-        env_path,
-        (("MINDROOM_API_KEY", _new_dashboard_api_key()),),
-        title="Dashboard API key protecting /api/*; the dashboard login page asks for it",
+    if (
+        generate_dashboard_key
+        and is_unset_env_value(
+            "MINDROOM_API_KEY",
+            os.environ.get("MINDROOM_API_KEY", ""),
+        )
+        and _append_missing_env_defaults(
+            env_path,
+            (("MINDROOM_API_KEY", _new_dashboard_api_key()),),
+            title="Dashboard API key protecting /api/*; the dashboard login page asks for it",
+        )
     ):
         # A service already running without a key reads .env only at startup.
         print_literal(
@@ -320,12 +357,15 @@ def _append_missing_env_defaults(
     """Append missing env defaults without changing existing user-owned values."""
     from dotenv import dotenv_values  # noqa: PLC0415
 
-    existing_values = dotenv_values(env_path, encoding="utf-8-sig")
-    missing_defaults = [(key, value) for key, value in defaults if key not in existing_values]
+    try:
+        current_content = env_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        current_content = ""
+    existing_values = dotenv_values(stream=io.StringIO(current_content.removeprefix("\ufeff")), interpolate=False)
+    missing_defaults = [(key, value) for key, value in defaults if existing_values.get(key) is None]
     if not missing_defaults:
         return False
 
-    current_content = env_path.read_text(encoding="utf-8")
     separator = ""
     if current_content:
         separator = "" if current_content.endswith("\n") else "\n"
@@ -365,25 +405,27 @@ def _print_config_init_next_steps(
     *,
     env_changed: bool,
     matrix_selection: StarterMatrixSelection,
-    selected_preset: _ProviderPreset,
-    model_selection: StarterModelSelection | None = None,
+    model_selection: StarterModelSelection,
 ) -> None:
     """Print post-init guidance for the selected Matrix server and provider."""
-    provider_ready = model_selection is not None and model_selection.ready
-    uses_detected_ollama = model_selection is not None and model_selection.uses_detected_ollama_models
+    selected_preset, setup_hint = model_selection.primary_preset, model_selection.setup_hint
+    if selected_preset == "codex" and not model_selection.ready and not setup_hint:
+        setup_hint = f"Open {CODEX_CONNECTION_GUIDANCE}"
     console.print("\nNext steps:")
     if env_changed:
-        if provider_ready:
+        if model_selection.ready or setup_hint:
             if not matrix_selection.configured:
                 print_literal("  [cyan]Edit[/cyan] ", env_path, "  Set your Matrix homeserver")
         else:
             env_hint = _config_init_env_hint(matrix_selection, selected_preset)
             print_literal("  [cyan]Edit[/cyan] ", env_path, f"  {env_hint}")
-    if not provider_ready and not uses_detected_ollama:
+    if not model_selection.ready and not model_selection.uses_detected_ollama_models:
         _print_local_model_commands(selected_preset)
     console.print("  [cyan]mindroom config edit[/cyan]      Customize your config")
     console.print("  [cyan]mindroom config validate[/cyan]  Verify it's valid")
     console.print("  [cyan]mindroom run[/cyan]              Start the system")
+    if setup_hint:
+        print_literal("  ", setup_hint)
     if matrix_selection.is_hosted:
         console.print("  On first run, MindRoom prints a link to approve with your MindRoom Chat account.")
     elif matrix_selection.uses_provisioning:
@@ -602,8 +644,7 @@ def config_init(
         env_path,
         env_changed=env_changed,
         matrix_selection=resolved.matrix,
-        selected_preset=resolved.models.primary_preset,
-        model_selection=resolved.models if resolved.interactive_provider_wizard else None,
+        model_selection=resolved.models,
     )
 
 
@@ -641,9 +682,7 @@ def _resolve_config_init_selections(
         else False
     )
     # When overwriting `.env`, detect/check against process env only so keys about to be wiped do not skip prompts.
-    detection_runtime = (
-        replace(runtime_paths, env_file_values={}) if interactive_wizard and replace_env_file else runtime_paths
-    )
+    detection_runtime = replace(runtime_paths, env_file_values={}) if replace_env_file else runtime_paths
 
     if prompt_matrix_server:
         console.print(section("Matrix server"))
@@ -660,6 +699,16 @@ def _resolve_config_init_selections(
     if interactive_wizard and not replace_env_file and matrix_selection.configured:
         ensure_kept_env_compatible(matrix_selection, runtime_paths.env_path)
 
+    if can_prompt_provider and not interactive_provider_wizard and matrix_selection.preset == "self-hosted":
+        explicit_preset = prompt_provider_preset(select_fn=io.select)
+
+    if not print_config and not interactive_wizard:
+        replace_env_file = _should_replace_env_file(runtime_paths.env_path, force=force, no_input=no_input)
+        if replace_env_file:
+            detection_runtime = replace(runtime_paths, env_file_values={})
+        elif not preserve_existing_matrix_env and matrix_selection.configured:
+            ensure_kept_env_compatible(matrix_selection, runtime_paths.env_path)
+
     if interactive_provider_wizard:
         console.print(section("Model provider"))
         selection, provider_api_key = resolve_interactive_setup(
@@ -669,17 +718,17 @@ def _resolve_config_init_selections(
             for_config_init=True,
             io=io,
         )
-    elif can_prompt_provider and matrix_selection.preset == "self-hosted":
-        selection = default_model_selection(prompt_provider_preset(select_fn=io.select))
-        provider_api_key = None
+    elif explicit_preset == "codex" and not print_config:
+        selection, provider_api_key = resolve_interactive_setup(
+            detection_runtime,
+            explicit_preset=explicit_preset,
+            interactive=False,
+            for_config_init=True,
+            io=io,
+        )
     else:
         selection = default_model_selection(explicit_preset or "openai")
         provider_api_key = None
-
-    if not print_config and not interactive_wizard:
-        replace_env_file = _should_replace_env_file(runtime_paths.env_path, force=force, no_input=no_input)
-        if not replace_env_file and not preserve_existing_matrix_env and matrix_selection.configured:
-            ensure_kept_env_compatible(matrix_selection, runtime_paths.env_path)
 
     return _ConfigInitSelection(
         matrix=matrix_selection,
@@ -739,6 +788,7 @@ def create_first_run_config(
         selection.primary_preset,
         force=False,
         replace_env_file=False,
+        generate_dashboard_key=False,  # `run` decides from its bind host and auth settings.
         provider_api_key=provider_api_key,
         model_selection=selection,
         ollama_host=((runtime_paths.env_value("OLLAMA_HOST") or "").strip() or None) if interactive else None,
@@ -746,7 +796,7 @@ def create_first_run_config(
     print_setup_summary(selection, io=wizard_io, matrix_label=matrix_selection.summary_label)
     if not selection.ready and (setup := _PROVIDER_PRESETS[selection.primary_preset].setup) is not None:
         console.print("\nMindRoom keeps starting; your agents can answer once you:")
-        print_literal("  ", setup.first_run.format(env_path=runtime_paths.env_path))
+        print_literal("  ", selection.setup_hint or setup.first_run.format(env_path=runtime_paths.env_path))
         if not selection.uses_detected_ollama_models:
             _print_local_model_commands(selection.primary_preset)
 
@@ -784,6 +834,7 @@ def _write_starter_setup(
     *,
     force: bool,
     replace_env_file: bool,
+    generate_dashboard_key: bool = True,
     keep_existing_config: bool = False,
     preserve_matrix_settings: bool = False,
     provider_api_key: str | None = None,
@@ -810,6 +861,7 @@ def _write_starter_setup(
         selected_preset,
         storage_root=storage_root,
         replace_existing=replace_env_file,
+        generate_dashboard_key=generate_dashboard_key,
         preserve_matrix_settings=preserve_matrix_settings,
         provider_api_key=provider_api_key,
         model_selection=model_selection,
@@ -934,14 +986,16 @@ def config_validate(
         raise typer.Exit(1)
 
     from mindroom.config.main import CONFIG_LOAD_USER_ERROR_TYPES  # noqa: PLC0415
+    from mindroom.tool_system.plugin_imports import PluginValidationError  # noqa: PLC0415
 
     try:
         config = load_config_quiet(runtime_paths=runtime_paths)
-    except CONFIG_LOAD_USER_ERROR_TYPES as exc:
+        automation_errors = automation_reference_issues(config, runtime_paths)
+    except (*CONFIG_LOAD_USER_ERROR_TYPES, PluginValidationError) as exc:
         format_validation_errors(exc, config_path)
         raise typer.Exit(1) from None
 
-    if automation_errors := automation_reference_issues(config, runtime_paths):
+    if automation_errors:
         console.print("[red]Issues found:[/red]")
         for error in automation_errors:
             print_literal("  ", error)
@@ -986,7 +1040,7 @@ def config_ai_policy(
     # This command never reads the provider environment file. Respect explicit process path settings.
     process_env = _config_discovery_env(path)
     config_path = constants.find_config_path(process_env=process_env)
-    state = process_env.get(constants.CONTROL_STATE_PATH_ENV, "").strip()
+    state = process_env.get(CONTROL_STATE_PATH_ENV, "").strip()
     storage = process_env.get("MINDROOM_STORAGE_PATH", "").strip()
     if control_state_path is not None or state:
         control_state_root = config_path.parent / (control_state_path or Path(state)).expanduser()
@@ -1539,6 +1593,8 @@ rooms:
 matrix_space:
   enabled: true
   name: MindRoom
+  # Space members can see linked personal room IDs, but this does not grant message access.
+  include_personal_rooms: true
 
 # File-based memory requires no external LLM.
 memory:
@@ -1602,14 +1658,12 @@ def _env_template(
     storage_root: Path,
     provider_api_key: str | None = None,
     *,
+    generate_dashboard_key: bool,
     model_selection: StarterModelSelection | None = None,
     ollama_host: str | None = None,
 ) -> str:
-    """Return a starter .env file for standalone deployments.
-
-    Generates a random dashboard API key.
-    """
-    api_key = _new_dashboard_api_key()
+    """Return a starter .env file, with a random dashboard key if requested."""
+    api_key_line = f"MINDROOM_API_KEY={_new_dashboard_api_key()}" if generate_dashboard_key else "# MINDROOM_API_KEY="
     matrix_block = render_matrix_env_block(matrix_selection)
 
     provider_lines_text = _provider_env_template(
@@ -1632,7 +1686,7 @@ def _env_template(
 # The bundled dashboard's login page asks for it; API clients send `Authorization: Bearer <key>`.
 # Set it empty (MINDROOM_API_KEY=) to allow open access; `mindroom run` listens on
 # every interface by default, so do that only with `--api-host 127.0.0.1`.
-MINDROOM_API_KEY={api_key}
+{api_key_line}
 
 # OpenAI-compatible API authentication (separate from dashboard auth)
 # OPENAI_COMPAT_API_KEYS=sk-my-secret-key
@@ -1661,45 +1715,77 @@ def warn_dashboard_without_key(address: str, env_path: Path, remedy_tail: str) -
     print_literal("  Set MINDROOM_API_KEY in ", env_path, remedy_tail)
 
 
-def worker_dashboard_api_key_needed(runtime_paths: constants.RuntimePaths) -> bool:
-    """Return whether dedicated workers could reach the dashboard API while `MINDROOM_API_KEY` is unset.
-
-    Worker shells keep network access to the primary, so an open API would hand them
-    MindRoom's configuration. An explicitly empty `MINDROOM_API_KEY=` in the `.env` keeps open access; an exported
-    blank does not, because a container passthrough of a variable the host leaves unset exports one, and the key
-    generated into the `.env` wins over it.
-    """
+def ensure_dashboard_api_key(
+    runtime_paths: constants.RuntimePaths,
+    *,
+    dashboard_has_credential: bool,
+    non_loopback: bool,
+) -> bool:
+    """Generate a key for an exposed dashboard or dedicated workers; return whether to reload `.env`."""
     from mindroom.workers.backend_kinds import worker_backend_kind  # noqa: PLC0415
 
-    return "MINDROOM_API_KEY" not in runtime_paths.env_file_values and worker_backend_kind(runtime_paths).dedicated
-
-
-def ensure_worker_dashboard_api_key(runtime_paths: constants.RuntimePaths, *, dashboard_has_credential: bool) -> bool:
-    """Give the dashboard API a key when dedicated workers could otherwise call it without one."""
-    if dashboard_has_credential or not worker_dashboard_api_key_needed(runtime_paths):
+    if dashboard_has_credential:
         return False
+    # Helm's opt-out only removes the non-loopback requirement, not the dedicated-worker check.
+    require_persistence = non_loopback and not runtime_paths.env_flag(ALLOW_UNAUTHENTICATED_DASHBOARD_ENV)
+    if not require_persistence and not worker_backend_kind(runtime_paths).dedicated:
+        return False
+
     env_path = runtime_paths.env_path
     try:
-        if not env_path.exists():
-            write_private_env_text(env_path, "")
-        _append_missing_env_defaults(
+        if not _should_write_dashboard_key(runtime_paths):
+            return False
+        written = _append_missing_env_defaults(
             env_path,
             (("MINDROOM_API_KEY", _new_dashboard_api_key()),),
-            title="Dashboard API key protecting /api/* from dedicated workers; the dashboard login page asks for it",
+            title="Dashboard API key protecting /api/*; the dashboard login page asks for it",
         )
-    except OSError as exc:
-        # Read-only configuration mounts keep the open API; minimal mode then names the missing key.
-        print_literal(
-            "[yellow]Warning:[/yellow] Dedicated workers can reach the dashboard API without MINDROOM_API_KEY, and ",
-            f"{env_path} could not be updated: {exc}",
-        )
+    except (OSError, ValueError) as exc:
+        if require_persistence:
+            msg = (
+                f"Cannot start the dashboard on a non-loopback address: could not write MINDROOM_API_KEY to {env_path} "
+                f"({exc}). Make .env and its directory writable for a standalone config, "
+                "set MINDROOM_API_KEY in the process environment or install a bundle that sets it, "
+                "bind with --api-host 127.0.0.1, or set 'MINDROOM_API_KEY=' in .env to explicitly opt out."
+            )
+            raise ValueError(msg) from exc
+        _warn_worker_dashboard_key_not_written(env_path, str(exc))
         return False
-    print_literal(
-        "[green]Generated MINDROOM_API_KEY in[/green] ",
-        env_path,
-        " because dedicated workers can reach the dashboard API; the dashboard login page asks for this key.",
-    )
+    if written:
+        print_literal(
+            "[green]Generated MINDROOM_API_KEY in[/green] ",
+            env_path,
+            "; use this key to sign in to the dashboard.",
+        )
     return True
+
+
+def _should_write_dashboard_key(runtime_paths: constants.RuntimePaths) -> bool:
+    """Honor explicit `.env` opt-outs and refuse to replace unresolved references or mutate installed bundles."""
+    from mindroom.config.bundle import is_in_installed_bundle  # noqa: PLC0415
+
+    env_path = runtime_paths.env_path
+    if "MINDROOM_API_KEY" in runtime_paths.env_file_values:
+        from dotenv import dotenv_values  # noqa: PLC0415
+
+        # Compose can export a blank when the variable is unset on the host. Only the .env assignment opts out.
+        raw_key = dotenv_values(env_path, interpolate=False, encoding="utf-8-sig").get("MINDROOM_API_KEY")
+        if raw_key and raw_key.strip():
+            msg = "MINDROOM_API_KEY resolves to an empty key"
+            raise ValueError(msg)
+        return False
+    if is_in_installed_bundle(env_path.parent):
+        msg = "it belongs to an installed config bundle"
+        raise ValueError(msg)
+    return True
+
+
+def _warn_worker_dashboard_key_not_written(env_path: Path, reason: str) -> None:
+    """Warn instead of failing the worker-only key check; minimal mode names the missing key."""
+    print_literal(
+        "[yellow]Warning:[/yellow] Dedicated workers can reach the dashboard API without MINDROOM_API_KEY, and ",
+        f"{env_path} could not be updated: {reason}",
+    )
 
 
 def _new_dashboard_api_key() -> str:
@@ -1717,7 +1803,7 @@ def _ollama_env_template(*, uses_detected_models: bool, ollama_host: str | None)
     )
 
 
-def _provider_env_template(  # noqa: C901, PLR0911, PLR0912
+def _provider_env_template(  # noqa: C901, PLR0911
     provider_preset: _ProviderPreset,
     provider_api_key: str | None,
     *,
@@ -1728,21 +1814,20 @@ def _provider_env_template(  # noqa: C901, PLR0911, PLR0912
 
     Without a `provider_api_key` typed at first run, the preset's key is an uncommented placeholder to edit.
     """
-    if model_selection is not None and model_selection.combined_claude_codex:
-        return textwrap.dedent("""\
-        # Claude subscription through Claude Code + Codex CLI ChatGPT authentication
-        # Claude Code: `claude auth login` (MindRoom needs no key and reads no Claude credential).
-        # Codex CLI: `codex login` (MindRoom reads ChatGPT OAuth tokens from ~/.codex/auth.json by default).
+    combined = model_selection is not None and model_selection.combined_claude_codex
+    if combined or provider_preset == "codex":
+        codex = textwrap.dedent(f"""\
+        # Codex ChatGPT authentication
+        # Start MindRoom, then open {CODEX_CONNECTION_GUIDANCE}.
+        # Optional host fallback: run `codex login` as the user that runs MindRoom.
+        # CODEX_HOME changes where MindRoom looks for the host CLI login (default: ~/.codex).
         # CODEX_HOME=~/.codex
         """).rstrip()
-
-    if provider_preset == "codex":
-        return textwrap.dedent("""\
-        # Codex CLI ChatGPT authentication
-        # Run `codex login` before starting MindRoom.
-        # MindRoom reads ChatGPT OAuth tokens from ~/.codex/auth.json by default.
-        # CODEX_HOME=~/.codex
-        """).rstrip()
+        return (
+            f"# Claude Code: `claude auth login` (MindRoom needs no key and reads no Claude credential).\n\n{codex}"
+            if combined
+            else codex
+        )
 
     if provider_preset == "claude_code":
         return textwrap.dedent("""\

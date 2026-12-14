@@ -6,9 +6,12 @@ import asyncio
 import hashlib
 import re
 import sqlite3
+import sys
+import traceback
 from contextlib import closing
+from threading import Event
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import ValidationError
@@ -18,6 +21,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.main import Config
 from mindroom.config.triggers import TriggersConfig
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
+from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.reactive_triggers.models import (
     GitHubPRCheckpoint,
@@ -31,16 +35,21 @@ from mindroom.reactive_triggers.models import (
 )
 from mindroom.reactive_triggers.script_check import (
     _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS,
-    _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
     agent_supports_script_check,
     build_script_check_dry_run_event,
     check_script_check_access,
     clamp_script_check_poll_interval,
     is_owner_joined_in_state,
     normalize_script_check_event,
-    script_check_health_summary,
     validate_script_check_source,
     validate_script_check_state,
+)
+from mindroom.reactive_triggers.script_check_health import (
+    SCRIPT_CHECK_AGENT_ERROR,
+    SCRIPT_CHECK_TOOL_SIGNATURE_ERROR,
+    is_deterministic_script_check_failure,
+    script_check_exception_type,
+    script_check_health_summary,
 )
 from mindroom.reactive_triggers.script_check_poller import ScriptCheckPoller, ScriptCheckTickOutcome
 from mindroom.reactive_triggers.service import ReactiveTriggerService
@@ -52,7 +61,7 @@ from mindroom.reactive_triggers.store import (
 from mindroom.script_runs import manager as script_manager_module
 from mindroom.script_runs.models import ScriptRunRecord
 from mindroom.script_runs.store import ScriptRunStore, mint_script_capability
-from tests.conftest import bind_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -221,7 +230,7 @@ def test_validate_source_state_and_normalize_event() -> None:
             validate_script_check_source(bad)
 
     assert validate_script_check_state({"cursor": "abc", "n": 3}) == {"cursor": "abc", "n": 3}
-    for bad_state in ([1, 2], {"x": float("nan")}, {1: "a"}, {"big": "x" * (33 * 1024)}):
+    for bad_state in ([1, 2], {"x": float("nan")}, {1: "a"}, {"x": ({1: "a"},)}, {"big": "x" * (33 * 1024)}):
         with pytest.raises(ValueError, match=r"state|JSON|NaN|string|bytes"):
             validate_script_check_state(bad_state)
 
@@ -262,7 +271,6 @@ def test_validate_source_state_and_normalize_event() -> None:
         {"x": float("inf")},
         {"big": "z" * (65 * 1024)},
         {"title": 123, "data": {}},
-        {"title": "ok", "data": [1]},
     ):
         with pytest.raises(ValueError, match=r"result|JSON|object|string|bytes|NaN|Infinity"):
             normalize_script_check_event("sc_1", "run-x", bad_res, now=1.0)
@@ -278,10 +286,55 @@ def test_validate_source_state_and_normalize_event() -> None:
     assert script_check_health_summary(None) is None
     assert script_check_health_summary(_sc_cp(errors=2, code="timeout", last_run_at=50.0)) == {
         "consecutive_errors": 2,
+        "auto_wake_count": 0,
         "last_error_code": "timeout",
         "last_error_message": None,
         "last_run_at": 50.0,
     }
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"event": "terminal", "data": {"code": 0}},
+        {"status": "done", "data": [1, 2]},
+        {"status": "done", "data": None},
+    ],
+    ids=["dict-data", "list-data", "null-data"],
+)
+def test_normalize_event_preserves_plain_dict_with_data(payload: dict[str, Any]) -> None:
+    """Keep data as an ordinary field when another non-envelope key is present."""
+    event = normalize_script_check_event("sc_1", "run-1", payload, now=1234.0)
+    assert event is not None
+    assert event.data == payload
+
+
+def test_normalize_event_extracts_envelope_strings_with_extra_data() -> None:
+    """Extract envelope strings without dropping fields from the mixed payload."""
+    payload = {"title": "Job finished", "dedupe_key": "job-1", "event": "terminal", "data": {"code": 0}}
+    event = normalize_script_check_event("sc_1", "run-1", payload, now=1234.0)
+    assert event is not None
+    assert event.title == "Job finished"
+    assert event.event_id.startswith("sc:key:")
+    assert event.data == {"event": "terminal", "data": {"code": 0}}
+
+
+@pytest.mark.parametrize("payload", [{"title": "ok", "data": [1]}, {"data": [1]}])
+def test_normalize_event_rejects_pure_envelope_with_non_dict_data(payload: dict[str, Any]) -> None:
+    """Require a dict or None when data is the explicit envelope payload."""
+    with pytest.raises(ValueError, match=r"^script_check result field 'data' must be a dict$"):
+        normalize_script_check_event("sc_1", "run-1", payload, now=1234.0)
+
+
+def test_triggers_write_documents_watch_script_envelope() -> None:
+    """Describe the optional return fields in the watch_script tool instructions."""
+    doc = TriggersTools.triggers_write.__doc__
+    assert doc is not None
+    watch_script = doc.partition("- `watch_script`")[2].partition("- `subscribe_event`")[0]
+    for field in ("title", "summary", "text", "actor", "dedupe_key", "data"):
+        assert f"`{field}`" in watch_script
+    assert "string/`None`" in watch_script
+    assert "non-blank" in watch_script
 
 
 @pytest.mark.parametrize(
@@ -303,7 +356,7 @@ def test_validate_source_state_and_normalize_event() -> None:
 )
 def test_validate_tool_call_rejects_invalid_literals_and_arity(call: str) -> None:
     """Bad calls to the injected tool give actionable, line-numbered authoring errors."""
-    with pytest.raises(ValueError, match=rf"Line 2: {re.escape(_SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)}"):
+    with pytest.raises(ValueError, match=rf"Line 2: {re.escape(SCRIPT_CHECK_TOOL_SIGNATURE_ERROR)}"):
         validate_script_check_source(f"def check():\n    return {call}\n".encode())
 
 
@@ -329,7 +382,105 @@ def test_validate_tool_call_rejects_invalid_literals_and_arity(call: str) -> Non
 )
 def test_validate_tool_call_defers_for_dynamic_targets_or_possible_rebinding(source: str) -> None:
     """Defer to runtime for dynamic targets or if any binding could replace the helper."""
-    validate_script_check_source(source.encode())
+    bindings = "target = 'feed.read'\nargs = ()\nhelper = other = manager = lambda: None\nhelpers = [helper]\nError = ValueError\n"
+    validate_script_check_source((bindings + source).encode())
+
+
+def test_validate_source_reports_missing_import_at_runtime_reference() -> None:
+    """An annotation does not steal the line number of the missing runtime name."""
+    source = b"from __future__ import annotations\nx: math.Number\ndef check():\n    return math.ceil(1.5)\n"
+    with pytest.raises(ValueError, match=r"Line 4:.*math.*import math"):
+        validate_script_check_source(source)
+
+
+@pytest.mark.parametrize(
+    ("source", "line"),
+    [
+        ("def check() -> Optional[dict]: return None", 1),
+        ("def helper(value: Optional[int]): pass\ndef check(): pass", 1),
+        ("value: Optional[int] = None\ndef check(): pass", 1),
+        ("def check():\n    class C:\n        value: Optional[int] = None", 3),
+    ],
+    ids=["return", "parameter", "module", "class-nested-in-function"],
+)
+def test_validate_source_checks_eager_annotations(source: str, line: int) -> None:
+    """Under Python 3.13 these annotations are evaluated when the definition executes."""
+    if sys.version_info >= (3, 14):
+        assert validate_script_check_source(source.encode())[0] == source
+    else:
+        with pytest.raises(ValueError, match=rf"Line {line}: undefined name 'Optional'.*import Optional"):
+            validate_script_check_source(source.encode())
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def check():\n    ys = [(last := x) for x in range(3)]\n    return ys, last",
+        "def check():\n    match state:\n        case {'value': x}: return x",
+        "def check():\n    y = 1\n    def inner():\n        nonlocal y\n        global x\n        x = y\n    inner()\n    return x",
+        "class C:\n    x = 1\n    y = x\n    def method(self): return self.y\ndef check(): return C().method()",
+        "from __future__ import annotations\ntype X = Unknown\nx: X\ndef check() -> Later: return agent('coder')",
+        "type X = Unknown\ndef check():\n    x: X",
+        "def helper():\n    from datetime import datetime\n    return datetime.now()\n"
+        "def check():\n    résumé = None; last_seen: (\n        datetime\n    )\n    return helper()",
+        "from helpers import *\ndef check(): return from_helpers()",
+        "def check():\n    globals()['dynamic'] = 1\n    return dynamic",
+    ],
+)
+def test_validate_defined_names_accepts_python_bindings_and_dynamic_lookup(source: str) -> None:
+    """Respect CPython scoping and defer dynamic names and annotations to runtime."""
+    assert validate_script_check_source(source.encode())[0] == source
+
+
+@pytest.mark.parametrize(
+    ("source", "diagnostic"),
+    [
+        ("def check(): return [jsno.dumps(x) for x in range(3)]", "Line 1:.*jsno.*Did you mean 'json'"),
+        ("class C:\n    value = 1\n    def get(self): return value\ndef check(): pass", "Line 3:.*value"),
+    ],
+)
+def test_validate_defined_names_reports_undefined_globals_in_nested_scopes(source: str, diagnostic: str) -> None:
+    """A local or class binding does not hide a genuinely missing global."""
+    with pytest.raises(ValueError, match=diagnostic):
+        validate_script_check_source(source.encode())
+
+
+@pytest.mark.parametrize(
+    ("code", "message", "expected"),
+    [
+        ("script_error", "NameError: missing", True),
+        ("script_error", f"RuntimeError: {SCRIPT_CHECK_AGENT_ERROR}", True),
+        ("script_error", f"RuntimeError: {SCRIPT_CHECK_AGENT_ERROR} extra", False),
+        ("script_error", "MindRoomToolCallError: bad response (TypeError: bad input)", False),
+        ("script_error", "HTTPError: temporarily unavailable", False),
+        ("script_error", "NameErrorSomething: unexpected", False),
+        ("script_error", None, False),
+        ("tool_call_invalid", None, True),
+        ("tool_denied", None, True),
+        ("approval_required", None, True),
+        ("invalid_state", None, True),
+        ("invalid_result", None, True),
+        ("timeout", "TypeError: invalid", False),
+        ("runtime_unavailable", None, False),
+        ("github_pr_error", "TypeError: invalid", False),
+    ],
+)
+def test_script_check_failure_classifier_is_allowlisted(code: str, message: str | None, expected: bool) -> None:
+    """Do not wake on errors that merely contain deterministic exception names."""
+    assert is_deterministic_script_check_failure(code, message) is expected
+
+
+@pytest.mark.parametrize(
+    ("source", "error_type"),
+    [("def check(:\n    pass", SyntaxError), ("def check():\npass", IndentationError)],
+)
+def test_multiline_syntax_diagnostics_are_deterministic(source: str, error_type: type[SyntaxError]) -> None:
+    """Recognize CPython's exception-only layout, not an exception name in a user message."""
+    with pytest.raises(error_type) as raised:
+        compile(source, "<script_check>", "exec")
+    diagnostic = "".join(traceback.format_exception_only(raised.value))
+    assert script_check_exception_type(diagnostic) == error_type.__name__
+    assert script_check_exception_type("RuntimeError: upstream failed\nTypeError: fake") is None
 
 
 def test_validate_source_with_deep_expression() -> None:
@@ -393,7 +544,7 @@ def test_sqlite_migration_to_v6_preserves_existing_data(tmp_path: Path, legacy_v
 
     upgraded = ReactiveTriggerStore(paths)
     with closing(sqlite3.connect(upgraded.db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 6
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 9
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {
             "github_pr_checkpoints",
@@ -403,7 +554,7 @@ def test_sqlite_migration_to_v6_preserves_existing_data(tmp_path: Path, legacy_v
         } <= tables
     assert upgraded.get_trigger("legacy_room") is not None
     if legacy_version >= 2:
-        assert upgraded.get_github_pr_checkpoint("legacy_pr") is not None
+        assert upgraded._get_github_pr_checkpoint("legacy_pr") is not None
     assert upgraded.has_migration("slack_watches_v1") == (legacy_version >= 3)
     if legacy_version >= 4:
         _assert_legacy_script_health(upgraded, checkpoint)
@@ -413,6 +564,55 @@ def test_sqlite_migration_to_v6_preserves_existing_data(tmp_path: Path, legacy_v
         conn.commit()
     with pytest.raises(ReactiveTriggerStoreError, match="Unsupported reactive triggers schema version: 99"):
         ReactiveTriggerStore(paths)
+
+
+def test_schema_v7_migration_creates_notice_ledger_without_rewriting_checkpoints(tmp_path: Path) -> None:
+    """A v7 primary database only needs additive DDL to support notices."""
+    paths = _paths(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    checkpoint = _sc_cp(state={"cursor": 3}, errors=2, code="timeout")
+    rule = store.create_trigger(_sc_rule(), initial_script_check_checkpoint=checkpoint)
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("DROP TABLE event_source_notices")
+        conn.execute("UPDATE schema_version SET version = 7")
+        old_checkpoint = conn.execute("SELECT * FROM script_check_checkpoints").fetchall()
+    upgraded = ReactiveTriggerStore(paths)
+    assert upgraded.get_trigger(rule.trigger_id) == rule
+    with closing(sqlite3.connect(upgraded.db_path)) as conn:
+        assert conn.execute("SELECT version FROM schema_version").fetchone() == (9,)
+        assert conn.execute("SELECT * FROM script_check_checkpoints").fetchall() == old_checkpoint
+        assert conn.execute("SELECT * FROM event_source_notices").fetchall() == []
+        assert "idx_event_source_notices_prune" in {
+            row[1] for row in conn.execute("PRAGMA index_list(event_source_notices)")
+        }
+
+
+def test_schema_v8_migration_preserves_passive_notices(tmp_path: Path) -> None:
+    """Existing streaks and checkpoint data survive migration without gaining a wake reservation."""
+    paths = _paths(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    checkpoint = _sc_cp(state={"cursor": 3}, errors=2, code="timeout")
+    rule = store.create_trigger(_sc_rule(), initial_script_check_checkpoint=checkpoint)
+    assert store.record_script_check_error(
+        rule.trigger_id,
+        checkpoint,
+        error_code="timeout",
+        error_message="Timed out",
+        expected_rule_uid=rule.rule_uid,
+        expected_revision=checkpoint.revision,
+    )
+    old = _req_cp(store, rule.trigger_id)
+    (notice,) = store.list_due_health_notices()
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("ALTER TABLE script_check_checkpoints DROP COLUMN auto_wake_count")
+        conn.execute("ALTER TABLE trigger_health_notices DROP COLUMN delivery_mode")
+        conn.execute("UPDATE schema_version SET version = 8")
+    upgraded = ReactiveTriggerStore(paths)
+    assert _req_cp(upgraded, rule.trigger_id) == old
+    assert upgraded.list_due_health_notices() == [notice]
+    assert notice.delivery_mode == "passive"
+    with closing(sqlite3.connect(upgraded.db_path)) as conn:
+        assert conn.execute("SELECT version FROM schema_version").fetchone() == (9,)
 
 
 def _assert_legacy_script_health(store: ReactiveTriggerStore, original: ScriptCheckCheckpoint) -> None:
@@ -574,12 +774,14 @@ async def test_script_check_poller_outcomes_and_health_streaks(tmp_path: Path) -
             ),
             ScriptCheckTickOutcome(status="unauthorized", run_id="r5", error_code="owner_not_authorized"),
             ScriptCheckTickOutcome(status="deferred"),
+            ScriptCheckTickOutcome(status="error", error_code="launch_timeout", error_message="Launch timed out."),
             ScriptCheckTickOutcome(
                 status="unauthorized",
                 error_code="owner_not_authorized",
                 error_message="Access denied.",
             ),
             ScriptCheckTickOutcome(status="ok"),
+            ScriptCheckTickOutcome(status="error", error_code="timeout"),
             ScriptCheckTickOutcome(status="error", error_code="timeout"),
         ],
     )
@@ -639,13 +841,9 @@ async def test_script_check_poller_outcomes_and_health_streaks(tmp_path: Path) -
     assert message.startswith("Timed out: api_key=")
     assert "placeholder-secret" not in message
     assert len(message) <= _MAX_SCRIPT_CHECK_ERROR_MESSAGE_CHARS
-    (failure,) = store.list_due_health_notices()
-    assert (failure.streak_id, failure.error_code, failure.error_message) == (
-        cp_err.active_error_streak_id,
-        "timeout",
-        message,
-    )
-    assert enqueued_cb.call_count == 2
+    assert cp_err.active_error_streak_id is None
+    assert store.list_due_health_notices() == []
+    assert enqueued_cb.call_count == 1
     assert {
         "event": "script_check tick failed",
         "log_level": "warning",
@@ -658,28 +856,76 @@ async def test_script_check_poller_outcomes_and_health_streaks(tmp_path: Path) -
 
     assert await poller.poll_due_once(now=5000.0) == 0
     cp_unauth = _req_cp(store, "sc_ok")
-    assert cp_unauth.active_error_streak_id == failure.streak_id
-    assert store.list_due_health_notices() == [failure]
     assert (cp_unauth.consecutive_errors, cp_unauth.last_error_code) == (1, "owner_not_authorized")
     assert cp_unauth.last_error_message is None  # A new code must not inherit the previous message.
     assert await poller.poll_due_once(now=5300.0) == 0
-    assert _req_cp(store, "sc_ok").active_error_streak_id == failure.streak_id
+    cp_def = _req_cp(store, "sc_ok")
+    assert (cp_def.consecutive_errors, cp_def.active_error_streak_id) == (1, None)
+    assert store.list_due_health_notices() == []
+
     assert await poller.poll_due_once(now=5400.0) == 0
-    assert _req_cp(store, "sc_ok").last_error_message == "Access denied."
-    assert await poller.poll_due_once(now=5600.0) == 0
+    cp_err = _req_cp(store, "sc_ok")
+    (failure,) = store.list_due_health_notices()
+    assert (cp_err.consecutive_errors, cp_err.active_error_streak_id) == (2, failure.streak_id)
+    assert enqueued_cb.call_count == 2
+    assert (failure.error_code, failure.error_message) == ("launch_timeout", "Launch timed out.")
+
+    assert await poller.poll_due_once(now=5900.0) == 0
+    cp_unauth = _req_cp(store, "sc_ok")
+    assert (cp_unauth.active_error_streak_id, cp_unauth.last_error_message) == (failure.streak_id, "Access denied.")
+    assert store.list_due_health_notices() == [failure]
+    assert await poller.poll_due_once(now=6100.0) == 0
     recovered = _req_cp(store, "sc_ok")
     assert recovered.consecutive_errors == 0
     assert recovered.last_error_code is recovered.last_error_message is recovered.active_error_streak_id is None
     (recovery,) = store.list_due_health_notices()
-    assert (recovery.id, recovery.recovered_at, enqueued_cb.call_count) == (failure.id, 5600.0, 3)
+    assert (recovery.id, recovery.recovered_at, enqueued_cb.call_count) == (failure.id, 6100.0, 3)
 
-    assert await poller.poll_due_once(now=6000.0) == 0
+    assert await poller.poll_due_once(now=6400.0) == 0
+    assert enqueued_cb.call_count == 3
+    assert await poller.poll_due_once(now=6700.0) == 0
     assert store.list_due_health_notices() == [recovery]
     assert store.delete_health_notice(recovery.id)
     (second,) = store.list_due_health_notices()
     assert second.streak_id != recovery.streak_id
     assert second.recovered_at is None
     assert enqueued_cb.call_count == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True], ids=["transient", "persistent"])
+async def test_script_check_failure_notice_threshold_survives_restart(tmp_path: Path, *, persistent: bool) -> None:
+    """An isolated failure is silent; the second failure opens a notice even after restart."""
+    paths = _paths(tmp_path, allow_local=True)
+    cfg = _cfg(paths, allow_local=True)
+    store = ReactiveTriggerStore(paths)
+    store.create_trigger(_sc_rule(), initial_script_check_checkpoint=_sc_cp())
+    error = ScriptCheckTickOutcome(status="error", error_code="launch_timeout")
+    outcomes = iter((error, error if persistent else ScriptCheckTickOutcome(status="ok")))
+
+    async def runner(*_args: object) -> ScriptCheckTickOutcome:
+        return next(outcomes)
+
+    def new_poller(store: ReactiveTriggerStore) -> ScriptCheckPoller:
+        return ScriptCheckPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, tick_runner=runner)
+
+    assert await new_poller(store).poll_due_once(now=1000.0) == 0
+    first = _req_cp(store, "sc_1")
+    first_notices = store.list_due_health_notices()
+
+    store = ReactiveTriggerStore(paths)
+    assert await new_poller(store).poll_due_once(now=1600.0) == 0
+    second = _req_cp(store, "sc_1")
+    notices = store.list_due_health_notices()
+    if persistent:
+        (failure,) = notices
+        assert (failure.created_at, failure.streak_id) == (1600.0, second.active_error_streak_id)
+        assert failure.recovered_at is None
+        assert second.consecutive_errors == 2
+    else:
+        assert notices == []
+        assert (second.consecutive_errors, second.active_error_streak_id) == (0, None)
+    assert (first.consecutive_errors, first.active_error_streak_id, first_notices) == (1, None, [])
 
 
 @pytest.mark.parametrize("renew", [False, True], ids=["disable-and-reenable", "expiry-renewal"])
@@ -721,6 +967,81 @@ def test_script_health_streak_resets_when_a_watch_reactivates(tmp_path: Path, re
     assert reset.revision == original.revision + 1
     assert reset.consecutive_errors == 0
     assert reset.active_error_streak_id is reset.last_error_code is reset.last_error_message is None
+
+
+@pytest.mark.parametrize("renew", [False, True], ids=["replace-active", "replace-and-reactivate"])
+def test_replacing_script_code_only_clears_recovered_notices_on_reactivation(tmp_path: Path, renew: bool) -> None:
+    """Replacing runnable code retires its current error, while reactivation also clears older notices."""
+    store = ReactiveTriggerStore(_paths(tmp_path))
+    rule = _sc_rule().model_copy(update={"expires_at": 1010.0 if renew else None})
+    tid = rule.trigger_id
+    cp = _sc_cp(errors=2, code="timeout", state={"cursor": 5})
+    store.create_trigger(rule, initial_script_check_checkpoint=cp)
+
+    def record_failure(checkpoint: ScriptCheckCheckpoint) -> None:
+        assert store.record_script_check_error(
+            tid,
+            checkpoint,
+            error_code="timeout",
+            error_message=None,
+            expected_rule_uid=rule.rule_uid,
+            expected_revision=checkpoint.revision,
+        )
+
+    record_failure(cp)
+    store.update_script_check_checkpoint_and_enqueue(
+        tid,
+        cp.model_copy(update={"consecutive_errors": 0, "last_error_code": None}),
+        expected_rule_uid=rule.rule_uid,
+        expected_revision=cp.revision,
+    )
+    record_failure(_req_cp(store, tid).model_copy(update={"consecutive_errors": 2, "updated_at": 1001.0}))
+    (recovered,) = store.list_due_health_notices()
+    assert recovered.recovered_at is not None
+
+    replacement = "def check(): return None\n"
+    updated_source = rule.source.model_copy(update={"source_digest": hashlib.sha256(replacement.encode()).hexdigest()})
+    updated = rule.model_copy(update={"updated_at": 1020.0, "expires_at": 2000.0, "source": updated_source})
+    assert store.update_trigger(updated, script_check_source_utf8=replacement) is not None
+    assert store.list_due_health_notices() == ([] if renew else [recovered])
+    reset = _req_cp(store, tid)
+    assert (reset.source_utf8, reset.state, reset.consecutive_errors) == (replacement, cp.state, 0)
+
+
+@pytest.mark.asyncio
+async def test_auto_wake_cap_survives_restart_and_edits_until_success(tmp_path: Path) -> None:
+    """Reserve one wake per streak, preserve the budget across resets, and replenish only on a healthy tick."""
+    paths = _paths(tmp_path, allow_local=True)
+    store = ReactiveTriggerStore(paths)
+    rule = _sc_rule(poll_s=60)
+    rule = rule.model_copy(update={"source": rule.source.model_copy(update={"runtime": "monty"})})
+    tid = rule.trigger_id
+    store.create_trigger(rule, initial_script_check_checkpoint=_sc_cp())
+    error = ScriptCheckTickOutcome(status="error", error_code="script_error", error_message="NameError: missing")
+    runner = AsyncMock(return_value=error)
+
+    for mode, count in [("auto_wake", 1), ("auto_wake", 2), ("passive_capped", 2)]:
+        store = ReactiveTriggerStore(paths)
+        poller = ScriptCheckPoller(
+            store=store,
+            config_provider=lambda: _cfg(paths),
+            runtime_paths=paths,
+            tick_runner=runner,
+        )
+        for _ in range(3):
+            assert await poller.poll_due_once(now=_req_cp(store, tid).next_poll_at) == 0
+        (notice,) = store.list_due_health_notices()
+        assert (notice.delivery_mode, _req_cp(store, tid).auto_wake_count) == (mode, count)
+        if count == 1:
+            assert store.update_trigger(rule.model_copy(update={"updated_at": 1000.0}), script_check_source_utf8=_SRC)
+        elif mode == "auto_wake":
+            assert store.set_enabled(tid, False)
+            assert store.set_enabled(tid, True)
+    runner.return_value = ScriptCheckTickOutcome(status="ok")
+    assert await poller.poll_due_once(now=_req_cp(store, tid).next_poll_at) == 0
+    assert _req_cp(store, tid).auto_wake_count == 0
+    (recovered,) = store.list_due_health_notices()
+    assert recovered.recovered_at is not None
 
 
 @pytest.mark.asyncio
@@ -948,6 +1269,48 @@ async def test_script_check_poller_two_owners_non_blocking_admission(tmp_path: P
     await asyncio.wait_for(a2_started.wait(), timeout=2.0)
     release_a2.set()
     await asyncio.wait_for(tasks_3[0], timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_script_check_shutdown_fences_pending_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A due-rule scan that finishes during shutdown cannot admit another task."""
+    paths = _paths(tmp_path, allow_local=True)
+    store = ReactiveTriggerStore(paths)
+    store.create_trigger(_sc_rule("pending"), initial_script_check_checkpoint=_sc_cp(next_poll_at=0.0))
+    config = _cfg(paths, allow_local=True)
+    runner = AsyncMock(return_value=ScriptCheckTickOutcome(status="ok"))
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=dict,
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+        script_check_runner=runner,
+    )
+    scan_started = asyncio.Event()
+    release_scan = Event()
+    loop = asyncio.get_running_loop()
+    scan = store.list_due_script_check_triggers
+
+    def paused_scan(**kwargs: Any) -> list[tuple[ReactiveTriggerRecord, ScriptCheckCheckpoint]]:  # noqa: ANN401
+        due = scan(**kwargs)
+        loop.call_soon_threadsafe(scan_started.set)
+        assert release_scan.wait(timeout=5.0)
+        return due
+
+    monkeypatch.setattr(store, "list_due_script_check_triggers", paused_scan)
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            poll = tasks.create_task(service._poll_script_checks_once())
+            try:
+                await asyncio.wait_for(scan_started.wait(), timeout=3.0)
+                service.begin_shutdown()
+            finally:
+                release_scan.set()
+        assert poll.result() == 0
+        runner.assert_not_awaited()
+    finally:
+        await service.stop()
 
 
 @pytest.mark.asyncio

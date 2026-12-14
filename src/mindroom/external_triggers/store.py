@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterable
+from types import EllipsisType
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -30,10 +31,29 @@ from mindroom.requester_identity import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+
+__all__ = [
+    "MAX_HEARTBEAT_INTERVAL_SECONDS",
+    "MIN_HEARTBEAT_INTERVAL_SECONDS",
+    "ExternalTriggerRecord",
+    "ExternalTriggerRecordNotDeliverableError",
+    "ExternalTriggerStore",
+    "ExternalTriggerStoreError",
+    "ExternalTriggerTarget",
+    "TriggerDeliverySnapshot",
+    "external_trigger_replay_store",
+    "heartbeat_activity_anchor",
+    "heartbeat_grace_seconds",
+    "last_heartbeat_or_delivery_at",
+    "list_active_external_triggers_readonly",
+    "public_key_fingerprint",
+    "require_human_owner",
+]
 
 _TRIGGER_ID_PATTERN = r"^[a-zA-Z0-9_-]+$"
 _TRIGGER_RECORDS_VERSION = 1
@@ -64,6 +84,8 @@ class ExternalTriggerTarget(BaseModel):
         default=False,
         description="Whether to clear the resolved tag on the targeted thread before delivery",
     )
+    silent: bool = False
+    draft_only: bool = False
 
     @field_validator("room_id", "agent")
     @classmethod
@@ -82,6 +104,12 @@ class ExternalTriggerTarget(BaseModel):
     @model_validator(mode="after")
     def validate_thread_placement(self) -> ExternalTriggerTarget:
         """Reject conflicting thread placement modes."""
+        if self.draft_only and (self.silent or not self.reopen_on_fire):
+            msg = "Draft-only triggers require silent=False and reopen_on_fire=True."
+            raise ValueError(msg)
+        if self.silent and self.new_thread:
+            msg = "Silent triggers cannot use new_thread=True; target a fixed thread or the room timeline instead."
+            raise ValueError(msg)
         if self.new_thread and self.thread_id is not None:
             msg = "thread_id and new_thread are mutually exclusive"
             raise ValueError(msg)
@@ -284,6 +312,17 @@ class _SerializedTriggerRecords(BaseModel):
         return bool(expired)
 
 
+def _read_trigger_records(path: Path) -> _SerializedTriggerRecords:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return _SerializedTriggerRecords.model_validate(raw)
+    except FileNotFoundError:
+        return _SerializedTriggerRecords()
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        msg = "invalid external trigger store"
+        raise ExternalTriggerStoreError(msg) from exc
+
+
 class ExternalTriggerStore:
     """JSON-backed trigger record store under primary control state."""
 
@@ -446,25 +485,49 @@ class ExternalTriggerStore:
             self._write_records(records)
         return record
 
-    def update_heartbeat(
+    def update_settings(
         self,
         trigger_id: str,
         *,
-        heartbeat_interval_seconds: int | None,
+        heartbeat_interval_seconds: int | None | EllipsisType = ...,
+        silent: bool | None = None,
+        draft_only: bool | None = None,
+        reopen_on_fire: bool | None = None,
         actor_user_id: str,
         config: Config,
+        authorize: Callable[[ExternalTriggerRecord], None] | None = None,
     ) -> ExternalTriggerRecord:
-        """Set or clear a heartbeat interval as the trigger owner."""
+        """Patch delivery or heartbeat settings as the trigger owner."""
         with advisory_file_lock(self._lock_path):
             records = self._read_records()
-            record = self._require_owned_record(records, trigger_id, actor_user_id, config, allow_admin=False)
-            if record.delivery_mode != "reusable":
-                msg = "Heartbeat monitoring is only supported for reusable triggers."
-                raise ExternalTriggerStoreError(msg)
+            record = self._require_owned_record(
+                records,
+                trigger_id,
+                actor_user_id,
+                config,
+                allow_admin=False,
+                authorize=authorize,
+            )
+            updates: dict[str, object] = {}
+            if not isinstance(heartbeat_interval_seconds, EllipsisType):
+                if record.delivery_mode != "reusable":
+                    msg = "Heartbeat monitoring is only supported for reusable triggers."
+                    raise ExternalTriggerStoreError(msg)
+                updates["heartbeat_interval_seconds"] = heartbeat_interval_seconds
+                if heartbeat_interval_seconds is None:
+                    updates["heartbeat_alerted_at"] = None
+            target_updates = {
+                key: value
+                for key, value in {"silent": silent, "draft_only": draft_only, "reopen_on_fire": reopen_on_fire}.items()
+                if value is not None
+            }
+            if draft_only is True:
+                target_updates.setdefault("reopen_on_fire", True)
+            if target_updates:
+                updates["target"] = record.target.model_dump() | target_updates
             updated = _validate_record_update(
                 record,
-                heartbeat_interval_seconds=heartbeat_interval_seconds,
-                heartbeat_alerted_at=None if heartbeat_interval_seconds is None else record.heartbeat_alerted_at,
+                **updates,
                 version=record.version + 1,
                 updated_at=int(time.time()),
             )
@@ -479,11 +542,12 @@ class ExternalTriggerStore:
         enabled: bool,
         actor_user_id: str,
         config: Config,
+        authorize: Callable[[ExternalTriggerRecord], None] | None = None,
     ) -> ExternalTriggerRecord:
         """Enable or disable one trigger record."""
         with advisory_file_lock(self._lock_path):
             records = self._read_records()
-            record = self._require_owned_record(records, trigger_id, actor_user_id, config)
+            record = self._require_owned_record(records, trigger_id, actor_user_id, config, authorize=authorize)
             updated = _validate_record_update(
                 record,
                 enabled=enabled,
@@ -503,12 +567,13 @@ class ExternalTriggerStore:
         key_id: str,
         actor_user_id: str,
         config: Config,
+        authorize: Callable[[ExternalTriggerRecord], None] | None = None,
     ) -> ExternalTriggerRecord:
         """Rotate one trigger public key and advance the replay scope."""
         normalized_public_key, public_key_bytes = _normalize_public_key(public_key)
         with advisory_file_lock(self._lock_path):
             records = self._read_records()
-            record = self._require_owned_record(records, trigger_id, actor_user_id, config)
+            record = self._require_owned_record(records, trigger_id, actor_user_id, config, authorize=authorize)
             # A new key signs deliveries that run as the trigger's owner, which administrators may not do here.
             actor = resolve_human_requester_alias(actor_user_id, config, self._runtime_paths)
             owner = resolve_human_requester_alias(record.owner_user_id, config, self._runtime_paths)
@@ -533,11 +598,18 @@ class ExternalTriggerStore:
             self._write_records(records)
             return updated
 
-    def delete_record(self, trigger_id: str, *, actor_user_id: str, config: Config) -> None:
+    def delete_record(
+        self,
+        trigger_id: str,
+        *,
+        actor_user_id: str,
+        config: Config,
+        authorize: Callable[[ExternalTriggerRecord], None] | None = None,
+    ) -> None:
         """Delete one trigger record."""
         with advisory_file_lock(self._lock_path):
             records = self._read_records()
-            self._require_owned_record(records, trigger_id, actor_user_id, config)
+            self._require_owned_record(records, trigger_id, actor_user_id, config, authorize=authorize)
             records.triggers.pop(trigger_id)
             self._write_records(records)
 
@@ -662,11 +734,14 @@ class ExternalTriggerStore:
         config: Config,
         *,
         allow_admin: bool = True,
+        authorize: Callable[[ExternalTriggerRecord], None] | None = None,
     ) -> ExternalTriggerRecord:
         record = records.triggers.get(trigger_id)
         if record is None or _is_expired_single_use(record):
             msg = f"external trigger not found: {trigger_id}"
             raise ExternalTriggerStoreError(msg)
+        if authorize is not None:
+            authorize(record)
         actor_ids = equivalent_requester_ids(actor_user_id, config, self._runtime_paths)
         if record.owner_user_id in actor_ids or (
             allow_admin and is_external_trigger_administrator(config, self._runtime_paths, actor_user_id)
@@ -682,14 +757,7 @@ class ExternalTriggerStore:
         _validate_target(record, config, self._runtime_paths)
 
     def _read_records(self) -> _SerializedTriggerRecords:
-        try:
-            if not self._store_path.exists():
-                return _SerializedTriggerRecords()
-            raw = json.loads(self._store_path.read_text(encoding="utf-8"))
-            return _SerializedTriggerRecords.model_validate(raw)
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            msg = "invalid external trigger store"
-            raise ExternalTriggerStoreError(msg) from exc
+        return _read_trigger_records(self._store_path)
 
     def _write_records(self, records: _SerializedTriggerRecords, *, retained_scope: str | None = None) -> None:
         """Publish ``records``, then drop the replay records of every scope but theirs and ``retained_scope``."""
@@ -708,6 +776,16 @@ class ExternalTriggerStore:
         except OSError as exc:
             msg = "external trigger store is unavailable"
             raise ExternalTriggerStoreError(msg) from exc
+
+
+def list_active_external_triggers_readonly(runtime_paths: RuntimePaths, *, now: int) -> list[ExternalTriggerRecord]:
+    """Read active triggers from the atomically published snapshot, without taking a lock or pruning records."""
+    root = runtime_paths.control_state_root
+    if root is None:
+        return []
+    store_path = root / _EXTERNAL_TRIGGER_STATE_DIR / _TRIGGER_RECORDS_FILENAME
+    records = _read_trigger_records(store_path).triggers.values()
+    return [record for record in records if record.enabled and not _is_external_trigger_expired(record, now=now)]
 
 
 def external_trigger_replay_store(control_state_root: Path) -> DeliveryReplayStore:

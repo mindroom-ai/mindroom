@@ -13,22 +13,16 @@ import pytest
 
 from mindroom import reply_lifecycle as rl
 from mindroom import reply_scope, turn_store
-from mindroom.event_journal import (
+from mindroom.event_journal import replies, reply_messages, reply_spans, turn_rows
+from mindroom.event_journal.approval_continuations import ApprovalFailure
+from mindroom.event_journal.approval_store import ApprovalStore
+from mindroom.event_journal.models import (
     RUNTIME_SOURCE_KINDS,
-    ApprovalFailure,
-    DeliveryStage,
     DepartureSource,
     EventClass,
-    EventJournalStore,
     EventKind,
     InboundEvent,
-    PrincipalStore,
-    replies,
-    reply_messages,
-    reply_spans,
-    turn_rows,
 )
-from mindroom.event_journal.approval_store import ApprovalStore
 from mindroom.event_journal.replies import (
     AppliedTransition,
     ApprovalEnded,
@@ -40,6 +34,7 @@ from mindroom.event_journal.replies import (
     WakeApproval,
 )
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
+from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.reply_lifecycle import (
     ApprovalFailureKind,
     ClaimContext,
@@ -50,12 +45,14 @@ from mindroom.reply_lifecycle import (
     SpanKind,
     SpanOutcome,
 )
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.response_sources import ResponseSources
 from mindroom.stop import SpanRegistry
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.turn_record import SourceEventMetadata, TurnRecord
 from tests import test_event_journal_store as journal_tests
+from tests.journal_helpers import PlanRecorder, sqlite_plan_database
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import no_reply_jobs, paused_for_approval, reply_shown_for_approval
 from tests.test_event_journal_store import ROOM, admit, text
@@ -595,6 +592,16 @@ async def test_permanent_failure_of_a_terminal_row_applies_its_rule(journal_stor
     """A terminal row Matrix refuses for good leaves the reply failed, with the span's outcome kept."""
     principal = journal_store.principal(PRINCIPAL)
     reply, span = await _claimed(principal)
+    assert await principal.goals.start(
+        reply.room_id,
+        reply.thread_id,
+        owner_entity="agent",
+        owner_entity_kind="agent",
+        requester_id="@human:test",
+        objective="deliver answer",
+        invocation="first",
+        reply_id=reply.reply_id,
+    )
     await _apply(journal_store, rl.Transition(outcome=rl.Outcome.APPLIED, reply=replace(reply, event_id="$reply")))
     enqueued = await principal.enqueue_reply_row(
         ReplyRowRequest(
@@ -619,6 +626,9 @@ async def test_permanent_failure_of_a_terminal_row_applies_its_rule(journal_stor
     stored = await principal.replies.load("reply-1")
     assert stored is not None
     assert stored.state is ReplyState.FAILED
+    goal = await principal.goals.get(reply.room_id, reply.thread_id)
+    assert goal
+    assert (goal.status, goal.reason) == ("paused", "turn_error")
     span_after = await principal.replies.span("span-1")
     assert span_after is not None
     assert span_after.outcome is SpanOutcome.COMPLETED
@@ -1648,6 +1658,16 @@ async def test_retention_chooses_replies_on_a_read_and_keeps_one_written_since(
     assert await principal.replies.forget_finished(before_ns=1_000) == 0
     monkeypatch.undo()
     assert await principal.replies.load(reply.reply_id) is not None
+
+
+async def test_retention_seeks_only_finished_replies_older_than_the_cutoff(tmp_path: Path) -> None:
+    """Choosing replies for retention must not visit recent finished reply rows."""
+    with sqlite_plan_database(tmp_path / "retention-plan.db") as database:
+        (plan,) = PlanRecorder(database).record(
+            lambda tx: reply_messages.forgettable_replies(tx, PRINCIPAL, before_ns=1000),
+        )
+
+    assert "SEARCH reply USING INDEX reply_messages_finished_updated (principal_id=? AND updated_at_ns<?)" in plan, plan
 
 
 async def test_retention_rechecks_a_chosen_reply_by_its_key() -> None:

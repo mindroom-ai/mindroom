@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = ["ResponderSelection", "judge_responder", "judge_thread_responder"]
+
 
 @dataclass(frozen=True, slots=True)
 class ResponderSelection:

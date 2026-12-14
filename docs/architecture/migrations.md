@@ -14,6 +14,28 @@ rg -n -F 'LEGACY_COMPAT:' --glob '*.{py,yaml}'
 
 Paths below are relative to `src/mindroom/` unless they start with `scripts/` or `saas-platform/`.
 
+## Supported upgrade floor and retirement workflow
+
+MindRoom migrates storage automatically at startup, without a CLI step or a dashboard action.
+New migrations converge local formats before their runtime owners start, even when those features are disabled.
+Startup eagerly converges `tracking/memory_auto_flush.json`, `knowledge_graph/ingestion/kg_relate_*.json` (leaving previous-backend cursor files untouched), `tracking/*_responded.json`, `external_triggers/replay.json`, `mcp_gateway/oauth.sqlite3`, `sync_continuity/*.json`, and legacy Spotify OAuth credentials.
+It also moves `reminders.sqlite3` into `tracking/`; a failed reminder migration withholds the storage stamp without stopping startup.
+When multiple configured agents share a workspace, startup leaves history-dependent legacy cursors untouched and logs them as unresolved rather than guessing which agent's conversation database they track.
+Startup can still remove stale cursor metadata that does not depend on conversation history.
+Corrupt or unresolvable state is not replaced with a guess.
+Startup also adopts verified local attachments, Slack watches, Git checkouts and Docker worker records without starting their feature services.
+The script runtime opens and migrates both script store tables during construction, before it can accept calls.
+Chroma conversion is scheduled from existing publications for configured shared bases, verified private bases and file-memory overlays; publication must succeed before legacy vectors are removed. Older private indexes in worker-writable storage are detected without reading their contents and rebuilt from source into primary-owned storage.
+
+`src/mindroom/storage_format.py` owns the storage-root compatibility gate. `CURRENT_STORAGE_FORMAT_VERSION` is the stamp written to each primary or dedicated session volume, `MIN_SUPPORTED_STORAGE_FORMAT_VERSION` is the oldest format startup opens, and `BRIDGE_RELEASES` maps older formats to the release and format at the next hop. These are distinct from per-database schema versions and migration receipts.
+
+1. The historical **Convergence Bridge** introduced the v1 stamp with `CURRENT=1`, `MIN=0`, and no required bridge hops.
+2. The current runtime stamps v2. It moves primary agent state out of worker mounts and into `agent_state/` on the primary volume before opening conversation databases or merging team memory. Dedicated session volumes keep their existing paths.
+3. `MIN` remains 0: v0 and v1 can converge directly to v2. Fresh and upgraded volumes receive the stamp only after startup migrations and event journal import finish without blockers. Background Chroma knowledge conversion does not gate the stamp.
+
+The bridge hop also applies when restoring a backup older than the floor. See [Storage format and upgrade hops](../deployment/upgrades.md#storage-format-and-upgrade-hops).
+Immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs stay untouched where rewriting is impossible or impractical. Configuration security guards stay in place and reject unsafe input rather than rewriting it.
+
 ## Dependency-owned migrations
 
 - Nio owns its crypto store schema and preserves crypto and trust records; `matrix/legacy_crypto_upgrade.py` isolates only the pre-durable cutoff.
@@ -28,10 +50,12 @@ Paths below are relative to `src/mindroom/` unless they start with `scripts/` or
 - An incompatible format is not a locked database, permission failure, missing key, full disk, or corrupt current schema; migration owners reject those failures instead of converting them into deletion, and reset is an explicit owner policy, never a generic exception fallback.
 - Sparse readers may ignore unknown fields or drop malformed records that can be rebuilt, but conversation databases are not rebuildable caches, because they hold the conversation history the models see, so an incompatible one is archived.
 - Conversation databases convert one way from the Agno layout to storage v2, with a byte-for-byte backup beside each that MindRoom never deletes and no supported downgrade, because keeping both layouts readable needed triggers and a reconversion that could not tell which conversations an older release wrote (see `docs/dev/2026-10-25-conversation-storage-rows.md`).
-  A startup sweep converts every agent's, team's, and private instance's database and the system usage database before any bot or the API starts, so no reply waits on a large conversion and ready means converted, and a process's first store open of each database file runs the same entry, which converts a database the sweep skipped and a restored backup, at the cost of reading its layout version on a converted one.
-  A later open of the same file, by device and inode, skips that entry and the recovery lock, because only a foreign writer such as worker code changes a prepared file's layout in place, and backups are restored with MindRoom stopped; a replaced or linked file, or one deleted and not yet recreated, gets the full open again.
+  A startup sweep attempts to convert every agent's, team's, and private instance's database and the system usage database before any bot or the API starts, so replies do not normally wait on conversion.
+  The first store open still runs preparation, which also handles a database the sweep skipped or a backup restored with MindRoom stopped.
+  Because session storage is outside worker mounts (under `agent_state/` on the primary volume), later opens skip preparation and its recovery lock if `path.stat()` reports a regular file (`S_ISREG`) with the same device and inode.
+  A missing file or a changed device or inode triggers preparation again.
   A file deleted and recreated at its path before the next open, including by an open store's next operation, can keep its device and inode and then fails until restart, like a file rewritten in place.
-  The sweep logs and skips a database it cannot read, lock, or convert, because worker code can write session directories and one database must not stop startup; that database's own open then fails with the error.
+  The sweep logs and skips a database it cannot read, lock, or convert so one bad database does not block startup; opening that database still surfaces the error.
   The earlier one-time steps (usage-ledger seeding, summary-row adoption, and Agno 2 run blobs and positions) run only inside the conversion, behind its format marker, because they recognize an old database by a missing table, and a converted one lacks the Agno tables too.
 - A step that changes an already converted database bumps the layout version in `*_log_meta`, and the store open's entry and the startup sweep run it, because each knows whose database it opens.
   Layout version 3 is such a step: it sets an agent's session rows and their runs to name the agent, since the database alone cannot tell an agent's old display-name id from the owner that a team's agent rows or the system ledger's rows rightly name.
@@ -42,7 +66,7 @@ Paths below are relative to `src/mindroom/` unless they start with `scripts/` or
   Layout version 6 rewrites the paused runs earlier releases stored, so no reader repairs them: a paused notice stored as a run's content, Agno's summary block inside a paused run's system message, and delegation calls that do not name the member run they wait on; the Agno-layout conversion ends with both rewrites.
   It takes no backup either, because a release at version 4 or 5 reads every rewritten row as the current one does and does not convert the database again.
   Layout version 7 makes the usage ledger the only usage owner, keeping the usage stored session totals held beyond their run rows as one `pre_ledger` row per session, and moves the owner's per-scope history state into one metadata value; it also runs at the end of an Agno-layout conversion, whose meta row records the current version directly, and takes no backup, because a release at version 6 still reads the database: it skips that row, marking the session's run detail unavailable, and finds no force flag or preserved seen ids (see `docs/dev/2026-10-29-persistence-owners.md`).
-  The background readers' progress files, which convert when a reader next reads a conversation, are not readable by that release, so going back restores or deletes them, as the upgrade notes describe.
+  The background readers' progress files also convert at startup and are not readable by that release, so going back restores or deletes them, as the upgrade notes describe.
   Layout version 8 stores each paused call once, as its tool row: every paused run's waiting requirements, the copies of its calls a run row and a paused team row kept beside them, fold into the paused tool rows they repeat, with the decisions and delegation answers that only the copies held, and a delegation call keeps its copy's id, which its child and hooks were kept under; the column is cleared.
   Earlier releases kept a resolved requirement across a resume, and a later call may reuse its call id, so a resolved copy folds into nothing and each waiting one takes the paused row its id already took, else the first one under its call id no other took.
   A paused team run then waits on its paused member rows, so the layout-6 rewrite reads a team's member runs from them too, which the Agno-layout conversion needs once it folds a paused row's copies as it decodes the row.

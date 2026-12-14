@@ -9,7 +9,7 @@ import json
 import re
 import tempfile
 from concurrent.futures import CancelledError as FutureCancelledError
-from contextlib import contextmanager, suppress
+from contextlib import aclosing, contextmanager, suppress
 from contextvars import Context
 from dataclasses import dataclass, replace
 from functools import partial
@@ -19,26 +19,25 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from mindroom.tool_system.plugins import config_plugins
-from tests.conftest import (
-    completed_ai_response_mock,
-    completing,
-    install_model_providers,
-    publish_hook_plugin,
-    test_runtime_paths,
-)
+from mindroom.usage.turn import with_prior_usage
 from tests.judgment_helpers import install_judgment_post
+from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
+from tests.support.plugins import publish_hook_plugin
+from tests.support.turn_mocks import completed_ai_response_mock, completing, install_model_providers
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Sequence
 
     from httpx import Response
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.spec import RunContext
+    from mindroom.hooks.context import JudgmentCompletedContext, ToolBeforeBatchContext, ToolBeforeCallContext
     from mindroom.judgment.client import JudgmentClient
     from mindroom.knowledge.registry import PublishedIndexResolution
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.teams.members import BuiltTeam, ResolvedExactTeamMembers
+    from mindroom.teams.runtime import TeamRunEvent
     from mindroom.tool_system.tool_function import AdaptedToolkit
 
 import pytest
@@ -49,15 +48,23 @@ from starlette.background import BackgroundTask
 from starlette.requests import ClientDisconnect
 from structlog.testing import capture_logs
 
-import mindroom.memory._file_backend as file_memory_module
-from mindroom import constants
-from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT
+import mindroom.memory.file_backend as file_memory_module
+from mindroom import constants, run_metadata_keys
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT
 from mindroom.agents import create_agent
 from mindroom.ai import TurnResult
 from mindroom.ai_run_metadata import build_ai_run_metadata_content, build_prepared_history_metadata_content
 from mindroom.api import config_lifecycle, openai_compat
+from mindroom.api.app_state import app_state
 from mindroom.api.main import initialize_api_app
-from mindroom.api.openai_request_parsing import ChatMessage, _extract_content_text, convert_messages, derive_session_id
+from mindroom.api.openai_request_parsing import (
+    ChatMessage,
+    _extract_content_text,
+    convert_messages,
+    derive_session_id,
+    openai_incompatible_agents,
+)
+from mindroom.api.openai_streaming_protocol import OpenAIJSONResponse, OpenAIStreamingResponse, error_response
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.budgets.monitor import BudgetMonitor
@@ -66,18 +73,20 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.judgment import TypeSafeJudgmentConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, RouterConfig, ToolConfigEntry
+from mindroom.config.models import ModelConfig, ModelPricing, RouterConfig, ToolConfigEntry
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.execution_preparation import _PreparedExecutionContext
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner
+from mindroom.history.conversation_text import utterances
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.session_context import (
     create_scope_session_storage,
     load_bound_scope_session,
 )
 from mindroom.history.types import HistoryScope, PreparedHistoryState, ResolvedReplayPlan
-from mindroom.hooks import EVENT_JUDGMENT_COMPLETED, JudgmentCompletedContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_JUDGMENT_COMPLETED, EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.search import AgentKnowledge
@@ -88,20 +97,19 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, ModelRequest, StreamEvent, TextDelta, TurnCompleted
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
-from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.llm.usage import Decoded, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.memory import MemoryPromptParts
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.response_turn import CompletedAttempt, detached_turn_context
-from mindroom.routing import ResponderSelection
-from mindroom.teams import leader as leader_module
-from mindroom.teams.envelope import PreparedTeamExecution
-from mindroom.teams.runtime import MemberEvent
+from mindroom.routing_judgment import ResponderSelection
+from mindroom.teams import envelope as team_envelope
+from mindroom.teams.envelope import _PreparedTeamExecution
+from mindroom.teams.runtime import MemberEvent, run_team
 from mindroom.teams.spec import TeamMode, TeamSpec
-from mindroom.tool_system.authoring import Toolkit, current_call
-from mindroom.tool_system.context_scope import get_detached_requester_context
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_call, current_tool_call, get_detached_requester_context
 from mindroom.tool_system.events import FailedReply
-from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.tool_calls import ToolCallTiming, record_tool_success
 from mindroom.tool_system.toolkits import adapt_toolkit
@@ -117,9 +125,18 @@ from tests.fakes.knowledge import RecordingRefreshScheduler, published_index_loo
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app
+from tests.scripted_agent_helpers import (
+    APPLICATION_WAIT_TOOL,
+    PROBE_TOOL,
+    ApplicationWaitTools,
+    registered_probe_tools,
+    registered_toolkit,
+)
 from tests.teams.squad import built_team, resolved_members, team_spec
 from tests.teams.squad import member as team_member
 from tests.turn_model_helpers import turn_model
+
+_INITIALIZING_KB_NOTICE = "Knowledge base `docs` is initializing and unavailable for semantic search this turn."
 
 
 @contextmanager
@@ -191,8 +208,8 @@ def _prepared_team_execution_context(
     messages: list[Message] | None = None,
     history: Sequence[Message] = (),
     prepared_context_tokens: int | None = None,
-) -> PreparedTeamExecution:
-    """Return a prepared team turn as ``prepare_materialized_team_execution`` builds one: its turn, replayed history, and run metadata."""
+) -> _PreparedTeamExecution:
+    """Return a prepared team turn as ``_prepare_materialized_team_execution`` builds one: its turn, replayed history, and run metadata."""
     turn_messages = list(messages or [Message(role="user", content=final_prompt)])
     turn = TurnMessages(prompt=turn_messages[-1], context=tuple(turn_messages[:-1]))
     prepared_history = PreparedHistoryState(
@@ -201,7 +218,7 @@ def _prepared_team_execution_context(
         prepared_context_tokens=prepared_context_tokens,
         native_history=None,
     )
-    return PreparedTeamExecution(
+    return _PreparedTeamExecution(
         turn=turn,
         history=tuple(history),
         summary=None,
@@ -429,7 +446,6 @@ def test_openai_compatible_agent_hides_approval_gated_tools(
         config=config,
         runtime_paths=runtime_paths,
         execution_identity=execution_identity,
-        outside_matrix=True,
         knowledge=None,
         model=turn_model(config, runtime_paths, "code"),
         plugins=config_plugins(config, runtime_paths),
@@ -473,7 +489,6 @@ def test_openai_compatible_agent_hides_context_bound_todo_tool(tmp_path: Path, m
         config=config,
         runtime_paths=runtime_paths,
         execution_identity=execution_identity,
-        outside_matrix=True,
         knowledge=None,
         model=turn_model(config, runtime_paths, "code"),
         plugins=config_plugins(config, runtime_paths),
@@ -523,7 +538,6 @@ def test_openai_compatible_dynamic_tools_hide_deferred_context_bound_todo(
         config=config,
         runtime_paths=runtime_paths,
         execution_identity=execution_identity,
-        outside_matrix=True,
         knowledge=None,
         model=turn_model(config, runtime_paths, "code"),
         plugins=config_plugins(config, runtime_paths),
@@ -578,7 +592,6 @@ def test_openai_compatible_agent_hides_script_gated_tools(
         config=config,
         runtime_paths=runtime_paths,
         execution_identity=execution_identity,
-        outside_matrix=True,
         knowledge=None,
         model=turn_model(config, runtime_paths, "code"),
         plugins=config_plugins(config, runtime_paths),
@@ -604,7 +617,7 @@ def test_chat_completions_keeps_auth_runtime_bound_across_runtime_swap(test_conf
         initialize_api_app(client.app, runtime_b)
         return openai_compat._AuthenticatedCaller(session_namespace="old-key-namespace", requester_id=None)
 
-    completion = AsyncMock(return_value=openai_compat.OpenAIJSONResponse({"ok": True}))
+    completion = AsyncMock(return_value=OpenAIJSONResponse({"ok": True}))
     with (
         patch("mindroom.api.openai_compat._authenticate_request", side_effect=_authenticate_and_swap),
         patch("mindroom.api.openai_compat._non_stream_completion", new=completion),
@@ -744,8 +757,8 @@ def test_openai_incompatible_agents_is_order_independent_for_cycles() -> None:
         router=RouterConfig(model="default"),
     )
 
-    assert openai_compat.openai_incompatible_agents(["a", "b"], config) == ["a", "b"]
-    assert openai_compat.openai_incompatible_agents(["b", "a"], config) == ["b", "a"]
+    assert openai_incompatible_agents(["a", "b"], config) == ["a", "b"]
+    assert openai_incompatible_agents(["b", "a"], config) == ["b", "a"]
 
 
 # ---------------------------------------------------------------------------
@@ -914,7 +927,7 @@ class TestChatCompletions:
             text="Hello!",
             completed=CompletedAttempt(
                 build_run_metadata=lambda: {
-                    constants.AI_RUN_METADATA_KEY: {
+                    run_metadata_keys.AI_RUN_METADATA_KEY: {
                         "usage": {"input_tokens": 1200, "output_tokens": 34, "total_tokens": 1234},
                     },
                 },
@@ -937,28 +950,28 @@ class TestChatCompletions:
             completed=CompletedAttempt(
                 build_run_metadata=partial(
                     build_ai_run_metadata_content,
-                    prices={},
-                    config=Config(
+                    Config(
                         agents={},
                         models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
                         router=RouterConfig(model="default"),
                     ),
-                    model_name="default",
-                    run_id="run-1",
-                    session_id="session-1",
-                    status=RunStatus.completed,
-                    model="claude-sonnet-5-5",
-                    model_provider="Anthropic",
-                    tool_count=0,
-                    metrics=RunMetrics(
-                        tokens=TokenCounts(
-                            input_tokens=40,
-                            output_tokens=200,
-                            total_tokens=240,
-                            cache_read_tokens=30000,
-                            cache_write_tokens=500,
+                    RunRecord(
+                        run_id="run-1",
+                        model="claude-sonnet-5-5",
+                        model_provider="Anthropic",
+                        metrics=RunMetrics(
+                            tokens=TokenCounts(
+                                input_tokens=40,
+                                output_tokens=200,
+                                total_tokens=240,
+                                cache_read_tokens=30000,
+                                cache_write_tokens=500,
+                            ),
                         ),
                     ),
+                    model_name="default",
+                    session_id="session-1",
+                    status=RunStatus.completed,
                 ),
             ),
         )
@@ -1602,6 +1615,109 @@ def _post_to_a_real_turn(
         )
 
 
+def test_openai_compat_preserves_application_wait_arguments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A detached authority without a job host uses ordinary native tool arguments."""
+    config = Config(
+        agents={
+            "general": AgentConfig(
+                display_name="General",
+                tools=[APPLICATION_WAIT_TOOL],
+                access=ResponderAccessConfig(users=["@alice:localhost"]),
+            ),
+        },
+        models={"default": ModelConfig(provider="ollama", id="test-model")},
+    )
+    config.memory.backend = "none"
+    runtime_paths = replace(
+        test_runtime_paths(tmp_path),
+        process_env={
+            "OPENAI_COMPAT_API_KEYS": "alice-key",
+            "OPENAI_COMPAT_API_KEY_REQUESTERS": json.dumps({"alice-key": "@alice:localhost"}),
+        },
+    )
+    persist_entity_accounts(config, runtime_paths)
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("echo_wait", "value", background_after=2.5),
+                tool_call("echo_wait", "null", background_after=None),
+            ),
+            answer("Done"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    with (
+        registered_toolkit(APPLICATION_WAIT_TOOL, ApplicationWaitTools),
+        _openai_client(config, runtime_paths) as client,
+    ):
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer alice-key"},
+            json={
+                "model": "general",
+                "messages": [{"role": "user", "content": "Echo the app parameter"}],
+            },
+        )
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "Done"
+    assert {m.tool_call_id: m.content for m in model.requests[-1].messages if m.role == "tool"} == {
+        "value": "application wait: 2.5",
+        "null": "application wait: None",
+    }
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "whole"])
+def test_tool_hook_generation_is_consistent_when_plugins_reload_mid_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    """An in-flight turn keeps its tool assembly's planner and middleware; the next turn gets the new hooks."""
+    config = Config(
+        agents={"general": AgentConfig(display_name="General", tools=[PROBE_TOOL])},
+        models={"default": ModelConfig(provider="ollama", id="test-model")},
+    )
+    runtime_paths = replace(test_runtime_paths(tmp_path), process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"})
+    config.memory.backend = "none"
+    seen: list[tuple[str, str]] = []
+
+    def publish(generation: str) -> None:
+        @hook(EVENT_TOOL_BEFORE_BATCH)
+        async def plan(ctx: ToolBeforeBatchContext) -> None:
+            seen.append(("batch", generation))
+            assert [call.tool_name for call in ctx.calls] == ["read_file"]
+
+        @hook(EVENT_TOOL_BEFORE_CALL)
+        async def before(ctx: ToolBeforeCallContext) -> None:
+            seen.append(("call", generation))
+            assert ctx.tool_name == "read_file"
+
+        publish_hook_plugin(config, runtime_paths, "tool-policy", [plan, before])
+
+    async def reload_plugins() -> None:
+        publish("new")
+
+    model = ScriptedModel(
+        [
+            [Await(reload_plugins), *calls(tool_call("read_file", "first", path="a"))],
+            answer("First read done"),
+            calls(tool_call("read_file", "second", path="b")),
+            answer("Second read done"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    request = {"model": "general", "messages": [{"role": "user", "content": "Read a file"}], "stream": stream}
+    with registered_probe_tools():
+        publish("original")
+        with _openai_client(config, runtime_paths) as client:
+            first = client.post("/v1/chat/completions", json=request)
+            second = client.post("/v1/chat/completions", json=request)
+
+    assert first.status_code == second.status_code == 200
+    assert len(model.requests) == 4
+    assert seen == [("batch", "original"), ("call", "original"), ("batch", "new"), ("call", "new")]
+
+
 @pytest.mark.parametrize("stream", [True, False], ids=["streamed", "whole"])
 def test_unmapped_key_rechecks_live_policy_for_retained_memory_tool(
     tmp_path: Path,
@@ -1914,7 +2030,7 @@ class TestStreamingCompletion:
                 openai_compat._CompletionCost(),
             )
 
-        assert isinstance(response, openai_compat.OpenAIStreamingResponse)
+        assert isinstance(response, OpenAIStreamingResponse)
         sent: list[bytes] = []
 
         async def receive() -> dict[str, object]:
@@ -1981,11 +2097,15 @@ class TestStreamingCompletion:
         await asyncio.create_task(body_iterator.aclose(), context=Context())
         assert observed_final_identities == [execution_identity]
 
-    def test_streaming_first_event_failure_returns_500(self, app_client: TestClient) -> None:
-        """A stream that starts with a failed turn's reply is HTTP 500 instead of SSE, whatever the reply's wording."""
+    @pytest.mark.parametrize("raises", [False, True], ids=["failed-reply", "exception"])
+    def test_streaming_first_event_failure_returns_500(self, app_client: TestClient, raises: bool) -> None:
+        """Both a failed first event and an exception on the first pull return HTTP 500 JSON instead of SSE."""
 
         async def mock_stream(*_args: object, **_kw: object) -> AsyncIterator[FailedReply]:
-            yield FailedReply("The run could not finish.", RuntimeError("boom"))
+            error = RuntimeError("boom")
+            if raises:
+                raise error
+            yield FailedReply("The run could not finish.", error)
 
         with (
             patch("mindroom.api.openai_compat.stream_agent_response", side_effect=mock_stream),
@@ -2005,8 +2125,9 @@ class TestStreamingCompletion:
         assert error["type"] == "server_error"
         assert error["message"] == "Agent execution failed"
         # The warning names why the turn failed, as a blocking completion's does.
-        [warning] = [log for log in logs if log["event"] == "Stream returned error"]
-        assert warning["error"] == "boom"
+        if not raises:
+            [warning] = [log for log in logs if log["event"] == "Stream returned error"]
+            assert warning["error"] == "boom"
 
     def test_a_streamed_answer_that_starts_like_an_error_is_the_answer(self, app_client: TestClient) -> None:
         """An answer's wording never makes it a failure: only a failed turn's reply is one."""
@@ -2066,7 +2187,7 @@ class TestStreamingCompletion:
                 runtime_paths,
                 openai_compat._CompletionCost(),
             )
-            assert isinstance(response, openai_compat.OpenAIStreamingResponse)
+            assert isinstance(response, OpenAIStreamingResponse)
             body = [cast("str", chunk) async for chunk in response.body_iterator]
 
         contents = [
@@ -2082,42 +2203,50 @@ class TestStreamingCompletion:
         [warning] = [log for log in logs if log["event"] == "Stream emitted terminal failure"]
         assert warning["error"] == "provider connection lost"
 
-    def test_streaming_tool_events(self, app_client: TestClient) -> None:
-        """Streaming emits start/done tool blocks with a stable per-stream tool id."""
-        tool_started = ToolExecution(
-            tool_name="search",
-            tool_args={"query": "X"},
-            tool_call_id="tc-stream-1",
-        )
-        tool_completed = ToolExecution(
-            tool_name="search",
-            tool_args={"query": "X"},
-            tool_call_id="tc-stream-1",
-            result="3 results",
-        )
+    @pytest.mark.parametrize(
+        ("ending", "failure"),
+        [("failed-reply", "Connection lost."), ("exception", "Agent execution failed."), ("eof", None)],
+    )
+    def test_agent_stream_closes_only_pending_tools_on_interruption(
+        self,
+        app_client: TestClient,
+        ending: str,
+        failure: str | None,
+    ) -> None:
+        """After SSE starts, unfinished tools close once before failure text or the terminator."""
+        completed = ToolExecution(tool_name="search", tool_args={"query": "X"}, tool_call_id="call_1", result="ok").call
+        pending = ToolExecution(tool_name="fetch", tool_args={}, tool_call_id="call_2").call
 
-        async def mock_stream(*_args: object, **_kw: object) -> AsyncIterator[object]:
+        async def run(
+            *_args: object,
+            **_kwargs: object,
+        ) -> AsyncIterator[TextDelta | ToolStarted | ToolCompleted | FailedReply]:
             yield TextDelta("Let me search. ")
-            yield ToolStarted(tool_started.call)
-            yield ToolCompleted(tool_completed.call)
-            yield TextDelta("Found it!")
+            yield ToolStarted(completed)
+            yield ToolCompleted(completed)
+            yield ToolStarted(pending)
+            if ending == "failed-reply":
+                yield FailedReply("Connection lost.", RuntimeError("boom"))
+            elif ending == "exception":
+                msg = "boom"
+                raise RuntimeError(msg)
 
-        with patch("mindroom.api.openai_compat.stream_agent_response", side_effect=mock_stream):
+        with patch("mindroom.api.openai_compat.stream_agent_response", new=run):
             response = app_client.post(
                 "/v1/chat/completions",
-                json={
-                    "model": "general",
-                    "messages": [{"role": "user", "content": "Search for X"}],
-                    "stream": True,
-                },
+                json={"model": "general", "messages": [{"role": "user", "content": "Search"}], "stream": True},
             )
 
         assert response.status_code == 200
-        full_content = "".join(_sse_contents(response.text))
-        assert "Let me search. " in full_content
-        assert '<tool id="1" state="start">search(query=X)</tool>' in full_content
-        assert '<tool id="1" state="done">search(query=X)\n3 results</tool>' in full_content
-        assert "Result:" not in full_content
+        assert _sse_contents(response.text) == [
+            "Let me search. ",
+            '<tool id="1" state="start">search(query=X)</tool>',
+            '<tool id="1" state="done">search(query=X)\nok</tool>',
+            '<tool id="2" state="start">fetch()</tool>',
+            '<tool id="2" state="done">(interrupted)</tool>',
+            *([failure] if failure is not None else []),
+        ]
+        assert response.text.endswith("data: [DONE]\n\n")
 
     def test_streaming_tool_events_escape_payload_and_truncate_result(
         self,
@@ -2482,7 +2611,7 @@ async def test_openai_completion_lock_releases_after_response_background() -> No
         assert not completion_lock.locked()
         events.append("background")
 
-    response = openai_compat.OpenAIJSONResponse(
+    response = OpenAIJSONResponse(
         content={"ok": True},
         background=BackgroundTask(existing_background),
     )
@@ -2549,7 +2678,7 @@ async def test_openai_stream_response_runs_background_when_client_closes_after_d
     async def background() -> None:
         events.append("background")
 
-    response = openai_compat.OpenAIStreamingResponse(
+    response = OpenAIStreamingResponse(
         body(),
         media_type="text/event-stream",
         background=BackgroundTask(background),
@@ -2591,7 +2720,7 @@ async def test_openai_stream_response_skips_background_when_client_closes_before
     async def background() -> None:
         events.append("background")
 
-    streaming_response = openai_compat.OpenAIStreamingResponse(
+    streaming_response = OpenAIStreamingResponse(
         body(),
         media_type="text/event-stream",
         background=BackgroundTask(background),
@@ -2644,7 +2773,7 @@ async def test_a_stream_the_client_left_closes_while_its_session_is_still_held(s
         finally:
             held_at_close.append(completion_lock.locked())
 
-    streaming_response = openai_compat.OpenAIStreamingResponse(body(), media_type="text/event-stream")
+    streaming_response = OpenAIStreamingResponse(body(), media_type="text/event-stream")
     streaming_response.completion_predicate = lambda: False
     response = openai_compat._attach_openai_completion_lock_release(
         streaming_response,
@@ -2685,7 +2814,7 @@ async def test_a_stream_whose_headers_never_reached_the_client_closes_while_its_
     async def close_stream() -> None:
         held_at_close.append(completion_lock.locked())
 
-    streaming_response = openai_compat.OpenAIStreamingResponse(body(), media_type="text/event-stream")
+    streaming_response = OpenAIStreamingResponse(body(), media_type="text/event-stream")
     streaming_response.completion_predicate = lambda: False
     streaming_response.close_stream = close_stream
     response = openai_compat._attach_openai_completion_lock_release(
@@ -2767,12 +2896,71 @@ async def test_an_agent_stream_the_client_left_tells_budgets_its_cost_is_unknown
     assert not completion_lock.locked()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [True, False], ids=["unknown", "fully-priced"])
+async def test_detached_team_finishes_budget_with_only_a_complete_quote(partial: bool) -> None:
+    """A known subtotal from a predecessor does not settle an interrupted priced attempt."""
+    config = Config(
+        models={"prior": ModelConfig(provider="openai", id="prior-model", pricing=ModelPricing(input=2, output=8))},
+    )
+    prior = ProviderCall(
+        provider_attempt_id="prior",
+        provider="OpenAI",
+        model_id="prior-model",
+        started_at=1,
+        duration_ms=100,
+        outcome="completed",
+        tokens=TokenCounts(input_tokens=1_000),
+        cost_usd=0.25,
+    )
+    spent = RunMetrics()
+    spent.add(MessageMetrics(tokens=TokenCounts(input_tokens=1_000)), model_id=prior.model_id, provider=prior.provider)
+    record = TeamRunRecord(
+        run_id="team",
+        team_id="test-team",
+        status=RunStatus.completed,
+        content="Done.",
+        metadata=with_prior_usage(None, {"prior-run": spent}),
+        prior_provider_calls=Decoded((prior,)),
+        provider_calls=[
+            replace(prior, provider_attempt_id="uncertain", outcome="interrupted", cost_usd=None, tokens=None),
+        ]
+        if partial
+        else [],
+    )
+
+    async def events() -> AsyncGenerator[RunFinished]:
+        yield RunFinished(record)
+
+    cost = openai_compat._CompletionCost()
+    monitor = MagicMock(spec=BudgetMonitor)
+    lock = asyncio.Lock()
+    await lock.acquire()
+    response = openai_compat._attach_openai_completion_lock_release(
+        await openai_compat._non_stream_team_completion("test-team", "team/test-team", events(), config, cost),
+        lock,
+        monitor,
+        "@alice:localhost",
+        cost,
+    )
+
+    async def receive() -> dict[str, str]:
+        return {"type": "http.request"}
+
+    async def send(_message: dict[str, object]) -> None:
+        pass
+
+    await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+    monitor.response_finished.assert_called_once_with("@alice:localhost", None if partial else 0.25, cost.started_at)
+    assert not lock.locked()
+
+
 def test_a_team_completion_without_a_run_record_has_an_unknown_cost(test_config: Config) -> None:
     """A team run that failed before handing over its record leaves stored usage no completion can price."""
     record = TeamRunRecord(run_id="team-run", team_id="test-team", status=RunStatus.completed)
 
-    assert openai_compat._team_cost_usd(None, test_config) is None
-    assert openai_compat._team_cost_usd(record, test_config) == 0.0
+    assert team_envelope.detached_team_cost_usd(None, test_config) is None
+    assert team_envelope.detached_team_cost_usd(record, test_config) == 0.0
 
 
 @pytest.mark.asyncio
@@ -2795,7 +2983,7 @@ async def test_openai_stream_response_skips_background_on_asgi20_disconnect_befo
     async def background() -> None:
         events.append("background")
 
-    streaming_response = openai_compat.OpenAIStreamingResponse(
+    streaming_response = OpenAIStreamingResponse(
         body(),
         media_type="text/event-stream",
         background=BackgroundTask(background),
@@ -2839,7 +3027,7 @@ async def test_openai_json_response_skips_background_when_send_fails() -> None:
         events.append("background")
 
     response = openai_compat._attach_openai_completion_lock_release(
-        openai_compat.OpenAIJSONResponse(
+        OpenAIJSONResponse(
             content={"ok": True},
             background=BackgroundTask(background),
         ),
@@ -2874,7 +3062,7 @@ async def test_openai_error_response_releases_lock_when_send_fails() -> None:
     completion_lock = asyncio.Lock()
     await completion_lock.acquire()
     response = openai_compat._attach_openai_completion_lock_release(
-        openai_compat.error_response(500, "failed", error_type="server_error"),
+        error_response(500, "failed", error_type="server_error"),
         completion_lock,
         MagicMock(spec=BudgetMonitor),
         None,
@@ -3097,7 +3285,7 @@ class TestAutoRouting:
         observed: list[tuple[str | None, str | None]] = []
 
         async def respond(*_args: object, **_kwargs: object) -> str:
-            (identity,) = config_lifecycle.app_state(app_client.app).openai_responses
+            (identity,) = app_state(app_client.app).openai_responses
             observed.append((identity.responder, identity.requester_id))
             return "Here is your code"
 
@@ -3392,7 +3580,7 @@ class _TeamRunCall:
 def _recorded_team_runs() -> Iterator[list[_TeamRunCall]]:
     """Run the real team loop while recording what the bridge hands it."""
     recorded: list[_TeamRunCall] = []
-    real_run_team = leader_module.run_team
+    real_run_team = run_team
 
     def recording_run_team(
         spec: TeamSpec,
@@ -3417,7 +3605,7 @@ def _scripted_team(
     team_id: str = "test-team",
     member_toolkits: tuple[AdaptedToolkit, ...] = (),
 ) -> BuiltTeam:
-    """Return what ``_build_team`` builds: a leader on a scripted provider and ``(id, name, model)`` members.
+    """Return what ``_build_detached_team`` builds: a leader on a scripted provider and ``(id, name, model)`` members.
 
     ``team_id`` is the stored ``team_id`` of the team's runs, which a configured team's scope replays by; every
     member offers ``member_toolkits``.
@@ -3444,6 +3632,48 @@ def _finished(content: str) -> RunFinished:
     return RunFinished(
         TeamRunRecord(run_id="team-run", team_id="test-team", status=RunStatus.completed, content=content),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("leader_delta", "failed", "answer_text"),
+    [("", False, "Final answer"), ("Streamed answer", False, "Streamed answer"), ("", True, "Team execution failed.")],
+)
+async def test_team_sse_only_falls_back_to_terminal_text_without_leader_text_or_failure(
+    team_config: Config,
+    leader_delta: str,
+    answer_text: str,
+    *,
+    failed: bool,
+) -> None:
+    """Member text and pending tool chunks do not count as the leader's streamed answer."""
+
+    async def events() -> AsyncGenerator[TeamRunEvent]:
+        yield MemberEvent("general", "General", "member-run", TextDelta("Member answer"))
+        yield ToolStarted(ToolExecution(tool_name="lookup", tool_args={}, tool_call_id="lookup-1").call)
+        yield TextDelta(leader_delta)
+        if failed:
+            yield RunFinished(TeamRunRecord(run_id="run", team_id="team", status=RunStatus.error, error="Final answer"))
+            msg = "Interrupted stream"
+            raise RuntimeError(msg)
+        yield _finished("Final answer")
+
+    response = await openai_compat._stream_team_completion(
+        "super_team",
+        "team/super_team",
+        events(),
+        team_config,
+        openai_compat._CompletionCost(),
+    )
+    assert isinstance(response, StreamingResponse)
+    body = "".join(
+        [chunk if isinstance(chunk, str) else bytes(chunk).decode() async for chunk in response.body_iterator],
+    )
+    started = '<tool id="1" state="start">lookup()</tool>'
+    interrupted = '<tool id="1" state="done">(interrupted)</tool>'
+    expected = [started, answer_text, interrupted] if leader_delta else [started, interrupted, answer_text]
+    assert _sse_contents(body) == expected
+    assert body.endswith("data: [DONE]\n\n")
 
 
 def _team_events(*events: object) -> Callable[..., AsyncIterator[object]]:
@@ -3486,10 +3716,11 @@ def _post_team_completion_capturing_run_user(
     headers: dict[str, str] | None = None,
 ) -> RunContext:
     """Post one team completion carrying a spoofed body ``user`` and return the run context the team ran under."""
+    built = _scripted_team(answer("Team answer", chunk=99))
     with (
-        patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team(answer("Team answer", chunk=99))),
+        patch("mindroom.teams.envelope._build_detached_team", return_value=built),
         patch(
-            "mindroom.api.openai_compat._prepare_openai_team_execution",
+            "mindroom.teams.envelope._prepare_materialized_team_execution",
             new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
         ),
         _recorded_team_runs() as runs,
@@ -3588,9 +3819,9 @@ def test_team_run_records_helper_usage_in_its_conversation(team_app_client: Test
         yield _finished("Team answer")
 
     with (
-        patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team()),
+        patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team()),
         patch(
-            "mindroom.api.openai_compat._prepare_openai_team_execution",
+            "mindroom.teams.envelope._prepare_materialized_team_execution",
             new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
         ),
         patch("mindroom.teams.leader.run_team", new=run),
@@ -3605,6 +3836,56 @@ def test_team_run_records_helper_usage_in_its_conversation(team_app_client: Test
     assert len(owners) == 1
     assert owners[0] is not None
     assert owners[0].session_id == session_ids[0]
+
+
+def test_configured_team_batch_hook_can_decline_a_leader_delegation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The configured team name selects the hook without changing the API request's execution identity."""
+    config = Config(
+        agents={"general": AgentConfig(display_name="General", model="member")},
+        models={
+            "default": ModelConfig(provider="ollama", id="leader-model"),
+            "member": ModelConfig(provider="ollama", id="member-model"),
+        },
+        teams={"squad": TeamConfig(display_name="Squad", role="Review work", agents=["general"])},
+    )
+    config.memory.backend = "none"
+    runtime_paths = replace(test_runtime_paths(tmp_path), process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"})
+    observed: list[tuple[str, str]] = []
+    reason = "Answer without delegating."
+
+    @hook(EVENT_TOOL_BEFORE_BATCH, agents=("squad",))
+    async def decline_delegation(ctx: ToolBeforeBatchContext) -> None:
+        identity = current_execution_identity()
+        assert identity is not None
+        observed.append((ctx.agent_name, identity.agent_name))
+        [call] = ctx.calls
+        assert call.tool_name == "delegate_task_to_member"
+        call.decline(reason)
+
+    leader = ScriptedModel(
+        [
+            calls(tool_call("delegate_task_to_member", "delegate", member_id="general", task="Review this")),
+            answer("I reviewed it directly."),
+        ],
+    )
+    member = ScriptedModel([answer("Delegation executed.")])
+    install_model_providers(monkeypatch, {"default": leader, "member": member})
+    publish_hook_plugin(config, runtime_paths, "team-batch-policy", [decline_delegation])
+    with _openai_client(config, runtime_paths) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "team/squad", "messages": [{"role": "user", "content": "Review this"}]},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["model"] == "team/squad"
+    assert observed == [("squad", "team/squad")]
+    assert not member.requests
+    [result] = [message for message in leader.requests[1].messages if message.role == "tool"]
+    assert (result.tool_call_id, result.tool_call_error, result.content) == ("delegate", True, reason)
 
 
 class TestTeamCompletion:
@@ -3625,7 +3906,8 @@ class TestTeamCompletion:
         ],
         ids=["default", "custom_matrix_identity", "custom_matrix_identity_without_a_trailing_newline"],
     )
-    def test_an_api_team_leader_is_told_it_answers_through_the_api_as_its_members_are(
+    @pytest.mark.asyncio
+    async def test_an_api_team_leader_is_told_it_answers_through_the_api_as_its_members_are(
         self,
         team_config: Config,
         prompts: dict[str, str],
@@ -3648,7 +3930,7 @@ class TestTeamCompletion:
             team_name="super_team",
         )
 
-        built = openai_compat._build_team(
+        built = await team_envelope._build_detached_team(
             "super_team",
             config,
             runtime_paths,
@@ -3674,7 +3956,7 @@ class TestTeamCompletion:
             )
 
     @pytest.mark.asyncio
-    async def test_prepare_openai_team_execution_uses_non_matrix_team_preparation_defaults(
+    async def test_detached_team_events_use_non_matrix_team_preparation_defaults(
         self,
         team_config: Config,
         tmp_path: Path,
@@ -3691,27 +3973,27 @@ class TestTeamCompletion:
             thread_id=None,
             resolved_thread_id=None,
         )
-        built = _scripted_team(members=[("general", "GeneralAgent", ScriptedModel([]))])
+        built = _scripted_team(answer("Built it"), members=[("general", "GeneralAgent", ScriptedModel([]))])
 
-        with patch(
-            "mindroom.api.openai_compat.prepare_materialized_team_execution",
-            new_callable=AsyncMock,
-        ) as mock_prepare:
-            mock_prepare.return_value = _prepared_team_execution_context(final_prompt="Build it")
-
-            prepared = await openai_compat._prepare_openai_team_execution(
-                scope_context=None,
-                team_name="super_team",
-                built=built,
-                prompt="Build it",
-                config=team_config,
-                runtime_paths=runtime_paths,
+        with (
+            patch("mindroom.teams.envelope._build_detached_team", return_value=built),
+            patch(
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
+                new=AsyncMock(return_value=_prepared_team_execution_context(final_prompt="Build it")),
+            ) as mock_prepare,
+        ):
+            events = team_envelope.detached_team_events(
+                "super_team",
+                "Build it",
+                "session-openai-team",
+                team_config,
+                runtime_paths,
                 thread_history=[],
-                team_model_name="default",
                 execution_identity=execution_identity,
             )
+            async with aclosing(events):
+                assert isinstance(await anext(events), TextDelta)
 
-        assert prepared is mock_prepare.return_value
         assert mock_prepare.await_count == 1
         preparation_kwargs = mock_prepare.await_args.kwargs
         preparation_ctx = mock_prepare.await_args.args[0]
@@ -3754,9 +4036,9 @@ class TestTeamCompletion:
         team = _scripted_team(answer("Team consensus result"))
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
             _recorded_team_runs() as runs,
@@ -3785,7 +4067,7 @@ class TestTeamCompletion:
         [run] = runs
         assert [message.content for message in run.messages] == ["Build a feature"]
         assert run.ctx.metadata is not None
-        assert run.ctx.metadata[constants.AI_RUN_METADATA_KEY]["prepared_context"]["tokens"] == 321
+        assert run.ctx.metadata[run_metadata_keys.AI_RUN_METADATA_KEY]["prepared_context"]["tokens"] == 321
 
     def test_a_team_member_s_tool_calls_belong_to_the_team_s_stored_conversation(
         self,
@@ -3811,9 +4093,9 @@ class TestTeamCompletion:
         )
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
             ),
         ):
@@ -3853,9 +4135,9 @@ class TestTeamCompletion:
         )
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
             ),
         ):
@@ -3884,9 +4166,9 @@ class TestTeamCompletion:
         )
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
         ):
@@ -3905,7 +4187,7 @@ class TestTeamCompletion:
             (
                 KnowledgeAvailability.INITIALIZING,
                 False,
-                "Knowledge base `docs` is initializing and unavailable for semantic search this turn.",
+                _INITIALIZING_KB_NOTICE,
             ),
             (
                 KnowledgeAvailability.CONFIG_MISMATCH,
@@ -3923,7 +4205,7 @@ class TestTeamCompletion:
         notice: str,
         stream: bool,
     ) -> None:
-        """Team completions should prepend the degraded knowledge notice to the prompt."""
+        """Team completions should pass the degraded knowledge notice separately from the prompt."""
         app_refresh_scheduler = RecordingRefreshScheduler()
         member_models = [("general", "GeneralAgent", ScriptedModel([])), ("code", "CodeAgent", ScriptedModel([]))]
         members = _resolved_members(member_models)
@@ -3948,10 +4230,10 @@ class TestTeamCompletion:
 
         bind_test_embedded_runtime(team_app_client.app, knowledge_refresh_scheduler=app_refresh_scheduler)
         with (
-            patch("mindroom.api.openai_compat.resolve_exact_team_members", side_effect=fake_materialize),
-            patch("mindroom.api.openai_compat.build_team_spec", return_value=built),
+            patch("mindroom.teams.envelope.resolve_exact_team_members", side_effect=fake_materialize),
+            patch("mindroom.teams.envelope.build_team_spec", return_value=built),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
         ):
@@ -3966,7 +4248,10 @@ class TestTeamCompletion:
             )
 
         assert response.status_code == 200
-        assert notice in mock_prepare.await_args.kwargs["message"]
+        assert mock_prepare.await_args.kwargs["message"] == "Build a feature"
+        [item] = mock_prepare.await_args.args[0].transient_enrichment_items
+        assert item.key == "knowledge_availability"
+        assert notice in item.text
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("stream", [False, True])
@@ -3992,7 +4277,7 @@ class TestTeamCompletion:
         request_log_contexts: list[dict[str, object]] = []
         run_metadata: list[dict[str, Any] | None] = []
 
-        async def mock_prepare_team_execution(ctx: ResponseTurnContext, **_kwargs: object) -> PreparedTeamExecution:
+        async def mock_prepare_team_execution(ctx: ResponseTurnContext, **_kwargs: object) -> _PreparedTeamExecution:
             assert ctx.requester_id is None
             prepared_correlation_ids.append(ctx.correlation_id)
             return _prepared_team_execution_context(
@@ -4027,26 +4312,23 @@ class TestTeamCompletion:
 
         completion = openai_compat._stream_team_completion if stream else openai_compat._non_stream_team_completion
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team()),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team()),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new=AsyncMock(side_effect=mock_prepare_team_execution),
             ),
             patch("mindroom.teams.leader.run_team", new=run),
         ):
-            response = await completion(
+            events = team_envelope.detached_team_events(
                 "super_team",
-                "team/super_team",
                 "Build it",
                 "session-123",
                 team_config,
                 runtime_paths,
-                None,
-                _team_models("super_team", team_config, runtime_paths),
                 execution_identity=execution_identity,
-                refresh_scheduler=None,
-                cost=openai_compat._CompletionCost(),
             )
+            cost = openai_compat._CompletionCost()
+            response = await completion("super_team", "team/super_team", events, team_config, cost)
             if isinstance(response, StreamingResponse):
                 body_chunks = [
                     chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk
@@ -4069,6 +4351,7 @@ class TestTeamCompletion:
         assert "requester_id" not in request_log_contexts[0]
         assert request_log_contexts[0]["correlation_id"] == correlation_id
         assert request_log_contexts[0]["full_prompt"] == "Build it"
+        flush_tool_call_logs()
         records = _read_jsonl(_tool_calls_path(runtime_paths))
         assert records[0]["correlation_id"] == correlation_id
         assert records[0]["reply_to_event_id"] is None
@@ -4078,9 +4361,9 @@ class TestTeamCompletion:
         team = _scripted_team(answer("Hello world!", chunk=6))
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
             _recorded_team_runs() as runs,
@@ -4118,7 +4401,7 @@ class TestTeamCompletion:
         [run] = runs
         assert [message.content for message in run.messages] == ["Build it"]
         assert run.ctx.metadata is not None
-        assert run.ctx.metadata[constants.AI_RUN_METADATA_KEY]["prepared_context"]["tokens"] == 456
+        assert run.ctx.metadata[run_metadata_keys.AI_RUN_METADATA_KEY]["prepared_context"]["tokens"] == 456
 
     @pytest.mark.parametrize("stream", [True, False])
     def test_a_team_completion_keeps_execution_identity_for_its_whole_run(
@@ -4140,7 +4423,7 @@ class TestTeamCompletion:
             yield _finished("Hello world!")
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team()),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team()),
             patch("mindroom.teams.leader.run_team", new=run),
         ):
             response = team_app_client.post(
@@ -4157,11 +4440,13 @@ class TestTeamCompletion:
         assert all(session_id is not None for session_id in observed_session_ids)
 
     @pytest.mark.asyncio
-    async def test_team_streaming_close_from_other_task_keeps_execution_identity(
+    @pytest.mark.parametrize("disconnect_at", ["headers", "body"])
+    async def test_team_streaming_disconnect_closes_under_identity_before_releasing_lock(
         self,
         team_config: Config,
+        disconnect_at: str,
     ) -> None:
-        """Closing the team SSE body from another task should still clean up inside the execution identity."""
+        """A client leaving before headers or during the body closes the preflighted run under its session lock."""
         runtime_paths = _runtime_paths()
         execution_identity = build_tool_execution_identity(
             channel="openai_compat",
@@ -4174,6 +4459,13 @@ class TestTeamCompletion:
             resolved_thread_id=None,
         )
         observed_final_identities: list[ToolExecutionIdentity | None] = []
+        completion_lock = openai_compat._openai_completion_lock(
+            runtime_paths=runtime_paths,
+            agent_name="team/super_team",
+            session_id="session-123",
+        )
+        await completion_lock.acquire()
+        cost = openai_compat._CompletionCost()
 
         async def run(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
             try:
@@ -4181,37 +4473,60 @@ class TestTeamCompletion:
                 yield TextDelta("Hello")
                 await asyncio.Future()
             finally:
+                assert completion_lock.locked()
                 observed_final_identities.append(current_execution_identity())
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team()),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team()),
             patch(
-                "mindroom.api.openai_compat._prepare_openai_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new=AsyncMock(return_value=_PREPARED_TEAM_TURN),
             ),
             patch("mindroom.teams.leader.run_team", new=run),
         ):
-            response = await openai_compat._stream_team_completion(
+            events = team_envelope.detached_team_events(
                 "super_team",
-                "team/super_team",
                 "Build it",
                 "session-123",
                 team_config,
                 runtime_paths,
-                None,
-                _team_models("super_team", team_config, runtime_paths),
                 execution_identity=execution_identity,
-                refresh_scheduler=None,
-                cost=openai_compat._CompletionCost(),
+            )
+            response = await openai_compat._stream_team_completion(
+                "super_team",
+                "team/super_team",
+                events,
+                team_config,
+                cost,
             )
 
-        assert isinstance(response, openai_compat.OpenAIStreamingResponse)
-        # The response closes the team stream too, for a body that never started.
-        assert response.close_stream is not None
-        body_iterator = response.body_iterator
-        await asyncio.create_task(anext(body_iterator), context=Context())
-        await asyncio.create_task(body_iterator.aclose(), context=Context())
+        assert isinstance(response, OpenAIStreamingResponse)
+        response = openai_compat._attach_openai_completion_lock_release(
+            response,
+            completion_lock,
+            MagicMock(spec=BudgetMonitor),
+            None,
+            cost,
+        )
+        sent_body = asyncio.Event()
+
+        async def receive() -> dict[str, str]:
+            await sent_body.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, object]) -> None:
+            if disconnect_at == "headers":
+                msg = "client closed"
+                raise OSError(msg)
+            if message["type"] == "http.response.body":
+                sent_body.set()
+
+        scope = {"type": "http", "asgi": {"spec_version": "2.4" if disconnect_at == "headers" else "2.0"}}
+        with suppress(ClientDisconnect, OSError):
+            await asyncio.create_task(response(scope, receive, send), context=Context())
+
         assert observed_final_identities == [execution_identity]
+        assert not completion_lock.locked()
 
     def test_team_streaming_builds_team_inside_execution_identity(self, team_app_client: TestClient) -> None:
         """Streamed team requests must establish execution identity before member agents are built."""
@@ -4224,7 +4539,7 @@ class TestTeamCompletion:
             observed_session_ids.append(identity.session_id if identity is not None else None)
             return _scripted_team(answer("Hello world!"))
 
-        with patch("mindroom.api.openai_compat._build_team", side_effect=fake_build_team):
+        with patch("mindroom.teams.envelope._build_detached_team", side_effect=fake_build_team):
             response = team_app_client.post(
                 "/v1/chat/completions",
                 json={
@@ -4254,7 +4569,7 @@ class TestTeamCompletion:
             raise RuntimeError(msg)
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team()),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team()),
             patch("mindroom.teams.leader.run_team", new=run),
         ):
             response = team_app_client.post(
@@ -4284,7 +4599,7 @@ class TestTeamCompletion:
     )
     def test_team_build_failure_returns_500(self, team_app_client: TestClient, build_error: Exception) -> None:
         """Team build failures should not expose internal exception details."""
-        with patch("mindroom.api.openai_compat._build_team", side_effect=build_error):
+        with patch("mindroom.teams.envelope._build_detached_team", side_effect=build_error):
             response = team_app_client.post(
                 "/v1/chat/completions",
                 json={
@@ -4298,7 +4613,7 @@ class TestTeamCompletion:
 
     def test_team_streaming_build_failure_returns_500(self, team_app_client: TestClient) -> None:
         """Streaming team build failures should surface a server error response before SSE starts."""
-        with patch("mindroom.api.openai_compat._build_team", side_effect=RuntimeError("team build failed")):
+        with patch("mindroom.teams.envelope._build_detached_team", side_effect=RuntimeError("team build failed")):
             response = team_app_client.post(
                 "/v1/chat/completions",
                 json={
@@ -4326,7 +4641,7 @@ class TestTeamCompletion:
         install_model_providers(monkeypatch, {"default": leader})
         with (
             patch(
-                "mindroom.teams.members.resolve_agent_knowledge_access",
+                "mindroom.teams.members.resolve_agent_knowledge_access_async",
                 return_value=_KnowledgeResolution(knowledge=None),
             ),
             patch("mindroom.teams.members.create_agent", side_effect=RuntimeError("boom")),
@@ -4352,7 +4667,7 @@ class TestTeamCompletion:
             msg = "Model error"
             raise RuntimeError(msg)
 
-        with patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team([Await(boom)])):
+        with patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team([Await(boom)])):
             response = team_app_client.post(
                 "/v1/chat/completions",
                 json={
@@ -4375,7 +4690,7 @@ class TestTeamCompletion:
         answer_text: str,
     ) -> None:
         """A non-streaming team completion reads failure from how its run ended, not from the leader's text."""
-        with patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team(answer(answer_text))):
+        with patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team(answer(answer_text))):
             response = team_app_client.post(
                 "/v1/chat/completions",
                 json={"model": "team/super_team", "messages": [{"role": "user", "content": "Why?"}]},
@@ -4392,7 +4707,7 @@ class TestTeamCompletion:
             return MemberEvent("general", "GeneralAgent", "member-run", TextDelta(text))
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
                 "mindroom.teams.leader.run_team",
                 new=_team_events(
@@ -4434,7 +4749,7 @@ class TestTeamCompletion:
             return MemberEvent(member_id, f"Agent{member_id.upper()}", f"{member_id}-run", TextDelta(text))
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
                 "mindroom.teams.leader.run_team",
                 new=_team_events(
@@ -4470,7 +4785,7 @@ class TestTeamCompletion:
     def test_team_non_streaming_includes_thread_history(self, team_app_client: TestClient) -> None:
         """The request history reaches the leader as the turn's context messages ahead of the prompt."""
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team(answer("ok"))),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team(answer("ok"))),
             _recorded_team_runs() as runs,
         ):
             response = team_app_client.post(
@@ -4512,7 +4827,7 @@ class TestTeamCompletion:
         )
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=_scripted_team(answer("ok"))),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=_scripted_team(answer("ok"))),
             _recorded_team_runs() as runs,
         ):
             response = team_app_client.post(
@@ -4537,9 +4852,9 @@ class TestTeamCompletion:
         team = _scripted_team(answer("ok", chunk=99))
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
-                "mindroom.api.openai_compat.prepare_materialized_team_execution",
+                "mindroom.teams.envelope._prepare_materialized_team_execution",
                 new_callable=AsyncMock,
             ) as mock_prepare,
             _recorded_team_runs() as runs,
@@ -4588,7 +4903,7 @@ class TestTeamCompletion:
         team = _scripted_team(answer("First answer", chunk=99), answer("Second answer", chunk=99), team_id="super_team")
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=team),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             _recorded_team_runs() as runs,
             _openai_client(team_config, runtime_paths) as client,
         ):
@@ -4648,7 +4963,7 @@ class TestTeamCompletion:
         )
 
         with (
-            patch("mindroom.api.openai_compat._build_team", return_value=replace(built, spec=spec)),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=replace(built, spec=spec)),
             _recorded_team_runs() as runs,
             _openai_client(team_config, runtime_paths) as client,
         ):
@@ -4693,7 +5008,7 @@ class TestTeamCompletion:
         )
         leader = built.spec.leader.model
 
-        with patch("mindroom.api.openai_compat._build_team", return_value=built):
+        with patch("mindroom.teams.envelope._build_detached_team", return_value=built):
             response = team_app_client.post(
                 "/v1/chat/completions",
                 json={"model": "team/super_team", "messages": [{"role": "user", "content": "Write it all"}]},
@@ -4702,46 +5017,38 @@ class TestTeamCompletion:
         assert response.status_code == 200
         assert "I will split the work." in response.json()["choices"][0]["message"]["content"]
         assert member.requests == []
-        assert leader.requests[1].messages[-1].content == CUT_OFF_TOOL_CALL_RESULT
+        assert leader.requests[1].messages[-1].content == _CUT_OFF_TOOL_CALL_RESULT
 
-    def test_team_streaming_shows_the_tool_calls_of_the_leader_and_its_members_but_only_the_leader_s_text(
+    def test_team_streaming_scopes_tool_calls_by_run_and_omits_member_text(
         self,
         team_app_client: TestClient,
     ) -> None:
-        """Every tool call streams as a block with an id its start and completion share; member text stays out."""
-
-        def delegation(result: str | None = None) -> ToolExecution:
-            return ToolExecution(
-                tool_name="delegate_task_to_member",
-                tool_args={"member_id": "general"},
-                tool_call_id="call-team",
-                result=result,
-            )
-
-        def search(result: str | None = None) -> ToolExecution:
-            return ToolExecution(
-                tool_name="search",
-                tool_args={"query": "X"},
-                tool_call_id="call-member",
-                result=result,
-            )
-
-        def member(event: TextDelta | ToolStarted | ToolCompleted) -> MemberEvent:
-            return MemberEvent("general", "GeneralAgent", "member-run", event)
+        """The leader and two parallel members can use the same call ID without sharing wire IDs."""
+        delegation = ToolExecution(
+            tool_name="delegate_task_to_members",
+            tool_args={},
+            tool_call_id="call_1",
+            result="Found 3",
+        ).call
+        search = ToolExecution(tool_name="search", tool_args={}, tool_call_id="call_1", result="3 results").call
+        fetch = ToolExecution(tool_name="fetch", tool_args={}, tool_call_id="call_1", result="ok").call
+        team = _scripted_team(
+            members=[("a", "AgentA", ScriptedModel([])), ("b", "AgentB", ScriptedModel([]))],
+            mode=TeamMode.COLLABORATE,
+        )
 
         with (
-            patch(
-                "mindroom.api.openai_compat._build_team",
-                return_value=_scripted_team(members=[("general", "GeneralAgent", ScriptedModel([]))]),
-            ),
+            patch("mindroom.teams.envelope._build_detached_team", return_value=team),
             patch(
                 "mindroom.teams.leader.run_team",
                 new=_team_events(
-                    ToolStarted(delegation().call),
-                    member(TextDelta("member noise")),
-                    member(ToolStarted(search().call)),
-                    member(ToolCompleted(search("3 results").call)),
-                    ToolCompleted(delegation("Found 3").call),
+                    ToolStarted(delegation),
+                    MemberEvent("a", "AgentA", "run-a", ToolStarted(search)),
+                    MemberEvent("b", "AgentB", "run-b", ToolStarted(fetch)),
+                    MemberEvent("a", "AgentA", "run-a", TextDelta("member noise")),
+                    MemberEvent("b", "AgentB", "run-b", ToolCompleted(fetch)),
+                    MemberEvent("a", "AgentA", "run-a", ToolCompleted(search)),
+                    ToolCompleted(delegation),
                     TextDelta("Final answer"),
                     _finished("Final answer"),
                 ),
@@ -4754,73 +5061,67 @@ class TestTeamCompletion:
 
         assert response.status_code == 200
         assert _sse_contents(response.text) == [
-            '<tool id="1" state="start">delegate_task_to_member(member_id=general)</tool>',
-            '<tool id="2" state="start">search(query=X)</tool>',
-            '<tool id="2" state="done">search(query=X)\n3 results</tool>',
-            '<tool id="1" state="done">delegate_task_to_member(member_id=general)\nFound 3</tool>',
+            '<tool id="1" state="start">delegate_task_to_members()</tool>',
+            '<tool id="2" state="start">search()</tool>',
+            '<tool id="3" state="start">fetch()</tool>',
+            '<tool id="3" state="done">fetch()\nok</tool>',
+            '<tool id="2" state="done">search()\n3 results</tool>',
+            '<tool id="1" state="done">delegate_task_to_members()\nFound 3</tool>',
             "Final answer",
         ]
 
     @pytest.mark.asyncio
-    async def test_prepare_openai_team_execution_renders_the_messages_as_sent(self) -> None:
-        """OpenAI team prep renders the leader's messages as they are sent."""
-        config = Config(
-            agents={"general": AgentConfig(display_name="GeneralAgent", role="General", rooms=[])},
-            models={"default": ModelConfig(provider="openai", id="test-model")},
-            router=RouterConfig(model="default"),
-        )
+    async def test_detached_team_events_render_the_messages_as_sent(self, team_config: Config) -> None:
+        """The detached run records preparation metadata and logs the rendered messages as the leader reads them."""
         runtime_paths = _runtime_paths()
+        request_log_contexts: list[dict[str, object]] = []
+
+        async def observe_request() -> None:
+            request_log_contexts.append(current_llm_request_log_context())
+
+        leader = ScriptedModel([[Await(observe_request), *answer("Done")]], model_params={"temperature": 0.7})
         built = _scripted_team(members=[("general", "GeneralAgent", ScriptedModel([]))])
-        leader = ScriptedModel([], model_params={"temperature": 0.7})
         built = replace(built, spec=replace(built.spec, leader=replace(built.spec.leader, model=leader)))
-        scope_context = load_bound_scope_session(
-            member_names=["general"],
-            team_name=None,
-            session_id="session-openai-team-prep",
-            runtime_paths=runtime_paths,
-            config=config,
-            execution_identity=None,
-        )
-        team_execution = _prepared_team_execution_context(
-            final_prompt="Previous team reply\n\nAnalyze this.",
-            messages=[
-                Message(role="assistant", content="Previous team reply"),
-                Message(role="user", content="Analyze this."),
-            ],
-        )
         prepared_execution = _PreparedExecutionContext(
-            turn=team_execution.turn,
+            turn=TurnMessages(
+                context=(Message(role="assistant", content="Previous team reply"),),
+                prompt=Message(role="user", content="Analyze this."),
+            ),
             unseen_event_ids=[],
-            prepared_history=team_execution.prepared_history,
+            prepared_history=PreparedHistoryState(native_history=None),
         )
-
-        with patch(
-            "mindroom.teams.envelope.prepare_bound_team_run_context",
-            new=AsyncMock(return_value=prepared_execution),
+        with (
+            patch("mindroom.teams.envelope._build_detached_team", return_value=built),
+            patch(
+                "mindroom.teams.envelope.prepare_bound_team_run_context",
+                new=AsyncMock(return_value=prepared_execution),
+            ),
         ):
-            prepared = await openai_compat._prepare_openai_team_execution(
-                scope_context=scope_context,
-                team_name="general",
-                built=built,
-                prompt="Analyze this.",
-                config=config,
-                runtime_paths=runtime_paths,
+            events = team_envelope.detached_team_events(
+                "super_team",
+                "Analyze this.",
+                "session-openai-team-prep",
+                team_config,
+                runtime_paths,
                 thread_history=[],
-                team_model_name="default",
-                execution_identity=_team_identity("general", runtime_paths, session_id="session-openai-team-prep"),
+                execution_identity=_team_identity("super_team", runtime_paths, session_id="session-openai-team-prep"),
             )
+            [finished] = [event async for event in events if isinstance(event, RunFinished)]
 
-        assert prepared.prompt_text == "Previous team reply\n\nAnalyze this."
-        assert prepared.run_metadata is not None
+        [logged] = request_log_contexts
+        assert logged["full_prompt"] == "Previous team reply\n\nAnalyze this."
+        metadata = finished.record.metadata
+        assert metadata is not None
         # The run records no route settings: nothing reads them, and the request log keeps them.
-        assert {"tools_schema", "model_params"}.isdisjoint(prepared.run_metadata)
-        assert prepared.run_metadata[constants.AI_RUN_METADATA_KEY]["compaction"]["decision"] == "none"
+        assert {"tools_schema", "model_params"}.isdisjoint(metadata)
+        assert metadata[run_metadata_keys.AI_RUN_METADATA_KEY]["compaction"]["decision"] == "none"
 
     @pytest.mark.parametrize(
         ("mode", "expected"),
         [("collaborate", TeamMode.COLLABORATE), ("coordinate", TeamMode.COORDINATE)],
     )
-    def test_build_team_takes_the_configured_mode_and_id(
+    @pytest.mark.asyncio
+    async def test_build_team_takes_the_configured_mode_and_id(
         self,
         mode: str,
         expected: TeamMode,
@@ -4850,7 +5151,7 @@ class TestTeamCompletion:
             team_name="coord_team",
         )
         install_model_providers(monkeypatch, {"default": ScriptedModel([])})
-        built = openai_compat._build_team(
+        built = await team_envelope._build_detached_team(
             "coord_team",
             config,
             runtime_paths,
@@ -4864,7 +5165,8 @@ class TestTeamCompletion:
         assert (built.spec.leader.id, built.spec.mode) == ("coord_team", expected)
         assert [member.id for member in built.spec.members] == ["general"]
 
-    def test_build_team_openai_compat_does_not_require_persisted_matrix_accounts(
+    @pytest.mark.asyncio
+    async def test_build_team_openai_compat_does_not_require_persisted_matrix_accounts(
         self,
         team_config: Config,
         tmp_path: Path,
@@ -4895,7 +5197,7 @@ class TestTeamCompletion:
             team_name="super_team",
         )
         install_model_providers(monkeypatch, {"default": ScriptedModel([])})
-        built = openai_compat._build_team(
+        built = await team_envelope._build_detached_team(
             "super_team",
             team_config,
             runtime_paths,
@@ -4910,7 +5212,8 @@ class TestTeamCompletion:
         assert [member.id for member in built.spec.members] == ["general", "code"]
         assert not constants.matrix_state_file(runtime_paths=runtime_paths).exists()
 
-    def test_build_team_propagates_team_build_failures(self) -> None:
+    @pytest.mark.asyncio
+    async def test_build_team_propagates_team_build_failures(self) -> None:
         """A team that cannot be built after its members fails the build loudly."""
         config = Config(
             agents={"general": AgentConfig(display_name="GeneralAgent", role="General", rooms=[])},
@@ -4937,11 +5240,11 @@ class TestTeamCompletion:
             team_name="coord_team",
         )
         with (
-            patch("mindroom.api.openai_compat.resolve_exact_team_members", return_value=members),
-            patch("mindroom.api.openai_compat.build_team_spec", side_effect=RuntimeError("team build failed")),
+            patch("mindroom.teams.envelope.resolve_exact_team_members", return_value=members),
+            patch("mindroom.teams.envelope.build_team_spec", side_effect=RuntimeError("team build failed")),
             pytest.raises(RuntimeError, match="team build failed"),
         ):
-            openai_compat._build_team(
+            await team_envelope._build_detached_team(
                 "coord_team",
                 config,
                 runtime_paths,
@@ -4952,7 +5255,8 @@ class TestTeamCompletion:
                 refresh_scheduler=None,
             )
 
-    def test_build_team_passes_knowledge_to_member_agents(self) -> None:
+    @pytest.mark.asyncio
+    async def test_build_team_passes_knowledge_to_member_agents(self) -> None:
         """Team member creation resolves and passes configured knowledge."""
         from mindroom.config.knowledge import KnowledgeBaseConfig  # noqa: PLC0415
 
@@ -4988,10 +5292,10 @@ class TestTeamCompletion:
         with (
             patch("mindroom.teams.members.create_agent") as mock_create,
             patch(
-                "mindroom.teams.members.resolve_agent_knowledge_access",
+                "mindroom.teams.members.resolve_agent_knowledge_access_async",
                 return_value=_KnowledgeResolution(knowledge=mock_knowledge),
             ),
-            patch("mindroom.api.openai_compat.build_team_spec", side_effect=build_team_spec),
+            patch("mindroom.teams.envelope.build_team_spec", side_effect=build_team_spec),
         ):
             mock_create.return_value = MagicMock(name="Research")
 
@@ -5004,7 +5308,7 @@ class TestTeamCompletion:
                 execution_identity=_team_identity("team_with_kb", runtime_paths),
                 team_name="team_with_kb",
             )
-            openai_compat._build_team(
+            await team_envelope._build_detached_team(
                 "team_with_kb",
                 config,
                 runtime_paths,
@@ -5062,6 +5366,76 @@ def knowledge_app_client(knowledge_config: Config) -> Iterator[TestClient]:
     runtime_paths = _runtime_paths({"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"})
     with _openai_client(knowledge_config, runtime_paths) as client:
         yield client
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [HistoryScope(kind="agent", scope_id="research"), HistoryScope(kind="team", scope_id="research_team")],
+    ids=["agent", "team"],
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_knowledge_notice_is_not_replayed_as_user_prose(
+    knowledge_config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: HistoryScope,
+    stream: bool,
+) -> None:
+    """The model sees the runtime's notice on the degraded turn, but the saved conversation quotes only the user."""
+    knowledge_config.teams["research_team"] = TeamConfig(
+        display_name="Research Team",
+        role="Research",
+        agents=["research", "general"],
+    )
+    knowledge_config.memory.backend = "none"
+    model_id = f"team/{scope.scope_id}" if scope.kind == "team" else scope.scope_id
+    runtime_paths = _runtime_paths_for_config(knowledge_config, {"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"})
+    model = ScriptedModel([answer("First answer", chunk=99), answer("Second answer", chunk=99)])
+    install_model_providers(monkeypatch, {"default": model})
+    with (
+        patch(
+            "mindroom.knowledge.utils._lookup_knowledge_for_base",
+            side_effect=[published_index_lookup("docs", None), published_index_lookup("docs", MagicMock())],
+        ),
+        _openai_client(knowledge_config, runtime_paths) as client,
+    ):
+        bind_test_embedded_runtime(client.app, knowledge_refresh_scheduler=RecordingRefreshScheduler())
+        for prompt in ("Start", "Follow-up"):
+            response = client.post(
+                "/v1/chat/completions",
+                headers={"X-Session-Id": "knowledge-session"},
+                json={"model": model_id, "messages": [{"role": "user", "content": prompt}], "stream": stream},
+            )
+            assert response.status_code == 200, response.text
+
+    first, second = model.requests
+    [notice] = [message for message in first.messages if _INITIALIZING_KB_NOTICE in message.get_content_string()]
+    assert notice.is_turn_context
+    assert not notice.from_history
+    assert '<item key="knowledge_availability" cache_policy="volatile">' in notice.get_content_string()
+    # Full-history replay may carry the marked context for cache continuity, but not as user prose or new context.
+    assert all(
+        message.is_turn_context and message.from_history
+        for message in second.messages
+        if _INITIALIZING_KB_NOTICE in message.get_content_string()
+    )
+    assert [
+        (message.from_history, message.content)
+        for message in second.messages
+        if message.role == "user" and not message.is_turn_context
+    ] == [(True, "Start"), (False, "Follow-up")]
+
+    storage = create_scope_session_storage(
+        scope=scope,
+        config=knowledge_config,
+        runtime_paths=runtime_paths,
+        execution_identity=None,
+    )
+    session = storage.load_session("noauth:knowledge-session")
+    assert session is not None
+    assert [line.unredacted for run in session.runs for line in utterances(run) if line.kind == "said"] == [
+        "Start",
+        "Follow-up",
+    ]
 
 
 class TestKnowledgeIntegration:
@@ -5187,11 +5561,12 @@ class TestKnowledgeIntegration:
             )
 
         assert response.status_code == 200
-        assert mock_ai.call_args.args[0].knowledge is None
-        assert (
-            "Knowledge base `docs` is initializing and unavailable for semantic search this turn."
-            in mock_ai.call_args.args[0].prompt
-        )
+        ctx = mock_ai.call_args.args[0]
+        assert ctx.knowledge is None
+        assert ctx.prompt == "Hello"
+        [item] = ctx.transient_enrichment_items
+        assert item.key == "knowledge_availability"
+        assert _INITIALIZING_KB_NOTICE in item.text
         assert refresh_scheduler.scheduled_base_ids == ["docs"]
 
     def test_streaming_with_knowledge(self, knowledge_app_client: TestClient) -> None:
@@ -5290,7 +5665,7 @@ def test_response_activity_tracks_full_openai_request(
     stream: bool,
 ) -> None:
     """OpenAI work remains visible through generation and streaming finalization."""
-    state = config_lifecycle.app_state(app_client.app)
+    state = app_state(app_client.app)
     observed: list[int] = []
 
     async def complete(*_args: object, **_kwargs: object) -> JSONResponse | StreamingResponse:
@@ -5322,7 +5697,7 @@ def test_response_activity_releases_failed_openai_request(
     stream: bool,
 ) -> None:
     """Generation and stream failures cannot leak an activity slot."""
-    state = config_lifecycle.app_state(app_client.app)
+    state = app_state(app_client.app)
     observed: list[int] = []
 
     async def complete(*_args: object, **_kwargs: object) -> JSONResponse | StreamingResponse:
@@ -5358,7 +5733,7 @@ def test_response_activity_releases_cancelled_openai_request(
     """A cancelled HTTP request releases activity only after its stream unwinds."""
     import httpx  # noqa: PLC0415
 
-    state = config_lifecycle.app_state(app_client.app)
+    state = app_state(app_client.app)
 
     async def check() -> None:
         started = asyncio.Event()

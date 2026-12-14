@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from contextlib import aclosing
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
@@ -20,14 +21,18 @@ import pytest
 from mindroom.agents import create_agent
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval.response import require_ordered_pause_presentation
+from mindroom.config.agent import TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_SEEN_EVENT_IDS_METADATA_KEY
-from mindroom.event_journal import ApprovalCall, approval_arguments_digest
+from mindroom.config.knowledge import KnowledgeBaseConfig
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.execution_preparation import render_prepared_messages_text
 from mindroom.history.interrupted_replay import _render_interrupted_replay_content
 from mindroom.history.storage import read_scope_seen_event_ids, remove_runs_answering
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.context import HookBindings, ToolBeforeBatchContext, ToolBeforeCallContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.knowledge.availability import KnowledgeAvailability
+from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 from mindroom.knowledge.utils import (
     KnowledgeAvailabilityDetail,
     _KnowledgeResolution,
@@ -35,7 +40,8 @@ from mindroom.knowledge.utils import (
 )
 from mindroom.llm.errors import ModelSafeguardRefusal, ProviderError
 from mindroom.llm.media import Image
-from mindroom.llm.messages import Message, MessageMeta, system_text
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRequirement, RunStatus, TeamRunRecord
@@ -44,14 +50,15 @@ from mindroom.media_inputs import MediaInputs
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval, TurnSinks
-from mindroom.teams.envelope import team_response_stream
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, MATRIX_SEEN_EVENT_IDS_METADATA_KEY
+from mindroom.teams.envelope import detached_team_events, team_response_stream
 from mindroom.teams.formation import resolve_live_shared_agent_names
 from mindroom.teams.members import build_team_spec, resolve_team_members
 from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.teams.spec import TeamMode
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system.events import FailedReply
-from tests.conftest import install_model_providers, make_visible_message, seed_session, unstored_team_scope_context
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.history_helpers import _completed_team_run, _team_session
 from tests.providers.anthropic_family_support import (
@@ -60,19 +67,26 @@ from tests.providers.anthropic_family_support import (
     sse_reply,
 )
 from tests.providers.golden_support import Wire
+from tests.support.plugins import publish_hook_plugin
+from tests.support.sessions import seed_session, unstored_team_scope_context
+from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.team_turn_helpers import (
     EVENT_ID,
     PROBE_TOOL,
     REQUESTER_ID,
+    ROOM_ID,
     SESSION_ID,
+    THREAD_ID,
     ProbeToolkit,
     TeamTurn,
     authored_team_config,
     build_team_turn,
     collect_team_reply,
     delegate,
+    member_approval,
     registered_probe,
     rendered,
+    squad_turn,
 )
 from tests.tool_job_helpers import NewerMessageWaits
 
@@ -306,7 +320,7 @@ async def test_the_leader_is_told_which_member_knowledge_is_unavailable_before_a
 
     with (
         patch(
-            "mindroom.teams.members.resolve_agent_knowledge_access",
+            "mindroom.teams.members.resolve_agent_knowledge_access_async",
             return_value=_KnowledgeResolution(knowledge=None, unavailable=unavailable),
         ),
         patch("mindroom.teams.members.create_agent") as build,
@@ -317,6 +331,53 @@ async def test_the_leader_is_told_which_member_knowledge_is_unavailable_before_a
     notice = format_knowledge_availability_notice(unavailable)
     assert notice is not None
     assert any(notice in str(message.content) for message in _leader(team).requests[0].messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["matrix", "openai_compat"])
+async def test_a_cold_team_member_base_starts_a_refresh_on_the_turn_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    channel: str,
+) -> None:
+    """Both team envelopes create an actual scheduler task without running an indexer in the test."""
+    team = _team(tmp_path, monkeypatch, leader=[answer("Team response")])
+    team.config.knowledge_bases["docs"] = KnowledgeBaseConfig(path=str(tmp_path / "docs"))
+    team.config.agents["general"].knowledge_bases = ["docs"]
+    scheduler = KnowledgeRefreshScheduler()
+
+    async def keep_refresh_pending(*_args: object, **_kwargs: object) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        "mindroom.knowledge.refresh_runner.refresh_knowledge_binding_in_subprocess",
+        keep_refresh_pending,
+    )
+    try:
+        if channel == "matrix":
+            team.orchestrator.knowledge_refresh_scheduler = scheduler
+            assert (await team.respond()).endswith("Team response")
+        else:
+            team.config.teams["cold_team"] = TeamConfig(display_name="Cold Team", role="Answer", agents=["general"])
+            identity = ToolExecutionIdentity("openai_compat", "team/cold_team", None, None, None, None, "api-session")
+            async with aclosing(
+                detached_team_events(
+                    "cold_team",
+                    "Hello",
+                    "api-session",
+                    team.config,
+                    team.runtime_paths,
+                    execution_identity=identity,
+                    refresh_scheduler=scheduler,
+                ),
+            ) as events:
+                assert isinstance(await anext(events), TextDelta)
+
+        [refresh] = scheduler._tasks.values()
+        assert refresh.get_name() == "knowledge_refresh:docs"
+        assert refresh.get_loop() is asyncio.get_running_loop()
+    finally:
+        await scheduler.shutdown()
 
 
 @pytest.mark.asyncio
@@ -374,6 +435,74 @@ def _restored(paused: PausedAttempt, config_names: Sequence[str], *, show_tool_c
         state=paused.response_presentation_state,
         tool_trace=paused.tool_trace,
     )
+
+
+@pytest.mark.asyncio
+async def test_delegated_member_batch_planner_uses_member_scope_before_and_after_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: type[ProbeToolkit],
+) -> None:
+    """The team plans its own delegation; the member can decline and stage its own batches, including after resume."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("delegation", "checker", "Inspect"), answer("Finished.")],
+        checker=[
+            calls(tool_call("touch", "approval", label="approved"), tool_call("touch", "omit", label="omitted")),
+            calls(tool_call("scope", "late"), tool_call("model", "early")),
+            answer("Checked."),
+        ],
+        approval_rules=[GATED],
+    )
+    seen: list[tuple[str, list[str]]] = []
+    executed: list[str] = []
+
+    @hook(EVENT_TOOL_BEFORE_BATCH, agents=("squad",))
+    async def leader_plan(ctx: ToolBeforeBatchContext) -> None:
+        seen.append((ctx.agent_name, [call.tool_call_id for call in ctx.calls]))
+
+    @hook(EVENT_TOOL_BEFORE_BATCH, agents=("checker",))
+    async def member_plan(ctx: ToolBeforeBatchContext) -> None:
+        assert (ctx.room_id, ctx.thread_id, ctx.requester_id, ctx.session_id) == (
+            ROOM_ID,
+            THREAD_ID,
+            REQUESTER_ID,
+            SESSION_ID,
+        )
+        seen.append((ctx.agent_name, [call.tool_call_id for call in ctx.calls]))
+        for call in ctx.calls:
+            if call.tool_call_id == "omit":
+                call.decline("Skip this sibling.")
+            elif call.tool_call_id == "late":
+                call.set_stage(1)
+
+    @hook(EVENT_TOOL_BEFORE_CALL, agents=("checker",))
+    async def before_member_call(ctx: ToolBeforeCallContext) -> None:
+        executed.append(ctx.tool_name)
+
+    plugins = publish_hook_plugin(
+        team.config,
+        team.runtime_paths,
+        "batch-planners",
+        [leader_plan, member_plan, before_member_call],
+    )
+    team.runtime = replace(team.runtime, plugins=plugins, hooks=HookBindings(registry=plugins.hooks))
+
+    paused = await _paused(team)
+    initial_plans = [("squad", ["delegation"]), ("checker", ["approval", "omit"])]
+    assert seen == initial_plans
+    assert probe.calls == []
+    result = await team.resume(paused, approved=True, approvals=(member_approval("approval", "approved"),))
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert seen == [*initial_plans, ("checker", ["late", "early"])]
+    assert probe.calls == ["approved"]
+    assert executed == ["touch", "model", "scope"]
+    checker = team.models["checker-model"]
+    [refusal] = [m for m in checker.requests[1].messages if m.tool_call_id == "omit"]
+    assert (refusal.tool_call_error, refusal.content) == (True, "Skip this sibling.")
+    assert [m.tool_call_id for m in checker.requests[2].messages if m.role == "tool"][-2:] == ["late", "early"]
 
 
 @pytest.mark.asyncio
@@ -892,8 +1021,8 @@ async def test_a_team_turn_stores_its_own_notice_once_and_leaves_an_earlier_one_
     assert _notices(team, notice_context.response_turn_id) == [("run-1", True, "Custom team queued notice.")]
 
 
-def _resolved_members(team: TeamTurn) -> ResolvedExactTeamMembers:
-    return resolve_team_members(
+async def _resolved_members(team: TeamTurn) -> ResolvedExactTeamMembers:
+    return await resolve_team_members(
         list(team.member_names),
         team.orchestrator,
         team.identity,
@@ -918,13 +1047,14 @@ def _built_spec(team: TeamTurn, members: ResolvedExactTeamMembers, scope_context
     )
 
 
-def test_a_member_s_roster_role_is_its_authored_role_not_its_rendered_prompt(
+@pytest.mark.asyncio
+async def test_a_member_s_roster_role_is_its_authored_role_not_its_rendered_prompt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The leader reads the role the member's config authors, whatever the member's own prompt renders around it."""
     team = _team(tmp_path, monkeypatch)
-    members = _resolved_members(team)
+    members = await _resolved_members(team)
     build = members.build("general", members.model_names["general"])
     assert build.prompt.role is not None
     assert build.prompt.role != "Answers."

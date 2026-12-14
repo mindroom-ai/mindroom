@@ -3,19 +3,13 @@ import SwiftUI
 struct MindRoomRootView: View {
     @ObservedObject var navigation: AppNavigation
     @ObservedObject var runner: MindRoomCommandRunner
-    @ObservedObject var desktop: DesktopControlStore
     @StateObject private var webTabs: EmbeddedWebTabs
     @FocusState private var focusedSection: AppSection?
-    @State private var errorDetails: DesktopErrorDetails?
 
-    init(navigation: AppNavigation, runner: MindRoomCommandRunner, desktop: DesktopControlStore,
-         webTabs: EmbeddedWebTabs? = nil) {
+    init(navigation: AppNavigation, runner: MindRoomCommandRunner) {
         self.navigation = navigation
         self.runner = runner
-        self.desktop = desktop
-        _webTabs = StateObject(wrappedValue: webTabs ?? EmbeddedWebTabs(
-            desktop: desktop, preferences: ChatWebsitePreferences()
-        ))
+        _webTabs = StateObject(wrappedValue: EmbeddedWebTabs(preferences: ChatWebsitePreferences()))
     }
 
     var body: some View {
@@ -60,9 +54,7 @@ struct MindRoomRootView: View {
                                         withAnimation { proxy.scrollTo(AppSection.localAgents, anchor: .top) }
                                     }.id(AppSection.localAgents)
                                 case .computerAccess:
-                                    DesktopControlView(store: desktop) {
-                                        withAnimation { proxy.scrollTo(AppSection.computerAccess, anchor: .top) }
-                                    }.id(AppSection.computerAccess)
+                                    ChatAppCard(computerAccessHandoff: true)
                                 case .settings:
                                     AppSettingsView(runner: runner, chatPreferences: webTabs.preferences)
                                 }
@@ -74,33 +66,7 @@ struct MindRoomRootView: View {
                             .frame(maxWidth: .infinity, alignment: .topLeading)
                         }
                     }
-                    if desktop.status.shellApprovalState.isPending {
-                        Divider()
-                        HStack(spacing: 10) {
-                            Image(systemName: "terminal")
-                            Text("Shell command waiting for approval")
-                            Spacer()
-                            Button("Review Command") {
-                                DesktopApprovalWindowController.shared.showPending()
-                            }.buttonStyle(.borderedProminent)
-                        }.padding(14)
-                    }
-                    if navigation.section == .computerAccess {
-                        if let message = desktop.errorMessage {
-                            Divider()
-                            HStack(spacing: 10) {
-                                Image(systemName: "exclamationmark.triangle")
-                                Text(message).lineLimit(2)
-                                Spacer()
-                                Button("View Details") {
-                                    errorDetails = DesktopErrorDetails(
-                                        message: message, recovery: desktop.recovery,
-                                        diagnostics: desktop.diagnosticsText
-                                    )
-                                }
-                            }.padding(14)
-                        }
-                    } else if navigation.section != .chat && navigation.section != .dashboard {
+                    if navigation.section != .computerAccess && navigation.section != .chat && navigation.section != .dashboard {
                         commandActivity {
                             withAnimation { proxy.scrollTo("command-feedback", anchor: .top) }
                         }
@@ -110,9 +76,6 @@ struct MindRoomRootView: View {
             .background(Color(nsColor: .windowBackgroundColor))
         }
         .disclosureGroupStyle(AppDisclosureGroupStyle())
-        .sheet(item: $errorDetails) { details in
-            DesktopErrorDetailsView(details: details)
-        }
         .onChange(of: runner.serviceStatus.state) { _, state in
             if state != .running { webTabs.serviceStopped() }
             else if navigation.section == .dashboard { webTabs.openDashboard() }
@@ -280,7 +243,7 @@ struct MindRoomRootView: View {
                 MindRoomLogo().frame(width: 64, height: 64)
                 VStack(alignment: .leading, spacing: 5) {
                     Text("MindRoom on this Mac").font(.largeTitle).fontWeight(.semibold)
-                    Text("Choose what runs here and what can access this Mac.")
+                    Text("Run local agents and models on this Mac.")
                         .foregroundStyle(.secondary)
                 }
             }
@@ -297,16 +260,8 @@ struct MindRoomRootView: View {
                     }
                 }
             }
-            AppSectionCard {
-                sectionHeading("Computer access", status: desktop.connectionStatusLabel)
-                Text("Let agents running elsewhere use selected apps, read selected folders, or run commands you approve on this Mac.")
-                    .foregroundStyle(.secondary)
-                Button(desktop.status.hasSavedConnection && !desktop.needsPairing ? "Manage Access" : "Set Up Computer Access") {
-                    navigation.section = .computerAccess
-                }
-            }
             ChatAppCard()
-            Text("Use either role, or both. Closing this window keeps background work running.")
+            Text("Closing this window keeps background work running.")
                 .font(.callout).foregroundStyle(.secondary)
         }
     }

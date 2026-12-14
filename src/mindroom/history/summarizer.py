@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
+from mindroom.ai_policy import (
+    AIPolicyError,
+    current_ai_policy_scope,
+    rebind_ai_policy_scope,
+    refresh_active_ai_policy_scope,
+)
 from mindroom.failure_text import failure_text
-from mindroom.history.replay import estimate_summary_text_tokens
+from mindroom.history.replay import HistorySummaryBudgetError, estimate_summary_text_tokens
 from mindroom.history.summary_call import (
     DEFAULT_SUMMARY_RETRY_POLICY,
     CompactionForkToolCallError,
@@ -25,6 +31,7 @@ from mindroom.history.summary_fork import prepare_fork_request
 from mindroom.history.summary_input import build_summary_input, minimum_summary_input_tokens, whole_run_input_tokens
 from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS
 from mindroom.llm.errors import (
+    DLP_BLOCKED,
     AuthenticationFailed,
     ContextWindowExceeded,
     ModelSafeguardRefusal,
@@ -34,13 +41,13 @@ from mindroom.llm.errors import (
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import checkpoint_tail, iter_readable_checkpoints, replay_basis
 from mindroom.providers import registry as provider_registry
-from mindroom.providers.names import provider_route
 from mindroom.timing import timed
 from mindroom.token_counting.counts import count
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
+    from mindroom.ai_policy import AIPolicyScope
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.summary_call import SummaryUsageRecorder
@@ -49,27 +56,44 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelIdentity, ModelProvider
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import MessageMetrics, ProviderCall
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 logger = get_logger(__name__)
 
 _FORK_FALLBACK_REASONS: tuple[tuple[type[Exception], str], ...] = (
+    (ModelSafeguardRefusal, "safeguard_refusal"),
     (CompactionForkToolCallError, "tool_call"),
     (CompactionSummaryOutputLimitError, "output_limit"),
     (SummaryBudgetExceededError, "exceeds_max_summary_tokens"),
+    (HistorySummaryBudgetError, "exceeds_max_summary_tokens"),
     (CompactionSummaryIncompleteError, "incomplete"),
     (ContextWindowExceeded, "context_window_exceeded"),
     (ProviderError, "provider_error"),
 )
+_FOCUS_BUDGET_ERROR = "Not enough summary input budget; shorten focus and try again."
 
 
 @dataclass(frozen=True)
 class SummaryModel:
-    """One serving model with its configured alias and serialized-input budget."""
+    """One routing provider with its configured alias and summary input budget."""
 
-    model: ModelProvider
+    model: ModelProvider | None
     name: str
     input_budget_tokens: int
     keeps_thinking_setting: bool = False
+    eligible: Callable[[], bool] | None = None
+    loader: Callable[[], ModelProvider] | None = None
+
+    def load(self) -> SummaryModel:
+        """Load an unbound route before estimating or sending its first chunk."""
+        if self.loader is None:
+            return self
+        return replace(self, model=self.loader(), loader=None)
+
+    def estimate(self, text: str) -> int:
+        """Count a conservative input size for this model."""
+        assert self.model is not None
+        return count(self.model.token_counter, text, upper_bound=True)
 
 
 @dataclass(frozen=True)
@@ -77,14 +101,29 @@ class Summarizer:
     """Immutable summary model and request settings shared across every chunk of one compaction."""
 
     model: SummaryModel
-    fallback: SummaryModel | None
     prompt: str
     timeout_seconds: float
     history_settings: ResolvedHistorySettings
     session_id: str
     scope: HistoryScope
     on_usage: SummaryUsageRecorder | None
+    fallbacks: tuple[SummaryModel, ...] = ()
+    on_model_attempt: Callable[[str], None] | None = None
+    before_request: Callable[[], None] | None = None
     clock: Callable[[], float] = time.time
+    focus_tokens: int = 0
+    allow_warm_fork: bool = True
+
+    def check_request_allowed(self) -> None:
+        """Let the caller stop compaction before paying for a summary attempt."""
+        if self.before_request is not None:
+            self.before_request()
+
+    def _begin_attempt(self, model_name: str) -> None:
+        """Check that the caller is still active and record the model dispatching the request."""
+        self.check_request_allowed()
+        if self.on_model_attempt is not None:
+            self.on_model_attempt(model_name)
 
 
 @dataclass
@@ -92,11 +131,22 @@ class ChunkState:
     """Mutable state shared across summary chunks in one compaction."""
 
     current_model: SummaryModel
-    fallback: SummaryModel | None
+    fallbacks: tuple[SummaryModel, ...] = ()
     fork: SummaryFork | None = None
     shrunk_budget_tokens: int | None = None
-    xml_max_attempts: int | None = None
     fork_only: bool = False
+    warm_failure: Exception | None = field(default=None, init=False)
+
+    def _xml_models(self) -> Iterator[SummaryModel]:
+        """Try backups first after a failed warm fork, and never revisit a primary that rejected authentication."""
+        current = self.current_model
+        if self.warm_failure is None:
+            yield current
+        while self.fallbacks:
+            fallback, self.fallbacks = self.fallbacks[0], self.fallbacks[1:]
+            yield fallback
+        if self.warm_failure is not None and not isinstance(self.warm_failure, AuthenticationFailed):
+            yield current
 
 
 @dataclass(frozen=True)
@@ -105,7 +155,8 @@ class SummaryChunk:
 
     summary: str
     included_runs: list[AnyRunRecord]
-    model: SummaryModel
+    model_name: str
+    model_id: str
 
 
 class _SummarySource(NamedTuple):
@@ -113,31 +164,42 @@ class _SummarySource(NamedTuple):
     runs: Sequence[AnyRunRecord]
 
 
+class _BuiltInput(NamedTuple):
+    text: str
+    included_runs: list[AnyRunRecord]
+    source: _SummarySource
+
+
 @timed("system_prompt_assembly.history_prepare.compaction_model_init")
-def _load_compaction_model(config: Config, runtime_paths: RuntimePaths, model_name: str) -> ModelProvider:
-    return provider_registry.build_model_provider(config, runtime_paths, model_name)
+def _load_compaction_model(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    model_name: str,
+    *,
+    execution_identity: ToolExecutionIdentity | None = None,
+    policy_scope: AIPolicyScope | None = None,
+) -> ModelProvider:
+    with rebind_ai_policy_scope(policy_scope):
+        return provider_registry.build_single_model_provider(
+            config,
+            runtime_paths,
+            model_name,
+            execution_identity=execution_identity,
+        )
 
 
-def _summary_model(config: Config, paths: RuntimePaths, name: str, budget: int) -> SummaryModel:
-    cfg = config.models.get(name)
-    keeps = bool(cfg and cfg.reasoning and cfg.reasoning.default == "off")
-    return SummaryModel(_load_compaction_model(config, paths, name), name, budget, keeps)
-
-
-def _compaction_fallback_is_distinct(config: Config, *, primary_model_name: str, fallback_model_name: str) -> bool:
-    if fallback_model_name != primary_model_name:
-        a, b = config.models.get(primary_model_name), config.models.get(fallback_model_name)
-        if a is None or b is None or (provider_route(a.provider), a.id) != (provider_route(b.provider), b.id):
-            return True
+def _warn_model_load_failure(session_id: str, scope: HistoryScope, primary: str, name: str, error: Exception) -> None:
     logger.warning(
-        "Compaction fallback resolves to the primary serving model; continuing without a fallback",
-        compaction_model=primary_model_name,
-        fallback_model=fallback_model_name,
+        "Compaction model failed to load; trying any remaining candidates",
+        session_id=session_id,
+        scope=scope.key,
+        compaction_model=primary,
+        model_name=name,
+        error=failure_text(error),
     )
-    return False
 
 
-def load_summarizer(
+def load_summarizer(  # noqa: C901 - Keep route planning and initial provider promotion together.
     execution_plan: ResolvedHistoryExecutionPlan,
     history_settings: ResolvedHistorySettings,
     *,
@@ -147,43 +209,92 @@ def load_summarizer(
     scope: HistoryScope,
     on_usage: SummaryUsageRecorder | None,
     focus: str | None = None,
+    on_model_attempt: Callable[[str], None] | None = None,
+    active_model: ModelProvider | None = None,
+    active_config: Config | None = None,
+    execution_identity: ToolExecutionIdentity | None = None,
 ) -> Summarizer:
-    """Load the summary model and, when distinct and loadable, its safeguard fallback."""
+    """Load the first usable summary model on a worker thread and plan the remaining routes."""
     plan = execution_plan
     assert plan.summary_input_budget_tokens is not None
     steer = format_compaction_focus(focus)
     input_budget = focused_summary_budget(plan.summary_input_budget_tokens, steer)
     if steer and input_budget < COMPACTION_SUMMARY_MIN_INPUT_TOKENS:
-        msg = "Not enough summary input budget; shorten focus and try again."
-        raise SummaryBudgetExceededError(msg)
-    primary = _summary_model(config, runtime_paths, plan.compaction_model_name, input_budget)
-    fb_name, fb_budget = plan.compaction_fallback_model_name, plan.compaction_fallback_summary_input_budget_tokens
-    if fb_budget is not None:
-        fb_budget = focused_summary_budget(fb_budget, steer)
-    fallback: SummaryModel | None = None
-    if (
-        fb_name
-        and fb_budget is not None
-        and (not steer or fb_budget >= COMPACTION_SUMMARY_MIN_INPUT_TOKENS)
-        and _compaction_fallback_is_distinct(
-            config,
-            primary_model_name=plan.compaction_model_name,
-            fallback_model_name=fb_name,
-        )
-    ):
-        try:
-            fallback = _summary_model(config, runtime_paths, fb_name, fb_budget)
-        except Exception:
-            logger.warning(
-                "Compaction fallback model failed to load; continuing without a fallback",
-                session_id=session_id,
-                scope=scope.key,
-                compaction_model=plan.compaction_model_name,
-                fallback_model=fb_name,
-                exc_info=True,
+        raise SummaryBudgetExceededError(_FOCUS_BUDGET_ERROR)
+    primary = plan.compaction_model_name
+    active_config = active_config or config
+    models: list[SummaryModel] = []
+    primary_error: Exception | None = None
+    with refresh_active_ai_policy_scope(config):
+        for name, window_budget, use_bound_active_route in [
+            (primary, plan.summary_input_budget_tokens, False),
+            *(
+                (candidate.model_name, candidate.input_budget_tokens, candidate.use_bound_active_route)
+                for candidate in plan.compaction_fallbacks
+            ),
+        ]:
+            budget = focused_summary_budget(window_budget, steer)
+            if name != primary and budget < COMPACTION_SUMMARY_MIN_INPUT_TOKENS:
+                continue
+            bound = active_model if use_bound_active_route else None
+            route_config = active_config if bound is not None else config
+            route_name = plan.active_model_name if bound is not None else name
+            eligibility = None
+            if name != primary:
+                eligibility = partial(
+                    provider_registry.fallback_eligibility(
+                        route_config,
+                        runtime_paths,
+                        execution_identity=execution_identity,
+                    ),
+                    route_name,
+                )
+                if not models and not eligibility():
+                    continue
+            cfg = route_config.models.get(route_name)
+            keeps = bool(cfg and cfg.reasoning and cfg.reasoning.default == "off")
+            loader = (
+                None
+                if bound is not None
+                else partial(
+                    _load_compaction_model,
+                    route_config,
+                    runtime_paths,
+                    name,
+                    execution_identity=execution_identity,
+                    policy_scope=current_ai_policy_scope(),
+                )
             )
-    prompt, timeout = config.get_prompt("COMPACTION_SUMMARY_PROMPT"), plan.compaction_timeout_seconds
-    return Summarizer(primary, fallback, prompt + steer, timeout, history_settings, session_id, scope, on_usage)
+            candidate = SummaryModel(bound, name, budget, keeps, eligibility, loader)
+            if not models:
+                try:
+                    candidate = candidate.load()
+                except Exception as exc:
+                    if name == primary:
+                        if isinstance(exc, AIPolicyError):
+                            raise
+                        primary_error = exc
+                    _warn_model_load_failure(session_id, scope, primary, name, exc)
+                    continue
+            models.append(candidate)
+    if not models:
+        assert primary_error is not None
+        raise primary_error
+    first, *fallbacks = models
+    return Summarizer(
+        first,
+        config.get_prompt("COMPACTION_SUMMARY_PROMPT") + steer,
+        plan.compaction_timeout_seconds,
+        history_settings,
+        session_id,
+        scope,
+        on_usage,
+        fallbacks=tuple(fallbacks),
+        on_model_attempt=on_model_attempt,
+        focus_tokens=plan.summary_input_budget_tokens - input_budget,
+        # A promoted fallback can reuse a warm request only if it kept the turn's provider binding.
+        allow_warm_fork=primary_error is None or first.model is active_model,
+    )
 
 
 async def _check_summary_budget(summary: str, max_summary_tokens: int | None, model: ModelProvider | None) -> None:
@@ -193,6 +304,17 @@ async def _check_summary_budget(summary: str, max_summary_tokens: int | None, mo
     if tokens > max_summary_tokens:
         msg = f"The summary exceeds the history budget ({tokens} estimated tokens; {max_summary_tokens} available)."
         raise SummaryBudgetExceededError(msg)
+
+
+async def _validate_summary(
+    summary: str,
+    max_summary_tokens: int | None,
+    model: ModelProvider | None,
+    validate_final_summary: Callable[[str], None] | None,
+) -> None:
+    await _check_summary_budget(summary, max_summary_tokens, model)
+    if validate_final_summary is not None:
+        await asyncio.to_thread(validate_final_summary, summary)
 
 
 def _after_native_checkpoint(previous_summary: str | None, runs: Sequence[AnyRunRecord]) -> _SummarySource | None:
@@ -220,56 +342,52 @@ def _elapsed_ms(started: float) -> int:
     return int((asyncio.get_running_loop().time() - started) * 1000)
 
 
-def _handle_fork_failure(exc: Exception, state: ChunkState, log_outcome: Callable[..., None]) -> None:
-    if isinstance(exc, ModelSafeguardRefusal):
-        event, reason, cap_xml = "Compaction fork refused; falling back to XML summary", "safeguard_refusal", True
-        if state.fallback is not None:
-            state.current_model, state.fallback = state.fallback, None
-    else:
-        cap_xml = is_summary_timeout(exc)
-        fallback = next((r for e, r in _FORK_FALLBACK_REASONS if isinstance(exc, e)), "empty_or_invalid")
-        event, reason = "Compaction fork failed; falling back to XML summary", "timeout" if cap_xml else fallback
-    log_outcome(event, compaction_strategy="xml", fork_fallback_reason=reason, error=failure_text(exc))
-    if cap_xml:
-        state.xml_max_attempts = 1
+def _fork_fallback_reason(error: Exception) -> str:
+    return (
+        "timeout"
+        if is_summary_timeout(error)
+        else next((r for kind, r in _FORK_FALLBACK_REASONS if isinstance(error, kind)), "empty_or_invalid")
+    )
 
 
-async def _try_fork_summary(
+async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade rules together
     summarizer: Summarizer,
     state: ChunkState,
-    fork: SummaryFork,
     runs: Sequence[AnyRunRecord],
-    *,
     max_summary_tokens: int | None,
     model: ModelProvider | None,
-    fork_only: bool = False,
+    validate_final_summary: Callable[[str], None] | None,
 ) -> SummaryChunk | None:
-    fork_request, skip_reason = await asyncio.to_thread(
-        prepare_fork_request,
-        fork,
-        summary_prompt=summarizer.prompt,
-        summary_model_identity=state.current_model.model.identity,
-        fork_only=fork_only,
-        clock=summarizer.clock,
+    fork, state.fork = state.fork, None
+    assert fork is not None
+    current_provider = state.current_model.model
+    assert current_provider is not None
+    fork_request, skip_reason = (
+        await asyncio.to_thread(
+            prepare_fork_request,
+            fork,
+            summary_prompt=summarizer.prompt,
+            summary_model_identity=current_provider.identity,
+            fork_only=state.fork_only,
+            clock=summarizer.clock,
+        )
+        if state.fork_only or summarizer.allow_warm_fork
+        else (None, "different_provider_binding")
     )
-    fields: dict[str, object] = {
-        "session_id": summarizer.session_id,
-        "scope": summarizer.scope.key,
-        "model_name": state.current_model.name,
-        "mid_turn": fork.mid_turn,
-    }
+    fields = {"session_id": summarizer.session_id, "scope": summarizer.scope.key, "mid_turn": fork.mid_turn}
     if fork_request is None:
         logger.info(
             "Compaction fork skipped",
             **fields,
-            compaction_strategy="skipped" if fork_only else "xml",
+            compaction_strategy="skipped" if state.fork_only else "xml",
             fork_skip_reason=skip_reason,
+            model_name=state.current_model.name,
         )
         return None
     # A fork-only call cannot make progress when even the minimum replay wrapper will not fit.
-    await _check_summary_budget("", max_summary_tokens if fork_only else None, model)
+    await _check_summary_budget("", max_summary_tokens if state.fork_only else None, model)
 
-    reported_usage: list[MessageMetrics] = []
+    last_usage: MessageMetrics | None = None
     started = asyncio.get_running_loop().time()
 
     async def on_usage(
@@ -278,17 +396,23 @@ async def _try_fork_summary(
         *,
         provider_calls: tuple[ProviderCall, ...] = (),
     ) -> None:
+        nonlocal last_usage
         if usage.reported:
-            reported_usage.append(usage)
+            last_usage = usage
         if summarizer.on_usage is not None:
             await summarizer.on_usage(identity, usage, provider_calls=provider_calls)
 
     def log_outcome(event: str, *, info: bool = False, **extra: object) -> None:
-        tok = reported_usage[-1].tokens if reported_usage else None
+        tok = last_usage.tokens if last_usage else None
         toks = {k: getattr(tok, k, None) for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens")}
         log = logger.info if info else logger.warning
-        log(event, **fields, **toks, duration_ms=_elapsed_ms(started), **extra)
+        log(event, **fields, **toks, duration_ms=_elapsed_ms(started), **extra, model_name=state.current_model.name)
 
+    candidate = state.current_model
+    if candidate.eligible is not None and not candidate.eligible():
+        return None
+    summarizer._begin_attempt(candidate.name)
+    committed_work = asyncio.Event()
     try:
         summary = await request_compaction_summary(
             model=fork.sizer.model,
@@ -296,52 +420,45 @@ async def _try_fork_summary(
             timeout_seconds=summarizer.timeout_seconds,
             on_usage=on_usage,
             reject_tool_calls=True,
+            committed_work=committed_work,
         )
-        await _check_summary_budget(summary, max_summary_tokens, model)
-    except WarmCacheUnavailableError as exc:
-        log_outcome("Compaction fork skipped", info=True, compaction_strategy="skipped", fork_skip_reason=str(exc))
-        return None
-    except (AuthenticationFailed, asyncio.CancelledError):
-        raise
+        await _validate_summary(summary, max_summary_tokens, model, validate_final_summary)
     except Exception as exc:
-        if fork_only:
+        if committed_work.is_set():
+            raise
+        if isinstance(exc, WarmCacheUnavailableError):
+            log_outcome("Compaction fork skipped", info=True, compaction_strategy="skipped", fork_skip_reason=str(exc))
+            return None
+        if _terminal_summary_error(exc) or (
+            isinstance(exc, AuthenticationFailed)
+            and (state.fork_only or not any(fb.eligible is None or fb.eligible() for fb in state.fallbacks))
+        ):
+            raise
+        if state.fork_only:
             log_outcome("Compaction fork failed", compaction_strategy="fork", error=failure_text(exc))
             raise
-        _handle_fork_failure(exc, state, log_outcome)
+        state.warm_failure = exc
+        fork_fallback_reason = _fork_fallback_reason(exc)
+        log_outcome(
+            "Compaction fork failed; falling back to XML summary",
+            compaction_strategy="xml",
+            fork_fallback_reason=fork_fallback_reason,
+            error=failure_text(exc),
+        )
         return None
 
     log_outcome("Compaction fork completed", info=True, compaction_strategy="fork")
-    return SummaryChunk(summary, list(runs), state.current_model)
+    return SummaryChunk(summary, list(runs), candidate.name, fork.sizer.model.identity.id)
 
 
-def _safeguard_fallback(exc: Exception, fb: SummaryModel | None, attempt: int, limit: int) -> SummaryModel | None:
-    if fb is None or attempt >= limit or not isinstance(exc, ModelSafeguardRefusal):
-        return None
-    fb_id = (provider_route(fb.model.identity.provider), fb.model.identity.id)
-    return None if exc.model_id is not None and (provider_route(exc.provider), exc.model_id) == fb_id else fb
+def _terminal_summary_error(error: Exception) -> bool:
+    return isinstance(error, AIPolicyError) or (isinstance(error, ProviderError) and error.code == DLP_BLOCKED)
 
 
-async def _build_from_sources(
-    sources: Sequence[_SummarySource],
-    settings: ResolvedHistorySettings,
-    max_tokens: int,
-    est: Callable[[str], int],
-) -> tuple[str, list[AnyRunRecord], _SummarySource]:
-    for src in sources:
-        text, built = await asyncio.to_thread(
-            build_summary_input,
-            previous_summary=src.previous_summary,
-            compacted_runs=src.runs,
-            history_settings=settings,
-            max_input_tokens=max_tokens,
-            token_estimator=est,
-        )
-        if built or (not src.runs and sources[-1].runs and await asyncio.to_thread(est, text) <= max_tokens):
-            return text, built, src
-    return "", [], sources[-1]
+type _XmlBudget = Literal["each_chunk", "last_chunk", "none"]
 
 
-async def summarize_chunk(
+async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and per-model retries
     summarizer: Summarizer,
     previous_summary: str | None,
     runs: Sequence[AnyRunRecord],
@@ -349,129 +466,135 @@ async def summarize_chunk(
     state: ChunkState | None = None,
     max_summary_tokens: int | None = None,
     model: ModelProvider | None = None,
-    xml_budget: Literal["each_chunk", "last_chunk", "none"] = "each_chunk",
-    fork_only: bool = False,
+    xml_budget: _XmlBudget = "each_chunk",
+    validate_final_summary: Callable[[str], None] | None = None,
 ) -> SummaryChunk | None:
     """Try the warm fork once, else summarize an XML prefix unless the caller requires a fork."""
-    st = state if state is not None else ChunkState(summarizer.model, summarizer.fallback)
-    fork_only = fork_only or st.fork_only
+    st = state if state is not None else ChunkState(summarizer.model, summarizer.fallbacks)
     if st.fork is not None and runs:
-        fork, st.fork = st.fork, None
-        chunk = await _try_fork_summary(
-            summarizer,
-            st,
-            fork,
-            runs,
-            max_summary_tokens=max_summary_tokens,
-            model=model,
-            fork_only=fork_only,
-        )
+        chunk = await _try_fork_summary(summarizer, st, runs, max_summary_tokens, model, validate_final_summary)
         if chunk is not None:
             return chunk
-    if fork_only:
+    if st.fork_only:
         return None
-    chunk = await _summarize_xml_chunk(summarizer, previous_summary, runs, st)
-    if chunk is not None and (
-        xml_budget == "each_chunk" or (xml_budget == "last_chunk" and len(chunk.included_runs) == len(runs))
-    ):
-        await _check_summary_budget(chunk.summary, max_summary_tokens, model)
-    return chunk
 
-
-async def _summarize_xml_chunk(  # noqa: PLR0915
-    summarizer: Summarizer,
-    previous_summary: str | None,
-    runs: Sequence[AnyRunRecord],
-    st: ChunkState,
-) -> SummaryChunk | None:
-    summary_model = st.current_model
-    estimator = partial(count, summary_model.model.token_counter, upper_bound=True)
     original = _SummarySource(previous_summary, runs)
     sources = [src for src in (_after_native_checkpoint(previous_summary, runs), original) if src is not None]
-    settings = summarizer.history_settings
-    build = partial(_build_from_sources, sources, settings)
 
-    budget = summary_model.input_budget_tokens
-    if st.shrunk_budget_tokens is not None and sources[0].runs:
-        first_tokens = await asyncio.to_thread(
-            whole_run_input_tokens,
-            previous_summary=sources[0].previous_summary,
-            first_run=sources[0].runs[0],
-            history_settings=settings,
-            token_estimator=estimator,
-        )
-        budget = min(budget, max(st.shrunk_budget_tokens, first_tokens))
-    summary_input, included_runs, source = await build(budget, estimator)
-    if not summary_input:
-        return None
-    retry = replace(
-        DEFAULT_SUMMARY_RETRY_POLICY,
-        max_attempts=st.xml_max_attempts or DEFAULT_SUMMARY_RETRY_POLICY.max_attempts,
-    )
-    min_tokens = (
-        await asyncio.to_thread(
-            minimum_summary_input_tokens,
-            previous_summary=source.previous_summary,
-            first_run=source.runs[0],
-            token_estimator=estimator,
-        )
-        if source.runs
-        else await asyncio.to_thread(estimator, summary_input)
-    )
-    attempt = 1
-    while True:
-        input_est = await asyncio.to_thread(estimator, summary_input)
-        covered = len(original.runs) - len(source.runs)
-        fields = {
-            "session_id": summarizer.session_id,
-            "scope": summarizer.scope.key,
-            "model_name": summary_model.name,
-            "attempt": attempt,
-            "native_checkpoint": source is not original,
-            "native_checkpoint_runs": covered,
-            "candidate_runs": len(source.runs),
-            "included_runs": len(included_runs),
-            "summary_input_estimate": input_est,
-            "summary_input_budget_tokens": budget,
-            "timeout_seconds": summarizer.timeout_seconds,
-        }
-        started = asyncio.get_running_loop().time()
-        logger.info("Compaction summary chunk request", **fields)
-        try:
-            summary = await generate_compaction_summary(
-                model=summary_model.model,
-                summary_input=summary_input,
-                summary_prompt=summarizer.prompt,
-                timeout_seconds=summarizer.timeout_seconds,
-                keep_thinking_setting=summary_model.keeps_thinking_setting,
-                on_usage=summarizer.on_usage,
-                allow_transient_fallback=attempt >= retry.max_attempts,
+    async def build(budget: int, estimate: Callable[[str], int]) -> _BuiltInput:
+        for source in sources:
+            text, included = await asyncio.to_thread(
+                build_summary_input,
+                previous_summary=source.previous_summary,
+                compacted_runs=source.runs,
+                history_settings=summarizer.history_settings,
+                max_input_tokens=budget,
+                token_estimator=estimate,
             )
+            if included or (not source.runs and runs and await asyncio.to_thread(estimate, text) <= budget):
+                return _BuiltInput(text, included, source)
+        return _BuiltInput("", [], original)
+
+    first = st.current_model
+    last_error: Exception | None = st.warm_failure if isinstance(st.warm_failure, AuthenticationFailed) else None
+    for route in st._xml_models():
+        if route is first and isinstance(st.warm_failure, ModelSafeguardRefusal) and last_error is not None:
+            # A distinct route was actually tried; don't send the history back to the refusing route.
+            break
+        if route.eligible is not None and not route.eligible():
+            continue
+        try:
+            candidate = await asyncio.to_thread(route.load) if route.loader is not None else route
         except Exception as exc:
-            ms = _elapsed_ms(started)
-            logger.warning("Compaction summary chunk failed", **fields, duration_ms=ms, error=failure_text(exc))
-            if (fb := _safeguard_fallback(exc, st.fallback, attempt, retry.max_attempts)) is not None:
-                fb_est = partial(count, fb.model.token_counter, upper_bound=True)
-                fits = await asyncio.to_thread(fb_est, summary_input) <= fb.input_budget_tokens
-                rebuilt = (
-                    (summary_input, included_runs, source) if fits else await build(fb.input_budget_tokens, fb_est)
+            _warn_model_load_failure(summarizer.session_id, summarizer.scope, summarizer.model.name, route.name, exc)
+            continue
+        provider = candidate.model
+        assert provider is not None
+        budget = candidate.input_budget_tokens
+        estimate = candidate.estimate
+        shrunk_budget = st.shrunk_budget_tokens if candidate is first else None
+        if shrunk_budget is not None and sources[0].runs:
+            whole_run = await asyncio.to_thread(
+                whole_run_input_tokens,
+                previous_summary=sources[0].previous_summary,
+                first_run=sources[0].runs[0],
+                history_settings=summarizer.history_settings,
+                token_estimator=estimate,
+            )
+            budget = min(budget, max(shrunk_budget, whole_run))
+        xml = await build(budget, estimate)
+        if not xml.text:
+            continue
+        retry = DEFAULT_SUMMARY_RETRY_POLICY
+        if (
+            candidate is first
+            and st.warm_failure is not None
+            and (isinstance(st.warm_failure, ModelSafeguardRefusal) or is_summary_timeout(st.warm_failure))
+        ):
+            retry = replace(retry, max_attempts=1)
+
+        source = xml.source
+        min_tokens = (
+            await asyncio.to_thread(
+                minimum_summary_input_tokens,
+                previous_summary=source.previous_summary,
+                first_run=source.runs[0],
+                token_estimator=estimate,
+            )
+            if source.runs
+            else await asyncio.to_thread(estimate, xml.text)
+        )
+        for attempt in range(1, retry.max_attempts + 1):
+            summary_input, included_runs, source = xml
+            input_est = await asyncio.to_thread(estimate, summary_input)
+            covered = len(runs) - len(source.runs)
+            folded_count = covered + len(included_runs)
+            check_replay_fit = xml_budget == "each_chunk" or (xml_budget == "last_chunk" and folded_count == len(runs))
+            fields = {
+                "session_id": summarizer.session_id,
+                "scope": summarizer.scope.key,
+                "model_name": candidate.name,
+                "attempt": attempt,
+                "native_checkpoint": source is not original,
+                "native_checkpoint_runs": covered,
+                "candidate_runs": len(source.runs),
+                "included_runs": len(included_runs),
+                "summary_input_estimate": input_est,
+                "summary_input_budget_tokens": budget,
+                "timeout_seconds": summarizer.timeout_seconds,
+            }
+            if candidate.eligible is not None and not candidate.eligible():
+                break
+            summarizer._begin_attempt(candidate.name)
+            started = asyncio.get_running_loop().time()
+            logger.info("Compaction summary chunk request", **fields)
+            committed_work = asyncio.Event()
+            try:
+                summary = await generate_compaction_summary(
+                    model=provider,
+                    summary_input=summary_input,
+                    summary_prompt=summarizer.prompt,
+                    timeout_seconds=summarizer.timeout_seconds,
+                    keep_thinking_setting=candidate.keeps_thinking_setting,
+                    on_usage=summarizer.on_usage,
+                    committed_work=committed_work,
                 )
-                if not rebuilt[0]:
+                await _validate_summary(
+                    summary,
+                    max_summary_tokens if check_replay_fit else None,
+                    model,
+                    validate_final_summary if folded_count == len(runs) else None,
+                )
+            except Exception as exc:
+                if committed_work.is_set():
                     raise
-                logger.info(
-                    "Compaction summary refused; switching to fallback model",
-                    session_id=summarizer.session_id,
-                    scope=summarizer.scope.key,
-                    attempt=attempt,
-                    refused_model=summary_model.name,
-                    fallback_model=fb.name,
-                    fallback_summary_input_budget_tokens=fb.input_budget_tokens,
-                )
-                summary_model = st.current_model = fb
-                st.fallback = st.shrunk_budget_tokens = None
-                summary_input, included_runs, source = rebuilt
-                budget, estimator = fb.input_budget_tokens, fb_est
-            else:
+                fields["duration_ms"] = _elapsed_ms(started)
+                logger.warning("Compaction summary chunk failed", **fields, error=failure_text(exc))
+                if isinstance(exc, AIPolicyError) and candidate.eligible is not None:
+                    break
+                if _terminal_summary_error(exc):
+                    raise
+                last_error = exc
                 decision = retry.retry_budget(
                     attempt=attempt,
                     budget=budget,
@@ -479,23 +602,29 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
                     minimum_progress_input_tokens=min_tokens,
                     error=exc,
                 )
-                if decision is None:
-                    raise
-                if decision.kind == "same-budget-transient":
-                    await asyncio.sleep(retry.same_input_retry_delay_seconds)
-                else:
-                    rebuilt = await build(decision.budget, estimator)
-                    if not rebuilt[0] or await asyncio.to_thread(estimator, rebuilt[0]) >= input_est:
-                        raise
-                    summary_input, included_runs, source = rebuilt
-                    budget = st.shrunk_budget_tokens = decision.budget
-            attempt += 1
-            continue
-        ms = _elapsed_ms(started)
-        logger.info("Compaction summary chunk completed", **fields, compaction_strategy="xml", duration_ms=ms)
-        st.xml_max_attempts = None
-        folded = list(runs[: covered + len(included_runs)])
-        return SummaryChunk(summary, folded, summary_model)
+                if decision is not None:
+                    if decision.kind == "same-budget-transient":
+                        await asyncio.sleep(retry.same_input_retry_delay_seconds)
+                        continue
+                    rebuilt = await build(decision.budget, estimate)
+                    if rebuilt.text and await asyncio.to_thread(estimate, rebuilt.text) < input_est:
+                        xml, budget = rebuilt, decision.budget
+                        shrunk_budget = budget
+                        continue
+
+                break
+            fields["duration_ms"] = _elapsed_ms(started)
+            logger.info("Compaction summary chunk completed", **fields, compaction_strategy="xml")
+            st.current_model, st.shrunk_budget_tokens = candidate, shrunk_budget
+            st.warm_failure = None
+            return SummaryChunk(summary, list(runs[:folded_count]), candidate.name, provider.identity.id)
+
+    if last_error is not None:
+        raise last_error
+    unfocused_budget = first.input_budget_tokens + summarizer.focus_tokens
+    if summarizer.focus_tokens and (await build(unfocused_budget, first.estimate)).text:
+        raise SummaryBudgetExceededError(_FOCUS_BUDGET_ERROR)
+    return None
 
 
 async def summarize_runs(
@@ -507,14 +636,17 @@ async def summarize_runs(
     max_summary_tokens: int | None = None,
     model: ModelProvider | None = None,
     enforce_xml_budget: bool = False,
-) -> tuple[str, SummaryModel]:
-    """Summarize ``runs`` into one cumulative summary without writing anything.
+    validate_final_summary: Callable[[str], None] | None = None,
+) -> tuple[str, str]:
+    """Return the cumulative summary and its final serving model name without writing anything.
 
     When ``enforce_xml_budget`` is False (run-local mid-turn compaction), ``max_summary_tokens`` still gates the warm
-    fork so an oversized fork falls back to XML while the final run-local request is checked against ``fit_limit``.
+    fork so an oversized fork falls back to XML. ``validate_final_summary`` can reject a complete summary before
+    the candidate loop returns, allowing another model to retry the last chunk against the actual rewritten request.
     """
-    state = ChunkState(summarizer.model, summarizer.fallback, fork=fork)
+    state = ChunkState(summarizer.model, summarizer.fallbacks, fork=fork)
     summary, remaining = previous_summary, list(runs)
+    serving_name = summarizer.model.name
     while remaining:
         chunk = await summarize_chunk(
             summarizer,
@@ -524,13 +656,15 @@ async def summarize_runs(
             max_summary_tokens=max_summary_tokens,
             model=model,
             xml_budget="last_chunk" if enforce_xml_budget else "none",
+            validate_final_summary=validate_final_summary,
         )
         if chunk is None:
             msg = "No compactable content fit the summary input budget."
             raise RuntimeError(msg)
-        summary, remaining = chunk.summary, remaining[len(chunk.included_runs) :]
+        summary, serving_name = chunk.summary, chunk.model_name
+        remaining = remaining[len(chunk.included_runs) :]
     assert summary is not None
-    return summary, state.current_model
+    return summary, serving_name
 
 
 __all__ = [

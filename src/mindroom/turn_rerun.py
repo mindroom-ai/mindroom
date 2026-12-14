@@ -7,8 +7,9 @@ from typing import TYPE_CHECKING
 
 from mindroom.config.models import unsupported_level_message
 from mindroom.contacts.turns import contact_room
-from mindroom.event_journal import AdmissionResult, EventClass, EventKind, InboundEvent
-from mindroom.hooks import MessageEnvelope, TurnRerunResult
+from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, InboundEvent
+from mindroom.hooks.context import MessageEnvelope
+from mindroom.hooks.types import TurnRerunResult
 from mindroom.logging_config import get_logger
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.reply_lifecycle import ReplyState
@@ -26,12 +27,13 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import JournalEvent
-    from mindroom.hooks import BoundTurnRerunner, TurnRerunStatus
+    from mindroom.event_journal.models import JournalEvent
+    from mindroom.hooks.types import BoundTurnRerunner, TurnRerunStatus
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reply_lifecycle import Reply
     from mindroom.turn_record import TurnRecord
 
+__all__ = ["bind_turn_rerunner", "prepare_rerun_replay"]
 
 logger = get_logger(__name__)
 _RERUN_PREFIX = "rerun:"
@@ -195,7 +197,7 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
     if problem := await source_problem(original):
         return TurnRerunResult(problem)
     assert original is not None  # source_problem verified the finished reply.
-    restrictions = decode_presentation(original.presentation).turn_restrictions
+    presentation = decode_presentation(original.presentation)
     prompt, structured = bot._edit_regenerator.reconstruct_prompt(room, record, record.source_event_ids)
     if not prompt or not prompt.strip():
         return TurnRerunResult("not_regenerable")
@@ -210,6 +212,7 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
         member_display_names=room_member_display_names(room),
         prompt=prompt,
         disposition=record.disposition_for(),
+        mention_names=presentation.mention_names,
         response_envelope=MessageEnvelope(
             source_event_id=rerun_id,
             target=replace(target, reply_to_event_id=target_id),
@@ -217,7 +220,7 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
             attachment_ids=(),
             mentioned_agents=(),
             agent_name=agent,
-            origin=IngressFacts(sender, "rerun", requester, restrictions=restrictions).origin,
+            origin=IngressFacts(sender, "rerun", requester, restrictions=presentation.turn_restrictions).origin,
         ),
         # A synthetic source belongs only to this reply. Neither the original sources nor the reaction journal
         # callback (possibly on another bot) may be claimed, edited, or settled by it.

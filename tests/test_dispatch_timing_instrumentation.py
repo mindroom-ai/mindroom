@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock, patch
@@ -12,22 +13,14 @@ import pytest
 
 from mindroom import ai as ai_module
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.hooks import (
-    EVENT_TOOL_AFTER_CALL,
-    EVENT_TOOL_BEFORE_CALL,
-    EVENT_TOOL_ENVIRONMENT,
-    HookRegistry,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    ToolEnvironmentContext,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_ENVIRONMENT
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.streaming import _queue_delivery_request
-from mindroom.tool_system import tool_hooks as tool_hooks_module
 from mindroom.tool_system.runtime_context import detached_tool_scope
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -35,6 +28,8 @@ from tests.agent_tool_helpers import tool_policy
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+    from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext, ToolEnvironmentContext
 
 
 def _record_timing_event(
@@ -400,7 +395,7 @@ async def test_tool_hook_bridge_times_blocked_after_hooks_separately(monkeypatch
             100.027,  # bridge finish
         ],
     )
-    monkeypatch.setattr(tool_hooks_module.time, "perf_counter", perf_counter)
+    monkeypatch.setattr(time, "perf_counter", perf_counter)
 
     with patch(
         "mindroom.tool_system.tool_hooks.emit_timing_event",

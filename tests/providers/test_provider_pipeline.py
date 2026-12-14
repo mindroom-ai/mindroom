@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, cast
 
+import httpx
 import pytest
 from structlog.testing import capture_logs
 
@@ -22,10 +23,13 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.config.models import DebugConfig
 from mindroom.llm.errors import (
+    _MODEL_SAFEGUARD_REFUSAL_MESSAGE,
     MALFORMED_TOOL_CALL,
-    MODEL_SAFEGUARD_REFUSAL_MESSAGE,
     QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
+    STREAM_DEGENERATE,
+    STREAM_STALLED,
+    AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
     ModelSafeguardRefusal,
@@ -33,13 +37,15 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
     RateLimited,
 )
-from mindroom.llm.media import Audio, File, Image, Video, image_format
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video, image_format
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
     DeferredTools,
     ModelIdentity,
     ModelRequest,
+    ProviderCallSink,
     ReasoningDelta,
     ReportedUsage,
     StopReason,
@@ -56,33 +62,36 @@ from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.tool_search import portable_tool_search_stream
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.media_delivery import VIEWED_IMAGE_ID_PREFIX
 from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.pipeline import request_log as request_log_stage
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
-from mindroom.providers.pipeline.guidance_retry import MALFORMED_FUNCTION_CALL_GUIDANCE, guidance_retry_stream
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
+from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE, guidance_retry_stream
 from mindroom.providers.pipeline.media import (
-    ANSWERED_AUDIO_MARKER,
-    FALLBACK_MARKER,
+    _ANSWERED_AUDIO_MARKER,
+    _FALLBACK_MARKER,
     media_fallback_projection,
     media_fallback_stream,
 )
 from mindroom.providers.pipeline.refusal import refusal_stream
 from mindroom.providers.pipeline.request_log import RequestLog, logged_stream
 from mindroom.providers.pipeline.retry import retrying_stream
+from mindroom.providers.pipeline.stream_guard import _detect_period, stream_guard_stream
 from mindroom.providers.pipeline.wrapped import Retry, WrappedProvider, attempts
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import Await, scripted_body
 from tests.fakes.token_counter import fake_token_counter
 from tests.providers.bare_adapter import drain, drain_into
-from tests.providers.golden_support import pipeline_provider
+from tests.providers.family_support import FAMILIES, chat_chunk
+from tests.providers.golden_support import PacedBytes, Wire, pipeline_provider, sse_response
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
     from mindroom.llm.provider import StreamEvent, TokenCounter
+    from mindroom.llm.usage import ProviderCall
 
 _PROMPT = "Use the attached image."
 _FALLBACK_PROMPT = "Media was not inspected."
@@ -171,7 +180,7 @@ async def test_transient_failure_before_output_is_retried_and_its_usage_carried(
             [TextDelta("done"), UsageReported(final_usage), _turn(usage=final_usage)],
         ],
     )
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     events = await drain(provider, ModelRequest(messages=[_user()]))
 
@@ -196,7 +205,7 @@ async def test_a_retried_turn_keeps_the_answering_attempt_s_context() -> None:
         )
 
     inner = _ScriptedProvider([[UsageReported(usage(40)), _transient()], [TextDelta("done"), _turn(usage=usage(90))]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     finished = (await drain(provider, ModelRequest(messages=[_user()])))[-1]
 
@@ -223,7 +232,7 @@ async def test_a_reissue_keeps_a_stripped_requests_budget_after_a_failure_that_c
 async def test_a_transient_failure_is_reissued_after_its_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.2)
     inner = _ScriptedProvider([[_transient()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
     loop = asyncio.get_running_loop()
     started = loop.time()
 
@@ -238,7 +247,7 @@ async def test_a_retry_after_hint_of_at_most_a_minute_replaces_the_backoff(hint:
     """The provider's ``Retry-After`` decides the wait, as the SDK did when it retried; a longer hint is no hint."""
     throttled = RateLimited("slow down", provider="Scripted", status_code=429, retry_after_seconds=hint)
     inner = _ScriptedProvider([[throttled], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
     loop = asyncio.get_running_loop()
     started = loop.time()
 
@@ -265,7 +274,7 @@ async def test_empty_incomplete_turn_retries_uncommitted_with_carried_usage_and_
             [TextDelta("Recovered."), UsageReported(second_usage), _turn(text="Recovered.", usage=second_usage)],
         ],
     )
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     finished = (await drain(provider, ModelRequest(messages=[_user()])))[-1]
 
@@ -287,7 +296,7 @@ async def test_empty_incomplete_turn_retries_uncommitted_with_carried_usage_and_
             [_turn(text="Should not run.")],
         ],
     )
-    committed_provider = WrappedProvider(committed_inner, partial(retrying_stream, idle_timeout_seconds=None))
+    committed_provider = WrappedProvider(committed_inner, retrying_stream)
 
     with pytest.raises(ProviderUnavailable) as raised:
         await drain(committed_provider, ModelRequest(messages=[_user()]))
@@ -299,7 +308,7 @@ async def test_empty_incomplete_turn_retries_uncommitted_with_carried_usage_and_
 @pytest.mark.asyncio
 async def test_failure_after_visible_output_is_not_retried() -> None:
     inner = _ScriptedProvider([[TextDelta("partial"), _transient()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     with pytest.raises(ProviderUnavailable):
         await drain(provider, ModelRequest(messages=[_user()]))
@@ -310,7 +319,7 @@ async def test_failure_after_visible_output_is_not_retried() -> None:
 @pytest.mark.asyncio
 async def test_tool_call_counts_as_visible_output() -> None:
     inner = _ScriptedProvider([[ToolCallReady({"id": "call_1"}), _transient()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     with pytest.raises(ProviderUnavailable):
         await drain(provider, ModelRequest(messages=[_user()]))
@@ -321,7 +330,7 @@ async def test_tool_call_counts_as_visible_output() -> None:
 @pytest.mark.asyncio
 async def test_progress_events_are_not_visible_output() -> None:
     inner = _ScriptedProvider([[StreamProgress(), _transient()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     events = await drain(provider, ModelRequest(messages=[_user()]))
 
@@ -337,7 +346,7 @@ async def test_progress_events_are_not_visible_output() -> None:
 async def test_a_failure_after_a_hosted_tool_committed_the_attempt_is_final(failure: Exception | float) -> None:
     """A retry could run the hosted tool again, so the stage reissues nothing, for its own stall too."""
     inner = _ScriptedProvider([[StreamProgress(commits=True), failure, _turn()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=0.05))
+    provider = pipeline_provider(inner, idle_timeout_seconds=0.05)
 
     with pytest.raises(ProviderUnavailable):
         await drain(provider, ModelRequest(messages=[_user()]))
@@ -366,13 +375,13 @@ async def test_a_failure_after_a_hosted_tool_committed_the_attempt_is_final(fail
 )
 def test_only_a_hosted_tool_that_reads_keeps_the_attempt_retryable(name: str, *, commits: bool) -> None:
     """Tool search and compaction repeat no work; every other hosted tool acts or costs, on every route."""
-    assert hosted_tool_started(name) == StreamProgress(commits=commits)
+    assert hosted_tool_started(name) == StreamProgress(commits=commits, hosted_tool=True)
 
 
 @pytest.mark.asyncio
 async def test_non_retryable_failure_propagates_at_once() -> None:
     inner = _ScriptedProvider([[InvalidRequest("bad body", provider="Scripted", status_code=400)], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     with pytest.raises(InvalidRequest):
         await drain(provider, ModelRequest(messages=[_user()]))
@@ -383,7 +392,7 @@ async def test_non_retryable_failure_propagates_at_once() -> None:
 @pytest.mark.asyncio
 async def test_transient_retries_are_bounded() -> None:
     inner = _ScriptedProvider([[_transient()] for _ in range(6)])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     with pytest.raises(ProviderUnavailable):
         await drain(provider, ModelRequest(messages=[_user()]))
@@ -394,7 +403,7 @@ async def test_transient_retries_are_bounded() -> None:
 @pytest.mark.asyncio
 async def test_silent_stream_is_retried_once_then_fails_as_stalled() -> None:
     inner = _ScriptedProvider([[1.0, _turn()], [1.0, _turn()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=0.01))
+    provider = pipeline_provider(inner, idle_timeout_seconds=0.01)
 
     with pytest.raises(ProviderUnavailable, match="stalled") as info:
         await drain(provider, ModelRequest(messages=[_user()]))
@@ -403,10 +412,100 @@ async def test_silent_stream_is_retried_once_then_fails_as_stalled() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("family", "chat_delta", "keeps_alive"),
+    [
+        ("openai_responses", None, False),
+        ("openai_chat", {}, False),
+        ("openai_chat", {"reasoning_content": ""}, False),
+        ("openai_chat", {"function_call": {"arguments": "x"}}, True),
+        ("openai_responses", None, True),
+    ],
+    ids=[
+        "named-sse-keepalive",
+        "empty-chat-chunk",
+        "empty-chat-reasoning",
+        "legacy-function-call",
+        "hosted-tool-progress",
+    ],
+)
+async def test_only_semantic_openai_frames_keep_the_idle_deadline_from_expiring(
+    tmp_path: Path,
+    family: str,
+    chat_delta: dict[str, str | dict[str, str]] | None,
+    keeps_alive: bool,
+) -> None:
+    """A periodic frame outlasts the limit only if the wire treats it as model activity."""
+    spec = FAMILIES[family]
+    if chat_delta is not None:
+        frame = sse_response([chat_chunk(chat_delta)]).content
+    elif keeps_alive:
+        progress = {
+            "type": "response.web_search_call.searching",
+            "item_id": "ws_1",
+            "output_index": 0,
+            "sequence_number": 1,
+        }
+        frame = sse_response([progress], named=True).content
+    else:
+        frame = b'event: keepalive\ndata: {"type":"keepalive"}\n\n'
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        # The train outlasts the idle limit, with no single pause close to it. No EOF is needed to detect a stall.
+        body = PacedBytes([frame] * 24 + [spec.reply().content], pause_seconds=0.04)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
+
+    wire = Wire(respond)
+    provider = pipeline_provider(spec.adapter(tmp_path, wire), idle_timeout_seconds=0.5)
+    request = ModelRequest(messages=[_user()])
+
+    if keeps_alive:
+        turn = await complete(provider, request)
+        assert (turn.content, len(wire.requests)) == ("ok", 1)
+    else:
+        with pytest.raises(ProviderUnavailable) as raised:
+            await complete(provider, request)
+        assert (raised.value.status_code, raised.value.code, len(wire.requests)) == (504, STREAM_STALLED, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "retries"),
+    [
+        ({"message": "Upstream idle timeout exceeded", "code": "upstream_error"}, True),
+        ({"code": "upstream_error"}, True),
+        ({"message": "Invalid API key", "code": "upstream_error"}, False),
+    ],
+)
+async def test_statusless_openrouter_sse_error_only_retries_transient_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: dict[str, str],
+    retries: bool,
+) -> None:
+    monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
+    spec = replace(
+        FAMILIES["openai_responses"],
+        config={"provider": "openrouter", "id": "openai/gpt-6-astra", "api": "responses", "api_key": "test-key"},
+    )
+    wire = Wire(sse_response([{"error": error}]), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+
+    request = ModelRequest(messages=[_user()])
+    if retries:
+        turn = await complete(provider, request)
+        assert (turn.content, len(wire.requests)) == ("ok", 2)
+    else:
+        with pytest.raises(AuthenticationFailed, match="Invalid API key"):
+            await complete(provider, request)
+        assert len(wire.requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_timeout_the_provider_raises_is_not_reported_as_a_stall() -> None:
     """An SDK's own timeout inside the idle limit propagates as raised instead of becoming a retried stall."""
     inner = _ScriptedProvider([[TimeoutError("read timed out")], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=60.0))
+    provider = pipeline_provider(inner, idle_timeout_seconds=60.0)
 
     with pytest.raises(TimeoutError, match="read timed out"):
         await drain(provider, ModelRequest(messages=[_user()]))
@@ -424,7 +523,7 @@ async def test_a_failed_attempt_without_tokens_leaves_the_finished_turn_unmarked
             [UsageReported(final_usage), _turn(usage=final_usage)],
         ],
     )
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     events = await drain(provider, ModelRequest(messages=[_user()]))
 
@@ -448,7 +547,7 @@ async def test_a_request_whose_every_attempt_failed_after_billing_input_reports_
     """
     started = MessageMetrics(tokens=TokenCounts(input_tokens=700, total_tokens=700))
     inner = _ScriptedProvider([[UsageReported(started, final=False), _transient()] for _ in range(5)])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
     events: list[StreamEvent] = []
 
     with pytest.raises(ProviderUnavailable):
@@ -515,7 +614,7 @@ async def test_media_the_route_omits_is_replaced_by_the_fallback_note() -> None:
     sent = inner.requests[0].messages[0]
     assert sent.audio is None
     assert sent.images == [_image()]
-    assert sent.content == f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{_FALLBACK_PROMPT}"
+    assert sent.content == f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{_FALLBACK_PROMPT}"
 
 
 @pytest.mark.asyncio
@@ -530,7 +629,7 @@ async def test_rejected_media_is_removed_for_one_retry_and_remembered_for_the_ro
     events = await drain(provider, request)
 
     retried = inner.requests[1].messages[0]
-    assert (retried.images, retried.content) == (None, f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{_FALLBACK_PROMPT}")
+    assert (retried.images, retried.content) == (None, f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{_FALLBACK_PROMPT}")
     finished = events[-1]
     assert isinstance(finished, TurnCompleted)
     assert finished.message.metrics.tokens.input_tokens == 5
@@ -575,7 +674,7 @@ async def test_input_specific_rejection_retries_without_learning() -> None:
 @pytest.mark.asyncio
 async def test_a_plain_retry_resends_the_request_and_marks_nothing() -> None:
     inner = _ScriptedProvider([[_transient()], [_turn()]])
-    provider = WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None))
+    provider = WrappedProvider(inner, retrying_stream)
 
     finished = (await drain(provider, ModelRequest(messages=[_user()])))[-1]
 
@@ -601,7 +700,7 @@ async def test_a_learned_media_limit_changes_the_size_and_identity_of_a_request(
     assert provider.context_key(request) != key
     assert provider.request_tokens(request) < size
     assert provider.request_tokens(request) == inner.request_tokens(
-        ModelRequest(messages=[_user(f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{_FALLBACK_PROMPT}")]),
+        ModelRequest(messages=[_user(f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{_FALLBACK_PROMPT}")]),
     )
 
 
@@ -644,7 +743,7 @@ async def test_audio_rejection_preserves_viewed_image_and_learns_only_audio() ->
     assert len(inner.requests) == 3
     for attempt in inner.requests[1:]:
         assert attempt.messages[0].audio is None
-        assert FALLBACK_MARKER in attempt.messages[0].content
+        assert _FALLBACK_MARKER in attempt.messages[0].content
         assert attempt.messages[1].content == receipt
         assert attempt.messages[2].images == [viewed]
         assert attempt.messages[2].content == "Viewed image follows."
@@ -724,7 +823,7 @@ async def test_coordinated_media_rejection_preserves_images_and_learns_all_rejec
         assert message.audio is None
         assert message.videos is None
         assert message.files == (None if rejects_files else [_REPORT])
-        assert message.content == f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{_FALLBACK_PROMPT}"
+        assert message.content == f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{_FALLBACK_PROMPT}"
 
 
 @pytest.mark.asyncio
@@ -963,7 +1062,7 @@ def _sent(messages: list[Message]) -> list[tuple[object, ...]]:
 # What the media-free retry sends for ``_media_request``, as the stage sent it before rejections named media.
 _MEDIA_FREE = [
     ("user", "Earlier", None, None, None, None),
-    ("user", f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{_FALLBACK_PROMPT}", None, None, None, None),
+    ("user", f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{_FALLBACK_PROMPT}", None, None, None, None),
 ]
 
 
@@ -981,7 +1080,7 @@ async def test_a_rejection_that_names_some_media_retries_without_only_those_and_
     assert _sent([earlier]) == _MEDIA_FREE[:1]
     assert (retried.images, retried.files, retried.audio) == ([_image("att_scan")], None, [_CLIP])
     named = "Not sent: image (att_photo), report.pdf (att_report)."
-    assert retried.content == f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
+    assert retried.content == f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
     assert len(inner.requests) == 2
 
 
@@ -1127,11 +1226,11 @@ async def test_a_named_retry_leaves_the_media_the_route_omits_out_and_names_it_t
     await drain(_fallback_stage(inner), _media_request())
 
     sent = inner.requests[0].messages[1]
-    assert (sent.audio, sent.content) == (None, f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{_FALLBACK_PROMPT}")
+    assert (sent.audio, sent.content) == (None, f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{_FALLBACK_PROMPT}")
     retried = inner.requests[1].messages[1]
     assert (retried.audio, retried.images, retried.files) == (None, [_image("att_scan")], [_REPORT])
     named = "Not sent: image (att_photo), audio (att_clip)."
-    assert retried.content == f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
+    assert retried.content == f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
 
 
 @pytest.mark.asyncio
@@ -1157,7 +1256,7 @@ async def test_a_named_viewed_image_removes_every_image_and_marks_the_receipts()
     assert json.loads(retried[1].content)["view_status"] == "unsupported"
     assert (retried[2].images, retried[2].files) == (None, [_REPORT])
     named = "Not sent: image, image (att_photo)."
-    assert retried[2].content == f"Viewed image follows.\n\n{FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
+    assert retried[2].content == f"Viewed image follows.\n\n{_FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
 
 
 @pytest.mark.asyncio
@@ -1172,7 +1271,7 @@ async def test_the_note_names_each_removed_item_by_its_file_name_or_kind() -> No
 
     retried = inner.requests[1].messages[0]
     named = "Not sent: audio, report.pdf (att_report), file."
-    assert retried.content == f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
+    assert retried.content == f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
     assert (retried.images, retried.files, retried.audio) == ([_image("att_photo")], None, [_CLIP])
 
 
@@ -1217,9 +1316,9 @@ async def test_answered_audio_drops_after_an_assistant_message_and_stays_byte_st
     )
     assert (second.audio, second.images, second.files) == (None, [_image("att_photo")], [_REPORT])
     assert isinstance(second.content, str)
-    assert second.content.startswith(f"Voice transcript\n\n{ANSWERED_AUDIO_MARKER}\nNot sent: audio (att_clip).\n")
+    assert second.content.startswith(f"Voice transcript\n\n{_ANSWERED_AUDIO_MARKER}\nNot sent: audio (att_clip).\n")
     assert 'attachment(action="get", attachment_id=..., view=True)' in second.content
-    assert FALLBACK_MARKER not in second.content
+    assert _FALLBACK_MARKER not in second.content
     assert (third.audio, third.content, third.images, third.files) == (
         second.audio,
         second.content,
@@ -1273,7 +1372,7 @@ async def test_audio_omitting_and_learned_routes_keep_one_unchanged_fallback_not
     await drain(omitted, ModelRequest(messages=[voice]))
     await drain(omitted, follow_up)
 
-    expected = f"Voice transcript\n\n{FALLBACK_MARKER}\n{_FALLBACK_PROMPT}"
+    expected = f"Voice transcript\n\n{_FALLBACK_MARKER}\n{_FALLBACK_PROMPT}"
     assert omitted_inner.requests[0].messages[0].content == expected
     assert omitted_inner.requests[1].messages[0].content == expected
 
@@ -1307,10 +1406,10 @@ async def test_answered_audio_never_causes_a_spurious_retry_or_resends_on_later_
     )
     retried_voice, _, _, retried_look = later_bad_image.requests[1].messages
     assert retried_voice.audio is None
-    assert ANSWERED_AUDIO_MARKER in str(retried_voice.content)
-    assert FALLBACK_MARKER not in str(retried_voice.content)
+    assert _ANSWERED_AUDIO_MARKER in str(retried_voice.content)
+    assert _FALLBACK_MARKER not in str(retried_voice.content)
     assert retried_look.images is None
-    assert FALLBACK_MARKER in str(retried_look.content)
+    assert _FALLBACK_MARKER in str(retried_look.content)
 
 
 def _first_image(message: Message) -> Image:
@@ -1373,7 +1472,7 @@ def test_webp_transcode_handles_opaque_rgba_filepath_animated_resize_bounds_and_
     remote = Image(id="att_url", url="https://media.test/pic.webp")
     original = _user("Look", images=[opaque, rgba, from_disk, animated, oversized, remote])
 
-    rewritten = webp_stage.transcode_webp_messages([original])
+    rewritten = webp_stage._transcode_webp_messages([original])
     assert rewritten is not None
     assert original.images == [opaque, rgba, from_disk, animated, oversized, remote]
     out_opaque, out_rgba, out_disk, out_anim, out_big, out_remote = rewritten[0].images or ()
@@ -1404,7 +1503,7 @@ def test_webp_transcode_handles_opaque_rgba_filepath_animated_resize_bounds_and_
         mime_type="image/webp",
     )
     monkeypatch.setattr(webp_stage, "_MAX_WEBP_OUTPUT_BYTES", 10_000)
-    bounded = webp_stage.transcode_webp_messages([_user("Bounded", images=[noisy_opaque, noisy_rgba])])
+    bounded = webp_stage._transcode_webp_messages([_user("Bounded", images=[noisy_opaque, noisy_rgba])])
     assert bounded is not None
     bounded_opaque, bounded_rgba = bounded[0].images or ()
     assert (bounded_opaque.mime_type, image_format(bounded_opaque.content or b"")) == ("image/jpeg", "jpeg")
@@ -1774,7 +1873,7 @@ async def test_a_refused_turn_raises_the_typed_refusal_after_its_usage(stop_reas
 
     refusal = raised.value
     assert (str(refusal), refusal.code, refusal.provider, refusal.retryable) == (
-        MODEL_SAFEGUARD_REFUSAL_MESSAGE,
+        _MODEL_SAFEGUARD_REFUSAL_MESSAGE,
         SAFEGUARD_REFUSAL,
         "Scripted",
         False,
@@ -1838,7 +1937,7 @@ async def test_a_malformed_tool_call_is_retried_with_guidance_on_the_retried_req
     *resent, guidance = retried.messages
     assert first is request
     assert resent == [message]
-    assert (guidance.role, guidance.content) == ("user", MALFORMED_FUNCTION_CALL_GUIDANCE)
+    assert (guidance.role, guidance.content) == ("user", _MALFORMED_FUNCTION_CALL_GUIDANCE)
     assert conversation == [message]
     finished = events[-1]
     assert isinstance(finished, TurnCompleted)
@@ -1865,7 +1964,8 @@ async def test_only_a_malformed_tool_call_before_output_gets_guidance(attempt: l
 
 
 @pytest.mark.asyncio
-async def test_request_log_records_the_request_and_its_usage(tmp_path: Path) -> None:
+@pytest.mark.parametrize("broken_sink", [False, True], ids=["no-sink", "broken-sink"])
+async def test_request_log_records_the_request_and_its_usage(tmp_path: Path, *, broken_sink: bool) -> None:
     usage = MessageMetrics(tokens=TokenCounts(input_tokens=42, output_tokens=12, total_tokens=54, cache_read_tokens=30))
     inner = _ScriptedProvider([[UsageReported(usage), _turn(usage=usage)]], model_params={"temperature": 0.2})
     log = RequestLog(
@@ -1876,7 +1976,16 @@ async def test_request_log_records_the_request_and_its_usage(tmp_path: Path) -> 
     )
     request = ModelRequest(messages=[Message(role="system", content="Be brief."), _user()], tools=[_tool("search")])
 
-    await drain(WrappedProvider(inner, partial(logged_stream, log=log)), request)
+    def fail(_call: ProviderCall) -> None:
+        msg = "sink rejected the call"
+        raise RuntimeError(msg)
+
+    if broken_sink:
+        request = replace(request, provider_call_sink=ProviderCallSink(record=fail))
+    with capture_logs() as logs:
+        await drain(WrappedProvider(inner, partial(logged_stream, log=log)), request)
+    assert any(entry["event"] == "LLM usage" and entry["usage_available"] for entry in logs)
+    assert any(entry["event"] == "Failed to record provider call" for entry in logs) is broken_sink
 
     (log_file,) = tmp_path.glob("llm-requests-*.jsonl")
     request_record, response_record = (json.loads(line) for line in log_file.read_text().splitlines())
@@ -2305,6 +2414,157 @@ def _request() -> ModelRequest:
     return ModelRequest(messages=[_user()])
 
 
+# --- Stream repetition guard ----------------------------------------------------------------------------------
+
+
+# Pin the character limit independently of how the stage is implemented.
+_GUARD_WINDOW = 16_384
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("period", [1, 37, 201, 1024])
+async def test_repetition_is_stopped_at_one_full_window(period: int) -> None:
+    pattern = "λ" + "x" * (period - 1)
+    output = (pattern * (_GUARD_WINDOW // period + 1))[:_GUARD_WINDOW]
+    before = TextDelta(output[:-1])
+    inner = _ScriptedProvider([[before, TextDelta(output[-1:]), _turn()]])
+    seen: list[StreamEvent] = []
+
+    with capture_logs() as logs, pytest.raises(ProviderUnavailable) as raised:
+        await drain_into(seen, WrappedProvider(inner, stream_guard_stream), _request())
+
+    assert seen == [before]
+    assert (inner.closed, raised.value.code) == (1, STREAM_DEGENERATE)
+    assert logs == [
+        {
+            "event": "stream_repetition_detected",
+            "log_level": "warning",
+            "provider": inner.identity.provider,
+            "model_id": inner.identity.id,
+            "channel": "text",
+            "period": period,
+            "chars_streamed": _GUARD_WINDOW,
+            "window_chars": _GUARD_WINDOW,
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "x" * (_GUARD_WINDOW - 1),
+        ("x" * 1024 + "y") * 16,  # Exact period, but off by one above the allowed bound.
+        "y" + "x" * (_GUARD_WINDOW - 1),  # The probe matches; the whole window does not.
+        *(
+            "".join(line.format(i=i) for i in range(1000))
+            for line in (
+                "def handler_{i}():\n    return jobs[{i}]\n",
+                '{{"file":"src/job_{i}.py","line":{i}}}\n',
+                "INFO worker completed request {i} in 12 ms\n",
+            )
+        ),
+    ],
+    ids=["short", "period-1025", "probe-only", "code", "json", "logs"],
+)
+def test_exact_period_detector_rejects_near_misses_and_normal_output(tail: str) -> None:
+    assert _detect_period(tail[-_GUARD_WINDOW:]) is None
+
+
+@pytest.mark.asyncio
+async def test_guard_rechecks_a_rolling_window_after_the_check_interval() -> None:
+    first = ReasoningDelta("prefix" * _GUARD_WINDOW + "!" + "x" * (_GUARD_WINDOW - 1))
+    between_checks = ReasoningDelta("x" * 2047)
+    inner = _ScriptedProvider([[first, between_checks, ReasoningDelta("x")]])
+    seen: list[StreamEvent] = []
+
+    with pytest.raises(ProviderUnavailable, match=f"reasoning: period 1, {len(first.text) + 2048} chars streamed"):
+        await drain_into(seen, WrappedProvider(inner, stream_guard_stream), _request())
+
+    assert seen == [first, between_checks]
+
+
+@pytest.mark.asyncio
+async def test_guard_keeps_channels_and_parallel_calls_separate_and_resets_completed_calls() -> None:
+    half = "x" * (_GUARD_WINDOW // 2)
+    indexed = StreamProgress(produced_work=True, tool_args=half, tool_call_key=0)
+    identified = replace(indexed, tool_call_key="call_1")
+    unkeyed = replace(indexed, tool_call_key=None)
+    ready = ToolCallReady({"id": "call_1", "type": "function", "function": {"name": "demo", "arguments": "{}"}})
+    safe: list[_Step] = [
+        TextDelta(half),
+        ReasoningDelta(half),
+        indexed,
+        identified,
+        unkeyed,
+        ready,
+        identified,
+        unkeyed,
+    ]
+    inner = _ScriptedProvider([[*safe, indexed]])
+    seen: list[StreamEvent] = []
+
+    with pytest.raises(ProviderUnavailable, match=r"\('tool_args', 0\): period 1") as raised:
+        await drain_into(seen, WrappedProvider(inner, stream_guard_stream), _request())
+
+    assert raised.value.code == STREAM_DEGENERATE
+    assert seen == safe
+
+
+_REPEATING_ARGS = StreamProgress(produced_work=True, tool_args="x" * (2 * _GUARD_WINDOW + 1), tool_call_key=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_code", [STREAM_DEGENERATE, STREAM_STALLED])
+async def test_uncommitted_argument_loop_shares_the_one_immediate_stall_retry(first_code: str) -> None:
+    repeating: list[_Step] = [_REPEATING_ARGS, _turn()]
+    stalled: list[_Step] = [
+        ProviderUnavailable("Model stream stalled", provider=_IDENTITY.provider, code=STREAM_STALLED),
+    ]
+    inner = _ScriptedProvider([stalled if first_code == STREAM_STALLED else repeating, repeating])
+
+    with capture_logs() as logs, pytest.raises(ProviderUnavailable) as raised:
+        await drain(pipeline_provider(inner), _request())
+
+    assert (raised.value.code, len(inner.requests), inner.closed) == (STREAM_DEGENERATE, 2, 2)
+    [retry] = [entry for entry in logs if entry["event"] == "provider_request_retried"]
+    assert (retry["reason"], retry["delay_seconds"]) == (first_code, 0.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delta", [TextDelta, ReasoningDelta])
+async def test_committed_repetition_interrupts_without_retry(delta: type[TextDelta | ReasoningDelta]) -> None:
+    piece = delta("x" * (_GUARD_WINDOW // 2))
+    inner = _ScriptedProvider([[piece, piece, _turn()]])
+    calls: list[ProviderCall] = []
+    request = replace(_request(), provider_call_sink=ProviderCallSink(record=calls.append))
+    seen: list[StreamEvent] = []
+
+    with pytest.raises(ProviderUnavailable) as raised:
+        await drain_into(seen, pipeline_provider(inner), request)
+
+    assert (raised.value.code, seen, len(inner.requests), inner.closed) == (STREAM_DEGENERATE, [piece], 1, 1)
+    [call] = calls
+    assert (call.outcome, call.cost_unknown) == ("interrupted", True)
+
+
+@pytest.mark.asyncio
+async def test_uncommitted_repetition_fails_over_but_does_not_cool_down_the_route() -> None:
+    primary = _ScriptedProvider([[_REPEATING_ARGS], [_REPEATING_ARGS], [_turn("primary")]])
+    backup = _ScriptedProvider([[_turn("backup")]])
+    provider = WrappedProvider(
+        pipeline_provider(primary),
+        partial(
+            fallback_stream,
+            model_name="primary",
+            chain=(ChainModel("backup", None, lambda: backup, "repetition-backup"),),
+            cooldown_key="repetition-primary",
+        ),
+    )
+
+    assert (await complete(provider, _request())).content == "backup"
+    assert (await complete(provider, _request())).content == "primary"
+
+
 # --- Composition ----------------------------------------------------------------------------------------------
 
 
@@ -2328,7 +2588,7 @@ async def test_a_guidance_retry_after_a_media_fallback_does_not_resend_the_rejec
 
     assert (turn.content, len(inner.requests)) == ("done", 3)
     assert [request.messages[0].images for request in inner.requests] == [[_image()], None, None]
-    assert inner.requests[2].messages[-1].content == MALFORMED_FUNCTION_CALL_GUIDANCE
+    assert inner.requests[2].messages[-1].content == _MALFORMED_FUNCTION_CALL_GUIDANCE
 
 
 @pytest.mark.asyncio
@@ -2448,7 +2708,7 @@ async def test_a_run_whose_retried_request_fails_again_stores_each_attempts_part
     spec = AgentSpec(
         id="code",
         name="Code",
-        model=WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None)),
+        model=WrappedProvider(inner, retrying_stream),
         system_messages=(),
         toolkits=(),
     )
@@ -2499,7 +2759,7 @@ async def test_a_run_cancelled_during_the_retried_request_keeps_the_failed_attem
     spec = AgentSpec(
         id="code",
         name="Code",
-        model=WrappedProvider(inner, partial(retrying_stream, idle_timeout_seconds=None)),
+        model=WrappedProvider(inner, retrying_stream),
         system_messages=(),
         toolkits=(),
     )

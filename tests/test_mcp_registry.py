@@ -32,7 +32,7 @@ from mindroom.tool_system.worker_routing import (
     resolve_worker_target,
     supports_tool_name_for_worker_scope,
 )
-from tests.conftest import register_test_tool
+from tests.support.plugins import register_test_tool
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

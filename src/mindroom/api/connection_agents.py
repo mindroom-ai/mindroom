@@ -31,6 +31,20 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
+__all__ = [
+    "CONNECTIONS_HEADERS",
+    "SHARED_CREDENTIALS_GATEWAY_MESSAGE",
+    "AgentToolContext",
+    "ConnectionUserContext",
+    "EmptyMutation",
+    "build_connection_agent_target",
+    "masked_oauth_call",
+    "require_connections_public_origin",
+    "require_connections_same_origin",
+    "resolve_connection_agent",
+    "resolve_connection_user",
+]
+
 CONNECTIONS_HEADERS = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"}
 
 

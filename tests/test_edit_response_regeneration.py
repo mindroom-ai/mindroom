@@ -11,21 +11,16 @@ from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 import nio
 import pytest
 
-from mindroom import interactive
 from mindroom.coalescing.batch import tagged_coalesced_prompt
 from mindroom.commands import config_confirmation
 from mindroom.config.main import Config
-from mindroom.constants import (
-    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
-    MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
-    ROUTER_AGENT_NAME,
-    resolve_runtime_paths,
-)
+from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.delivery_gateway import FinalDeliveryRequest, ResponseIdentity
 from mindroom.dispatch_source import EDIT_SOURCE_KIND
-from mindroom.event_journal import DeliveryStage, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome, Owed
 from mindroom.history.types import HistoryScope
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.llm.media import Audio
 from mindroom.llm.runs import RunRecord
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
@@ -34,8 +29,13 @@ from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
+from mindroom.run_metadata_keys import (
+    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
+    MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
+)
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
@@ -47,37 +47,36 @@ from mindroom.turn_store import TurnStore
 from mindroom.turns.dispatch import TurnDispatcher
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import _turn_store, dispatch_reaction_durably, make_test_agent_bot
-from tests.conftest import (
-    bind_runtime_paths,
-    delivered_matrix_side_effect,
-    finish_edit_regenerations,
-    install_edit_regeneration_mock,
-    install_generate_response_mock,
-    install_runtime_journal_support,
-    install_send_response_mock,
-    make_ingress_facts,
-    make_matrix_client_mock,
-    patch_response_runner_module,
-    record_turn_answered,
-    replace_edit_regenerator_deps,
-    replace_turn_deps,
-    replace_turn_policy_deps,
-    request_envelope,
-    runtime_paths_for,
-    unwrap_extracted_collaborator,
-    wrap_extracted_collaborators,
-)
 from tests.identity_helpers import fixture_entity_matrix_id
 from tests.matrix_state_helpers import save_matrix_state
 from tests.reply_span_helpers import final_in_span, seed_finished_reply
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _noop_typing, streamed_answer
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for
+from tests.support.delivery import delivered_matrix_side_effect
+from tests.support.turn_deps import (
+    finish_edit_regenerations,
+    install_edit_regeneration_mock,
+    install_runtime_journal_support,
+    replace_edit_regenerator_deps,
+    replace_turn_deps,
+    replace_turn_policy_deps,
+    unwrap_extracted_collaborator,
+    wrap_extracted_collaborators,
+)
+from tests.support.turn_inputs import make_ingress_facts, request_envelope
+from tests.support.turn_mocks import (
+    install_generate_response_mock,
+    install_send_response_mock,
+    patch_response_runner_module,
+    record_turn_answered,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.matrix.identity import MatrixID
 
 
@@ -413,6 +412,7 @@ async def test_bot_regenerates_response_on_edit(tmp_path: Path) -> None:
             is_thread=True,
             thread_id=stored_target.resolved_thread_id,
             thread_history=[],
+            requires_model_history_refresh=False,
             mentioned_agents=[fixture_entity_matrix_id("test_agent", "example.com", runtime_paths_for(config))],
         )
         # Process the edit event
@@ -751,7 +751,8 @@ async def test_handle_message_edit_reuses_persisted_target_and_thread_scope(
             am_i_mentioned=False,
             is_thread=True,
             thread_id=stored_target.resolved_thread_id,
-            thread_history=thread_history_result([], is_full_history=True),
+            thread_history=thread_history_result([], is_full_history=False),
+            requires_model_history_refresh=True,
             mentioned_agents=[],
             has_non_agent_mentions=False,
         )
@@ -772,6 +773,7 @@ async def test_handle_message_edit_reuses_persisted_target_and_thread_scope(
     )
     mock_remove_stale_runs.assert_called_once()
     request = mock_generate_response.call_args.args[0]
+    assert request.requires_model_history_refresh is True
     response_target = request.response_envelope.target
     assert response_target.reply_to_event_id == "$router-echo:example.com"
     assert response_target.resolved_thread_id == stored_target.resolved_thread_id
@@ -890,6 +892,7 @@ async def test_team_bot_regenerates_edits_against_team_history_storage(tmp_path:
             is_thread=True,
             thread_id=stored_target.resolved_thread_id,
             thread_history=[],
+            requires_model_history_refresh=False,
             mentioned_agents=[fixture_entity_matrix_id("test_team", "example.com", runtime_paths)],
         )
 
@@ -2417,7 +2420,7 @@ async def test_on_reaction_tracks_response_event_id(tmp_path: Path) -> None:
     )
 
     claim_interactive = AsyncMock(
-        return_value=interactive.InteractiveSelection(
+        return_value=InteractiveSelection(
             question_event_id="$question:example.com",
             question_text="Choose one",
             selection_key="1️⃣",
@@ -2512,7 +2515,7 @@ async def test_on_reaction_leaves_question_retryable_when_ack_response_is_suppre
     )
 
     claim_interactive = AsyncMock(
-        return_value=interactive.InteractiveSelection(
+        return_value=InteractiveSelection(
             question_event_id="$question:example.com",
             question_text="Choose one",
             selection_key="1️⃣",
@@ -2594,7 +2597,7 @@ async def test_on_message_routes_interactive_text_selection_through_turn_ingress
     )
     interactive_questions = MagicMock()
     interactive_questions.claim_interactive_text = AsyncMock(
-        return_value=interactive.InteractiveSelection(
+        return_value=InteractiveSelection(
             question_event_id="$question:example.com",
             question_text="Choose one",
             selection_key="1",
@@ -2685,7 +2688,7 @@ async def test_on_reaction_respects_responder_access(tmp_path: Path) -> None:
 
     room = nio.MatrixRoom(room_id="!test:example.com", own_user_id="@mindroom_test_agent:example.com")
     claim_interactive = AsyncMock(
-        return_value=interactive.InteractiveSelection(
+        return_value=InteractiveSelection(
             question_event_id="$question:example.com",
             question_text="Choose one",
             selection_key="1️⃣",
@@ -2747,6 +2750,8 @@ async def test_on_reaction_respects_responder_access(tmp_path: Path) -> None:
         mock_generate_response.assert_not_called()
 
         await dispatch_reaction_durably(bot, room, allowed_reaction)
+        # A room-scope selection can still be preparing on the gate's detached BYPASS task.
+        await bot._coalescing_gate.drain_all()
         await bot._response_runner.inbox.drain_inbox_responses()
 
     claim_interactive.assert_awaited_once()

@@ -14,9 +14,9 @@ from typing import Any
 
 import pytest
 
-from mindroom.constants import MINDROOM_HISTORY_METADATA_KEY
 from mindroom.history.storage import has_queued_force_compaction, read_scope_state
 from mindroom.history.types import HistoryScope
+from mindroom.run_metadata_keys import MINDROOM_HISTORY_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.schema import LOG_VERSION, TableNames
 from mindroom.session_storage.store import ConversationStore

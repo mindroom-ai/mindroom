@@ -34,12 +34,13 @@ from mindroom.approval.tool_approval import (
 from mindroom.config.models import unsupported_level_message
 from mindroom.config.resolution import entity_timezone
 from mindroom.config.validation import validate_timezone_name
-from mindroom.constants import SCHEDULED_TASK_EVENT_TYPE
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.logging_config import get_logger
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix.state_failures import StateFailure, state_failure
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.scheduling.errors import (
     ScheduledTaskNotFoundError,
     ScheduledTaskStateReadError,
@@ -59,6 +60,32 @@ if TYPE_CHECKING:
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
     from mindroom.scheduling.scheduled_tool_calls import LiveFunction
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+__all__ = [
+    "SCHEDULE_CANCELLED_REASON",
+    "CronSchedule",
+    "ScheduledTaskRecord",
+    "ScheduledWorkflow",
+    "build_edited_scheduled_workflow",
+    "cancel_all_scheduled_tasks",
+    "cancel_scheduled_task",
+    "edit_scheduled_task",
+    "get_scheduled_task",
+    "get_scheduled_tasks_for_room",
+    "list_scheduled_tasks",
+    "pending_schedule_thread_ids_from_state",
+    "persist_scheduled_task_state",
+    "require_scheduled_task",
+    "save_edited_scheduled_task",
+    "schedule_approved_tool_call",
+    "schedule_task",
+    "scheduled_call_workflow_digest",
+    "scheduled_cron_timezone",
+    "scheduled_task_state_lock",
+    "scheduled_task_timezone",
+    "task_records",
+    "withdraw_scheduled_call",
+]
 
 logger = get_logger(__name__)
 
@@ -598,7 +625,7 @@ def task_records(
 async def _room_state_for_tasks(client: nio.AsyncClient, room_id: str) -> nio.RoomGetStateResponse:
     """Read a room's full state to list or cancel its tasks, or raise that its tasks cannot be retrieved."""
     try:
-        response = await client.room_get_state(room_id)
+        response = await read_filtered_room_state(client, room_id, (SCHEDULED_TASK_EVENT_TYPE,))
     except (aiohttp.ClientError, nio.LocalProtocolError) as exc:
         # nio raises a response that broke off, or a read through a lent client its bot closed since.
         msg = f"Unable to retrieve scheduled tasks: {type(exc).__name__}: {exc}"
@@ -1138,6 +1165,8 @@ async def _checked_scheduled_call(
             arguments,
             agent_name,
             toolkit_approval_alias(config, config_plugins(config, runtime_paths).tools, call.toolkit_name, tool_name),
+            requester_id=scheduled_by,
+            toolkit_name=call.toolkit_name,
         )
     except ToolApprovalScriptError as exc:
         msg = f"Could not evaluate the approval policy for `{tool_name}`: {exc}"
@@ -1195,6 +1224,8 @@ async def schedule_approved_tool_call(
         authored_confirmation=call.authored_confirmation,
         tools=config_plugins(config, context.runtime_paths).tools,
         toolkit_name=call.toolkit_name,
+        runtime_paths=context.runtime_paths,
+        agent_name=agent_name,
     )
     workflow = ScheduledWorkflow(
         schedule_type="once",

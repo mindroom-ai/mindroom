@@ -21,7 +21,7 @@ from mindroom.oauth.providers import OAuthClaimValidationError, OAuthProviderErr
 from mindroom.slack import app as slack_app
 from mindroom.slack import oauth as slack_oauth
 from mindroom.slack.app import SlackAppCredentials, slack_bot_identity
-from mindroom.slack.oauth import SLACK_USER_SCOPES, slack_oauth_provider
+from mindroom.slack.oauth import _SLACK_USER_SCOPES, slack_oauth_provider
 from mindroom.tool_system.plugins import config_plugins
 from tests.oauth_test_utils import oauth_authorization_url
 
@@ -143,7 +143,7 @@ def test_provider_declares_slack_user_oauth_contract() -> None:
     assert provider.token_url == "https://slack.com/api/oauth.v2.access"  # noqa: S105
     assert provider.scopes == ()
     assert provider.allow_empty_scopes is True
-    assert provider.extra_auth_params == {"user_scope": ",".join(SLACK_USER_SCOPES)}
+    assert provider.extra_auth_params == {"user_scope": ",".join(_SLACK_USER_SCOPES)}
     assert provider.credential_service == "slack_oauth"
     assert provider.tool_config_service == "slack"
     assert provider.client_config_services == ("slack_oauth_client",)
@@ -217,7 +217,7 @@ def test_scopes_requested_as_user_scope_only(tmp_path: Path) -> None:
     assert f"{parsed.scheme}://{parsed.netloc}{parsed.path}" == "https://slack.com/oauth/v2/authorize"
     assert query["client_id"] == ["slack-client-id"]
     assert query["state"] == ["opaque-state"]
-    assert query["user_scope"] == [",".join(SLACK_USER_SCOPES)]
+    assert query["user_scope"] == [",".join(_SLACK_USER_SCOPES)]
     assert "scope" not in query
 
 

@@ -13,7 +13,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager
-from mindroom.embeddings.embedder_health import capture_embedder_health_recorder, get_embedder_failure
+from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
 from tests.api.conftest import publish_api_config
 
 

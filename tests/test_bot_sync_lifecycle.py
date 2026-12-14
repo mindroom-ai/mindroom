@@ -5,38 +5,55 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
+from uuid import uuid4
 
 import nio
 import pytest
 from fastapi import FastAPI, HTTPException, Request
+from nio.durable import DurableSync, SyncBatch
 
 from mindroom.api.app_state import ensure_app_state
 from mindroom.background_tasks import create_background_task, wait_for_background_tasks
 from mindroom.bot_runtime_view import RunPhase
-from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG, current_task_is_process_shutdown
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG, current_task_is_process_shutdown
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.event_journal import EventClass, EventKind
-from mindroom.hooks import EVENT_AGENT_STARTED, HookRegistry, hook
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.hooks.context import service_hook_bindings
-from mindroom.hooks.registry import HookRegistryState
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import EVENT_AGENT_STARTED
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.http_protocol import now_ms
+from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.plugin_http import ClientUser, RoomMessenger
 from mindroom.response_admission import ResponseAdmissionRefusedError
-from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN, SYNC_RESTART_SHUTDOWN, ShutdownBudget
+from mindroom.runtime_shutdown import (
+    CONFIG_RELOAD_SHUTDOWN,
+    ENTITY_REMOVED_SHUTDOWN,
+    ORDERLY_SHUTDOWN,
+    SYNC_RESTART_SHUTDOWN,
+    ShutdownBudget,
+)
 from mindroom.turn_record import TurnRecord
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.journal_helpers import admit_dispatch_event
+from tests.matrix.http_receiver_support import EPOCH, make_bot, mxc_request, unexpected_asgi
 from tests.runtime_fakes import ReadyRuntime
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.threading_helpers import (
     ThreadingBehaviorTestBase,
     _make_client_mock,
 )
 
 if TYPE_CHECKING:
+    from unittest.mock import Mock
+
     from mindroom.bot import AgentBot
+    from mindroom.runtime_shutdown import RuntimeShutdownIntent
 
 
 class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
@@ -289,6 +306,8 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
 
         with (
             patch.object(bot, "_schedule_delivery_recovery"),
+            # A grant refresh would schedule turn recovery, which runs a retention pass of its own.
+            patch.object(bot.orchestrator.agent_reply_membership_sync, "request_refresh"),
         ):
             await publish_frame()
             assert await bot._turn_store.get_turn_record("$old:localhost") is not None
@@ -485,11 +504,20 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
         )
 
         assert completed is False
-        assert cancelled_args == [(SYNC_RESTART_CANCEL_MSG,)]
+        assert cancelled_args == [(_SYNC_RESTART_CANCEL_MSG,)]
 
     @pytest.mark.asyncio
-    async def test_orderly_background_task_drain_marks_process_shutdown(self) -> None:
-        """Owned recovery tasks must see process shutdown before their cancellation."""
+    @pytest.mark.parametrize(
+        ("intent", "hands_off"),
+        [(ORDERLY_SHUTDOWN, True), (ENTITY_REMOVED_SHUTDOWN, False)],
+        ids=["process-shutdown", "entity-removal"],
+    )
+    async def test_background_task_drain_only_marks_handoff_to_a_successor(
+        self,
+        intent: RuntimeShutdownIntent,
+        hands_off: bool,
+    ) -> None:
+        """Cancelled tasks must see handoff on process shutdown, but not on entity removal."""
         owner = object()
         task_started = asyncio.Event()
         process_shutdown_markers: list[bool] = []
@@ -502,25 +530,40 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
                 process_shutdown_markers.append(current_task_is_process_shutdown())
                 raise
 
-        create_background_task(never_finishes(), name="orderly_cancelled_task", owner=owner)
+        create_background_task(never_finishes(), name="drain_cancelled_task", owner=owner)
         await asyncio.wait_for(task_started.wait(), timeout=1.0)
 
-        completed = await wait_for_background_tasks(
-            timeout=0.0,
-            owner=owner,
-            shutdown_intent=ORDERLY_SHUTDOWN,
-        )
+        completed = await wait_for_background_tasks(timeout=0.0, owner=owner, shutdown_intent=intent)
 
         assert completed is False
-        assert process_shutdown_markers == [True]
+        assert process_shutdown_markers == [hands_off]
 
 
 class TestBotRunPhase(ThreadingBehaviorTestBase):
-    """Which work a bot generation accepts across restart drains, process shutdown, and ingestion quiesce."""
+    """Which work a bot generation accepts during restart, removal, process shutdown, and ingestion quiesce."""
 
     @staticmethod
     async def _accepts_waiting_responses(bot: AgentBot) -> bool:
         return await asyncio.wait_for(bot._runtime_view.wait_for_admission_or_shutdown(), timeout=1.0)
+
+    @staticmethod
+    async def _stage_sync_frame(bot: AgentBot) -> tuple[Mock, SyncBatch]:
+        """Keep one frame available to the pump and make the room leave wait for its acknowledgement."""
+        batch = SyncBatch(uuid4(), 1, (), completes_sync=True)
+        principal = bot.journal_principal()
+        consumer = await principal.load_or_create_ingestion_consumer(new_generation=uuid4())
+        await principal.bind_ingestion_stream(generation=consumer.generation, stream_id=batch.stream_id)
+        frame_acked = asyncio.Event()
+        idle = asyncio.Event()
+        session = create_autospec(DurableSync, instance=True)
+        session.run.side_effect = idle.wait
+        session.wait_for_work.side_effect = idle.wait
+        session.next_batch.side_effect = lambda: None if frame_acked.is_set() else batch
+        session.ack.side_effect = lambda _batch: frame_acked.set()
+        session.wait_for_membership_idle.side_effect = frame_acked.wait
+        session.change_membership.return_value = True
+        bot._ingestion_session = session
+        return session, batch
 
     @pytest.mark.asyncio
     async def test_a_restart_drain_refuses_waiting_responses_until_the_next_sync_loop(self, bot: AgentBot) -> None:
@@ -535,6 +578,119 @@ class TestBotRunPhase(ThreadingBehaviorTestBase):
         assert bot._runtime_view.phase is RunPhase.DRAINING
         bot.mark_sync_loop_started()
         assert await self._accepts_waiting_responses(bot)
+
+    @pytest.mark.asyncio
+    async def test_config_reload_drains_matrix_http_refusals_before_closing_client(self, bot: AgentBot) -> None:
+        """Cancel and join only the retiring bot's blocked refusal send before releasing its client."""
+        target = MatrixHttpTarget(unexpected_asgi, EPOCH)
+        admission = target.request_admission
+        admission.max_in_flight = 1
+        receiver = make_bot(
+            target,
+            bot.runtime_paths,
+            user="@user:localhost",
+            bot_id=bot.matrix_id.full_id,
+            start_task=partial(bot.create_owned_task, name="matrix_http"),
+        )
+        peer = make_bot(target, bot.runtime_paths, user="@other:localhost", bot_id="@mindroom_other:localhost")
+        bot.client = receiver.client
+        loop = asyncio.get_running_loop()
+        blocked, peer_blocked = loop.create_future(), loop.create_future()
+        started, peer_started, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def send(
+            entered: asyncio.Event,
+            pending: asyncio.Future[None],
+            *_args: object,
+            **_kwargs: object,
+        ) -> None:
+            entered.set()
+            try:
+                await pending
+            finally:
+                if pending is blocked:
+                    # Cancelling the send is not enough: close must wait for its cleanup.
+                    await asyncio.sleep(0)
+                    joined.set()
+
+        async def close() -> None:
+            assert joined.is_set(), "receiver's refusal send must finish before its client closes"
+
+        receiver.client.encrypted_to_device.side_effect = partial(send, started, blocked)
+        receiver.client.close.side_effect = close
+        peer.client.encrypted_to_device.side_effect = partial(send, peer_started, peer_blocked)
+        raw = mxc_request(expires_at_ms=now_ms() + 10_000)
+        holder = PinnedMatrixDevice("@holder:localhost", "DEVICE", "DEVICE")
+        held_key = (holder.user_id, holder.device_id, "held")
+        assert admission.reserve(held_key, holder) is None
+        try:
+            async with asyncio.timeout(3):
+                # schedule() returns the receiver's synchronous admission result.
+                assert receiver.schedule(raw) is None
+                assert peer.schedule(raw) is None
+                await started.wait()
+                await peer_started.wait()
+                bot._sync_shutdown_budget = ShutdownBudget.start(0)
+                await bot.stop(shutdown_intent=CONFIG_RELOAD_SHUTDOWN)
+            receiver.client.close.assert_awaited_once()
+            assert not peer_blocked.done()
+            assert not target.closing
+        finally:
+            await target.drain(timeout_seconds=0)
+            del admission.active[held_key]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("already_draining", [False, True], ids=["accepting", "draining"])
+    async def test_removal_keeps_sync_usable_for_leave_without_reopening_work(
+        self,
+        bot: AgentBot,
+        already_draining: bool,
+    ) -> None:
+        """A reconnect can acknowledge a frame for room leave, but cannot reopen a retiring generation."""
+        bot.running = True
+        assert bot.client is not None
+        bot.client.device_id = "TEST_DEVICE"
+        bot.mark_sync_loop_started()
+        membership_sync = bot.orchestrator.agent_reply_membership_sync
+        assert membership_sync.observer_frame_settled(bot.matrix_id.full_id)
+        if already_draining:
+            bot._runtime_view.begin_draining()
+
+        session, batch = await self._stage_sync_frame(bot)
+        await bot.prepare_for_sync_shutdown(shutdown_intent=ENTITY_REMOVED_SHUTDOWN)
+        budget = bot._sync_shutdown_budget
+        assert budget is not None
+        assert not bot.observes_room_members
+        bot._deferred_stop_required = True
+
+        with patch.object(membership_sync, "observer_loop_started", wraps=membership_sync.observer_loop_started) as arm:
+            bot.mark_sync_loop_started()
+
+        sync = asyncio.create_task(bot.sync_forever())
+        try:
+            assert await asyncio.wait_for(bot.change_local_membership(bot.rooms[0], "leave"), SETTLE_TIMEOUT_SECONDS)
+            assert not sync.done()
+            assert not bot.observes_room_members
+        finally:
+            sync.cancel()
+            await asyncio.gather(sync, return_exceptions=True)
+
+        session.ack.assert_awaited_once_with(batch)
+        session.change_membership.assert_awaited_once()
+        session.quiesce.assert_not_awaited()
+        assert bot.running
+        assert not bot.ingestion_quiesced
+        assert bot.seconds_since_last_sync_activity() is not None
+        assert not bot.first_sync_complete
+        arm.assert_not_called()
+        assert bot._sync_shutdown_budget is budget
+        assert bot.deferred_stop_required
+        assert bot._runtime_view.phase is RunPhase.RETIRING
+        assert bot._runtime_view.resume() is False
+        bot._runtime_view.begin_draining()  # A later generic drain must not make retirement resumable.
+        assert bot._runtime_view.phase is RunPhase.RETIRING
+        assert not bot.accepting_work
+        assert not await self._accepts_waiting_responses(bot)
 
     @pytest.mark.asyncio
     async def test_a_drain_refuses_a_response_already_waiting_for_admission(self, bot: AgentBot) -> None:
@@ -563,12 +719,17 @@ class TestBotRunPhase(ThreadingBehaviorTestBase):
         assert await asyncio.wait_for(waiting, timeout=1.0) is True
 
     @pytest.mark.asyncio
-    async def test_a_drain_after_process_shutdown_keeps_the_generation_shut_down(self, bot: AgentBot) -> None:
-        """A stop that drains once process shutdown began never turns the shutdown back into a restart drain."""
+    @pytest.mark.parametrize("intent", [SYNC_RESTART_SHUTDOWN, ENTITY_REMOVED_SHUTDOWN], ids=["restart", "removal"])
+    async def test_a_drain_after_process_shutdown_keeps_the_generation_shut_down(
+        self,
+        bot: AgentBot,
+        intent: RuntimeShutdownIntent,
+    ) -> None:
+        """A stop that drains after process shutdown begins cannot demote the shutdown phase."""
         bot.begin_process_shutdown()
         bot._sync_shutdown_budget = ShutdownBudget.start(0.01)
 
-        await asyncio.wait_for(bot.prepare_for_sync_shutdown(shutdown_intent=SYNC_RESTART_SHUTDOWN), timeout=2.0)
+        await asyncio.wait_for(bot.prepare_for_sync_shutdown(shutdown_intent=intent), timeout=2.0)
 
         assert bot._runtime_view.phase is RunPhase.SHUTTING_DOWN
 

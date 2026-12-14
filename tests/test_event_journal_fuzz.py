@@ -13,7 +13,7 @@ from tests.event_journal_fuzz import Action, JournalFuzzRunner
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 
 _EVENTS = (

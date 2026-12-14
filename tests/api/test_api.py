@@ -2,7 +2,10 @@
 
 import asyncio
 import copy
+import importlib
 import json
+import shutil
+import subprocess
 import threading
 import time
 from collections.abc import Callable
@@ -22,6 +25,7 @@ import jwt
 import pytest
 import yaml
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
@@ -31,10 +35,16 @@ from mindroom.api import auth, config_lifecycle, frontend, homeassistant_integra
 from mindroom.api import sandbox_runner as sandbox_runner_api
 from mindroom.api import tools as tools_api
 from mindroom.api import workers as workers_api
+from mindroom.api.app_state import app_state as get_app_state
 from mindroom.api.auth_user import AuthSource, AuthUser
 from mindroom.api.credentials_target import RequestCredentialsTarget
+from mindroom.api.worker_responses import (
+    SandboxWorkerCleanupResponse,
+    SandboxWorkerListResponse,
+    serialize_sandbox_worker_response,
+)
 from mindroom.commands.config_commands import apply_config_change
-from mindroom.config.load_attempt import ConfigLoad
+from mindroom.config.load_attempt import ConfigLoad, load_config_attempt
 from mindroom.config.main import Config, dashboard_config_schema, iter_config_validation_messages
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import (
@@ -42,7 +52,9 @@ from mindroom.credentials.manager import (
     save_scoped_credentials,
 )
 from mindroom.custom_tools.homeassistant import HomeAssistantTools
-from mindroom.embeddings.embedder_health import capture_embedder_health_recorder
+from mindroom.database_runtime import clear_pinned_database_settings, pin_database_settings
+from mindroom.embeddings.health_state import capture_embedder_health_recorder
+from mindroom.event_journal.opening import _record_opened_event_journal
 from mindroom.knowledge_graph.store import record_knowledge_graph_failure
 from mindroom.matrix.decrypt_failure import e2ee_stats
 from mindroom.matrix.health import mark_matrix_sync_loop_started, mark_matrix_sync_success, reset_matrix_sync_health
@@ -63,6 +75,7 @@ from mindroom.workers.models import WorkerHandle, WorkerMaintenanceResult
 from mindroom.workers.runtime import idle_worker_cleanup_runs, worker_cleanup_interval_seconds
 from tests.api.conftest import (
     PLATFORM_SSO_SECRET,
+    api_snapshot,
     login_with_api_key,
     publish_api_payload,
     set_platform_auth,
@@ -73,6 +86,7 @@ from tests.api.conftest import (
     trusted_upstream_jwt_key,
     use_trusted_upstream_runtime,
 )
+from tests.desktop_roster_helpers import disconnect_test_computer, seed_desktop_document
 from tests.matrix_state_helpers import save_matrix_state
 from tests.oauth_test_utils import publish_oauth_credentials
 from tests.runtime_fakes import bind_test_embedded_runtime
@@ -83,11 +97,16 @@ TEST_WORKER_AUTH = "token"
 
 def test_worker_api_modules_share_response_dtos_and_serializer() -> None:
     """Primary and sandbox worker APIs should share the worker response contract."""
-    assert workers_api.SandboxWorkerListResponse is sandbox_runner_api.SandboxWorkerListResponse
-    assert workers_api.SandboxWorkerCleanupResponse is sandbox_runner_api.SandboxWorkerCleanupResponse
-    assert workers_api.serialize_sandbox_worker_response is sandbox_runner_api.serialize_sandbox_worker_response
+    for router in (sandbox_runner_api.router, workers_api.router):
+        response_models = {
+            route.name: route.response_model
+            for route in iter_route_contexts(router.routes)
+            if isinstance(route.original_route, APIRoute)
+        }
+        assert response_models["list_workers"] is SandboxWorkerListResponse
+        assert response_models["cleanup_idle_workers"] is SandboxWorkerCleanupResponse
 
-    serialized_worker = workers_api.serialize_sandbox_worker_response(
+    serialized_worker = serialize_sandbox_worker_response(
         WorkerHandle(
             worker_id="worker-1",
             worker_key="worker-key",
@@ -244,7 +263,7 @@ def test_init_supabase_auth_raises_when_auto_install_disabled(
         install_calls.append(extra_name)
         return False
 
-    monkeypatch.setattr(auth.importlib, "import_module", _missing_supabase)
+    monkeypatch.setattr(importlib, "import_module", _missing_supabase)
     monkeypatch.setattr(auth, "auto_install_enabled", lambda _runtime_paths: False)
     monkeypatch.setattr(tool_dependencies, "_auto_install_optional_extra", _auto_install)
 
@@ -267,7 +286,7 @@ def test_init_supabase_auth_raises_when_auto_install_fails(monkeypatch: pytest.M
         install_calls.append(extra_name)
         return False
 
-    monkeypatch.setattr(auth.importlib, "import_module", _missing_supabase)
+    monkeypatch.setattr(importlib, "import_module", _missing_supabase)
     monkeypatch.setattr(auth, "auto_install_enabled", lambda _runtime_paths: True)
     monkeypatch.setattr(tool_dependencies, "_auto_install_optional_extra", _auto_install)
 
@@ -305,7 +324,7 @@ def test_init_supabase_auth_retries_import_after_auto_install(
         install_calls.append(extra_name)
         return True
 
-    monkeypatch.setattr(auth.importlib, "import_module", import_module)
+    monkeypatch.setattr(importlib, "import_module", import_module)
     monkeypatch.setattr(tool_dependencies, "_auto_install_optional_extra", auto_install)
 
     supabase_auth = auth._init_supabase_auth(runtime_paths, _supabase_settings("https://supabase.test", "anon-key"))
@@ -341,7 +360,7 @@ async def test_validate_supabase_token_catches_supabase_auth_errors(
         assert module_name == "supabase_auth.errors"
         return SimpleNamespace(AuthError=_FakeAuthError)
 
-    monkeypatch.setattr(auth.importlib, "import_module", _fake_import_module)
+    monkeypatch.setattr(importlib, "import_module", _fake_import_module)
     auth_state = auth.ApiAuthState(
         runtime_paths=_runtime_paths(tmp_path),
         settings=auth._ApiAuthSettings(
@@ -394,7 +413,7 @@ async def test_supabase_bearer_check_skips_malformed_tokens_and_leaves_event_loo
     )
     api_app = FastAPI()
     main.initialize_api_app(api_app, runtime_paths)
-    config_lifecycle.app_state(api_app).api_auth_state = auth_state
+    get_app_state(api_app).api_auth_state = auth_state
     request = Request({"type": "http", "method": "GET", "path": "/api/config/load", "headers": [], "app": api_app})
 
     for malformed in ("x", "header.payload", "a.b.c.d", "a.b." + "c" * 16 * 1024):
@@ -436,9 +455,9 @@ def test_ensure_frontend_dist_dir_builds_repo_checkout(
     monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_SOURCE_DIR", frontend_source_dir)
     monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_DIST_DIR", frontend_dist_dir)
     monkeypatch.setattr(frontend_assets, "_FRONTEND_BUILD_ATTEMPTED", False)
-    monkeypatch.setattr(frontend_assets.shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None)
     monkeypatch.setattr(frontend_assets, "_installed_bun_version", lambda _bun: "1.4.3")
-    monkeypatch.setattr(frontend_assets.subprocess, "run", _fake_run)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
 
     assert frontend_assets.ensure_frontend_dist_dir(_runtime_paths(tmp_path)) == frontend_dist_dir
     assert commands == [
@@ -461,9 +480,9 @@ def test_ensure_frontend_dist_dir_names_the_bun_version_the_lockfile_needs(
     monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_SOURCE_DIR", frontend_source_dir)
     monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_DIST_DIR", frontend_source_dir / "dist")
     monkeypatch.setattr(frontend_assets, "_FRONTEND_BUILD_ATTEMPTED", False)
-    monkeypatch.setattr(frontend_assets.shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None)
     monkeypatch.setattr(frontend_assets, "_installed_bun_version", lambda _bun: "1.3.14")
-    monkeypatch.setattr(frontend_assets.subprocess, "run", lambda command, **_kwargs: commands.append(command))
+    monkeypatch.setattr(subprocess, "run", lambda command, **_kwargs: commands.append(command))
 
     with pytest.raises(RuntimeError, match=r"needs Bun 1\.4 or newer, but /usr/bin/bun is Bun 1\.3\.14"):
         frontend_assets.ensure_frontend_dist_dir(_runtime_paths(tmp_path))
@@ -483,7 +502,7 @@ def test_ensure_frontend_dist_dir_respects_disable_flag(
     monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_SOURCE_DIR", frontend_source_dir)
     monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_DIST_DIR", frontend_source_dir / "dist")
     monkeypatch.setattr(frontend_assets, "_FRONTEND_BUILD_ATTEMPTED", False)
-    monkeypatch.setattr(frontend_assets.shutil, "which", lambda _name: "/usr/bin/bun")
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/bun")
 
     assert (
         frontend_assets.ensure_frontend_dist_dir(
@@ -579,7 +598,7 @@ def test_unbinding_embedded_runtime_withdraws_script_capabilities(tmp_path: Path
         script_worker_keepalive=keepalive,
         agent_cli_registry=registry,
     )
-    state = config_lifecycle.app_state(fresh_app)
+    state = get_app_state(fresh_app)
     assert fresh_app.state.script_tool_broker is broker
     assert state.runtime.script_worker_keepalive is keepalive
     assert state.agent_cli_registry is registry
@@ -654,7 +673,7 @@ def test_load_config_into_app_discards_stale_results_after_runtime_swap(tmp_path
     )
     started = threading.Event()
     allow_finish = threading.Event()
-    original_load_attempt = config_lifecycle.load_config_attempt
+    original_load_attempt = load_config_attempt
 
     def _fake_load_attempt(runtime_paths: constants.RuntimePaths) -> ConfigLoad:
         if runtime_paths == first_runtime:
@@ -772,7 +791,7 @@ async def test_worker_cleanup_loop_uses_current_runtime_after_runtime_swap(
     main.initialize_api_app(main.app, first_runtime)
     monkeypatch.setattr(main, "worker_cleanup_interval_seconds", lambda _runtime_paths: 0.01)
     monkeypatch.setattr(main, "_cleanup_workers_once", _fake_cleanup)
-    monkeypatch.setattr(main.asyncio, "to_thread", _fake_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", _fake_to_thread)
 
     await main._worker_cleanup_loop(
         stop_event,
@@ -1273,6 +1292,37 @@ def test_load_config(test_client: TestClient) -> None:
     assert "agents" in config
     assert "models" in config
     assert "test_agent" in config["agents"]
+
+
+@pytest.mark.parametrize("section", ["event_journal", "session_storage"])
+def test_load_config_distinguishes_journal_moves_from_other_pending_restarts(
+    test_client: TestClient,
+    temp_config_file: Path,
+    section: str,
+) -> None:
+    """The aggregate flag stays compatible while the journal flag is specific to journal moves."""
+    before = api_snapshot(main.app)
+    assert before.runtime_config is not None
+    paths = before.runtime_paths
+    _record_opened_event_journal(before.runtime_config.event_journal, runtime_paths=paths)
+    pin_database_settings(before.runtime_config, paths)
+    try:
+        payload = before.runtime_config.authored_model_dump()
+        payload[section] = {"backend": "postgres"}
+        if section == "event_journal":
+            payload[section]["database_url"] = "postgresql://journal.invalid/moved"
+        temp_config_file.write_text(yaml.safe_dump(payload), encoding="utf-8")
+        assert config_lifecycle.load_config_into_app(paths, main.app).loaded
+
+        response = test_client.post("/api/config/load")
+
+        assert response.status_code == 200, response.text
+        assert response.headers[config_lifecycle.CONFIG_PENDING_RESTART_HEADER] == "true"
+        assert response.headers[config_lifecycle.CONFIG_JOURNAL_PENDING_RESTART_HEADER] == (
+            "true" if section == "event_journal" else "false"
+        )
+    finally:
+        clear_pinned_database_settings(paths)
 
 
 def test_get_personal_agents_lists_active_pending_and_removed_template_entries(
@@ -2154,6 +2204,45 @@ def test_get_tools_reports_requester_scoped_github_manual_fallback(test_client: 
     bob_tool = bob_response.json()["tools"][0]
     assert bob_tool["status"] == "requires_config"
     assert bob_tool["manual_auth_configured"] is False
+
+
+def test_get_tools_reports_desktop_available_only_for_a_ready_roster(test_client: TestClient) -> None:
+    """The authenticated requester's last disconnect and invalid rosters do not advertise Desktop as available."""
+    runtime_paths = use_trusted_upstream_runtime(main.app)
+    requester_id = "@alice:example.org"
+    config = _config_with_worker_scope(None, allowed_users=[requester_id])
+    manager = get_runtime_credentials_manager(runtime_paths)
+    scope = {"requester_id": requester_id, "agent_name": "general"}
+    roster = {
+        "v": 2,
+        "legacy_untargeted_ok": False,
+        "devices": [
+            {
+                "device_user_id": requester_id,
+                "device_id": "DESKTOP",
+                "device_ed25519": "desktop-test-key",
+                "pairing_ref": "desktop-ref",
+                "paired_at_ms": 1,
+                "updated_at_ms": 1,
+            },
+        ],
+    }
+    headers = trusted_upstream_headers(matrix_user_id=requester_id)
+
+    def desktop_status() -> str:
+        response = test_client.get("/api/tools/?agent_name=general", headers=headers)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status_authoritative"] is True
+        return next(tool["status"] for tool in body["tools"] if tool["name"] == "desktop")
+
+    with patch("mindroom.api.config_lifecycle.read_committed_runtime_config", return_value=(config, runtime_paths)):
+        seed_desktop_document(manager, roster, **scope)
+        assert desktop_status() == "available"
+        disconnect_test_computer(manager, **scope)
+        assert desktop_status() == "requires_config"
+        seed_desktop_document(manager, {**roster, "devices": [{}]}, **scope)
+        assert desktop_status() == "requires_config"
 
 
 def test_get_tools_reports_requester_scoped_github_oauth_for_unscoped_agent(test_client: TestClient) -> None:
@@ -3404,6 +3493,7 @@ def test_cors_exposes_config_generation_header_for_credentialed_origins(tmp_path
         config_lifecycle.CONFIG_GENERATION_HEADER,
         config_lifecycle.CONFIG_USES_INCLUDES_HEADER,
         config_lifecycle.CONFIG_PENDING_RESTART_HEADER,
+        config_lifecycle.CONFIG_JOURNAL_PENDING_RESTART_HEADER,
     }
 
 
@@ -3623,7 +3713,7 @@ def test_frontend_login_page_hint_matches_api_key_source(
     response = TestClient(main.app, base_url="http://localhost").get("/login?next=/agents")
 
     assert response.status_code == 200
-    auth_state = config_lifecycle.app_state(main.app).api_auth_state
+    auth_state = get_app_state(main.app).api_auth_state
     assert auth_state is not None
     assert (auth_state.settings.mindroom_api_key, auth_state.settings.mindroom_api_key_source) == (
         expected_key,
@@ -3648,7 +3738,7 @@ def test_frontend_login_page_falls_back_when_api_key_source_is_unavailable(api_k
     """When key source metadata is unavailable, the login hint should cover both locations without leaking paths."""
     assert isinstance(api_key_client.app, FastAPI)
     runtime_paths = main._app_runtime_paths(api_key_client.app)
-    config_lifecycle.app_state(api_key_client.app).api_auth_state = auth.ApiAuthState(
+    get_app_state(api_key_client.app).api_auth_state = auth.ApiAuthState(
         runtime_paths=runtime_paths,
         settings=auth._ApiAuthSettings(
             supabase_url=None,
@@ -3738,7 +3828,7 @@ def test_frontend_login_propagates_trusted_upstream_auth_misconfiguration(
 ) -> None:
     """Trusted-upstream setup errors should stay visible on frontend auth checks."""
     runtime_paths = main._app_runtime_paths(api_key_client.app)
-    config_lifecycle.app_state(api_key_client.app).api_auth_state = auth.ApiAuthState(
+    get_app_state(api_key_client.app).api_auth_state = auth.ApiAuthState(
         runtime_paths=runtime_paths,
         settings=auth._ApiAuthSettings(
             supabase_url=None,
@@ -3795,7 +3885,7 @@ def test_cookie_mutations_use_configured_public_origin(
     expected: int,
 ) -> None:
     """A configured origin overrides the request host and must fail closed when invalid."""
-    app_state = config_lifecycle.app_state(api_key_client.app)
+    app_state = get_app_state(api_key_client.app)
     auth_state = auth._app_auth_state(api_key_client.app, main._app_runtime_paths(api_key_client.app))
     app_state.api_auth_state = replace(auth_state, settings=replace(auth_state.settings, public_url=public_url))
     session = api_key_client.post("/api/auth/session", json={"api_key": "test-key"})
@@ -3867,7 +3957,7 @@ def test_standalone_session_rejects_a_rotated_key(
     login_with_api_key(api_key_client)
     assert api_key_client.post("/api/config/load").status_code == 200
     if rotate == "api_key":
-        app_state = config_lifecycle.app_state(api_key_client.app)
+        app_state = get_app_state(api_key_client.app)
         auth_state = auth._app_auth_state(api_key_client.app, main._app_runtime_paths(api_key_client.app))
         app_state.api_auth_state = replace(
             auth_state,
@@ -3880,7 +3970,7 @@ def test_standalone_session_rejects_a_rotated_key(
 
 def test_api_key_cookie_follows_https_public_url_behind_proxy(api_key_client: TestClient) -> None:
     """Behind a TLS-terminating proxy the HTTPS `MINDROOM_PUBLIC_URL`, not the proxied scheme, picks the prefixed name."""
-    app_state = config_lifecycle.app_state(api_key_client.app)
+    app_state = get_app_state(api_key_client.app)
     auth_state = auth._app_auth_state(api_key_client.app, main._app_runtime_paths(api_key_client.app))
     public_url = "https://public.example.org"
     app_state.api_auth_state = replace(auth_state, settings=replace(auth_state.settings, public_url=public_url))

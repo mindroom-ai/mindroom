@@ -7,18 +7,55 @@ from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING
 
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
-from mindroom.reply_lifecycle import WriteStage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from typing import Any
     from uuid import UUID
 
-    from mindroom.reply_lifecycle import Reply
+    from mindroom.reply_lifecycle import Reply, WriteStage
     from mindroom.turn_record import TurnRecord
 
     from .projection import ProjectedEvent
     from .replies import PostCommitEffect
+
+__all__ = [
+    "RUNTIME_SOURCE_KINDS",
+    "TURN_BACKED_KINDS",
+    "AdmissionFacts",
+    "AdmissionResult",
+    "ConversationCursor",
+    "ConversationPage",
+    "DeliveryAcknowledgement",
+    "DeliveryProjectionPendingError",
+    "DepartureSource",
+    "EventClass",
+    "EventKind",
+    "FinalAnswerEnqueue",
+    "HydrationCoverage",
+    "HydrationPolicy",
+    "InboundEvent",
+    "IngestionBatchAdmission",
+    "IngestionBatchIntegrityError",
+    "IngestionBatchSequenceError",
+    "IngestionBatchValidationError",
+    "IngestionConsumer",
+    "IngestionConsumerBindingError",
+    "IngestionRecordAdmission",
+    "IngestionRecordDisposition",
+    "JournalEvent",
+    "MatrixDelivery",
+    "PendingPage",
+    "PermanentDeliveryFailure",
+    "RefreshRequest",
+    "ReplyRowFacts",
+    "ResponseRecoveryState",
+    "RoomMembershipPosition",
+    "RoomPage",
+    "SemanticConsumer",
+    "UnreadableMatrixDelivery",
+    "VisibleMessage",
+]
 
 
 class IngestionConsumerBindingError(RuntimeError):
@@ -151,10 +188,6 @@ class DeliveryProjectionPendingError(RuntimeError):
         """Record which room is blocked, when known."""
         super().__init__(message)
         self.room_id = room_id
-
-
-# The delivery points that must survive a crash: one durable write's stage, as the reply rules name it.
-DeliveryStage = WriteStage
 
 
 class DepartureSource(StrEnum):
@@ -293,6 +326,7 @@ class VisibleMessage:
     revision_event_id: str
     revision_ts: int
     content: Mapping[str, object]
+    event_type: str = "m.room.message"
 
 
 class HydrationPolicy(IntEnum):
@@ -437,7 +471,7 @@ class MatrixDelivery:
     """One claimed, immutable Matrix delivery."""
 
     delivery_id: str
-    stage: DeliveryStage
+    stage: WriteStage
     room_id: str
     membership_epoch: int
     thread_id: str | None
@@ -500,7 +534,7 @@ class UnreadableMatrixDelivery:
     """Durable delivery debt whose frozen payload cannot be decoded."""
 
     delivery_id: str
-    stage: DeliveryStage
+    stage: WriteStage
     room_id: str
     created_at_ns: int
     error: str

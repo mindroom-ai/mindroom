@@ -35,20 +35,20 @@ from mindroom.message_target import MessageTarget
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.runtime_fixture_helpers import (
     FakeRelationStore,
     bind_runtime_paths,
-    event_serving_client,
     make_conversation_reader_mock,
     make_relation_lookup,
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.support.delivery import event_serving_client
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.event_journal import RelationView
+    from mindroom.event_journal.views import RelationView
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 _THREAD_REPLY_CONTENT = {

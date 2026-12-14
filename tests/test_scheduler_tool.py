@@ -13,17 +13,17 @@ import nio
 import pytest
 
 import mindroom.tools  # noqa: F401
-from mindroom.agents import AgentBuild, create_agent
+from mindroom.agents import create_agent
 from mindroom.approval.manager import ApprovalManager
-from mindroom.authorization import ensure_room_membership_synced
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.custom_tools.scheduler import SchedulerTools
-from mindroom.event_journal import ScheduledCall, ScheduledCallClaim
-from mindroom.hooks import HookBindings
+from mindroom.event_journal.scheduled_approvals import ScheduledCall, ScheduledCallClaim
+from mindroom.hooks.context import HookBindings
+from mindroom.matrix.room_membership import ensure_room_membership_synced
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.errors import ScheduledTaskNotFoundError, SchedulingError
 from mindroom.scheduling.tasks import _extract_mentioned_agents_from_text
@@ -41,24 +41,25 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.fakes.scripted_model import ScriptedModel
+from tests.identity_helpers import entity_ids
+from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    install_model_providers,
     make_conversation_reader_mock,
     make_matrix_client_mock,
     make_relation_lookup,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.fakes.scripted_model import ScriptedModel
-from tests.identity_helpers import entity_ids
-from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
+from tests.support.turn_mocks import install_model_providers
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_cli_standard_mode import _call_and_wait, _helper_runtime, _respond, _tool_outputs
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from mindroom.agent_cli.session import TurnToolRegistry
+    from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.models import ToolDeferMode
 
 
@@ -799,10 +800,10 @@ async def test_hidden_scheduler_cannot_request_approval_without_a_runner(
                         {"scheduler": {"defer": "code_mode"}},
                         "calculator",
                         {"sleep": {"defer": "code_mode"}},
-                        {"filesystem": {"defer": "code_mode"}},
+                        {"python_sandbox": {"defer": "code_mode"}},
                     ],
                     include_default_tools=False,
-                    worker_tools=["calculator", "filesystem"],
+                    worker_tools=["calculator", "python_sandbox"],
                     worker_scope="user_agent",
                 ),
             },

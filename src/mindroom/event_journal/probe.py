@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pathlib import Path
 
+__all__ = ["probe_postgres_generation", "probe_sqlite_generation"]
+
 _IDENTITY_TABLE = "journal_identity"
 _GENERATION_QUERY = f"SELECT generation FROM {_IDENTITY_TABLE}"  # noqa: S608 - a module constant, not input
 

@@ -12,7 +12,7 @@ from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope, team_ai_pol
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
-from mindroom.hooks import HookBindings
+from mindroom.hooks.context import HookBindings
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext
@@ -24,7 +24,7 @@ from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.worker_routing import resolve_worker_target
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path

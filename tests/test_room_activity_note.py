@@ -19,14 +19,14 @@ from mindroom.config.room_activity import AgentRoomActivityConfig, RoomActivityC
 from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.messages import stable_serialize
 from mindroom.matrix.conversation_reads import ConversationReader
-from mindroom.memory import MemoryPromptParts
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.room_activity.note import (
     _room_activity_note,
     room_activity_context_message,
 )
-from tests.conftest import make_turn_context, make_visible_message
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.history_helpers import _make_config
+from tests.support.turn_mocks import make_turn_context, make_visible_message
 from tests.test_event_journal_store import OTHER_ROOM, ROOM, admit, summary_notice, text
 
 if TYPE_CHECKING:
@@ -38,8 +38,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.models import ToolDeferMode
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import EventJournalStore
-    from mindroom.event_journal.store import PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage

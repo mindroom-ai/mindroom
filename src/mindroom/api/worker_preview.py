@@ -45,6 +45,8 @@ if TYPE_CHECKING:
     from starlette.requests import HTTPConnection
     from starlette.types import Receive, Scope, Send
 
+__all__ = ["listening_ports", "relay", "relay_socket", "relay_socket_to_service", "relay_to_service", "router"]
+
 router = APIRouter(prefix="/api/sandbox-runner", tags=["sandbox-runner"])
 
 # Marks the runner's own refusals, so a caller tells them from an app's answers.

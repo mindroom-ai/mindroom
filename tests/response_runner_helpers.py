@@ -3,43 +3,39 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from unittest.mock import AsyncMock
 
 from mindroom.cancellation import classify_cancel_source
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.final_delivery import Cancelled, Completed, FinalDeliveryOutcome, StreamTransportOutcome
-from mindroom.hooks import MessageEnvelope
+from mindroom.final_delivery import Cancelled, Completed, FinalDeliveryOutcome
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.llm.runs import RunStatus
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import SpanOutcome
+from mindroom.reply_presentation import Segment
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
+from mindroom.streaming import StreamCompletion
 from mindroom.tool_system.events import FailedReply
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import _handled_response_event_id, make_test_agent_bot
 from tests.bot_helpers import _noop_typing_indicator as _noop_typing  # noqa: F401
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    install_runtime_journal_support,
-    make_matrix_client_mock,
-    message_origin,
-    test_runtime_paths,
-    wrap_extracted_collaborators,
-)
 from tests.response_attempt_helpers import install_direct_response_admission
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.turn_deps import install_runtime_journal_support, wrap_extracted_collaborators
+from tests.support.turn_inputs import message_origin
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import EventJournalStore
-    from mindroom.final_delivery import _VisibleBodyState
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.response_runner import ResponseRunner
@@ -158,19 +154,18 @@ def failed_answer(text: str) -> Callable[..., AsyncIterator[FailedReply]]:
     return stream
 
 
-def stream_transport(
+def stream_completion(
     event_id: str | None = "$stream",
     body: str = "streamed body",
     *,
-    visible_body_state: _VisibleBodyState = "visible_body",
-    failed: bool = False,
-) -> StreamTransportOutcome:
+    visible_body_state: Literal["none", "placeholder_only", "visible_body"] = "visible_body",
+) -> StreamCompletion:
     """Return what a stream that ran to its end left in Matrix: its last event and the body it showed."""
-    return StreamTransportOutcome(
-        last_physical_stream_event_id=event_id,
-        rendered_body=body,
-        visible_body_state=visible_body_state,
-        failed=failed,
+    return StreamCompletion(
+        span=Segment(kind="answer", text=body if visible_body_state == "visible_body" else ""),
+        event_id=event_id,
+        acknowledged_body=body,
+        acknowledged_visible_state=visible_body_state,
     )
 
 

@@ -7,7 +7,7 @@ import json
 import random
 import re
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -16,12 +16,14 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from mindroom import redaction
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.egress_broker.env import broker_execution_env
 from mindroom.egress_broker.tokens import TokenSigner, WorkerClaims
 from mindroom.redaction import (
     REDACTED,
     REDACTION_FAILED,
     redact_config_text,
+    redact_document_text,
     redact_log_event,
     redact_sensitive_data,
     redact_sensitive_text,
@@ -255,6 +257,15 @@ def test_printed_proxy_settings_hide_the_token_in_the_proxy_user_name() -> None:
     assert "HTTPS_PROXY=http://***@broker:8768" in redacted
 
 
+def test_issued_token_redaction_masks_a_broker_token_embedded_in_text() -> None:
+    """A tool can reveal an issued token without a label or whitespace before it."""
+    token = _minted_broker_token()
+    text = f"mrb1.example.com diagnostic: value=T{token}."
+    expected = f"mrb1.example.com diagnostic: value=T{REDACTED}."
+    assert redact_sensitive_text(text) == expected
+    assert redaction.redact_issued_tokens(text) == expected
+
+
 @pytest.mark.parametrize("name", ["mrb1.example.com", "mrb1.tar.gz", "mrb1.2.3"])
 def test_dotted_names_that_start_like_a_broker_token_stay_visible(name: str) -> None:
     """Only the broker's real token shape is hidden, not a host, file, or version that starts with `mrb1.`."""
@@ -374,17 +385,24 @@ def test_redact_sensitive_data_tolerates_malformed_ipv6_url() -> None:
     assert "http://[" in message
 
 
-def test_redact_sensitive_text_fails_closed_when_internal_redaction_raises(
+def test_text_redaction_fails_closed_when_internal_redaction_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A redaction bug must suppress output instead of escaping into application code."""
 
-    def raise_redaction_error(_value: str) -> str:
+    def raise_redaction_error(_value: str, **_kwargs: object) -> str:
         raise RuntimeError
 
     monkeypatch.setattr(redaction, "_redact_secret_assignments", raise_redaction_error)
 
     assert redact_sensitive_text("password=hunter2") == REDACTION_FAILED
+    assert redact_document_text("password=hunter2") == (REDACTION_FAILED, True)
+
+
+def test_document_without_assignments_still_redacts_other_secret_forms() -> None:
+    """Plain prose skips the assignment scan without skipping other redaction."""
+    assert redact_document_text("Ordinary prose") == ("Ordinary prose", False)
+    assert redact_document_text("Bearer abcdefghIJKLmnop") == (f"Bearer {REDACTED}", False)
 
 
 def test_redact_log_event_fails_closed_when_structured_redaction_raises(
@@ -710,6 +728,296 @@ def test_redact_sensitive_text_fails_closed_on_oversized_unbounded_input() -> No
     value = "ordinary diagnostic text " * 100_000
 
     assert redact_sensitive_text(value) == REDACTION_FAILED
+
+
+def test_document_redaction_has_a_separate_input_limit() -> None:
+    """Only bounded document callers can scan text beyond the ordinary redaction limit."""
+    value = "A plain line.\n".ljust(REDACTION_MAX_TEXT_INPUT_CHARS + 1, "x")
+    at_text_limit = value[:-1]
+    assert redact_sensitive_text(at_text_limit) == redact_config_text(at_text_limit) == at_text_limit
+    assert redact_sensitive_text(value) == redact_config_text(value) == REDACTION_FAILED
+    assert redact_document_text(value) == (value, False)
+    assert redact_document_text(value, max_input_chars=len(value)) == (value, False)
+    assert redact_document_text(value, max_input_chars=len(value) - 1) == (REDACTION_FAILED, True)
+    assert redact_document_text("", max_input_chars=-1) == (REDACTION_FAILED, True)
+
+
+def test_document_redaction_does_not_confuse_literal_failure_marker_with_an_error() -> None:
+    """The failure flag describes the operation, not the output text."""
+    assert redact_document_text(REDACTION_FAILED) == (REDACTION_FAILED, False)
+
+
+@pytest.mark.parametrize("header", ["|-", ">2+", "|+2 # folded value", "&example !!str >-"])
+def test_document_redaction_withholds_yaml_block_scalars_under_sensitive_keys(header: str) -> None:
+    """Without a reliable document boundary, withhold the scalar and flag missing evidence."""
+    body = "\r\n  example value\r\nother: trailing text\r\n"
+    text = f'  "password": {header}{body}'
+    assert redact_document_text(text) == (f'  "password": {REDACTED}', True)
+    legacy = text if header.startswith("&") else f'  "password": {REDACTED}{body}'
+    assert redact_sensitive_text(text) == redact_config_text(text) == legacy
+
+
+@pytest.mark.parametrize(
+    ("text", "prefix", "suffix"),
+    [
+        ("password: !mysecret\nnext: ok", "password: ", "\nnext: ok"),
+        ("password: !first&second", "password: ", ""),
+        ("password: !first&second\r\nnext: ok", "password: ", "\r\nnext: ok"),
+        ('  password: !tag\r  "next": ok', "  password: ", '\r  "next": ok'),
+        ("password: !tag\r\n", "password: ", "\r\n"),
+        ("```yaml\npassword: !tag\n```  \nKeep", "```yaml\npassword: ", "\n```  \nKeep"),
+        ('{"password":!mysecret}', '{"password":', "}"),
+        ('{"password":&a "secret"}', '{"password":', "}"),
+        ('{"password":!str "secret"}', '{"password":', "}"),
+        ('password: &shared "secret"\nnext: ok', "password: ", "\nnext: ok"),
+        ("password: &a 'secret'", "password: ", ""),
+        ('{password: &a !str "sec\\"ret" \t, next: ok}', "{password: ", " \t, next: ok}"),
+        ('password: !str &a "secret" \t# comment\nnext: ok', "password: ", " \t# comment\nnext: ok"),
+        ('password: !!str "secret" # note\u2028next: ok', "password: ", " # note\u2028next: ok"),
+        ("password:#not-a-comment\nnext: ok", "password:", "\nnext: ok"),
+        ("password= # not YAML\nnext: ok", "password= ", "\nnext: ok"),
+    ],
+)
+def test_document_redaction_preserves_the_suffix_after_a_complete_value(text: str, prefix: str, suffix: str) -> None:
+    """A complete mask neither leaks token punctuation nor consumes following document text."""
+    assert redact_document_text(text) == (prefix + REDACTED + suffix, False)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "tail"),
+    [
+        ("password: ", "# comment\n  |-\n  secret\nnext: ok"),
+        ("password: ", "&a # comment\n  secret\nnext: ok"),
+        ("password: ", "&shared\n  |-\n    secret\nnext: ok"),
+        ("password: ", "&a   \n  secret"),
+        ("password: ", "!str \r\n  |-\r\n    secret\r\nnext: ok"),
+        ("password: ", "&a !str\n  secret\nnext: ok"),
+        ("password: ", "!str\n\nnext: ok"),
+        ("password: ", "!tag # note\nnext: ok"),
+        ("password: ", "!tag\n--- # next document\nKeep"),
+        ("password: ", "!tag\n...\nKeep"),
+        ("password: ", '&shared "secret"\x85next: ok'),
+        ('{"password":', "!tag}\u2028hunter2"),
+        ("notes\u2028password: ", "!tag\nnext: ok"),
+        ("password: ", "!str\nsecret\nnext: ok"),
+        ("password: ", "!str\n- secret\nnext: ok"),
+        ("password: ", "!str\n-"),
+        ("  password: ", "!tag\n    child: secret\nnext: ok"),
+        ("\tpassword: ", "!tag\nnext: ok"),
+        ("  password: ", "!tag\n\tnext: ok"),
+        ("  password: ", "!tag\n    ```\nnext: ok"),
+        ("  password: ", "!tag\n  ~~~yaml\nnext: ok"),
+        ("  password: ", "!tag\n  ~~~\nKeep"),
+        ("  password: ", "!tag\n  ---not-a-marker\nnext: ok"),
+        ("{\n  password: ", "!tag\n  ---\n  secret}\nnext: ok"),
+        ("{\n  password: ", "!tag\n  ...\n  secret}\nnext: ok"),
+        ("{\n  password: ", "!tag\n  ~~~\n  secret}\nnext: ok"),
+        ("{\n  password: ", "!!str\n~~~\n  example-value\n}"),
+        ("````yaml\n{\npassword: ", "!str\n``\nsecret}"),
+        pytest.param(
+            "notes: |\n  ~~~yaml\npassword: ",
+            "!!str\n  ~~~\n  example-value\nnext: ok",
+            id="block-scalar-fence",
+        ),
+        pytest.param(
+            "```yaml\nouter: {\n  note: 'ok',\n  password: ",
+            "!!str\n  first\n  ```\n  example-value\n}\n```",
+            id="fence-shaped-line-in-flow-scalar",
+        ),
+        pytest.param(
+            "notes: |\n  ```yaml\n  Example: 'tis just text\nservice: {\n  note: 'ok',\n  password: ",
+            "!!str\n  ~~~\n  example-value\n}",
+            id="untracked-fence-after-block-scalar-apostrophe",
+        ),
+        pytest.param(
+            "~~~yaml: |\n  Example: 'tis just text\nservice: {\n  note: 'ok',\n  password: ",
+            "!!str\n  # a YAML comment\n~~~\n  example-value\n}",
+            id="tilde-prefixed-yaml-key-is-not-a-fence",
+        ),
+        ("~~~yaml\npassword: ", "!tag\n~~~~\nKeep"),
+        ("~~~yaml\n{password: ", "!tag\n~~~~\nKeep"),
+        ("~~~yaml\n{\npassword: ", "!str\n\t~~~\nsecret}"),
+        ("{\npassword: ", "!!str\nsecret}"),
+        ("{password: ", "!str\r\n# comment\r\nsecret}"),
+        ("[{password: ", "&a }, {next: ok}]"),
+        ('{"password":', "!str &a }"),
+        ('"password": ', "!tag}secret"),
+        ("password: ", "!<unsupported&secret>\nnext: ok"),
+        ("password: ", "!unsupported%tag\nnext: ok"),
+        ("password: ", "&a first\n \t\n  second\nnext: ok"),
+        ("password: ", "&a it's a secret"),
+        ("password: ", "!mysecret word"),
+        ("{password: ", '&a first, token: "before\nafter", next: ok}'),
+        ("password: ", '&a "unclosed\nnext: ok'),
+        ("password: ", '&a "before\\\nafter"\nnext: ok'),
+        ("password: ", "&a 'before\u2028after'\nnext: ok"),
+        ("password: ", "&a 'it''s secret'\nnext: ok"),
+        ("password: ", '&a "secret" trailing text\nnext: ok'),
+        ("password: ", "&a [secret]\nnext: ok"),
+        ("password: ", "!str {\n  secret\n}\nnext: ok"),
+        ("password: ", "!str *alias\nnext: ok"),
+        ("password: ", '&a &b "secret"\nnext: ok'),
+        ("password: ", '!a !b "secret"\nnext: ok'),
+        ("password: ", '!str &a &b "secret"\nnext: ok'),
+        ("password: ", "&a \t"),
+        ("password: ", "!str \t"),
+    ],
+)
+def test_document_redaction_withholds_ambiguous_yaml_values(prefix: str, tail: str) -> None:
+    """If a decorated value has no definite end, mask everything from its first property onwards."""
+    assert redact_document_text(prefix + tail) == (prefix + REDACTED, True)
+
+
+@pytest.mark.parametrize("line_separator", ["\x85", "\u2028", "\u2029"], ids=["nel", "ls", "ps"])
+@pytest.mark.parametrize("tag", ["!!str", "!!str # note"], ids=["tag", "comment"])
+def test_non_ascii_yaml_line_separators_do_not_end_a_tag_or_comment(line_separator: str, tag: str) -> None:
+    """Never trust a YAML 1.1 line break where a YAML 1.2 reader might see continuation text."""
+    text = f"password: {tag}{line_separator}next: ok\n  hunter2"
+    assert redact_document_text(text) == (f"password: {REDACTED}", True)
+
+
+@pytest.mark.parametrize(
+    ("text", "suffix", "incomplete"),
+    [
+        ("{password: &a 'foo\\', token: 'bar'}", f", token: '{REDACTED}'}}", False),
+        ('{password: &a "secret", token: "before\nafter"}', f', token: "{REDACTED}', True),
+        ("{password: &a 'foo\\', token: 'a\nb'}", f", token: '{REDACTED}", True),
+    ],
+)
+def test_document_redaction_resumes_after_a_decorated_value(text: str, suffix: str, *, incomplete: bool) -> None:
+    """A closed decorated quote does not stop the scan for subsequent assignments."""
+    assert redact_document_text(text) == ("{password: " + REDACTED + suffix, incomplete)
+
+
+@pytest.mark.parametrize(
+    ("unit", "masked_unit"),
+    [
+        pytest.param("password=&a&", "password=&a&", id="query"),
+        pytest.param('password: &a "x"\n\n', f"password: {REDACTED}\n\n", id="inline-yaml"),
+        pytest.param("password: !x\nnext: ok\n", f"password: {REDACTED}\nnext: ok\n", id="tag-like"),
+    ],
+)
+def test_document_redaction_stays_linear_over_many_anchor_like_values(unit: str, masked_unit: str) -> None:
+    """YAML lookahead must not rescan the same suffix per assignment."""
+    count = 256_000 // len(unit)
+    with cpu_budget(0.5):
+        redacted = redact_document_text(f"{unit * count}\nnext: ok\npassword=example")
+
+    assert redacted == (f"{masked_unit * count}\nnext: ok\npassword={REDACTED}", False)
+
+
+def test_document_redaction_does_not_scan_tags_in_a_trailing_comment() -> None:
+    """A comment after a bare tag withholds the suffix without trying to classify its contents."""
+    text = "password: !tag # " * 12_000 + "\n" + "`" * 120_000
+    with cpu_budget(0.5):
+        assert redact_document_text(text) == (f"password: {REDACTED}", True)
+
+
+def test_document_redaction_stays_linear_when_an_ambiguous_value_extends_to_eof() -> None:
+    """A long unsupported decorated scalar stops the assignment scan at its first EOF mask."""
+    text = "password: &" + "a" * 255_000 + " secret, token=secret"
+    with cpu_budget(0.5):
+        assert redact_document_text(text) == (f"password: {REDACTED}", True)
+
+
+@pytest.mark.parametrize(
+    ("before_boundary", "after_boundary", "expected", "incomplete"),
+    [
+        pytest.param(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "synthetic-secret\n-----END PRIVATE KEY-----\nLast rule.\n",
+            f"{REDACTED}\nLast rule.\n",
+            False,
+            id="closed-pem",
+        ),
+        pytest.param(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "synthetic-secret\nLast rule.\n",
+            REDACTED,
+            True,
+            id="unclosed-pem",
+        ),
+        pytest.param(
+            "curl -u \\\n",
+            " admin:synthetic-secret https://example.test\nLast rule.\n",
+            f"curl -u \\\n admin:{REDACTED} https://example.test\nLast rule.\n",
+            False,
+            id="continued-curl",
+        ),
+        pytest.param(
+            'echo "password:" \\\r\n',
+            " synthetic-secret > config\nLast rule.\n",
+            f'echo "password:" \\\r\n {REDACTED} > config\nLast rule.\n',
+            False,
+            id="continued-echo",
+        ),
+        pytest.param(
+            'password="first\\\n',
+            'synthetic-secret"\nLast rule.\n',
+            f'password="{REDACTED}"\nLast rule.\n',
+            False,
+            id="continued-assignment",
+        ),
+        pytest.param(
+            'password="',
+            "synthetic-secret\nLast rule.\n",
+            f'password="{REDACTED}',
+            True,
+            id="unclosed-assignment",
+        ),
+        pytest.param(
+            "password=",
+            "synthetic-secret",
+            f"password={REDACTED}",
+            False,
+            id="single-line-assignment-at-eof",
+        ),
+        pytest.param(
+            "When asked for a password:\n",
+            "\nLast rule.\n",
+            f"When asked for a password:\n\n{REDACTED}",
+            True,
+            id="blank-line-after-heading",
+        ),
+        pytest.param(
+            "Authorization\n\n",
+            "Bearer synthetic-secret\nLast rule.\n",
+            f"Authorization\n\nBearer {REDACTED}\nLast rule.\n",
+            False,
+            id="labeled-bearer",
+        ),
+        pytest.param(
+            "invalid API key provided:\n",
+            "synthetic-secret\nLast rule.\n",
+            f"invalid API key provided:\n{REDACTED}\nLast rule.\n",
+            False,
+            id="labeled-api-key",
+        ),
+        pytest.param(
+            "https://admin:",
+            "x" * REDACTION_MAX_TEXT_INPUT_CHARS + "@example.test\nLast rule.\n",
+            "https://***@example.test\nLast rule.\n",
+            False,
+            id="long-url",
+        ),
+        pytest.param(
+            'ssh testbox "export PASSWORD=',
+            'example"\nLast rule.\n',
+            f'ssh testbox "export PASSWORD={REDACTED}"\nLast rule.\n',
+            False,
+            id="ssh-command",
+        ),
+    ],
+)
+def test_document_redaction_keeps_credential_context_across_the_text_limit(
+    before_boundary: str,
+    after_boundary: str,
+    expected: str,
+    incomplete: bool,
+) -> None:
+    """Scan the whole document without treating 64 KiB as an end-of-input boundary."""
+    prefix = "Earlier rule.\n".ljust(REDACTION_MAX_TEXT_INPUT_CHARS - len(before_boundary) - 1) + "\n"
+    assert redact_document_text(prefix + before_boundary + after_boundary) == (prefix + expected, incomplete)
 
 
 @pytest.mark.parametrize(
@@ -1259,7 +1567,7 @@ def test_repeated_log_events_normalize_each_key_only_once(monkeypatch: pytest.Mo
 def test_ordinary_mapping_keys_skip_dataclass_inspection(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ordinary log keys must not pay for structured-object introspection."""
     inspected_strings = 0
-    original = redaction.is_dataclass
+    original = is_dataclass
 
     def counting_is_dataclass(value: object) -> bool:
         nonlocal inspected_strings
@@ -1975,3 +2283,136 @@ def test_the_log_redactor_hides_a_url_the_parser_rejects_whole() -> None:
     redacted = redact_log_event(None, "warning", {"event": "git_failed", "url": url, "error": f"cannot reach '{url}'"})
 
     assert redacted == {"event": "git_failed", "url": "***", "error": "cannot reach '***'"}
+
+
+def _legacy_secret_assignments(value: str, *, document: bool) -> tuple[str, bool]:
+    """Run the original scanner, which visits every assignment prefix."""
+    if ":" not in value and "=" not in value:
+        return value, False
+    spans: list[tuple[int, int]] = []
+    incomplete = False
+    literal_terminator = redaction._forward_match_start(redaction._ASSIGNMENT_VALUE_TERMINATOR_PATTERN, value)
+    next_assignment = redaction._forward_match_start(redaction._NEXT_ASSIGNMENT_PATTERN, value)
+
+    def unquoted_value_end(value_start: int) -> int:
+        return min(literal_terminator(value_start), next_assignment(value_start))
+
+    search_start = 0
+    while prefix_match := redaction._ASSIGNMENT_PREFIX_PATTERN.search(value, search_start):
+        search_start = prefix_match.end()
+        classification = redaction._classify_key(prefix_match.group("key"))
+        if not classification.is_secret:
+            continue
+        key_quote, key_close = prefix_match.group("open", "close")
+        if (
+            document
+            and prefix_match.group("sep") == ":"
+            and search_start < len(value)
+            and (value[search_start - 1] in " \t" or key_close)
+            and (value[search_start] in "&!#" or redaction._YAML_BLOCK_SCALAR_INDICATOR.match(value, search_start))
+        ):
+            value_start, end, search_start = redaction._yaml_decorated_span(
+                value,
+                search_start,
+                prefix_match.start(),
+                quoted_key=bool(key_quote) and key_quote == key_close,
+            )
+            value_end = len(value) if end is None else end
+        else:
+            value_span = redaction._assignment_value_span(
+                value,
+                search_start,
+                key_quote="" if key_close else key_quote,
+                unquoted_value_end=unquoted_value_end,
+            )
+            if value_span is None:
+                continue
+            value_start, end, search_start = value_span
+            value_end = len(value) if end is None else end
+            if (
+                classification.normalized == "authorization"
+                and value_end - value_start <= len(f"bearer {REDACTED}")
+                and value[value_start:value_end].lower() in {"basic", "bearer", f"bearer {REDACTED}"}
+            ) or (
+                classification.normalized == "id_token"
+                and redaction._ID_TOKEN_PERMISSION_PATTERN.match(value, value_start, value_end)
+            ):
+                # A value that is not a credential may still hold later assignments, as the rest of a text does.
+                search_start = value_start
+                continue
+        spans.append((value_start, value_end))
+        incomplete |= end is None
+
+    return redaction._replace_spans_with_redaction(value, spans), incomplete
+
+
+def test_key_chars_match_assignment_regex_across_unicode() -> None:
+    """The pre-scan must expand exactly the same key runs as the prefix regex."""
+    pattern = re.compile(r"[A-Za-z0-9_.-]", re.IGNORECASE)
+    assert frozenset(ch for ch in map(chr, range(0x110000)) if pattern.fullmatch(ch)) == redaction._KEY_CHARS
+
+
+def test_core_initials_exclude_all_separators() -> None:
+    """A start character must not also allow repeated scanning of the same separator run."""
+    initials = re.match(r"\[([^\]]+)\]", redaction._SECRET_KEY_CORE_RE.pattern)
+    assert initials is not None
+    assert set(initials[1]).isdisjoint("_.-\u0131\u017f")
+
+
+@pytest.mark.parametrize(("separator", "assignment"), [("\u017f", "secret=1"), ("\u0131", "id_token=1")])
+@pytest.mark.parametrize("document", [False, True])
+def test_assignment_prescan_stays_linear_over_unicode_separator_runs(
+    separator: str,
+    assignment: str,
+    document: bool,
+) -> None:
+    """Long separator runs stay cheap, including when the run is part of a real key."""
+    value = separator * 20_000 + "="
+    with cpu_budget(0.25):
+        assert redaction._redact_secret_assignments(value, document=document) == (value, False)
+    value = separator * 50 + assignment
+    assert redaction._redact_secret_assignments(value, document=document) == _legacy_secret_assignments(
+        value,
+        document=document,
+    )
+
+
+@pytest.mark.parametrize("document", [False, True])
+def test_secret_assignment_prescan_matches_legacy_oracle(document: bool) -> None:
+    """Skip only prefixes the old scanner cannot redact, preserving its quote, value, and EOF behavior."""
+    tricky = (
+        '""token=1',
+        'a"token=1',
+        'foo:"token=1',
+        'a":"token=1',
+        'secret="a"token=1',
+        'password=""token=1',
+        "p_a_s_s_w_o_r_d=x",
+        "apiKey=x",
+        "pa\u017fssword=x",
+        "pa\u0131ssword=x",
+        "ap\u0130key=x",
+        "ap\u0131\u0130key=x",
+        "api_\u212aey=x",
+        'authorization: bearer "secret=1"',
+        "id_token: write",
+        'password: &anchor !str "x"\npublic: ok',
+        '"secret": !tag &name "x"',
+        "secret: |+\n  x\npublic: ok",
+        "password:\n",
+        "foo: token==1",
+    )
+    rng = random.Random(5081)  # noqa: S311 - reproducible differential cases
+    noise = ('"', "'", "@", "z", "_", ".", "=", ":", "\n", "\u2028", "\ud800", " 😀 ", " ", "\t")
+    keys = (*sorted(redaction._SECRET_KEYS), "key", "tokenizer", "name")
+    inputs = [*tricky, json.dumps({f"field_{i}": i for i in range(4000)} | {"secret": "x"}, separators=(",", ":"))]
+    inputs.extend("".join(rng.choices((*tricky, *noise, *keys), k=rng.randrange(15))) for _ in range(3000))
+    for _ in range(1000):
+        # Insert both ordinary and Unicode separators into keys; also sample arbitrary Unicode on either side.
+        key = "".join(ch + rng.choice(("", "", "", "-", ".", "_", "\u0131", "\u017f")) for ch in rng.choice(keys))
+        inputs.append(f'{chr(rng.randrange(0x110000))}"{key}: x{chr(rng.randrange(0x110000))}')
+    for value in inputs:
+        assert redaction._redact_secret_assignments(value, document=document) == _legacy_secret_assignments(
+            value,
+            document=document,
+        ), ascii(value)

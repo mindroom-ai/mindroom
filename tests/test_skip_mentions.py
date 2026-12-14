@@ -24,27 +24,23 @@ from mindroom.delivery_gateway import (
     StreamingDeliveryRequest,
 )
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
-from mindroom.hooks import MessageEnvelope, ResponseDraft
+from mindroom.hooks.context import MessageEnvelope, ResponseDraft
 from mindroom.logging_config import get_logger, setup_logging
+from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.response_sources import ResponseSources
 from mindroom.thread_utils import analyze_message_mentions, history_mentioned_user_ids
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import (
-    TEST_PASSWORD,
-    bind_runtime_paths,
-    delivered_matrix_side_effect,
-    ignore_final_delivery_handoff,
-    make_outbox_mock,
-    message_origin,
-    runtime_paths_for,
-    sync_bot_runtime_state,
-    test_runtime_paths,
-)
 from tests.identity_helpers import entity_ids
 from tests.reply_span_helpers import reply_span
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.common import TEST_PASSWORD
+from tests.support.delivery import delivered_matrix_side_effect
+from tests.support.outbox import ignore_final_delivery_handoff, make_outbox_mock
+from tests.support.turn_deps import sync_bot_runtime_state
+from tests.support.turn_inputs import message_origin
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -52,7 +48,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.reply_scope import SpanHandle
 
 
@@ -487,10 +483,10 @@ async def test_delivery_gateway_edit_text_skips_dead_room_mode_relation(tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("existing_event_id", "gateway_helper", "helper_result", "expected_event_id", "expected_delivery_kind"),
+    ("existing_event_id", "gateway_helper", "expected_event_id", "expected_delivery_kind"),
     [
-        pytest.param(None, "send_text", "$response", "$response", "sent", id="new_message"),
-        pytest.param("$existing", "edit_text", True, "$existing", "edited", id="existing_message"),
+        pytest.param(None, "_send_content", "$response", "sent", id="new_message"),
+        pytest.param("$existing", "_edit_content", "$existing", "edited", id="existing_message"),
     ],
 )
 async def test_delivery_gateway_deliver_final_routes_through_the_gateway_helper(
@@ -498,11 +494,10 @@ async def test_delivery_gateway_deliver_final_routes_through_the_gateway_helper(
     journal_store: EventJournalStore,
     existing_event_id: str | None,
     gateway_helper: str,
-    helper_result: object,
     expected_event_id: str,
     expected_delivery_kind: str,
 ) -> None:
-    """Final delivery should route a fresh send through `send_text` and an edit through `edit_text` only."""
+    """Final delivery chooses the appropriate transport and reports the event the reply is shown on."""
     gateway, before_hooks = _gateway_with_mocks(tmp_path)
     envelope = _delivery_envelope()
     before_hooks.return_value = ResponseDraft(
@@ -516,9 +511,10 @@ async def test_delivery_gateway_deliver_final_routes_through_the_gateway_helper(
     parsed = MagicMock()
     parsed.formatted_text = "formatted response"
     parsed.interactive_metadata = None
+    send = AsyncMock(return_value=DeliveredMatrixEvent("$response", {}))
 
     with (
-        patch.object(DeliveryGateway, gateway_helper, new=AsyncMock(return_value=helper_result)) as helper,
+        patch.object(DeliveryGateway, gateway_helper, new=send),
         patch("mindroom.delivery_gateway.interactive.parse_and_format_interactive", return_value=parsed),
     ):
         async with _reply_span(journal_store, placeholder_event_id=existing_event_id):
@@ -539,6 +535,7 @@ async def test_delivery_gateway_deliver_final_routes_through_the_gateway_helper(
                 ),
             )
 
-    helper.assert_awaited_once()
+    send.assert_awaited_once()
+    assert send.await_args.args[2]["body"] == "formatted response"
     assert result.event_id == expected_event_id
     assert result.delivery_kind == expected_delivery_kind

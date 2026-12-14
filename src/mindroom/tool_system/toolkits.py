@@ -99,7 +99,7 @@ def requires_connect(toolkit: Toolkit) -> bool:
 
 
 @runtime_checkable
-class FunctionScopedInstructions(Protocol):
+class _FunctionScopedInstructions(Protocol):
     """A toolkit whose instructions describe its functions, so they name only the ones an agent is offered."""
 
     def instructions_for(self, function_names: Collection[str]) -> str:
@@ -175,10 +175,10 @@ def with_offered_instructions(
 ) -> AdaptedToolkit:
     """Return ``adapted``, the functions an agent offers of ``toolkit``, with the instructions ``toolkit`` gives for them.
 
-    A toolkit whose instructions describe its functions (``FunctionScopedInstructions``) gives the ones for those
+    A toolkit whose instructions describe its functions (``_FunctionScopedInstructions``) gives the ones for those
     functions. Instructions set in a tool's settings or returned by any other toolkit stay intact.
     """
-    if isinstance(toolkit, FunctionScopedInstructions):
+    if isinstance(toolkit, _FunctionScopedInstructions):
         offered = [function.name for function in adapted.functions]
         instructions = toolkit.instructions_for(offered) or None
         return replace(adapted, instructions=instructions, guidance=instructions)
@@ -215,6 +215,7 @@ def _adapt_function(
     offered = toolkit.offered_function(
         ToolFunction(
             name=name,
+            audit_failure_type=toolkit.audit_failure_type,
             description=mark.description or (tool_description(function) if derived else None),
             parameters=tool_parameters(function) if authored is None else deepcopy(authored),
             output_schema=deepcopy(mark.output_schema),
@@ -288,7 +289,6 @@ class StreamCollector:
 
 
 __all__ = [
-    "FunctionScopedInstructions",
     "StreamCollector",
     "ToolkitFinishing",
     "adapt_callable",

@@ -18,7 +18,7 @@ from mindroom.tool_system import plugin_imports
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import candidate_tool_registry, config_plugins, refresh_plugins
-from tests.conftest import runtime_paths_for
+from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.test_plugins import (
     _bind_runtime_paths,
     _bump_mtime,
@@ -139,7 +139,7 @@ def test_an_oauth_provider_lookup_runs_no_plugin_module(tmp_path: Path, monkeypa
     imports_path = tmp_path / "imports.log"
     (plugin_root / "oauth_provider.py").write_text(
         "from pathlib import Path\n"
-        "from mindroom.oauth import OAuthProvider\n"
+        "from mindroom.oauth.providers import OAuthProvider\n"
         f"with Path({str(imports_path)!r}).open('a') as log:\n"
         "    log.write('import\\n')\n"
         "\n"
@@ -233,8 +233,8 @@ def test_validating_a_candidate_never_disturbs_live_modules_another_thread_impor
     config = _bind_runtime_paths(Config(plugins=["./plugins/p"]), config_path)
     runtime_paths = runtime_paths_for(config)
     root = plugin_root.resolve()
-    helpers_name = plugin_imports._module_name("p", root, root / "helpers.py")
-    lazy_name = plugin_imports._module_name("p", root, root / "lazy.py")
+    helpers_name = plugin_imports.module_name("p", root, root / "helpers.py")
+    lazy_name = plugin_imports.module_name("p", root, root / "lazy.py")
 
     def block() -> None:
         entered.set()

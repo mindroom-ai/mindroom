@@ -19,6 +19,16 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.types import ModelSelectionSource
 
+__all__ = [
+    "ModelScope",
+    "TeamTurnModelSelection",
+    "TurnBudget",
+    "TurnModel",
+    "resolve_inherited_model",
+    "resolve_team_turn_models",
+    "resolve_turn_model",
+]
+
 _AD_HOC_MODEL_NAME = "default"
 
 # What chose a model an entity inherits in a room without a thread choice.

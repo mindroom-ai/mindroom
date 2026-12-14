@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["exa_tools"]
+
 logger = get_logger(__name__)
 
 _RESEARCH_MODEL_EFFORT: dict[str, str] = {

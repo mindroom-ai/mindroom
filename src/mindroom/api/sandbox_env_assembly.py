@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
     from mindroom.api import sandbox_worker_prep
 
+__all__ = ["build_request_execution_env"]
+
 
 def build_request_execution_env(
     *,

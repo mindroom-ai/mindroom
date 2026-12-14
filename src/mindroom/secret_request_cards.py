@@ -33,8 +33,8 @@ from mindroom.secret_requests import (
     temporary_secret_body,
 )
 from mindroom.tool_jobs.control import current_job_id, job_checkpoint
-from mindroom.tool_jobs.runtime import get_background_runtime
-from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_system.context_scope import current_tool_call
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -42,6 +42,16 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.secret_requests import KeyTarget, PendingSecretRequest, SecretRequestOutcome, SecretRequestStatus
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+__all__ = [
+    "LINK_REFUSAL",
+    "SecretRequestCard",
+    "ask_with_card",
+    "card_line",
+    "card_link",
+    "card_reason",
+    "chat_refusal",
+]
 
 logger = get_logger(__name__)
 

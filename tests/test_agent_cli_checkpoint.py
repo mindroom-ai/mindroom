@@ -20,21 +20,22 @@ from mindroom.agent_cli.checkpoint import BatchCheckpoint
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import CliTurnOwner
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
-from mindroom.agent_loop.tools import NO_OUTPUT_TEXT, PlannedCall
-from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY
+from mindroom.agent_loop.tools import _NO_OUTPUT_TEXT, PlannedCall
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, recover_interrupted_run
 from mindroom.history.run_visibility import is_model_history_visible_run
 from mindroom.llm.media import Audio, Image
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.run_metadata_keys import SUBAGENT_COST_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import ConversationStore, persist_to, write_with_session_state
 from mindroom.session_storage.types import ConversationSession, session_state_snapshot
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolOutcome
-from tests.conftest import live_turn_tools_for_test, seed_session_state, stored_session_state
 from tests.minimal_agent_fixtures import checkpoint_loop_state, cli_window
+from tests.support.sessions import seed_session_state, stored_session_state
+from tests.support.turn_inputs import live_turn_tools_for_test
 from tests.test_agent_tool_calls import _catalog, _function, _toolkit
 
 if TYPE_CHECKING:
@@ -301,7 +302,7 @@ async def test_approval_checkpoint_keeps_completed_sibling_result(
     saved = catalog.store.get_run("run")
     assert saved is not None
     assert saved.messages[-1].tool_call_id == "done"
-    assert (saved.messages[-1].content, saved.messages[-1].tool_call_error) == (text or NO_OUTPUT_TEXT, failed)
+    assert (saved.messages[-1].content, saved.messages[-1].tool_call_error) == (text or _NO_OUTPUT_TEXT, failed)
     assert [(tool.tool_call_id, tool.result, tool.is_error) for tool in saved.tools or ()] == [
         ("done", text, failed),
         ("waiting", None, None),
@@ -321,7 +322,7 @@ async def test_a_call_id_an_earlier_batch_answered_is_pending_until_this_batch_f
     first = [Message(role="user", content="do work"), _assistant("c1")]
     await _capture(checkpoint, _record(), first)
     checkpoint.complete("c1", ToolOutcome(content=""))
-    answered = Message(role="tool", tool_call_id="c1", tool_name="bash", content=NO_OUTPUT_TEXT)
+    answered = Message(role="tool", tool_call_id="c1", tool_name="bash", content=_NO_OUTPUT_TEXT)
     # The loop records each batch's calls before it runs them, so the record holds both calls under the id.
     record = replace(
         _record(),
@@ -380,7 +381,8 @@ async def test_a_minimal_checkpoint_recovers_as_a_turn_with_every_bash_call_answ
         output_file_policy=None,
     )
     owner.shell_env = AgentCliShellEnv("http://127.0.0.1:9", "test-grant")
-    history = [Message(role="user", content="do work"), _assistant("done", "running")]
+    goal = Message(role="user", content="<objective>old goal</objective>", is_turn_context=True, ephemeral=True)
+    history = [goal, Message(role="user", content="do work"), _assistant("done", "running")]
     await _capture(owner.checkpoint, _record(), history)
     key = ToolKey("shell", "run_shell_command")
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
@@ -399,6 +401,8 @@ async def test_a_minimal_checkpoint_recovers_as_a_turn_with_every_bash_call_answ
     assert recovered is not None
     assert is_model_history_visible_run(recovered)
     assert recovered.messages[:3] == saved.messages
+    assert recovered.messages[0].content == "do work"
+    assert all(message.content != goal.content for message in recovered.messages)
     assert [(message.role, message.tool_call_id, message.content) for message in recovered.messages[2:]] == [
         ("tool", "done", "real sibling result"),
         ("tool", "running", INTERRUPTED_CALL_RESULT),

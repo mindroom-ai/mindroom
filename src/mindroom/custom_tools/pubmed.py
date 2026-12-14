@@ -11,6 +11,8 @@ import httpx
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit, tool
 
+__all__ = ["PubmedTools"]
+
 logger = get_logger(__name__)
 
 _ESEARCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"

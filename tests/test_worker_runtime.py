@@ -11,11 +11,12 @@ import pytest
 from mindroom import yaml_io
 from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
-from mindroom.tool_system.catalog import serialize_tool_validation_snapshot
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
+from mindroom.tool_system.settings import serialize_tool_validation_snapshot
 from mindroom.workers import runtime as workers_runtime_module
 from mindroom.workers.backend import WorkerBackendError
+from mindroom.workers.backends.kubernetes import configure_kubernetes_worker_backend
 from mindroom.workers.models import ConfiguredWorkerBackend
 
 if TYPE_CHECKING:
@@ -55,8 +56,8 @@ def test_dedicated_launch_config_is_independent_of_ai_policy() -> None:
     assert edited.ai_policy is not None
     edited.ai_policy.purposes["summary"] = []
 
-    before = workers_runtime_module.build_worker_launch_config(config, tool_validation_snapshot={})
-    after = workers_runtime_module.build_worker_launch_config(edited, tool_validation_snapshot={})
+    before = workers_runtime_module._build_worker_launch_config(config, tool_validation_snapshot={})
+    after = workers_runtime_module._build_worker_launch_config(edited, tool_validation_snapshot={})
 
     assert before.digest == after.digest
     assert before.config_data == after.config_data
@@ -117,7 +118,7 @@ def test_dedicated_worker_validation_snapshot_is_the_applied_config_s_registry(t
     runtime_paths = _runtime_paths(tmp_path)
     runtime_config = Config(mcp_servers={"alpha": {"transport": "stdio", "command": "alpha-server"}})
 
-    snapshot = workers_runtime_module.serialized_dedicated_worker_validation_snapshot(
+    snapshot = workers_runtime_module._serialized_dedicated_worker_validation_snapshot(
         runtime_paths,
         runtime_config=runtime_config,
     )
@@ -134,7 +135,7 @@ def test_dedicated_worker_validation_snapshot_tolerates_a_plugin_that_does_not_l
     runtime_paths = _runtime_paths(tmp_path)
     runtime_config = Config(plugins=[{"path": "plugins/broken"}])
 
-    snapshot = workers_runtime_module.serialized_dedicated_worker_validation_snapshot(
+    snapshot = workers_runtime_module._serialized_dedicated_worker_validation_snapshot(
         runtime_paths,
         runtime_config=runtime_config,
     )
@@ -293,7 +294,7 @@ def _kubernetes_runtime_paths(tmp_path: Path) -> RuntimePaths:
 
 def _build_kubernetes_backend_with(monkeypatch: pytest.MonkeyPatch, build: MagicMock) -> None:
     """Keep reading the real Kubernetes backend settings, but build each manager through ``build``."""
-    configure = workers_runtime_module.configure_kubernetes_worker_backend
+    configure = configure_kubernetes_worker_backend
     monkeypatch.setattr(
         workers_runtime_module,
         "configure_kubernetes_worker_backend",
@@ -309,7 +310,7 @@ def _count_validation_snapshots(monkeypatch: pytest.MonkeyPatch) -> list[Config]
         built_for.append(runtime_config)
         return {"shell": {"name": "shell", "call": len(built_for)}}
 
-    monkeypatch.setattr(workers_runtime_module, "serialized_dedicated_worker_validation_snapshot", fake_snapshot)
+    monkeypatch.setattr(workers_runtime_module, "_serialized_dedicated_worker_validation_snapshot", fake_snapshot)
     return built_for
 
 

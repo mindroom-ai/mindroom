@@ -4,6 +4,15 @@ Chat commands prefix the reason with ❌, the scheduler tool fails its call with
 an HTTP status, so no caller reads success or failure from the wording.
 """
 
+__all__ = [
+    "ScheduledTaskNotFoundError",
+    "ScheduledTaskStateReadError",
+    "ScheduledTaskStateRefusedError",
+    "ScheduledTaskStorageError",
+    "SchedulingError",
+    "refused_for_power",
+]
+
 
 class SchedulingError(Exception):
     """A scheduling operation that did not happen; its text is the reason shown to whoever asked."""

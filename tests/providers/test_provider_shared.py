@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import httpx
@@ -18,11 +18,13 @@ from mindroom.llm.errors import (
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
 )
-from mindroom.llm.messages import Message, ModelProvenance
+from mindroom.llm.message_meta import ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelIdentity,
     ReasoningDelta,
@@ -46,6 +48,7 @@ from mindroom.providers.wire_options import (
     non_secret_routing_headers,
     non_secret_routing_query,
 )
+from tests.providers.bare_adapter import patch_turn_clock
 
 # OpenAI's 429 for a request larger than the account's tokens-per-minute limit.
 _REQUEST_TOO_LARGE = (
@@ -94,11 +97,27 @@ _REQUEST_TOO_LARGE = (
             False,
         ),
         (400, "API key not valid. Please pass a valid API key.", None, AuthenticationFailed, False),
+        (400, "401 Unauthorized: invalid API key", "400", AuthenticationFailed, False),
+        (400, "Unauthorized", "failed_to_download_image", InvalidRequest, False),
+        (400, "Timeout downloading 'https://media.test/auth/map.webp'", "400", InvalidRequest, False),
         (503, "authentication service overloaded", None, ProviderUnavailable, True),
         (520, "origin error", None, ProviderUnavailable, True),
         (524, "A timeout occurred", None, ProviderUnavailable, True),
         (501, "not implemented", None, ProviderUnavailable, True),
         (418, "teapot", None, ProviderError, False),
+        (None, "Upstream idle timeout exceeded", None, ProviderUnavailable, True),
+        (None, "Upstream request timeout exceeded", None, ProviderUnavailable, True),
+        (None, "The stream failed", "Upstream_Error", ProviderUnavailable, True),
+        (None, "The stream failed", "UPSTREAM_TIMEOUT", ProviderUnavailable, True),
+        (400, "Upstream idle timeout exceeded", "upstream_error", InvalidRequest, False),
+        (400, "thinking.budget_tokens must be less than max_tokens", None, InvalidRequest, False),
+        (400, "The token budget has been exceeded", "token_budget_exceeded", InvalidRequest, False),
+        (400, "Thinking budget exceeded", "custom_thinking_budget_exceeded", InvalidRequest, False),
+        (400, "The request exceeds the budget of 8192 output tokens", None, InvalidRequest, False),
+        (400, "The request exceeds the budget of 8,192 tokens", None, InvalidRequest, False),
+        (400, "Reasoning budget has been exceeded", None, InvalidRequest, False),
+        (400, "Output budget exceeded", None, InvalidRequest, False),
+        (429, "Resource has been exhausted (e.g. check quota).", "RESOURCE_EXHAUSTED", RateLimited, True),
     ],
 )
 def test_statuses_and_wording_classify_the_same_for_every_family(
@@ -196,6 +215,59 @@ def test_an_account_out_of_credit_or_past_its_limits_fails_at_once(
         code,
     )
     assert (str(error), error.status_code) == (message, status)
+
+
+@pytest.mark.parametrize(
+    ("message", "code", "error_type"),
+    [
+        ("The request exceeds the trial's agent budget", "forall_budget_exceeded", None),
+        ("The request exceeds the trial's agent budget", None, None),
+        ("The request exceeds the organization's daily budget of 8192 tokens", None, None),
+        ("The request exceeds its monthly spending budget", None, None),
+        ("Monthly output budget exceeded", None, None),
+        ("Budget has been exceeded", "budget_exceeded", None),
+        ("Budget has been exceeded", None, None),
+        ("Not allowed", "Spend_Limit_Exceeded", None),
+        ("Not allowed", None, "PROJECT_QUOTA_EXCEEDED"),
+        ("Insufficient credits", None, None),
+        ("Insufficient balance", None, None),
+    ],
+)
+def test_a_proxy_budget_denial_is_quota_exhaustion(
+    message: str,
+    code: str | None,
+    error_type: str | None,
+) -> None:
+    """A budget denial using HTTP 400 is final, just like a billing stop at other statuses."""
+    error = classify_provider_error(message, provider="Test", status_code=400, code=code, error_type=error_type)
+
+    assert (type(error), error.retryable, error.code, error.provider_code) == (
+        ProviderError,
+        False,
+        QUOTA_EXHAUSTED,
+        code,
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "error_type"),
+    [
+        ("TOKEN_BUDGET_EXCEEDED", None),
+        (None, "proxy_thinking_budget_exceeded"),
+        ("output_budget_exceeded", "proxy_reasoning_budget_exceeded"),
+    ],
+)
+def test_a_generation_budget_name_outranks_generic_budget_wording(code: str | None, error_type: str | None) -> None:
+    """A per-request generation budget does not mean the account is out of credit."""
+    error = classify_provider_error(
+        "Budget has been exceeded",
+        provider="Test",
+        status_code=400,
+        code=code,
+        error_type=error_type,
+    )
+
+    assert (type(error), error.retryable, error.code, error.provider_code) == (InvalidRequest, False, None, code)
 
 
 @pytest.mark.parametrize(
@@ -298,6 +370,9 @@ def test_a_z_ai_429_fails_at_once_only_when_its_code_says_the_account_cannot_pay
         ("invalid x-api-key", None, "authentication_error", AuthenticationFailed),
         ("Bad block", None, "invalid_request_error", ProviderError),
         ("An error occurred.", "invalid_prompt", None, ProviderError),
+        ("Failed to download image: 401 Unauthorized", None, None, InvalidRequest),
+        ("Failed to download image: 401 Unauthorized", "upstream_error", None, InvalidRequest),
+        ("Invalid API key", "upstream_error", None, AuthenticationFailed),
         # Only whole words of the auth family name the credentials.
         ("Not authorized to invoke this model", None, "invalid_request_error", AuthenticationFailed),
         ("'author' is not of type 'string'", None, "invalid_request_error", ProviderError),
@@ -330,9 +405,9 @@ _CYBERSECURITY_REFUSAL = (
 @pytest.mark.parametrize(
     ("status", "message", "expected"),
     [
-        (400, _CYBERSECURITY_REFUSAL, InvalidRequest),
-        (403, _CYBERSECURITY_REFUSAL, ProviderError),
-        (None, _CYBERSECURITY_REFUSAL, ProviderError),
+        (400, _CYBERSECURITY_REFUSAL, ModelSafeguardRefusal),
+        (403, _CYBERSECURITY_REFUSAL, ModelSafeguardRefusal),
+        (None, _CYBERSECURITY_REFUSAL, ModelSafeguardRefusal),
         (400, "Flagged content. Apply for access if you are doing authorised security work.", InvalidRequest),
         (403, "Not authorized to invoke this model", AuthenticationFailed),
         (403, "Not authorised to invoke this model", AuthenticationFailed),
@@ -545,6 +620,24 @@ def test_authored_containers_are_copied_and_opaque_values_kept() -> None:
     assert settings_from_extra_kwargs(_Settings, None, provider="test") == _Settings()
 
 
+@pytest.mark.parametrize("now", [126.600000001, 126.750000001, 65_533.875000001])
+def test_patch_turn_clock_keeps_exact_offsets(monkeypatch: pytest.MonkeyPatch, now: float) -> None:
+    """Synthetic ticks are still exact when the spacing between floats doubles."""
+    monkeypatch.setattr("tests.providers.bare_adapter.monotonic", lambda: now)
+    offsets = (0.0, 0.25, 0.5, 0.875, 1.0)
+    patch_turn_clock(monkeypatch, *offsets)
+
+    timer = TurnTimer(started=now)
+    timer.output(TextDelta("tick"))
+    first = timer.first_output_at
+    assert first is not None
+    assert first > now
+    for offset in offsets[1:]:
+        timer.output(TextDelta("tick"))
+        assert timer.last_decode_at is not None
+        assert timer.last_decode_at - first == offset
+
+
 _CALL = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
 
 
@@ -566,6 +659,8 @@ def test_a_turn_is_timed_from_its_first_output(output: TextDelta | ReasoningDelt
     assert list(timer.chunk([output])) == [output]
     first_output_at = timer.first_output_at
     assert first_output_at is not None
+    if isinstance(output, ToolCallReady):
+        assert (timer.first_decode_at, timer.last_decode_at, timer.decode_chunks) == (None, None, 0)
     assert timer.output(TextDelta("more")) == TextDelta("more")
     message = Message(role="assistant", content="Hi")
     stamp_finished_turn(message, ModelIdentity(id="m", provider="P"), timer)
@@ -575,6 +670,104 @@ def test_a_turn_is_timed_from_its_first_output(output: TextDelta | ReasoningDelt
     assert 0 <= message.metrics.time_to_first_token <= message.metrics.duration <= time.monotonic() - timer.started
     assert message.provider_data is None
     assert message.meta.model == ModelProvenance("m", "P")
+
+
+@pytest.mark.parametrize("empty", [TextDelta(""), ReasoningDelta("")], ids=["text", "reasoning"])
+def test_empty_deltas_are_not_timed_output(empty: TextDelta | ReasoningDelta) -> None:
+    """An empty delta is passed through but cannot start TTFT or contribute a decode chunk."""
+    timer = TurnTimer()
+
+    assert list(timer.chunk([empty])) == [empty]
+    assert (timer.first_output_at, timer.first_decode_at, timer.last_decode_at) == (None, None, None)
+    assert timer.decode_chunks == 0
+    assert not timer.saw_reasoning
+
+
+@pytest.mark.parametrize(
+    ("first", "span", "reasoning_tokens", "decode_tokens"),
+    [
+        (TextDelta("Hi"), 0.125, 0, 10),
+        (TextDelta("Hi"), None, 0, 0),
+        (TextDelta("Hi"), 0.01, 0, 0),
+        (ToolCallReady(_CALL), None, 0, 0),
+        (TextDelta("Hi"), 0.125, 6, 4),
+        (ReasoningDelta("Plan"), 0.125, 6, 10),
+        (TextDelta("Hi"), 0.125, 9, 0),
+    ],
+    ids=["text", "single", "burst", "tool-call-only", "hidden-reasoning", "streamed-reasoning", "one-visible-token"],
+)
+def test_decode_only_times_measurable_output(
+    first: TextDelta | ReasoningDelta | ToolCallReady,
+    span: float | None,
+    reasoning_tokens: int,
+    decode_tokens: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Timing covers only the output window, and the numerator excludes reasoning not in that window."""
+    clock = iter((0.5, 2.0) if span is None else (0.5, 0.5 + span, 2.0))
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+    timer = TurnTimer(started=0.0)
+    metrics = MessageMetrics(tokens=TokenCounts(output_tokens=10, reasoning_tokens=reasoning_tokens))
+
+    timer.output(first)
+    if span is not None:
+        timer.output(TextDelta(" there"))
+    timer.output(UsageReported(metrics))
+    stamp_finished_turn(Message(role="assistant", metrics=metrics), ModelIdentity(id="m", provider="P"), timer)
+
+    assert (metrics.time_to_first_token, metrics.duration) == (0.5, 2.0)
+    assert metrics.decode_duration == (span if decode_tokens else None)
+    assert metrics.decode_output_tokens == decode_tokens
+
+
+@pytest.mark.parametrize("native", [None, 0.125], ids=["fallback", "native"])
+def test_audio_tokens_need_native_decode_timing(monkeypatch: pytest.MonkeyPatch, native: float | None) -> None:
+    """A text stream's measured span does not account for billed audio output tokens."""
+    clock = iter((0.5, 0.75, 2.0))
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+    timer = TurnTimer(started=0.0, native_decode_duration=native)
+    timer.output(TextDelta("Hi"))
+    timer.output(TextDelta(" there"))
+    metrics = MessageMetrics(tokens=TokenCounts(output_tokens=10, audio_output_tokens=6))
+
+    stamp_finished_turn(Message(role="assistant", metrics=metrics), ModelIdentity(id="m", provider="P"), timer)
+
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == (native, 10 if native is not None else 0)
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["one-chunk", "two-chunks"])
+def test_decode_counts_chunks_not_output_events(monkeypatch: pytest.MonkeyPatch, *, split: bool) -> None:
+    """Reasoning and text from the same chunk count as one sample."""
+    clock = iter((0.5, 0.75, 2.0) if split else (0.5, 2.0))
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+    timer = TurnTimer(started=0.0)
+    events = [ReasoningDelta("Plan."), TextDelta("Hi.")]
+    chunks = [[event] for event in events] if split else [events]
+
+    assert [event for chunk in chunks for event in timer.chunk(chunk)] == events
+    assert timer.decode_chunks == len(chunks)
+    message = Message(role="assistant", metrics=MessageMetrics(tokens=TokenCounts(output_tokens=5)))
+    stamp_finished_turn(message, ModelIdentity(id="m", provider="P"), timer)
+
+    assert (timer.first_decode_at, timer.last_decode_at, timer.saw_reasoning) == (0.5, 0.75 if split else 0.5, True)
+    metrics = message.metrics
+    assert metrics.time_to_first_token == 0.5
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == ((0.25, 5) if split else (None, 0))
+
+
+def test_chunk_events_share_an_arrival_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Consumer latency between deltas from the same chunk does not extend the decode window."""
+    now = 0.5
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=lambda: now))
+    timer = TurnTimer(started=0.0)
+    reasoning, text = ReasoningDelta("Plan."), TextDelta("Hi.")
+    events = timer.chunk([reasoning, text])
+
+    assert next(events) == reasoning
+    now = 2.0
+    assert list(events) == [text]
+
+    assert (timer.first_output_at, timer.first_decode_at, timer.last_decode_at) == (0.5, 0.5, 0.5)
 
 
 @pytest.mark.parametrize(

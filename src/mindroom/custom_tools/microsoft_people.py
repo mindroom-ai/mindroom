@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from mindroom.custom_tools.microsoft_graph import GraphSession
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["MicrosoftPeopleTools"]
+
 _ReadAction = Literal["search", "get_profile", "list_direct_reports"]
 
 _TOOL_NAME = "microsoft_people"

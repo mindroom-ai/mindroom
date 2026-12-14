@@ -22,7 +22,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools import job as job_module
 from mindroom.delegation.background import delegation_outcome
-from mindroom.delegation.cost import SubagentCost, received_subagent_cost_usd, receiving_subagent_cost
+from mindroom.delegation.cost import SubagentCost, descendant_receipts, receiving_subagent_cost
 from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Image
@@ -40,14 +40,16 @@ from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, read_result_payload
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, ToolJobRuntime, register_background_runtime
-from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_call
+from mindroom.tool_system.output_files import finalize_tool_output_file
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
-from tests.conftest import bind_runtime_paths
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.tool_job_helpers import (
     always_owned,
     lookup,
@@ -190,7 +192,7 @@ class _OutputAgent:
 
         with receiving_subagent_cost(cost):
             record = await run()
-            return record, session.session_state, received_subagent_cost_usd()
+            return record, session.session_state, descendant_receipts(live=True).usd
 
 
 @asynccontextmanager
@@ -476,10 +478,10 @@ async def test_wait_media_redirect_error_keeps_claim_and_state_for_same_turn_ret
     assert (await lookup(case.runtime, conflict_id, owner=case.owner, depth=0)).consumed
 
 
-async def test_collect_auto_save_error_releases_claims_immediately_and_keeps_jobs_unconsumed(
+async def test_collect_auto_save_write_failure_delivers_inline_and_consumes_jobs(
     output_agent: _OutputAgent,
 ) -> None:
-    """An auto-save output error without mindroom_output_path releases claims immediately and leaves jobs unconsumed."""
+    """A blocked auto-save directory does not prevent delivery or committing job state."""
     case = output_agent
     large_id = await case.save_payload_job(
         "f" * 64,
@@ -499,22 +501,18 @@ async def test_collect_auto_save_error_releases_claims_immediately_and_keeps_job
 
     turn, state_after, _ = await case.owned_turn(
         calls(tool_call("job", "collect-auto-err", action="collect")),
-        calls(tool_call("job", "wait-small", action="wait", job_id=small_id)),
+        calls(tool_call("job", "collect-again", action="collect")),
         answer("recovered"),
         session_state={"k": "before"},
-        run_id="collect-auto-err-run",
+        run_id="collect-auto-fallback-run",
     )
     assert len(turn.tools or ()) == 2
-    receipt = literal_eval(str(turn.tools[0].result))["mindroom_tool_output"]
-    assert receipt["status"] == "error"
-    # Immediate release let the same-turn wait claim and consume the small job while large_id stays unconsumed.
-    assert str(turn.tools[1].result) == "small-ok"
-    assert state_after == {"k": "before"}
+    assert _LARGE_RESULT in str(turn.tools[0].result)
+    assert "small-ok" in str(turn.tools[0].result)
+    assert str(turn.tools[1].result) == "No ended background jobs."
+    assert state_after == {"k": "after"}
     assert (await lookup(case.runtime, small_id, owner=case.owner, depth=0)).consumed
-    assert not (await lookup(case.runtime, large_id, owner=case.owner, depth=0)).consumed
-    reclaimed = await case.runtime.wait(large_id, owner=case.owner, depth=0, timeout=0)
-    assert reclaimed.claim is not None
-    await case.runtime.release_wait(large_id, reclaimed.claim)
+    assert (await lookup(case.runtime, large_id, owner=case.owner, depth=0)).consumed
 
 
 @pytest.mark.parametrize("has_delta", [False, True])
@@ -541,8 +539,8 @@ async def test_wait_output_redirect_preserves_concurrent_sync_sibling_session_st
     sibling_started = threading.Event()
     finalize_entered = threading.Event()
     sibling_wrote = threading.Event()
-    original_read = consumption_module.read_result_payload
-    original_finalize = job_module.finalize_tool_output_file
+    original_read = read_result_payload
+    original_finalize = finalize_tool_output_file
 
     def sync_sibling() -> str:
         sibling_started.set()
@@ -622,8 +620,8 @@ async def test_collect_output_redirect_coalesces_chained_deltas_and_preserves_sy
     sibling_started = threading.Event()
     finalize_entered = threading.Event()
     sibling_wrote = threading.Event()
-    original_read = consumption_module.read_result_payload
-    original_finalize = job_module.finalize_tool_output_file
+    original_read = read_result_payload
+    original_finalize = finalize_tool_output_file
 
     def sync_sibling() -> str:
         sibling_started.set()

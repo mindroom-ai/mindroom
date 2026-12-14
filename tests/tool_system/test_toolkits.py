@@ -26,11 +26,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-# Importing these SDKs to build their tools warns about their own deprecated usage.
-pytestmark = [
-    pytest.mark.filterwarnings("ignore::DeprecationWarning:daytona"),
-    pytest.mark.filterwarnings("ignore::DeprecationWarning:openbb_"),
-]
+# Building the Daytona toolkit imports an SDK that warns about its own deprecated usage.
+pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning:daytona")
 
 SCHEMAS = json.loads(support.SCHEMAS_PATH.read_text(encoding="utf-8"))
 ALL_ENABLED_SCHEMAS = json.loads(support.ALL_ENABLED_SCHEMAS_PATH.read_text(encoding="utf-8"))

@@ -12,10 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import nio
 import pytest
 
-from mindroom.authorization import (
-    ReplyMembershipPendingError,
-    ensure_room_membership_synced,
-)
+from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.commands.handler import generate_welcome_message_for_room, handle_command
 from mindroom.commands.parsing import (
     _COMMAND_DOCS,
@@ -34,18 +31,15 @@ from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_paths
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.message_target import MessageTarget
 from mindroom.room_settings import observe_room_settings_event
 from tests.authorization_helpers import (
     make_test_command_handler_context,
 )
-from tests.conftest import (
-    bind_runtime_paths,
-    make_visible_message,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_mocks import make_visible_message
 from tests.test_plugins import _write_broken_tool_plugin
 from tests.test_turn_policy import (
     _EVENT_ID,
@@ -61,7 +55,7 @@ from tests.test_turn_policy import config as config  # noqa: PLC0414
 
 if TYPE_CHECKING:
     from mindroom.conversation_resolver import MessageContext
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 WELCOME_QUICK_COMMAND_LINES = [
     "\u2022 `/hi` - Show this welcome message again",
@@ -218,9 +212,8 @@ def test_removed_skill_command_is_unknown() -> None:
 
 
 def test_all_commands_have_documentation() -> None:
-    """Test that all CommandType values have documentation."""
-    # Check that all commands have documentation (except UNKNOWN which is special)
-    commands_needing_docs = set(CommandType) - {CommandType.UNKNOWN}
+    """Every built-in command type has documentation; plugin commands declare their own."""
+    commands_needing_docs = set(CommandType) - {CommandType.UNKNOWN, CommandType.PLUGIN}
     missing_docs = commands_needing_docs - set(_COMMAND_DOCS.keys())
     assert not missing_docs, f"Missing documentation for commands: {missing_docs}"
 
@@ -434,10 +427,7 @@ def test_get_command_help() -> None:
 def test_compact_command_entries_characterize_welcome_subset() -> None:
     """Compact command docs preserve the existing welcome quick-command wording."""
     assert (
-        get_compact_command_entries(
-            (CommandType.HI, CommandType.LIST_SCHEDULES, CommandType.HELP),
-            format_code=True,
-        )
+        get_compact_command_entries((CommandType.HI, CommandType.LIST_SCHEDULES, CommandType.HELP))
         == WELCOME_QUICK_COMMAND_LINES
     )
 

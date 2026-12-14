@@ -4,11 +4,6 @@
 FROM ghcr.io/astral-sh/uv:latest AS uv
 FROM mirror.gcr.io/oven/bun:1 AS bun
 
-# SQLite library the final stage links instead of Debian's (see build-sqlite.sh)
-FROM mirror.gcr.io/library/python:3.13-slim AS sqlite
-COPY local/instances/deploy/build-sqlite.sh /tmp/build-sqlite.sh
-RUN sh /tmp/build-sqlite.sh
-
 # Builder stage with uv for dependencies
 FROM mirror.gcr.io/library/python:3.13-slim AS builder
 # Copy uv from the uv image
@@ -54,13 +49,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # Final production stage
 FROM mirror.gcr.io/library/python:3.13-slim AS final
-# Copy uv for runtime (needed for auto-installing tool extras)
-COPY --from=uv /uv /uvx /bin/
-
-# Set version for setuptools-scm at runtime (no .git in container)
-ARG VERSION=0.0.0
-ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
-
 WORKDIR /app
 
 # Install runtime dependencies:
@@ -73,9 +61,8 @@ RUN apt-get update && apt-get install -y bash bzip2 curl git git-lfs jq nano pro
     && printf 'set-option -g exit-empty off\n' > /etc/tmux.conf \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Debian's SQLite deletes files that journals planted beside a database name; 3.53.3 and later do not.
-COPY --from=sqlite /sqlite/ /
-RUN ldconfig && python3 -c "import sqlite3; assert sqlite3.sqlite_version_info >= (3, 53, 3), sqlite3.sqlite_version"
+# Copy uv for runtime after apt so uv updates don't invalidate the package layer.
+COPY --from=uv /uv /uvx /bin/
 
 # Create non-root user before copying files
 RUN useradd -u 1000 -U -m mindroom
@@ -93,6 +80,10 @@ COPY --chown=1000:1000 scripts /app/scripts/
 RUN chmod +x /app/run-sandbox-runner.sh \
     && mkdir -p /app/logs /app/mindroom_data /app/.cache/uv \
     && chown 1000:1000 /app /app/logs /app/mindroom_data /app/.cache /app/.cache/uv
+
+# Set version for setuptools-scm at runtime without invalidating earlier layers.
+ARG VERSION=0.0.0
+ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
 
 # Set environment variable to indicate Docker mode
 ENV DOCKER_CONTAINER=1

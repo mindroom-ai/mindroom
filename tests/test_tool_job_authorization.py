@@ -30,7 +30,7 @@ from mindroom.tool_system.registry import builtin_tool_registry, compose_tool_re
 from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.toolkits import toolkit_function_names
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.conftest import replace_test_tool_factory
+from tests.support.plugins import replace_test_tool_factory
 from tests.tool_job_helpers import toolkit_job_tools
 
 if TYPE_CHECKING:

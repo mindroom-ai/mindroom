@@ -22,21 +22,19 @@ from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-from mindroom.event_journal import ApprovalCardView, DeliveryStage
-from mindroom.hooks import EVENT_MESSAGE_RECEIVED, MessageReceivedContext, hook
+from mindroom.event_journal.approval_cards import ApprovalCardView
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.orchestration.config_warnings import warn_about_config_risks
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.scheduling import runtime as scheduling_runtime
-from tests.conftest import (
-    bind_runtime_paths,
-    build_unseen_context_messages_for_test,
-    make_visible_message,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.identity_helpers import entity_ids
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.scheduling_helpers import scheduling_bot
+from tests.support.turn_mocks import make_visible_message
+from tests.support.turn_preparation import build_unseen_context_messages_for_test
 from tests.test_hook_execution import _emit_message_as, _stewarded_registry
 from tests.test_legacy_approval_records import (  # noqa: F401 - recorded_journal is a pytest fixture
     _ROOM,
@@ -60,7 +58,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from mindroom.event_journal import MatrixDelivery
+    from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.hooks.context import MessageReceivedContext
     from tests.test_legacy_approval_records import _Journal
 
 pytestmark = pytest.mark.asyncio

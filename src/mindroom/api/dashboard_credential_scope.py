@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import HTTPException, Request
 
-from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.auth_user import request_auth_user
 from mindroom.authorization import (
     is_sender_allowed_for_agent_credential_management,
@@ -23,6 +23,18 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "AgentNotConnectableError",
+    "build_dashboard_execution_identity",
+    "dashboard_scope_label",
+    "reject_unbound_private_dashboard_requester",
+    "require_agent_credential_management_authorized",
+    "require_agent_oauth_connection_authorized",
+    "require_platform_administrator_authorized",
+    "resolve_dashboard_agent_execution_scope_request",
+    "resolve_dashboard_execution_scope_override",
+]
+
 
 class AgentNotConnectableError(HTTPException):
     """The request names an agent that is unknown or the requester may not connect accounts for.
@@ -37,7 +49,6 @@ class _DashboardAgentExecutionScopeResolution:
 
     agent_name: str | None
     persisted_policy: ResolvedAgentPolicy | None
-    persisted_execution_scope: WorkerScope | None
     requested_execution_scope: WorkerScope | None
     execution_scope_override_provided: bool
     draft_scope_preview: bool
@@ -139,7 +150,6 @@ def resolve_dashboard_agent_execution_scope_request(
         return _DashboardAgentExecutionScopeResolution(
             agent_name=None,
             persisted_policy=None,
-            persisted_execution_scope=None,
             requested_execution_scope=None,
             execution_scope_override_provided=False,
             draft_scope_preview=False,
@@ -154,7 +164,6 @@ def resolve_dashboard_agent_execution_scope_request(
         return _DashboardAgentExecutionScopeResolution(
             agent_name=None,
             persisted_policy=None,
-            persisted_execution_scope=None,
             requested_execution_scope=(
                 execution_scope_override if execution_scope_override_provided else config.defaults.worker_scope
             ),
@@ -185,7 +194,6 @@ def resolve_dashboard_agent_execution_scope_request(
     return _DashboardAgentExecutionScopeResolution(
         agent_name=agent_name,
         persisted_policy=persisted_policy,
-        persisted_execution_scope=persisted_execution_scope,
         requested_execution_scope=requested_execution_scope,
         execution_scope_override_provided=execution_scope_override_provided,
         draft_scope_preview=draft_scope_preview,
@@ -238,7 +246,7 @@ def require_agent_oauth_connection_authorized(
         agent_name,
         config,
         runtime_paths,
-        config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
+        app_state(request.app).runtime.agent_reply_memberships,
         requester_owned=requester_owned,
     ):
         raise AgentNotConnectableError(

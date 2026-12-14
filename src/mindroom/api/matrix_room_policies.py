@@ -12,6 +12,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state as get_app_state
 from mindroom.api.auth import require_operator_key
 from mindroom.logging_config import get_logger
 from mindroom.matrix.room_reconciliation import read_room_state
@@ -19,10 +20,13 @@ from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix_identifiers import managed_room_alias
 from mindroom.runtime_state import get_runtime_state
 
+__all__ = ["matrix_room_policies", "router"]
+
 router = APIRouter(prefix="/api/matrix", tags=["matrix"])
 logger = get_logger(__name__)
 _ROOM_KEY = re.compile(r"[a-zA-Z0-9._=-]+")
 _NO_STORE = {"Cache-Control": "no-store"}
+_POLICY_STATE_TYPES = ("m.room.join_rules", "m.room.history_visibility")
 
 
 def _policies_unavailable() -> HTTPException:
@@ -57,7 +61,7 @@ async def matrix_room_policies(
     if key and any(_ROOM_KEY.fullmatch(value) is None for value in key):
         raise HTTPException(400, detail="Invalid room key", headers=_NO_STORE)
 
-    app_state = config_lifecycle.app_state(request.app)
+    app_state = get_app_state(request.app)
     if get_runtime_state().phase != "ready" or app_state.embedded is None:
         raise _policies_unavailable()
     owner_client = app_state.runtime.owner_client
@@ -78,7 +82,7 @@ async def matrix_room_policies(
         # Only a confirmed alias miss yields None. A failed state read is not absence.
         events = {}
         if room_id is not None:
-            snapshot = await read_room_state(client, room_id)
+            snapshot = await read_room_state(client, room_id, event_types=_POLICY_STATE_TYPES)
             if snapshot is None:
                 raise _policies_unavailable()
             events = snapshot.events

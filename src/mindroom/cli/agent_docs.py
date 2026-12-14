@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pathlib import Path
 
+__all__ = ["ensure_config_agent_docs"]
+
 _AGENT_DOCS_TEMPLATE = """\
 # MindRoom Configuration
 

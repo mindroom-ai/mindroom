@@ -16,12 +16,13 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from http import HTTPStatus
 from threading import Lock
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote, urlencode
 from uuid import uuid4
 
 import nio
 
+from mindroom.agent_activity.recorder import ActivityContext, current_tool_activity_key, record_activity
 from mindroom.attachments.storage import filter_attachments_for_context, load_attachment
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.custom_tools.attachments import resolve_context_attachment_record
@@ -61,7 +62,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_delivery import MatrixSendOutcome
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
-__all__ = ["MatrixUserWrite", "mark_read", "write_as_person"]
+__all__ = ["MatrixUserWrite", "write_as_person"]
 
 logger = get_logger(__name__)
 
@@ -182,16 +183,42 @@ async def write_as_person(
     failure's type alone, and raised again.
     """
     written = _Written(room_id=write.room_id)
+    status: Literal["completed", "failed"] = "failed"
+    raw_status = None
     try:
         fields = await _write(client, actor, turn, write, written)
     except REQUEST_FAILURES as error:
         _audit(actor, write, written, "error", request_failure(error))
         raise
     except BaseException as error:
+        raw_status = "interrupted"
         _audit(actor, write, written, "interrupted", type(error).__name__)
         raise
-    _audit(actor, write, written, "ok")
-    return fields
+    else:
+        status = "completed"
+        _audit(actor, write, written, "ok")
+        return fields
+    finally:
+        key = current_tool_activity_key()
+        record_activity(
+            turn.config,
+            turn.runtime_paths,
+            ActivityContext(
+                actor.agent_name,
+                actor.person_user_id,
+                written.room_id,
+                write.thread_id if write.action == "send" else None,
+                written.event_id or write.event_id,
+                (turn.transport_agent_name,) if turn.transport_agent_name else (),
+            ),
+            "matrix_user_write" if key is None else "tool",
+            key or (written.room_id or "", written.event_id or uuid4().hex),
+            status,
+            "Matrix user write",
+            tool_name="matrix_user_write",
+            canonical_tool_name="matrix_user_write",
+            raw_status=raw_status,
+        )
 
 
 def _audit(
@@ -255,7 +282,7 @@ async def _write(  # noqa: PLR0911 - one return per action
         await matrix_json(client, "POST", f"/rooms/{room}/leave", {})
         return {"room_id": room_id}
     if write.action == "mark_read":
-        return await mark_read(client, room_id, event_id=write.event_id)
+        return await _mark_read(client, room_id, event_id=write.event_id)
     # The only action left: invite.
     await matrix_json(client, "POST", f"/rooms/{room}/invite", {"user_id": write.user_id})
     return {"room_id": room_id}
@@ -623,7 +650,7 @@ async def _only_the_two(client: nio.AsyncClient, room_id: str, person: str, them
     return memberships.get(person) == "join" and present == {person, them}
 
 
-async def mark_read(client: nio.AsyncClient, room_id: str, *, event_id: str | None) -> dict[str, object]:
+async def _mark_read(client: nio.AsyncClient, room_id: str, *, event_id: str | None) -> dict[str, object]:
     """Mark a room read up to ``event_id``, by default its newest event, and clear the person's marked-unread flag.
 
     It moves the read marker and a private read receipt, which only the person sees. An event the room does not hold

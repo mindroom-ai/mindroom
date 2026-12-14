@@ -9,7 +9,8 @@ credentials file from the config, else ``GOOGLE_CLOUD_PROJECT``, ``GOOGLE_CLOUD_
 
 from __future__ import annotations
 
-import re
+import asyncio
+import threading
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
@@ -23,17 +24,23 @@ from pydantic.alias_generators import to_camel
 
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
-from mindroom.llm.errors import QUOTA_EXHAUSTED, InvalidRequest, ProviderError
+from mindroom.llm.errors import InvalidRequest, ProviderError, ToolFreeRequestUnsupported
+from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import system_text
 from mindroom.llm.provider import Capabilities, ModelIdentity
+from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
-from mindroom.model_defaults import GOOGLE_PROVIDER_DEFAULT_SAMPLING_MODEL_SUFFIXES
-from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, finished_turn
+from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
 from mindroom.providers.credentials import gemini_uses_vertexai, model_api_key
-from mindroom.providers.errors import classify_provider_error, missing_api_key_error, provider_failure
+from mindroom.providers.errors import (
+    classify_provider_error,
+    missing_api_key_error,
+    provider_failure,
+    quota_display_error,
+)
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_params
 from mindroom.providers.gemini.files import uploaded_file_uri
-from mindroom.providers.gemini.settings import GeminiSettings
+from mindroom.providers.gemini.settings import GeminiSettings, merge_gemini_headers
 from mindroom.providers.gemini.wire import (
     GeminiReply,
     MediaRoute,
@@ -49,9 +56,10 @@ from mindroom.providers.gemini.wire import (
 )
 from mindroom.providers.google_adc import with_runtime_application_credentials
 from mindroom.providers.identity import model_identity
+from mindroom.providers.model_families import parse_gemini_version
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.providers.tool_policy import disables_tools
-from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
+from mindroom.providers.wire_options import non_secret_routing_headers
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import RequestParts, route_request_tokens
 
@@ -88,9 +96,17 @@ _NON_CONTEXT_CONFIG_FIELDS = (
 )
 # How the SDK's ``ValueError`` begins when a Gemini API client has no API key at all.
 _NO_API_KEY_ERROR = "No API key was provided."
-# The generation a Gemini model id names, as in ``gemini-3.1-pro-preview`` or ``models/gemini-4-pro``; an alias
-# such as ``gemini-flash-latest`` names none.
-_GEMINI_GENERATION = re.compile(r"gemini-(\d+)(?:[.-]|$)")
+
+
+def _provider_default_sampling(model_id: str) -> bool:
+    version = parse_gemini_version(model_id)
+    if version is None:
+        return False
+    if version >= (3, 6):
+        return True
+    # Gemini 3.5 Flash-Lite also requires default sampling, including its dated and preview variants.
+    name = model_id.lower().rsplit("/", 1)[-1]
+    return name == "gemini-3.5-flash-lite" or name.startswith("gemini-3.5-flash-lite-")
 
 
 @dataclass(slots=True, kw_only=True)
@@ -101,6 +117,7 @@ class GeminiProvider:
     capabilities: Capabilities
     settings: GeminiSettings
     _client: Client | None = field(default=None, init=False, repr=False)
+    _client_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     # Gemini keeps no history of its own; every request replays it.
     native_history_route: ClassVar[None] = None
 
@@ -140,10 +157,15 @@ class GeminiProvider:
     @property
     def cache_route_key(self) -> str:
         """Identify the Gemini route without constructing a client or reading credentials."""
+        return self._cache_route_key()
+
+    def _cache_route_key(self, injected: Mapping[str, str] | None = None) -> str:
         identity, settings = self.identity, self.settings
         client = self._client_params()
         client_http = client["http_options"]
         gen_http = settings.resolved_generation_config()["http_options"]
+        headers = non_secret_routing_headers(merge_gemini_headers(client_http.get("headers"), gen_http.get("headers")))
+        headers |= non_secret_routing_headers(injected, dynamic=True, tracked=headers)
         client_url = settings.effective_client_base_url
         gen_url = gen_http.get("base_url")
         scope = gen_http.get("base_url_resource_scope", client_http.get("base_url_resource_scope"))
@@ -166,16 +188,20 @@ class GeminiProvider:
                 "COLLECTION" if collection else scope,
                 settings.cached_content,
                 settings.cache_system_prompt,
-                non_secret_routing_headers(merge_headers(client_http.get("headers"), gen_http.get("headers"))),
+                headers,
             ),
         )
 
     def context_key(self, request: ModelRequest) -> str | None:
         """Fingerprint the effective generation config and body overrides that can change cache accounting."""
         extra_body = self.settings.effective_http_extra_body()
-        if "contents" in extra_body or (disables_tools(request.tool_choice) and extra_body):
+        if "contents" in extra_body:
             return None
-        config = self._request_config(replace(request, messages=()), None)
+        try:
+            config = self._request_config(replace(request, messages=()), None)
+        except ToolFreeRequestUnsupported:
+            # Sizing this history must not reject a request that could answer on a different route.
+            return None
         if not isinstance(config, dict):
             config = config.model_dump(mode="json", exclude_none=True, exclude={"http_options"})
         # Typed system text takes precedence; it already contributes through the message prefixes.
@@ -197,22 +223,23 @@ class GeminiProvider:
         gemini_request_parts(
             request.messages[start:],
             parts,
-            tools=self._generation_config(request, None).get("tools", ()),
+            tools=() if request.tool_free_text else self._generation_config(request, None).get("tools", ()),
             server_tool_parts=self._sends_server_tool_parts(request),
             static=not start,
+            fallback_model=request.fallback_model,
         )
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one streamed ``generateContent`` request and yield its events.
 
-        Media uploads happen first, so their SDK and transport errors are normalized too.
+        Validate the config before uploading media; normalize SDK and transport errors from both calls.
         """
-        timer = TurnTimer()
+        timer = TurnTimer(text_decode_only=True)
         reply = GeminiReply()
         provider = self.identity.provider
         # Client construction reads credentials from disk; its failures are configuration errors, not transient.
         try:
-            client = self._sdk_client()
+            client = self._client if self._client is not None else await asyncio.to_thread(self._sdk_client)
         except ValueError as error:
             # A Gemini API client finds no key in the config, the dashboard, or the variables the SDK reads.
             if not str(error).startswith(_NO_API_KEY_ERROR):
@@ -221,13 +248,15 @@ class GeminiProvider:
         # The client, which ``client_params`` can switch to Vertex AI, names the route; Vertex AI has no Files API.
         upload = None if client.vertexai else partial(uploaded_file_uri, client, provider=provider)
         try:
-            contents, system_instruction = await format_contents(
+            config = self._request_config(request, system_text(request.messages) or None)
+            contents = await format_contents(
                 request.messages,
                 MediaRoute(provider, upload),
                 # A decision request asks for no server-side tool parts (``without_tool_selection``).
                 server_tool_parts=self._sends_server_tool_parts(request),
+                fallback_model=request.fallback_model,
             )
-            config = self._request_config(request, system_instruction)
+            routing = self._dispatch_routing(config, warm_only=request.overrides.warm_cache_only)
             # The request dicts use google-genai's field names; the SDK validates them into its types.
             call = {"model": self.identity.id, "contents": cast("Any", contents), "config": cast("Any", config or None)}
             await request.on_send(_sent_body(call))
@@ -247,10 +276,10 @@ class GeminiProvider:
         if not reply.finished:
             # The stream ended before Gemini ended the reply, so the turn did not finish.
             return
-        for event in self._finished_turn(reply, timer):
+        for event in self._finished_turn(reply, timer, routing):
             yield event
 
-    def _finished_turn(self, reply: GeminiReply, timer: TurnTimer) -> list[StreamEvent]:
+    def _finished_turn(self, reply: GeminiReply, timer: TurnTimer, cache_routing: str | None) -> list[StreamEvent]:
         """Return the events that end a reply Gemini ended, or raise its malformed call."""
         if (malformed := malformed_tool_call_error(reply, provider=self.identity.provider)) is not None:
             raise malformed
@@ -262,23 +291,56 @@ class GeminiProvider:
             reasoning=reply.reasoning or None,
             tool_calls=reply.tool_calls,
             provider_data=reply_provider_data(reply),
+            meta=MessageMeta(cache_routing=cache_routing),
             usage=reply.usage,
             stop_reason=resolved_stop,
-            raw_stop_reason=reply.finish_reason if resolved_stop in ABNORMAL_STOP_REASONS else None,
+            raw_stop_reason=(
+                (reply.prompt_block_reason or reply.finish_reason) if resolved_stop in ABNORMAL_STOP_REASONS else None
+            ),
         )
+
+    def _dispatch_routing(
+        self,
+        config: dict[str, Any] | GenerateContentConfig,
+        *,
+        warm_only: bool,
+    ) -> str | None:
+        """Apply dynamic headers after media is ready and report any routing change."""
+        _, injected = apply_request_headers({})
+        if not injected:
+            return None
+        if isinstance(config, dict):
+            options = config["http_options"]
+            options["headers"] = merge_gemini_headers(options.get("headers"), injected)
+        elif (http_options := config.http_options) is not None:
+            http_options.headers = merge_gemini_headers(http_options.headers, injected)
+        return cache_route_stamp(self.cache_route_key, self._cache_route_key(injected), warm_only=warm_only)
 
     def _request_config(
         self,
         request: ModelRequest,
         system_instruction: str | list[Any] | None,
     ) -> dict[str, Any] | GenerateContentConfig:
-        """Return the generation config of one request; a decision request keeps its function schemas uncallable."""
+        """Return the generation config, suppressing tools and rejecting opaque settings when tools are disabled."""
         config = self._generation_config(request, system_instruction)
         if disables_tools(request.tool_choice):
-            return self._decision_config(config)
+            if self.settings.effective_http_extra_body():
+                msg = "Cannot disable tools with Gemini body overrides. Configure a tool-free model or fallback."
+                raise ToolFreeRequestUnsupported(msg, provider=self.identity.provider)
+            return without_tool_selection(
+                config,
+                vertexai=self._client_params()["vertexai"],
+                provider=self.identity.provider,
+                text_reply=request.tool_free_text,
+                plain_text=request.overrides.plain_text,
+            )
         return config
 
-    def _generation_config(self, request: ModelRequest, system_instruction: str | list[Any] | None) -> dict[str, Any]:
+    def _generation_config(
+        self,
+        request: ModelRequest,
+        system_instruction: str | list[Any] | None,
+    ) -> dict[str, Any]:
         """Return the authored and generated generation config of one request, its tools as it sends them."""
         settings = self.settings
         overrides = request.overrides
@@ -338,8 +400,8 @@ class GeminiProvider:
         """
         if not self.settings.search or not request.tools or self._client_params()["vertexai"]:
             return False
-        generation = _GEMINI_GENERATION.match(self.identity.id.rsplit("/", 1)[-1].casefold())
-        return generation is not None and int(generation[1]) >= 3
+        version = parse_gemini_version(self.identity.id)
+        return version is not None and version >= (3, 0)
 
     def _tool_settings(
         self,
@@ -363,36 +425,58 @@ class GeminiProvider:
             chosen["tools"] = [declarations]
         return chosen
 
-    def _decision_config(self, config: dict[str, Any]) -> dict[str, Any] | GenerateContentConfig:
-        """Keep function schemas but disable function calling and native tools for a decision request."""
-        settings = self.settings
-        if settings.effective_http_extra_body():
-            msg = "Participation decisions cannot safely apply Gemini body overrides"
-            raise ValueError(msg)
-        return without_tool_selection(config, vertexai=self._client_params()["vertexai"]) if config else config
-
     def _sdk_client(self) -> Client:
         if self._client is None:
-            self._client = genai.Client(**self._client_params())
+            with self._client_lock:
+                if self._client is None:
+                    self._client = genai.Client(**self._client_params())
         return self._client
 
     def _client_params(self) -> dict[str, Any]:
         return self.settings.client_options
 
 
+def _api_error_names(error: APIError) -> tuple[str | None, str | None]:
+    """Read a Google RPC ErrorInfo reason as well as the enclosing status or code."""
+    body = error.details if isinstance(error.details, Mapping) else {}
+    fields = nested if isinstance(nested := body.get("error"), Mapping) else body
+    details = fields.get("details")
+    reason = fields.get("reason")
+    if not isinstance(reason, str) and isinstance(details, list):
+        reason = next(
+            (
+                name
+                for item in details
+                if isinstance(item, Mapping)
+                for name in (item.get("reason"), item.get("code"))
+                if isinstance(name, str)
+            ),
+            None,
+        )
+    code = fields.get("code")
+    status = error.status if isinstance(error.status, str) else None
+    symbolic_code = code if isinstance(code, str) and not code.isdecimal() else None
+    return (reason if isinstance(reason, str) else symbolic_code), status
+
+
 def _provider_error(error: Exception, *, provider: str) -> ProviderError:
     """Return the normalized error for one failed request; any other exception propagates as it is.
 
     Vertex AI mints its Google access token inside the request, so its failures arrive here too. A request the
-    account's billing stops is a final error that keeps Google's message alone, which says what to change.
+    account's billing stops is final and keeps the provider's message or raw body without the SDK wrapper.
     """
     if (failure := provider_failure(error, provider=provider)) is not None:
         return failure
     if isinstance(error, APIError):
-        failure = classify_provider_error(str(error), provider=provider, status_code=error.code)
-        if failure.code == QUOTA_EXHAUSTED and error.message:
-            return ProviderError(error.message, provider=provider, status_code=error.code, code=QUOTA_EXHAUSTED)
-        return failure
+        code, error_type = _api_error_names(error)
+        failure = classify_provider_error(
+            str(error),
+            provider=provider,
+            status_code=error.code,
+            code=code,
+            error_type=error_type,
+        )
+        return quota_display_error(failure, message=error.message, body=error.details)
     if isinstance(error, ValidationError):
         # The SDK rejected an authored generation setting; the same request cannot succeed.
         return InvalidRequest(str(error), provider=provider)
@@ -429,7 +513,11 @@ def _sent_body(call: Mapping[str, Any]) -> dict[str, Any]:
     """
     config = call["config"] or {}
     if not isinstance(config, dict):
-        config = cast("GenerateContentConfig", config).model_dump(mode="json", exclude_none=True)
+        config = cast("GenerateContentConfig", config).model_dump(
+            mode="json",
+            exclude_none=True,
+            exclude={"http_options"},
+        )
     return {**call, "config": {key: value for key, value in config.items() if key != "http_options"}}
 
 
@@ -467,12 +555,13 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Ge
             structured_output="native",
             # Gemini fetches Cloud Storage and HTTPS files and video links itself.
             url_media=frozenset({"file", "video"}),
-            provider_default_sampling=model_config.id.casefold().endswith(
-                GOOGLE_PROVIDER_DEFAULT_SAMPLING_MODEL_SUFFIXES,
-            ),
+            provider_default_sampling=_provider_default_sampling(model_config.id),
         ),
         settings=settings,
     )
 
 
-__all__ = ["GeminiProvider", "build_provider"]
+__all__ = [
+    "GeminiProvider",
+    "build_provider",
+]

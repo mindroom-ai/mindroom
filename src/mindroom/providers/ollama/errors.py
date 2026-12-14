@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from ollama import ResponseError
 
-from mindroom.providers.errors import classify_provider_error, provider_failure
+from mindroom.providers.errors import classify_provider_error, provider_failure, quota_display_error
 
 if TYPE_CHECKING:
     from mindroom.llm.errors import ProviderError
@@ -24,5 +24,6 @@ def provider_error(error: BaseException, *, provider: str) -> ProviderError | No
     if isinstance(error, ResponseError):
         # The SDK reports an error the server streams after a 200 response with status -1.
         status_code = error.status_code if error.status_code > 0 else None
-        return classify_provider_error(str(error), provider=provider, status_code=status_code)
+        failure = classify_provider_error(str(error), provider=provider, status_code=status_code)
+        return quota_display_error(failure, body=error.error)
     return None

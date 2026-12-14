@@ -52,8 +52,23 @@ if TYPE_CHECKING:
     from mindroom.api.credentials_target import RequestCredentialsTarget
     from mindroom.config.egress_broker import EgressService
     from mindroom.egress_broker.secrets import OAuthAccess
-    from mindroom.oauth import OAuthProvider
+    from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+__all__ = [
+    "ServicesResponse",
+    "allow_service_account_reuse",
+    "connect_service_account",
+    "delete_service_secret",
+    "disconnect_service_account",
+    "get_ca_pem",
+    "get_logs",
+    "get_presets",
+    "get_services",
+    "put_service_secret",
+    "router",
+    "stop_service_account_reuse",
+]
 
 router = APIRouter(
     prefix="/api/egress-broker",
@@ -131,6 +146,7 @@ async def _load_service_statuses_for_target(
                 request,
                 oauth.dashboard_oauth_context(request, provider.id, agent_name=target.agent_name),
                 refresh=False,
+                offer_client_setup=True,
             ),
             reuse_target=lambda provider: _oauth_reuse_target(request, target, worker_target, provider),
         )
@@ -331,7 +347,7 @@ async def connect_service_account(
     broker never uses a requester's own account unless the service opts in.
     """
     *_scope, provider = _config_service_provider(request, name, agent_name, connecting=True)
-    return await oauth.start_connect(request, provider.id, agent_name=agent_name)
+    return await oauth.start_connect(request, provider.id, agent_name=agent_name, egress_flow=True)
 
 
 @router.post("/services/{name}/disconnect")

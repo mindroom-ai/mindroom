@@ -16,7 +16,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, ModelRequest
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.providers.assistant_turn import stamp_model
+from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.openai.build import build_provider as build_openai_provider
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.token_counting import families
@@ -125,7 +125,7 @@ def test_gemini_sizes_a_replayed_thought_signature_as_the_reasoning_its_reply_re
         metrics=MessageMetrics(tokens=TokenCounts(reasoning_tokens=500)),
         provider_data={"gemini_parts": [{"text": "It drops counting endpoints.", "thought_signature": signature}]},
     )
-    stamp_model(signed, ModelIdentity(id="gemini-3.8-flash", provider="google"))
+    _stamp_model(signed, ModelIdentity(id="gemini-3.8-flash", provider="google"))
     unsigned = replace(
         signed,
         provider_data={key: value for key, value in signed.provider_data.items() if key != "gemini_parts"},

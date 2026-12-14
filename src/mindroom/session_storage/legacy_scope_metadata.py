@@ -5,14 +5,23 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.constants import MINDROOM_HISTORY_METADATA_KEY
+from mindroom.run_metadata_keys import MINDROOM_HISTORY_METADATA_KEY
+from mindroom.session_storage.codec import decoded_mapping
 from mindroom.session_storage.schema import quote_identifier
-from mindroom.session_storage.store import database_owner, decoded_mapping
+from mindroom.session_storage.store import database_owner
 
 if TYPE_CHECKING:
     import sqlite3
 
     from mindroom.session_storage.schema import TableNames
+
+__all__ = [
+    "LEGACY_COMPACTION_METADATA_KEY",
+    "LEGACY_MATRIX_HISTORY_METADATA_KEY",
+    "flatten_history_metadata",
+    "legacy_seen_event_ids",
+    "scope_states",
+]
 
 # The session metadata keys that held each scope's history state, and the versions their readers accepted.
 LEGACY_COMPACTION_METADATA_KEY = "mindroom_compaction"

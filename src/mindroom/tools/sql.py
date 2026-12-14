@@ -28,6 +28,8 @@ from mindroom.tools.native_helpers import (
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["sql_tools"]
+
 logger = get_logger(__name__)
 
 _SqlInspectAction = Literal["list_tables", "describe_table"]

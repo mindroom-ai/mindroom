@@ -39,10 +39,14 @@ ACT_REQUEST_KINDS = (
     "close",
 )
 BATCH_STEP_KINDS = ("click", "fill", "type", "press", "select", "scroll", "wait", "hover")
-CLICK_BUTTONS = frozenset({"left", "right", "middle"})
-SCROLL_DIRECTIONS = frozenset({"up", "down", "left", "right"})
-MAX_SCROLL_PAGES = 10.0
+_CLICK_BUTTONS = frozenset({"left", "right", "middle"})
+_SCROLL_DIRECTIONS = frozenset({"up", "down", "left", "right"})
+_MAX_SCROLL_PAGES = 10.0
 MAX_BATCH_STEPS = 10
+_WAIT_CONDITIONS = frozenset({"timeMs", "text", "textGone"})
+_WAIT_ALLOWED_KEYS = _WAIT_CONDITIONS | {"kind", "targetId", "observation", "settle_ms", "settleMs"}
+# Playwright's Node timer reduces larger delays to 1 ms. The caller still enforces its own deadline.
+_MAX_PLAYWRIGHT_TIMER_MS = 2**31 - 1
 _NO_AUTO_OBSERVATION_ACT_KINDS = frozenset({"close", "evaluate"})
 _OBSERVATION_SNAPSHOT_TIMEOUT_SECONDS = 5.0
 _SNAPSHOT_REF_RE = re.compile(r"^e[1-9]\d*$")
@@ -88,11 +92,12 @@ class BrowserRefError(ValueError):
         self.ref_count: int | None = (
             int(snapshot_obs["refCount"]) if snapshot_obs and "refCount" in snapshot_obs else None
         )
-        message = (
-            f"{reason}\n\nFresh page snapshot ({self.ref_count} refs):\n{self.snapshot}"
-            if self.snapshot is not None
-            else reason
-        )
+        message = reason
+        if self.snapshot is not None:
+            message += f"\n\nFresh page snapshot ({self.ref_count} refs):\n"
+            if snapshot_obs and (warning := snapshot_obs.get("snapshotWarning")):
+                message += f"Warning: {warning}\n"
+            message += self.snapshot
         super().__init__(message)
 
 
@@ -172,7 +177,7 @@ async def capture_observation_snapshot(
     timeout_seconds: float | None = _OBSERVATION_SNAPSHOT_TIMEOUT_SECONDS,
     diff: bool = True,
 ) -> dict[str, Any] | None:
-    """Capture a compact post-action snapshot dict (``snapshot``, ``refCount``, ``url``, ``title``, ``diff``, ``revision``)."""
+    """Capture a compact post-action snapshot, carrying any dialog metadata or fallback warning."""
     is_closed = getattr(tab.page, "is_closed", None)
     if callable(is_closed) and is_closed():
         return None
@@ -193,6 +198,8 @@ async def capture_observation_snapshot(
     }
     if "dialog" in payload:
         obs["dialog"] = payload["dialog"]
+    if "warning" in payload:
+        obs["snapshotWarning"] = payload["warning"]
     return obs
 
 
@@ -296,8 +303,8 @@ def _validate_batch_steps(tab: BrowserTabState, request: Mapping[str, Any]) -> N
 def _validate_click_button(raw_button: object) -> None:
     if raw_button is None:
         return
-    if not isinstance(raw_button, str) or raw_button.strip() not in CLICK_BUTTONS:
-        msg = f"Unsupported click button {raw_button!r}; supported: {', '.join(sorted(CLICK_BUTTONS))}"
+    if not isinstance(raw_button, str) or raw_button.strip() not in _CLICK_BUTTONS:
+        msg = f"Unsupported click button {raw_button!r}; supported: {', '.join(sorted(_CLICK_BUTTONS))}"
         raise ValueError(msg)
 
 
@@ -340,7 +347,7 @@ def _validate_resize(width: object, height: object) -> None:
 
 def _validate_scroll(tab: BrowserTabState, request: Mapping[str, Any]) -> None:
     direction = clean_str(request.get("direction"))
-    if direction not in SCROLL_DIRECTIONS:
+    if direction not in _SCROLL_DIRECTIONS:
         msg = "scroll requires request.direction ('up', 'down', 'left', or 'right')"
         raise ValueError(msg)
     pages = request.get("pages")
@@ -349,9 +356,9 @@ def _validate_scroll(tab: BrowserTabState, request: Mapping[str, Any]) -> None:
         or not isinstance(pages, int | float)
         or not math.isfinite(pages)
         or pages <= 0
-        or pages > MAX_SCROLL_PAGES
+        or pages > _MAX_SCROLL_PAGES
     ):
-        msg = f"scroll request.pages must be a number with 0 < pages <= {int(MAX_SCROLL_PAGES)}"
+        msg = f"scroll request.pages must be a number with 0 < pages <= {int(_MAX_SCROLL_PAGES)}"
         raise ValueError(msg)
     if request.get("ref") is not None:
         _require_targetable_ref(
@@ -359,6 +366,26 @@ def _validate_scroll(tab: BrowserTabState, request: Mapping[str, Any]) -> None:
             clean_str(request.get("ref")),
             missing_message="scroll requires a valid request.ref",
         )
+
+
+def _validate_wait(request: Mapping[str, Any]) -> None:
+    if unknown := request.keys() - _WAIT_ALLOWED_KEYS:
+        msg = f"wait has unsupported request keys: {', '.join(sorted(unknown))}; use timeMs, text, or textGone"
+        raise ValueError(msg)
+    conditions = {key for key in _WAIT_CONDITIONS if request.get(key) is not None}
+    if len(conditions) > 1:
+        msg = "wait accepts only one of request.timeMs, request.text, and request.textGone"
+        raise ValueError(msg)
+    if "timeMs" in conditions:
+        delay = request["timeMs"]
+        if isinstance(delay, bool) or not isinstance(delay, int) or not 0 <= delay <= _MAX_PLAYWRIGHT_TIMER_MS:
+            msg = f"wait request.timeMs must be a non-negative integer no greater than {_MAX_PLAYWRIGHT_TIMER_MS}"
+            raise ValueError(msg)
+    elif conditions:
+        key = next(iter(conditions))
+        if clean_str(request[key]) is None:
+            msg = f"wait request.{key} must be a non-empty string"
+            raise ValueError(msg)
 
 
 def validate_act_request(  # noqa: C901, PLR0912
@@ -421,7 +448,9 @@ def validate_act_request(  # noqa: C901, PLR0912
             raise ValueError(msg)
         if (raw_ref := clean_str(request.get("ref"))) is not None:
             _require_targetable_ref(tab, raw_ref, missing_message="evaluate requires a valid request.ref")
-    elif kind not in {"wait", "close"}:
+    elif kind == "wait":
+        _validate_wait(request)
+    elif kind != "close":
         msg = f"Unsupported act kind: {kind}"
         raise ValueError(msg)
     return kind
@@ -430,10 +459,7 @@ def validate_act_request(  # noqa: C901, PLR0912
 __all__ = [
     "ACT_REQUEST_KINDS",
     "BATCH_STEP_KINDS",
-    "CLICK_BUTTONS",
     "MAX_BATCH_STEPS",
-    "MAX_SCROLL_PAGES",
-    "SCROLL_DIRECTIONS",
     "BrowserRefError",
     "best_effort_snapshot",
     "capture_observation_snapshot",

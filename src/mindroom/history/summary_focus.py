@@ -4,6 +4,8 @@ from html import escape
 
 from mindroom.token_counting.counts import utf8_byte_bound
 
+__all__ = ["focused_summary_budget", "format_compaction_focus"]
+
 
 def format_compaction_focus(focus: str | None) -> str:
     """Render focus as data subordinate to the summary prompt."""

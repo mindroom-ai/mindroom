@@ -11,8 +11,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import uuid4
 
+from mindroom.ai_policy import current_ai_policy_scope
 from mindroom.authorization import ReplyMembershipPendingError, accessed_entities, is_sender_allowed_for_responder
-from mindroom.constants import CONVERSATION_CONTENT_KEY, EXACT_MENTIONS_KEY
+from mindroom.constants import EXACT_MENTIONS_KEY
 from mindroom.contacts.parties import remote_target
 from mindroom.contacts.turns import contact_room
 from mindroom.custom_tools.job import JobTools
@@ -38,9 +39,12 @@ from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.mentions import format_user_mention
 from mindroom.matrix.message_builder import build_message_content, markdown_to_html
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.state import matrix_state_for_runtime
+from mindroom.matrix_content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import is_human_requester_id
+from mindroom.session_storage.checkpoint import retry_checkpoint_read
 from mindroom.tool_jobs.approvals import end_tool_call_approval, prune_job_approvals
 from mindroom.tool_jobs.authorization import locally_allowed, toolkit_offered
 from mindroom.tool_jobs.conversation import current_source_turn, restored_job_context, unheld_jobs
@@ -56,17 +60,23 @@ from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_backg
 from mindroom.tool_jobs.provenance import function_provenance
 from mindroom.tool_jobs.publication import JobStatePublisher
 from mindroom.tool_jobs.runtime import (
+    DESKTOP_PAIRING_REF_KEY,
     BackgroundJob,
     JobAccessError,
     JobGrant,
+    JobRecoveryBlockedError,
     ToolJobRuntime,
     is_workflow_node_job,
     parent_channel,
     register_background_runtime,
 )
-from mindroom.tool_system.catalog import ToolConfigOverrideError
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.settings import ToolConfigOverrideError
+from mindroom.workflow_runs.models import TERMINAL_RUN_STATES
+from mindroom.workflow_runs.peer_delivery import reconcile_peer_delivery
+from mindroom.workflow_runs.store import workflow_store_read_errors
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -77,7 +87,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_jobs.instances import ToolJobInstance
@@ -87,6 +97,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_restrictions import TurnRestrictions
     from mindroom.workflow_runs.engine import WorkflowEngine
+
+__all__ = ["ToolJobRuntimeCoordinator"]
 
 logger = get_logger(__name__)
 # How long the worker sleeps between passes without a change, which also sets how soon a running job past its grace is listed.
@@ -192,6 +204,13 @@ def _continues(job: BackgroundJob) -> bool:
     return _is_subagent_job(job) or job.kind == "workflow"
 
 
+def _cache_revocation_grant(job: BackgroundJob) -> bool:
+    """Desktop pairing readiness and a workflow child bot's room roster can change outside the snapshot."""
+    return job.toolkit_name != "desktop" and (
+        job.kind != "delegation" or delegation_grant(delegation_child(job)) != "workflow"
+    )
+
+
 def _mention_held_notice_requester(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -270,12 +289,15 @@ class ToolJobRuntimeCoordinator:
     entity_unavailable: Callable[[str], bool] = lambda _entity_name: False
     # The workflow engine, which says how the run of a stopped workflow job ended; None where no runs exist.
     workflow_engine: Callable[[], WorkflowEngine] | None = None
+    # The orchestrator replaces its config on reload; providers that edit it in place must not opt in.
+    stable_config_snapshots: bool = False
     # When each stopped job's requester's access was first found unresolved under a synced bot, by the loop's clock.
     _unresolved_since: dict[str, float] = field(default_factory=dict, init=False)
     _instance: ToolJobInstance | None = field(default=None, init=False)
     _runtime: ToolJobRuntime | None = field(default=None, init=False)
     _task: asyncio.Task[None] | None = field(default=None, init=False)
     _initialized: bool = field(default=False, init=False)
+    _recovered: bool = field(default=False, init=False)
     _journal: EventJournalStore | None = field(default=None, init=False)
     _publisher: JobStatePublisher = field(default_factory=JobStatePublisher, init=False)
     # Follow-ups this process admitted for jobs still waiting to be reported, which later passes leave alone.
@@ -287,13 +309,25 @@ class ToolJobRuntimeCoordinator:
     _follow_up_known: dict[ConversationKey, tuple[int, frozenset[str]]] = field(default_factory=dict, init=False)
     _follow_up_known_runtime: ToolJobRuntime | None = field(default=None, init=False)
 
+    def publish_authorizer(self) -> ToolJobInstance:
+        """Publish live execution checks before starting jobs or opening their journal."""
+        if (instance := self._instance) is None:
+            self._instance = instance = pin_background_tool_jobs(self.config_provider(), self.runtime_paths)
+        instance.authorize_execution = self._authorize_execution
+        return instance
+
+    def release_instance(self) -> None:
+        """Withdraw the published instance even if orderly shutdown cannot finish."""
+        if self._instance is not None:
+            release_background_tool_jobs(self.runtime_paths, self._instance)
+            self._instance = None
+
     async def initialize(self) -> None:
-        """Pin execution mode, then build the job runtime when the instance runs jobs, before dispatch can start."""
+        """Build the job runtime when the instance runs jobs, before dispatch can start."""
         if self._initialized:
             return
-        config = self.config_provider()
+        instance = self.publish_authorizer()
         self._journal = journal = self.journal_provider()
-        self._instance = instance = pin_background_tool_jobs(config, self.runtime_paths)
         # With background jobs off, saved jobs wait untouched for the next enabled start, which reports them.
         if instance.settings.enabled:
             store = journal.tool_jobs(uuid4().hex)
@@ -308,6 +342,7 @@ class ToolJobRuntimeCoordinator:
                 continues=_continues,
                 source_turn=current_source_turn,
                 reply_stopped=self._reply_stopped,
+                workflow_cost=self._reconcile_workflow_job_cost,
             )
         self._initialized = True
 
@@ -319,6 +354,35 @@ class ToolJobRuntimeCoordinator:
             raise RuntimeError(msg)
         return self._runtime
 
+    async def _reconcile_workflow_job_cost(self, job: BackgroundJob) -> tuple[float | None, bool] | None:
+        """Resolve this job's invocation in the workflow ledger when its result is claimed."""
+        if job.kind != "workflow" or self.workflow_engine is None:
+            return None
+        if not isinstance(run_id := job.adapter.get("workflow"), str) or not run_id:
+            return None
+        engine = self.workflow_engine()
+        try:
+            run = await asyncio.to_thread(engine.store.get_run, run_id)
+        except workflow_store_read_errors():
+            # A pruned or unavailable ledger cannot tell us the price of a saved result.
+            return None, True
+        still_running = run.owner == job.job_id and run.state not in TERMINAL_RUN_STATES
+        if still_running and job.status in ("cancelled", "denied"):
+            # The job journal can settle a saved Stop before workflow recovery reconciles its child spend.
+            await engine.cancel(
+                run_id,
+                owner=job.job_id,
+                **engine.job_stop(run, "The run's job was stopped before its next attempt started."),
+            )
+            still_running = False
+        try:
+            cost = await asyncio.to_thread(engine.store.invocation_cost, run_id, job.job_id)
+        except workflow_store_read_errors():
+            return None, True
+        if cost is None:
+            return (None, True) if still_running else None
+        return cost.usd, cost.unknown or still_running
+
     async def _interrupt(self, job: BackgroundJob) -> BackgroundOutcome | None:
         """Settle a stopped job's own cleanup and reconcile a subagent's child; the save of its end denies its cards."""
         engine = self.workflow_engine() if job.kind == "workflow" and self.workflow_engine else None
@@ -329,16 +393,18 @@ class ToolJobRuntimeCoordinator:
             # A gated tool call that runs as a job may wait on its approval card.
             return end_tool_call_approval(job)
         config = self.config_provider()
-        return await reconcile_delegation(
-            job,
-            cleanup=partial(
-                interrupt_stopped_child,
+        with retry_checkpoint_read(JobRecoveryBlockedError):
+            return await reconcile_delegation(
+                job,
                 config=config,
+                cleanup=partial(
+                    interrupt_stopped_child,
+                    config=config,
+                    runtime_paths=self.runtime_paths,
+                    cancel_reason="Background execution was cancelled; tools were not replayed.",
+                ),
                 runtime_paths=self.runtime_paths,
-                cancel_reason="Background execution was cancelled; tools were not replayed.",
-            ),
-            runtime_paths=self.runtime_paths,
-        )
+            )
 
     async def _reply_stopped(self, job: BackgroundJob) -> bool:
         """Return whether the reply that started a job recorded a Stop since the job began.
@@ -396,6 +462,12 @@ class ToolJobRuntimeCoordinator:
                 depth=job.depth,
                 authority=job.adapter.get("authority", {}),
                 runtime_paths=self.runtime_paths,
+                # A pairing generation authorizes live work, not access to its saved result.
+                **(
+                    {DESKTOP_PAIRING_REF_KEY: job.adapter[DESKTOP_PAIRING_REF_KEY]}
+                    if not job.is_terminal and DESKTOP_PAIRING_REF_KEY in job.adapter
+                    else {}
+                ),
             )
         ):
             return "denied"
@@ -440,6 +512,26 @@ class ToolJobRuntimeCoordinator:
             return  # Every action checks its exact stored owner through the runtime.
 
         config = self.config_provider()
+        if tool.sandboxed and get_tool_runtime_context() is None and (detached := get_detached_requester_context()):
+            if (
+                detached.runtime_paths != self.runtime_paths
+                or detached.requester_id != owner.requester_id
+                or (live := detached.config_provider()) is None
+            ):
+                _refuse_execution(owner, tool, constructed_toolkit=None, reason="detached_authority_unavailable")
+            # The API can publish a save before the coordinator applies it. Neither snapshot may override a denial.
+            if live is not config:
+                self._authorize_execution_for_config(live, owner, tool, arguments)
+        self._authorize_execution_for_config(config, owner, tool, arguments)
+
+    def _authorize_execution_for_config(
+        self,
+        config: Config,
+        owner: ToolExecutionIdentity,
+        tool: JobTool,
+        arguments: Mapping[str, Any] | None,
+    ) -> None:
+        """Check the retained function against one source of live authority."""
         edges = active_delegation_edges(owner)
         construction = tool.authority.get("construction")
         constructed_name = (
@@ -447,6 +539,11 @@ class ToolJobRuntimeCoordinator:
             if isinstance(construction, dict) and isinstance(construction.get("name"), str)
             else None
         )
+        if tool.sandboxed and edges:
+            # The immediate caller granted this sandbox, not necessarily the transport or root agent.
+            caller = config.agents.get(edges[-1][0])
+            if caller is None or not caller.dedicated_subagent_workers:
+                _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason="dedicated_worker_revoked")
 
         # Evaluate caller, transport, delegation, and requester access before inspecting tool availability.
         root = edges[0][0] if edges else owner.agent_name
@@ -499,6 +596,7 @@ class ToolJobRuntimeCoordinator:
             depth=len(edges),
             authority=dict(tool.authority),
             runtime_paths=self.runtime_paths,
+            require_worker=tool.sandboxed,
         )
         if not check_local(tools=live_plugins.tools):
             diagnostic = (
@@ -524,10 +622,22 @@ class ToolJobRuntimeCoordinator:
                 error = self._task.exception()
                 if error is not None:
                     logger.error("Tool job worker stopped; restarting", error=str(error))
-            await runtime.recover()
-            register_background_runtime(self.runtime_paths, runtime)
+            await self._recover(runtime)
             self._task = asyncio.create_task(self._run(), name="tool_job_worker")
         runtime.changed.set()
+
+    async def _recover(self, runtime: ToolJobRuntime) -> None:
+        while not self._recovered:
+            runtime.changed.clear()
+            try:
+                await runtime.recover()
+            except JobRecoveryBlockedError:
+                logger.warning("Tool job recovery blocked; retrying")
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(runtime.changed.wait(), timeout=_RETRY_SECONDS)
+            else:
+                self._recovered = True
+                register_background_runtime(self.runtime_paths, runtime)
 
     async def quiesce(self) -> None:
         """Stop the worker and execution while live response owners finish their receipts."""
@@ -563,13 +673,12 @@ class ToolJobRuntimeCoordinator:
                 if self._runtime is not None:
                     await self._runtime.shutdown()
         finally:
-            if self._instance is not None:
-                release_background_tool_jobs(self.runtime_paths, self._instance)
-            self._instance = self._runtime = self._journal = None
+            self.release_instance()
+            self._runtime = self._journal = None
             self._follow_up_known.clear()
             self._sent_notice_revisions.clear()
             self._follow_up_known_runtime = None
-            self._initialized = False
+            self._initialized = self._recovered = False
 
     async def _run(self) -> None:
         next_retention = 0.0
@@ -587,8 +696,11 @@ class ToolJobRuntimeCoordinator:
 
     async def _reconcile(self) -> None:
         """Stop revoked work, continue what a restart stopped, publish live jobs, and admit follow-ups."""
-        await self.runtime.cancel_revoked()
         runtime = self.runtime
+        await runtime.cancel_revoked(
+            grant_snapshot=self._revocation_snapshot if self.stable_config_snapshots else None,
+            cache_allowed=_cache_revocation_grant,
+        )
         await self._continue_stopped_jobs(runtime)
         await self._publisher.publish(
             self.bot_provider,
@@ -598,6 +710,22 @@ class ToolJobRuntimeCoordinator:
             waiting_on=runtime.waiting_on_by_job(),
         )
         await self._admit_follow_ups(self.runtime)
+
+    def _revocation_snapshot(self) -> tuple[object, ...]:
+        config = self.config_provider()
+        try:
+            matrix_state = matrix_state_for_runtime(self.runtime_paths)
+        except Exception:
+            # Config-only revocations can still run without Matrix state.
+            logger.warning("Failed to load Matrix state for revocation snapshot; skipping cache", exc_info=True)
+            return ()
+        return (
+            config,
+            self.agent_reply_memberships.snapshot,
+            config_plugins(config, self.runtime_paths),
+            matrix_state,
+            current_ai_policy_scope(),
+        )
 
     async def _continue_stopped_jobs(self, runtime: ToolJobRuntime) -> None:
         """Continue each subagent or workflow job a restart stopped, or end it when it cannot go on.
@@ -630,7 +758,9 @@ class ToolJobRuntimeCoordinator:
         with tool_runtime_context(context):
             try:
                 spec = await (
-                    continued_workflow_job(job) if job.kind == "workflow" else continued_subagent_job(job, runtime)
+                    continued_workflow_job(job)
+                    if job.kind == "workflow"
+                    else continued_subagent_job(job, runtime, reconcile_run=reconcile_peer_delivery)
                 )
             except DelegationPendingError:
                 # The bot of a run's agent is still starting: a later pass decides.
@@ -823,7 +953,7 @@ class ToolJobRuntimeCoordinator:
                 # The call of a run owns its job, until it has an outcome or went with its run.
                 child = job.adapter["child"]
                 call = (child["workflow_run_id"], child.get("workflow_node_key"), child.get("workflow_generation"))
-                return self.workflow_engine().node_prompt(*call) is None
+                return await self.workflow_engine().node_prompt(*call) is None
             entity, source = job.owner.recipient, job.source_event_id
             if (entity, job.owner.session_id) in protected_sessions:
                 return False

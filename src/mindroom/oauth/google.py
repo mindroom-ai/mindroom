@@ -13,6 +13,7 @@ import httpx
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials.policy import RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.provisioning_env import (
     local_client_headers,
@@ -20,12 +21,12 @@ from mindroom.matrix.provisioning_env import (
     provisioning_url_from_env,
 )
 from mindroom.oauth.providers import (
-    RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY,
     OAuthClaimValidationError,
     OAuthClientConfig,
     OAuthConsentGroup,
     OAuthProvider,
     OAuthProviderError,
+    OAuthRuntimeBootstrapper,
     OAuthRuntimeEndpoints,
     OAuthTokenResult,
     is_oauth_loopback_hostname,
@@ -34,6 +35,17 @@ from mindroom.oauth.providers import (
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
+
+__all__ = [
+    "GOOGLE_DRIVE_READ_OAUTH_SCOPES",
+    "GOOGLE_DRIVE_WRITE_SCOPE",
+    "GOOGLE_GMAIL_SETTINGS_SCOPE",
+    "google_cloud_oauth_provider",
+    "google_oauth_provider",
+    "google_oauth_providers",
+    "google_service_scopes",
+    "with_google_account_picker",
+]
 
 logger = get_logger(__name__)
 
@@ -160,6 +172,16 @@ def _provisioning_client_credentials(runtime_paths: RuntimePaths) -> tuple[str, 
         msg = "MINDROOM_PROVISIONING_URL must use HTTPS, except for localhost development."
         raise OAuthProviderError(msg)
     return provisioning_url, *credentials
+
+
+def _can_attempt_client_setup(runtime_paths: RuntimePaths, on_loopback: bool) -> bool:
+    """Check local pairing for an OAuth client that the connect action can fetch on demand."""
+    if not on_loopback:
+        return False
+    try:
+        return _provisioning_client_credentials(runtime_paths) is not None
+    except (OAuthProviderError, httpx.InvalidURL):
+        return False
 
 
 def _valid_provisioned_google_client(payload: object) -> tuple[str, str] | None:
@@ -378,7 +400,7 @@ def google_oauth_provider(provider_id: str) -> OAuthProvider:
         allowed_hosted_domains_env=_google_domain_env_names(provider_id, "ALLOWED_HOSTED_DOMAINS"),
         extra_auth_params=extra_auth_params,
         pkce_code_challenge_method="S256",
-        runtime_bootstrapper=_google_runtime_bootstrapper,
+        runtime_bootstrapper=OAuthRuntimeBootstrapper(_google_runtime_bootstrapper, _can_attempt_client_setup),
         status_capabilities=spec.status_capabilities,
         optional_scopes=dict(spec.optional_service_scopes),
         token_parser=_google_token_parser,

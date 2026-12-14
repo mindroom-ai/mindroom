@@ -18,33 +18,33 @@ from mindroom.approval.transport import ApprovalMatrixTransport, _offload_oversi
 from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.contacts import ContactsTools
 from mindroom.entity_resolution import current_entity_id
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalCardReservation,
-    ApprovalDecision,
-    ApprovalDeliveryView,
-    CallKey,
-    DeliveryStage,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-    MatrixDelivery,
-    PrincipalStore,
-)
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey
+from mindroom.event_journal.approval_cards import ApprovalCardReservation
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker, RecoveryOutcome
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, MatrixDelivery
+from mindroom.event_journal.store import EventJournalStore, PrincipalStore
+from mindroom.event_journal.views import ApprovalDeliveryView
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.large_messages import content_fits_normal_event
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_system.context_scope import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
-from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.turn_restrictions import (
+    AUTOMATION_WRITE_CAPABILITY,
+    SLACK_WRITE_CAPABILITY,
+    UNRESTRICTED,
+    GitHubPRScope,
+    TurnRestrictions,
+)
 from tests.approval_continuation_helpers import approval_continuation
-from tests.conftest import approval_manager_for_test, handle_card_response_for_test, test_runtime_paths
 from tests.contacts.test_tools import CAROL, _setup
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test
+from tests.support.turn_inputs import message_origin
 from tests.test_generated_agents import OWNER
 
 _ROOM = "!room:example.org"
@@ -518,7 +518,8 @@ async def test_startup_rechecks_a_busy_terminal_delivery(
         ) -> RecoveryOutcome:
             async with worker._delivery_lock("card-1"):
                 outcome = await recover(scanning_worker, worker_for)
-            assert outcome.failed_deliveries == {("card-1", DeliveryStage.FINAL)}
+            (pending,) = outcome.unsent
+            assert (pending.delivery_id, pending.stage, pending.reason) == ("card-1", DeliveryStage.FINAL, "busy")
             # Finish the live flush before the sweep reads pending cards.
             assert (await manager._flush_card_delivery("card-1", card_event_id)) is retire
             return outcome
@@ -671,7 +672,12 @@ async def test_contacts_request_card_preserves_only_a_resolved_display_label(
         await manager.shutdown()
 
 
-async def _pause_with_card(owner: PrincipalStore, manager: ApprovalManager) -> None:
+async def _pause_with_card(
+    owner: PrincipalStore,
+    manager: ApprovalManager,
+    *,
+    restrictions: TurnRestrictions = UNRESTRICTED,
+) -> None:
     """Pause code's reply on one gated call and publish the call's card."""
     await owner.admit(
         InboundEvent(
@@ -694,6 +700,7 @@ async def _pause_with_card(owner: PrincipalStore, manager: ApprovalManager) -> N
         calls=(call,),
         state="waiting",
         runtime_generation="runtime-a",
+        origin=replace(message_origin(sender_id="@alice:example.org"), restrictions=restrictions),
     )
     await paused_for_approval(owner, paused)
     card = replace(
@@ -791,7 +798,9 @@ async def test_a_configured_owner_that_cannot_start_ends_its_paused_turn_with_a_
     )
     recovery.bind(manager)
     try:
-        await _pause_with_card(owner, manager)
+        scope = GitHubPRScope("source", "@alice:example.org", "code", _ROOM, None, "a" * 64)
+        restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+        await _pause_with_card(owner, manager, restrictions=restrictions)
         # The agent's bot fails to start after a restart.
         del bots["code"]
 
@@ -801,6 +810,7 @@ async def test_a_configured_owner_that_cannot_start_ends_its_paused_turn_with_a_
         assert [(client, content["body"]) for client, content in sent[1:]] == [
             (bots["other"].client, "Requesting agent 'code' could not start and is unavailable."),
         ]
+        assert sent[1][1][TURN_RESTRICTIONS_KEY] == restrictions.derived().to_dict()
     finally:
         await recovery.close()
         await manager.shutdown()
@@ -818,7 +828,7 @@ def _notice_transport(journal: EventJournalStore, bots: dict[str, MagicMock], *p
     )
 
 
-_PAUSED = SimpleNamespace(approval_id="approval-1", room_id=_ROOM, thread_id=None, response_event_id="$reply")
+_PAUSED = approval_continuation(approval_id="approval-1", room_id=_ROOM, thread_id=None, response_event_id="$reply")
 _GONE = "Requesting agent 'gone' is no longer available."
 
 
@@ -835,6 +845,47 @@ async def test_unavailable_notice_keeps_its_first_poster(
     assert await transport.deliver_unavailable_notice(_PAUSED, _GONE)
 
     assert sending_clients == [bots["code"].client]
+
+
+@pytest.mark.asyncio
+async def test_pre_upgrade_unavailable_notice_is_stamped_when_flushed(
+    journal: EventJournalStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flush the original unstamped outbox row under its original Matrix transaction ID."""
+    bot = _bot("code")
+    transport = _notice_transport(journal, {"code": bot})
+    code = journal.principal(_CODE)
+    await admit_room_membership(code, _ROOM, "join")
+    payload = {"msgtype": "m.notice", "body": _GONE}
+    delivery_id = await code.approvals.enqueue_unavailable_approval_notice(
+        approval_id=_PAUSED.approval_id,
+        room_id=_ROOM,
+        thread_id=None,
+        payload=payload,
+    )
+    assert delivery_id is not None
+    pending = await code.load_matrix_delivery(delivery_id=delivery_id, stage=DeliveryStage.FINAL)
+    assert pending is not None
+    assert pending.payload is not None
+    assert TURN_RESTRICTIONS_KEY not in pending.payload
+    scope = GitHubPRScope("source", _PAUSED.requester_id, "code", _ROOM, None, "a" * 64)
+    restrictions = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    continuation = replace(_PAUSED, origin=replace(_PAUSED.origin, restrictions=restrictions))
+    send = AsyncMock(return_value=DeliveredMatrixEvent("$notice", {}))
+    monkeypatch.setattr("mindroom.approval.transport.send_frozen_outcome", send)
+    monkeypatch.setattr("mindroom.approval.transport.can_send_to_encrypted_room", lambda *_, **__: True)
+
+    assert await transport.deliver_unavailable_notice(continuation, _GONE)
+    send.assert_awaited_once_with(
+        bot.client,
+        _ROOM,
+        {**pending.payload, TURN_RESTRICTIONS_KEY: restrictions.derived().to_dict()},
+        message_type="m.room.message",
+        transaction_id=pending.transaction_id,
+        operation="send_approval_notice",
+    )
+    assert await code.approvals.unavailable_notice(_PAUSED.approval_id) == (_CODE, delivery_id, True)
 
 
 @pytest.mark.asyncio

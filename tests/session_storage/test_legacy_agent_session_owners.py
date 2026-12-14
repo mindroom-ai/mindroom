@@ -10,12 +10,13 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_agent_state_storage, prepare_conversation_database
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
 from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames
@@ -23,9 +24,9 @@ from mindroom.session_storage.schema import LOG_VERSION, TableNames, quote_ident
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY, SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
-from tests.conftest import seed_session
 from tests.history_helpers import compact_runs, stored_run_ids, summary_rows_of
 from tests.session_storage.agno_layout import write_agno_database
+from tests.support.sessions import seed_session
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -160,8 +161,8 @@ async def test_the_startup_sweep_adopts_agent_rows_and_leaves_team_and_system_ro
     """Agents' databases, shared or private, adopt their rows; a team's and the system usage database keep theirs."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state", process_env={})
     root = paths.storage_root
-    shared = _v2_database(root / "agents/code", _session("old", _DISPLAY_NAME_ID))
-    private = _agno_database(root / "private_instances/scope/code", _session("old", _DISPLAY_NAME_ID))
+    shared = _v2_database(root / "agent_state/agents/code", _session("old", _DISPLAY_NAME_ID))
+    private = _agno_database(root / "agent_state/private_instances/scope/code", _session("old", _DISPLAY_NAME_ID))
     # A team bot's turn on an agent path saves an agent row its team scope owns.
     crew = HistoryScope(kind="team", scope_id="crew")
     team = _v2_database(

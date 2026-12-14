@@ -2,21 +2,57 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
+
+from yaml import YAMLError
 
 from mindroom.constants import ROUTER_AGENT_NAME, runtime_matrix_homeserver, runtime_mindroom_namespace
 from mindroom.logging_config import get_logger
-from mindroom.matrix.identity import MatrixID, managed_account_key, managed_account_user_id, matrix_account_user_id
+from mindroom.matrix.identity import (
+    MatrixID,
+    managed_account_key,
+    managed_account_user_id,
+    matrix_account_user_id,
+    try_parse_historical_matrix_user_id,
+)
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix_identifiers import agent_username_localpart, extract_server_name_from_homeserver
-from mindroom.private_storage.private_instance_identity import private_instances_for_agent
+from mindroom.private_storage.private_instance_identity_store import scan_private_instances_for_agent
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
+    from pathlib import Path
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.state import MatrixState
+    from mindroom.private_storage.private_instance_identity_store import PrivateInstance
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+__all__ = [
+    "INTERNAL_USER_ENTITY_NAME",
+    "AgentInstanceListing",
+    "IdentityMemo",
+    "agent_execution_instances",
+    "agent_instances",
+    "canonical_human_requester_id",
+    "discover_agent_instances",
+    "equivalent_requester_ids",
+    "is_access_checked_requester_id",
+    "is_historical_managed_entity_id",
+    "is_human_requester_id",
+    "is_managed_entity_id",
+    "is_persisted_managed_entity_id",
+    "is_platform_administrator",
+    "is_private_instance_requester_id",
+    "managed_entity_user_ids",
+    "memoized_entity_identities",
+    "mindroom_user_id",
+    "resolve_human_requester_alias",
+    "runtime_matrix_domain",
+]
 
 logger = get_logger(__name__)
 INTERNAL_USER_ENTITY_NAME = "user"
@@ -25,6 +61,7 @@ _IDENTITY_MEMO_LIMIT = 8
 type IdentityMemo[T] = dict[tuple[object, ...], tuple[MatrixState, T]]
 _MANAGED_ENTITY_IDS: IdentityMemo[frozenset[str]] = {}
 _PERSISTED_MANAGED_ENTITY_IDS: IdentityMemo[frozenset[str]] = {}
+_HISTORICAL_MANAGED_ENTITY_IDS: IdentityMemo[frozenset[str]] = {}
 
 
 def runtime_matrix_domain(runtime_paths: RuntimePaths) -> str:
@@ -66,6 +103,19 @@ def is_persisted_managed_entity_id(
     for positive privilege grants such as ``include_bots`` exemptions.
     """
     return user_id in _persisted_managed_entity_ids(config, runtime_paths)
+
+
+def is_historical_managed_entity_id(user_id: str, config: Config, runtime_paths: RuntimePaths) -> bool:
+    """Recognize persisted bot accounts for denials only, including ones no longer configured."""
+
+    def derive(domain: str, state: MatrixState) -> frozenset[str]:
+        return frozenset(
+            matrix_account_user_id(account, domain)
+            for key, account in state.accounts.items()
+            if key.startswith("agent_") and key != managed_account_key(INTERNAL_USER_ENTITY_NAME)
+        )
+
+    return user_id in memoized_entity_identities(_HISTORICAL_MANAGED_ENTITY_IDS, config, runtime_paths, derive)
 
 
 def _persisted_managed_entity_ids(config: Config, runtime_paths: RuntimePaths) -> frozenset[str]:
@@ -118,7 +168,7 @@ def memoized_entity_identities[T](
     persisted state, which ``matrix_state_for_runtime`` returns as one shared object until its file changes.
     """
     domain = runtime_matrix_domain(runtime_paths)
-    state = matrix_state_for_runtime(runtime_paths)
+    state = matrix_state_for_runtime(runtime_paths, current_domain=domain)
     key = (
         domain,
         runtime_mindroom_namespace(runtime_paths),
@@ -165,9 +215,9 @@ def is_human_requester_id(
     """Return whether one Matrix user ID represents a human requester."""
     if user_id in config.bot_accounts or is_managed_entity_id(user_id, config, runtime_paths):
         return False
-    domain = runtime_matrix_domain(runtime_paths)
     if config.mindroom_user is None:
         return True
+    domain = runtime_matrix_domain(runtime_paths)
     configured_internal_user_id = MatrixID.from_username(config.mindroom_user.username, domain).full_id
     return user_id not in {mindroom_user_id(config, runtime_paths), configured_internal_user_id}
 
@@ -193,6 +243,31 @@ def resolve_human_requester_alias(
     if not is_human_requester_id(canonical_user_id, config, runtime_paths):
         return user_id
     return canonical_user_id
+
+
+def is_private_instance_requester_id(user_id: str, config: Config, runtime_paths: RuntimePaths) -> bool:
+    """Check that a private instance requester still routes to their own scope."""
+    return (
+        is_access_checked_requester_id(user_id, config, runtime_paths)
+        and resolve_human_requester_alias(user_id, config, runtime_paths) == user_id
+    )
+
+
+def canonical_human_requester_id(user_id: str | None, config: Config, runtime_paths: RuntimePaths) -> str | None:
+    """Resolve a human credential owner; never grant account access through a bot identity."""
+    if user_id is None or not (parsed := try_parse_historical_matrix_user_id(user_id.strip())):
+        return None
+    if parsed.startswith("@:"):
+        return None
+    canonical = try_parse_historical_matrix_user_id(resolve_human_requester_alias(parsed, config, runtime_paths))
+    if (
+        canonical is None
+        or canonical.startswith("@:")
+        or not is_human_requester_id(canonical, config, runtime_paths)
+        or any(is_historical_managed_entity_id(owner, config, runtime_paths) for owner in (parsed, canonical))
+    ):
+        return None
+    return canonical
 
 
 def is_platform_administrator(user_id: str, config: Config, runtime_paths: RuntimePaths) -> bool:
@@ -227,25 +302,109 @@ def agent_instances(
     Only the primary's copy of an owner record names a requester, so an instance worker code created is not listed.
     A requester now aliased to another ID is skipped, because ingress would route that requester to the other ID's
     instance, and so is an instance owned by one of MindRoom's own accounts, which may not own one.
+    Exceptions that escape the scan or routing check propagate; diagnostics collected by the scan do not.
     """
+    listing = discover_agent_instances(config, runtime_paths, agent_names)
+    if listing.errors:
+        raise listing.errors[0]
+    return listing.instances
+
+
+@dataclass(frozen=True)
+class AgentInstanceListing:
+    """Verified agent instances and the agents whose discovery should be retried."""
+
+    instances: list[tuple[str, str | None]]
+    incomplete_agents: frozenset[str]
+    uncertain_scopes: frozenset[tuple[str, Path | None]]
+    # Exceptions that escaped a scan or routing check, not the scan's ordinary per-entry diagnostics.
+    errors: tuple[Exception, ...] = ()
+
+
+def discover_agent_instances(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent_names: Iterable[str],
+) -> AgentInstanceListing:
+    """Find verified instances and identify which scopes discovery could not inspect."""
     instances: list[tuple[str, str | None]] = []
+    incomplete_agents: set[str] = set()
+    uncertain_scopes: set[tuple[str, Path | None]] = set()
+    errors: list[Exception] = []
     for agent_name in agent_names:
         private = config.get_agent(agent_name).private
         if private is None:
             instances.append((agent_name, None))
             continue
         try:
-            records = private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per)
-        except OSError as exc:
-            # Instances can be created or removed while they are listed; the next pass lists them again.
-            logger.warning("Private instances could not be listed", agent=agent_name, error=str(exc))
+            listing = scan_private_instances_for_agent(runtime_paths.storage_root, agent_name, private.per)
+        except (OSError, ValueError, RuntimeError) as exc:
+            incomplete_agents.add(agent_name)
+            uncertain_scopes.add((agent_name, None))
+            errors.append(exc)
+            logger.warning("Could not scan private instances", agent=agent_name, error=str(exc))
             continue
-        requesters = {
-            record.requester_id
-            for record in records
-            if record.requester_id is not None
-            and is_access_checked_requester_id(record.requester_id, config, runtime_paths)
-            and resolve_human_requester_alias(record.requester_id, config, runtime_paths) == record.requester_id
-        }
-        instances.extend((agent_name, requester_id) for requester_id in sorted(requesters))
-    return instances
+        uncertain_scopes.update((agent_name, scope) for scope in listing.uncertain_scopes)
+        if scan_errors := listing.errors:
+            incomplete_agents.add(agent_name)
+            logger.warning(
+                "Private instance listing is incomplete",
+                agent=agent_name,
+                failures=len(scan_errors),
+                error=str(scan_errors[0]),
+            )
+        requesters, routing_failures = _verified_requesters(agent_name, listing.instances, config, runtime_paths)
+        if routing_failures:
+            incomplete_agents.add(agent_name)
+            uncertain_scopes.update((agent_name, scope) for scope, _ in routing_failures)
+            errors.extend(exc for _, exc in routing_failures)
+        instances.extend((agent_name, requester) for requester in requesters)
+    return AgentInstanceListing(instances, frozenset(incomplete_agents), frozenset(uncertain_scopes), tuple(errors))
+
+
+def _verified_requesters(
+    agent_name: str,
+    records: Iterable[PrivateInstance],
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[list[str], list[tuple[Path, Exception]]]:
+    """Deduplicate owners that still route to their scope, without letting one failed check hide siblings."""
+    requesters: set[str] = set()
+    failures: list[tuple[Path, Exception]] = []
+    for record in records:
+        requester = record.requester_id
+        if requester is None:
+            continue
+        try:
+            if is_private_instance_requester_id(requester, config, runtime_paths):
+                requesters.add(requester)
+        except (OSError, ValueError, RuntimeError, YAMLError) as exc:
+            # Discovery enumerates each observed leaf directly under its scope, even for normalized aliases.
+            failures.append((record.scope_root.parent, exc))
+            logger.warning("Could not verify private requester routing", agent=agent_name, error=str(exc))
+    return sorted(requesters), failures
+
+
+def agent_execution_instances(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent_names: Iterable[str],
+) -> Iterator[tuple[str, ToolExecutionIdentity | None]]:
+    """Resolve verified instances for background work, isolating discovery errors to one agent."""
+    for agent_name in agent_names:
+        try:
+            for agent, requester in agent_instances(config, runtime_paths, (agent_name,)):
+                yield (
+                    agent,
+                    (
+                        None
+                        if requester is None
+                        else build_requester_execution_identity(
+                            agent_name=agent,
+                            runtime_paths=runtime_paths,
+                            requester_id=requester,
+                        )
+                    ),
+                )
+        except Exception as exc:
+            logger.warning("Could not resolve agent instances for background work", agent=agent_name, error=str(exc))

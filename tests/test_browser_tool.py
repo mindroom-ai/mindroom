@@ -18,7 +18,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from urllib.parse import urlsplit
 
 import pytest
@@ -31,40 +31,47 @@ from structlog.testing import capture_logs
 from mindroom.browser import destination_proxy as browser_proxy
 from mindroom.browser import fetch_guard as browser_fetch_guard
 from mindroom.browser import page_controller as pc
-from mindroom.browser.destination_proxy import _UpstreamProxy
+from mindroom.browser import page_snapshot
+from mindroom.browser.destination_proxy import BrowserEgress, _UpstreamProxy
+from mindroom.browser.page_controller import goto_page as _goto
+from mindroom.browser.page_snapshot import DEFAULT_AI_SNAPSHOT_MAX_CHARS as _DEFAULT_AI_SNAPSHOT_MAX_CHARS
+from mindroom.browser.page_snapshot import BrowserTabState as _BrowserTabState
+from mindroom.browser.page_snapshot import clean_str as _clean_str
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager, scoped_credentials_path
 from mindroom.custom_tools.browser import (
-    _DEFAULT_AI_SNAPSHOT_MAX_CHARS,
     _PROFILE_SESSIONS,
     BrowserTools,
     _BrowserProfileState,
-    _BrowserTabState,
-    _clean_str,
-    _goto,
+    _desktop_browser_failure,
     _persistent_launch_kwargs,
     _profile_dir,
     _validate_desktop_browser_url,
 )
-from mindroom.desktop.credentials import delete_desktop_credentials, save_desktop_credentials
-from mindroom.desktop.protocol import DesktopResponse, EncryptedDesktopMedia
-from mindroom.matrix.olm_to_device import PinnedMatrixDevice
+from mindroom.desktop import DESKTOP_REQUESTER_REPAIR_GUIDANCE
+from mindroom.desktop.client import desktop_response_router
+from mindroom.desktop.protocol import (
+    DesktopCommand,
+    DesktopResponse,
+    EncryptedDesktopMedia,
+)
+from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.scheduling.scheduled_tool_calls import _invalid_arguments
-from mindroom.server_fetch_url import ServerFetchUrlError
+from mindroom.server_fetch_url import ServerFetchUrlError, validated_connect_addresses
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.declarations import ToolManagedInitArg
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
-from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.settings import ToolConfigOverrideError
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
-from mindroom.worker_computer.browser_proxy import BrowserEgress
 from mindroom.worker_computer.protocol import BrowserSession
 from mindroom.worker_computer.runtime import WorkerComputerRuntime
 from mindroom.worker_computer.worker_browser import WorkerBrowserRuntime
@@ -79,12 +86,15 @@ from tests.browser_egress_helpers import (
     socks5_connect,
 )
 from tests.browser_lifecycle_helpers import UNCOMPARED_LAUNCH_SETTINGS, LifecycleBrowser, LifecyclePage
-from tests.conftest import (
-    SETTLE_TIMEOUT_SECONDS,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    test_runtime_paths,
+from tests.desktop_roster_helpers import seed_desktop_document
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.playwright_browser import (  # noqa: F401 - pytest fixtures
+    playwright_driver_only,
+    reuse_chromium_profiles,
+    shared_chromium_fixture,
 )
+from tests.test_desktop_client import FakeClient
 from tests.test_worker_computer_runtime import FakeDisplay
 
 if TYPE_CHECKING:
@@ -93,7 +103,10 @@ if TYPE_CHECKING:
     from playwright.async_api import Download as PlaywrightDownload
     from playwright.async_api import Page
 
-    from mindroom.worker_computer.browser_proxy import BrowserDestinationProxy
+    from mindroom.browser.destination_proxy import BrowserDestinationProxy
+    from tests.support.playwright_browser import SharedChromium
+
+pytestmark = pytest.mark.usefixtures("playwright_driver_only")
 
 TEST_RUNTIME_PATHS = resolve_primary_runtime_paths(config_path=Path("config.yaml"))
 # A load the relay or egress proxy refuses keeps Chromium's error and says the destination may not be allowed.
@@ -311,6 +324,10 @@ async def test_host_snapshot_payload_by_format(
         "targetId": "tab-1",
         "title": "Page",
         "url": "https://example.com/",
+        "warning": (
+            "Accessibility snapshot unavailable (error). Frames, shadow DOM, and expanded/collapsed states "
+            "may be missing. A re-read may return the full tree."
+        ),
         **body,
     }
 
@@ -328,10 +345,10 @@ async def test_host_act_requires_request() -> None:
 
 def test_resolve_max_chars_behavior() -> None:
     """Snapshot max char resolution handles explicit, efficient, and defaults."""
-    assert pc.resolve_snapshot_max_chars(max_chars=128, mode=None) == 128
-    assert pc.resolve_snapshot_max_chars(max_chars=0, mode=None) is None
-    assert pc.resolve_snapshot_max_chars(max_chars=None, mode="efficient") is None
-    assert pc.resolve_snapshot_max_chars(max_chars=None, mode=None) == _DEFAULT_AI_SNAPSHOT_MAX_CHARS
+    assert page_snapshot._resolve_snapshot_max_chars(max_chars=128, mode=None) == 128
+    assert page_snapshot._resolve_snapshot_max_chars(max_chars=0, mode=None) is None
+    assert page_snapshot._resolve_snapshot_max_chars(max_chars=None, mode="efficient") is None
+    assert page_snapshot._resolve_snapshot_max_chars(max_chars=None, mode=None) == _DEFAULT_AI_SNAPSHOT_MAX_CHARS
 
 
 def test_resolve_output_dir_defaults_to_runtime_storage_root(tmp_path: Path) -> None:
@@ -614,11 +631,11 @@ def test_browser_offered_schema_follows_desktop_pairing_and_worker_binding(tmp_p
 
     # Scoped requester without paired Desktop gets the leaner host-only schemas.
     scoped = BrowserTools(paths, credentials_manager=credentials_manager, worker_target=worker_target)
-    assert "target" not in toolkit_offers(scoped, "browser_read").parameters["properties"]
-    assert "target" not in toolkit_offers(scoped, "browser_control").parameters["properties"]
+    assert {"target", "computer"}.isdisjoint(toolkit_offers(scoped, "browser_read").parameters["properties"])
+    assert {"target", "computer"}.isdisjoint(toolkit_offers(scoped, "browser_control").parameters["properties"])
 
     # Pairing Desktop for that requester exposes desktop target fields immediately.
-    save_desktop_credentials(
+    seed_desktop_document(
         credentials_manager,
         {
             "device_user_id": "@desktop:example.org",
@@ -628,8 +645,8 @@ def test_browser_offered_schema_follows_desktop_pairing_and_worker_binding(tmp_p
         requester_id="@alice:example.org",
         agent_name="code",
     )
-    assert "target" in toolkit_offers(scoped, "browser_read").parameters["properties"]
-    assert "target" in toolkit_offers(scoped, "browser_control").parameters["properties"]
+    assert {"target", "computer"} <= toolkit_offers(scoped, "browser_read").parameters["properties"].keys()
+    assert {"target", "computer"} <= toolkit_offers(scoped, "browser_control").parameters["properties"].keys()
 
     # Worker-bound browser instances never offer desktop routing, even with static desktop config or default_target.
     worker_cases = [
@@ -716,10 +733,14 @@ async def test_browser_offered_entrypoint_keeps_hidden_legacy_kwargs_working(
         await read_entrypoint(action="status", node="legacy")
     with pytest.raises(ValueError, match="node parameter is not supported"):
         await control_entrypoint(action="start", node="legacy")
-    with pytest.raises(ValueError, match="/desktop setup"):
-        await read_entrypoint(action="tabs", target="desktop")
-    with pytest.raises(ValueError, match="/desktop setup"):
-        await control_entrypoint(action="open", targetUrl="https://example.org", target="desktop")
+    for result in (
+        await read_entrypoint(action="tabs", target="desktop"),
+        await control_entrypoint(action="open", targetUrl="https://example.org", target="desktop"),
+    ):
+        assert isinstance(result, ToolOutcome)
+        error = json.loads(result.content)
+        assert error["code"] == "setup_required"
+        assert "/desktop setup" in error["error"]
 
 
 def test_browser_scheduled_call_validation_accepts_hidden_compat_kwargs() -> None:
@@ -882,7 +903,8 @@ async def test_browser_open_file_needs_one_workspace_file_on_the_host(
     open_tab.assert_not_called()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.usefixtures("reuse_chromium_profiles")
 async def test_browser_opens_a_workspace_html_file_without_reaching_local_files(tmp_path: Path) -> None:
     """An agent previews a page it wrote; the page cannot load or navigate to other local files."""
     executable = _chromium_executable()
@@ -1074,8 +1096,9 @@ async def test_browser_rejects_unsupported_or_unconfigured_targets() -> None:
     """Desktop browser routing requires a pinned device and still rejects the node parameter."""
     tool = BrowserTools(TEST_RUNTIME_PATHS)
 
-    with pytest.raises(ValueError, match="configured Matrix desktop device identity"):
-        await tool.browser_read(action="status", target="desktop")
+    unpaired = await tool.browser_read(action="status", target="desktop")
+    assert isinstance(unpaired, ToolOutcome)
+    assert json.loads(unpaired.content)["code"] == "setup_required"
 
     with pytest.raises(ValueError, match="node parameter is not supported in MindRoom"):
         await tool.browser_read(action="status", target="host", node="node-1")
@@ -1086,8 +1109,27 @@ async def test_browser_rejects_unsupported_or_unconfigured_targets() -> None:
         device_id="DESKTOP",
         device_ed25519="fingerprint",
     )
-    with pytest.raises(ValueError, match="requires a live Matrix runtime context"):
-        await configured_tool.browser_read(action="status", target="desktop")
+    offline = await configured_tool.browser_read(action="status", target="desktop")
+    assert isinstance(offline, ToolOutcome)
+    assert "requires a live Matrix runtime context" in json.loads(offline.content)["error"]
+    assert json.loads(offline.content)["computer"]["device_id"] == "DESKTOP"
+
+
+def _mock_desktop_browser_request(monkeypatch: pytest.MonkeyPatch, request: AsyncMock) -> None:
+    router = desktop_response_router(FakeClient())
+
+    async def request_and_learn(
+        target: PinnedMatrixDevice,
+        command: DesktopCommand,
+        *,
+        timeout_seconds: float,
+    ) -> DesktopResponse:
+        response = await request(target, command, timeout_seconds=timeout_seconds)
+        router._learn_capabilities(target, command, response)
+        return response
+
+    monkeypatch.setattr(router, "request", request_and_learn)
+    monkeypatch.setattr("mindroom.custom_tools.browser.desktop_response_router", lambda _client: router)
 
 
 def _desktop_browser(
@@ -1103,10 +1145,11 @@ def _desktop_browser(
         client=object(),
     )
     monkeypatch.setattr("mindroom.custom_tools.browser.get_tool_runtime_context", lambda: runtime_context)
-    monkeypatch.setattr(
-        "mindroom.custom_tools.browser.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
-    )
+    _mock_desktop_browser_request(monkeypatch, request)
+    return _new_desktop_browser()
+
+
+def _new_desktop_browser() -> BrowserTools:
     return BrowserTools(
         TEST_RUNTIME_PATHS,
         default_target="desktop",
@@ -1114,6 +1157,157 @@ def _desktop_browser(
         device_id="DESKTOP",
         device_ed25519="fingerprint",
     )
+
+
+@pytest.mark.parametrize(
+    ("case", "outcome", "progress", "detail"),
+    [
+        ("single", "unknown", False, "do not repeat the action automatically"),
+        ("batch", "unknown", False, "outcome is unknown"),
+        ("batch", "partial", True, "may already have taken effect"),
+        ("batch", "not_sent", True, "requested input was not sent"),
+        ("batch", None, True, "may already have taken effect"),
+        ("wire-error", None, False, "Check desktop access and browser status"),
+        ("escape", "not_sent", False, "Interrupted by Esc."),
+    ],
+)
+def test_desktop_browser_failure_reports_only_safe_recovery_details(
+    case: str,
+    outcome: str | None,
+    *,
+    progress: bool,
+    detail: str,
+) -> None:
+    """Failures never offer replay or expose helper diagnostics."""
+    is_batch = case != "single"
+    expected: dict[str, object] = {"action_outcome": outcome} if outcome is not None else {}
+    if progress:
+        completed = int(outcome == "partial")
+        expected.update(completedSteps=completed, totalSteps=3, failedStep={"index": completed, "kind": "click"})
+    if case == "escape":
+        expected.update(interrupted_by_user=True, requires_requery=True)
+    result: dict[str, object] = dict.fromkeys(("warning", "error", "steps", "snapshot", "targetId"), "private fixture")
+    result.update(expected, status="error" if case == "batch" else "ok", kind="batch" if is_batch else "start")
+    if progress:
+        result["failedStep"] = {"index": completed, "kind": "click", "error": "private fixture"}
+    computer = {"selector": "pair:ref", "device_id": "DESKTOP"}
+    failure = _desktop_browser_failure(
+        result,
+        is_act_batch=is_batch,
+        wire_ok=case not in {"wire-error", "escape"},
+        computer=computer,
+        selector="pair:ref",
+    )
+    assert failure is not None
+    assert failure.is_error
+    assert not failure.counts_as_tool_failure
+    assert "private fixture" not in failure.content
+    payload = json.loads(failure.content)
+    warning = payload.pop("warning")
+    assert detail in warning
+    assert "snapshot" in warning
+    assert warning.endswith('Use computer="pair:ref" for follow-up reads.')
+    assert payload.pop("computer") == computer
+    if is_batch:
+        assert "Do not retry the batch" in warning
+        assert "snapshot(diff=False) with the original targetId" in warning
+        assert "list tabs or stop" in warning
+        assert "not failure-time evidence" in warning
+    assert payload == expected
+
+
+@pytest.mark.parametrize(
+    ("completed", "index", "kind", "safe"),
+    [
+        (1, 1, "click", {"index": 1, "kind": "click"}),
+        (1, 1, "private fixture", {"index": 1}),
+        (True, 1, "click", None),
+        (1, 3, "click", None),
+    ],
+)
+def test_desktop_browser_batch_failure_keeps_only_valid_progress(
+    completed: int,
+    index: int,
+    kind: str,
+    safe: dict[str, object] | None,
+) -> None:
+    """Report only valid step progress and known action kinds."""
+    failure = _desktop_browser_failure(
+        {
+            "kind": "batch",
+            "action_outcome": "unknown",
+            "completedSteps": completed,
+            "totalSteps": 3,
+            "failedStep": {"index": index, "kind": kind, "error": "private fixture"},
+        },
+        is_act_batch=True,
+        wire_ok=True,
+        computer={"selector": "pair:ref"},
+        selector="pair:ref",
+    )
+    assert failure is not None
+    payload = json.loads(failure.content)
+    assert payload.pop("action_outcome") == "unknown"
+    assert payload.pop("warning")
+    assert payload.pop("computer") == {"selector": "pair:ref"}
+    assert payload == ({} if safe is None else {"completedSteps": 1, "totalSteps": 3, "failedStep": safe})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_probe", ["status", "tabs"])
+async def test_desktop_fresh_toolkits_share_caller_scoped_browser_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+    first_probe: str,
+) -> None:
+    """Concurrent fresh toolkits share one caller's probe, not another caller's permissions."""
+    client = FakeClient()
+    context = SimpleNamespace(requester_id="@alice:example.org", agent_name="computer", client=client)
+    entered, release = asyncio.Event(), asyncio.Event()
+    sent: list[tuple[str, str]] = []
+
+    async def request(_pin: PinnedMatrixDevice, command: DesktopCommand, **_kwargs: object) -> DesktopResponse:
+        action = str(command.parameters["browser_action"])
+        sent.append((command.requester_id, action))
+        if len(sent) == 1 and first_probe == "status":
+            entered.set()
+            await release.wait()
+        return DesktopResponse(command.request_id, command.session_id, True, result={"stable_targeting": True})
+
+    a = _desktop_browser(monkeypatch, AsyncMock(side_effect=request), context=context)
+    b = _new_desktop_browser()
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        if first_probe == "tabs":
+            await a.browser_read(action="tabs")
+        group.create_task(a.browser_read(action="snapshot", targetId="a"))
+        if first_probe == "status":
+            await entered.wait()
+        group.create_task(b.browser_read(action="snapshot", targetId="b"))
+        await asyncio.sleep(0)  # Let the second caller reach a still-pending status probe.
+        release.set()
+    assert sent == [(context.requester_id, action) for action in (first_probe, "snapshot", "snapshot")]
+    context.requester_id = "@bob:example.org"
+    await a.browser_read(action="snapshot", targetId="b")
+    assert sent[-2:] == [(context.requester_id, "status"), (context.requester_id, "snapshot")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["requester is not allowed", "browser temporarily unavailable"])
+async def test_desktop_stable_targeting_preflight_retries_after_error(
+    monkeypatch: pytest.MonkeyPatch,
+    error: str,
+) -> None:
+    """A failed preflight is not a capability observation for this caller's next attempt."""
+    ok = DesktopResponse("ok", "session", True, result={"stable_targeting": True})
+    request = AsyncMock(side_effect=[DesktopResponse("failure", "session", False, error=error), ok, ok])
+    browser = _desktop_browser(monkeypatch, request)
+    with pytest.raises(ValueError, match="does not support targetId"):
+        await browser.browser_read(action="snapshot", targetId="a")
+    await browser.browser_read(action="snapshot", targetId="a")
+    assert [call.args[1].parameters["browser_action"] for call in request.await_args_list] == [
+        "status",
+        "status",
+        "snapshot",
+    ]
 
 
 @pytest.mark.asyncio
@@ -1125,7 +1319,12 @@ async def test_desktop_target_routes_snapshot_and_control_over_matrix(monkeypatc
                 request_id="observe",
                 session_id="session",
                 ok=True,
-                result={"action": "snapshot", "provider": "playwright_mcp_extension", "result": "plain-tree"},
+                result={
+                    "action": "snapshot",
+                    "provider": "local_playwright_extension",
+                    "snapshot": "plain-tree",
+                    "warning": "Accessibility snapshot unavailable (timeout).",
+                },
             ),
             DesktopResponse(
                 request_id="open",
@@ -1148,6 +1347,7 @@ async def test_desktop_target_routes_snapshot_and_control_over_matrix(monkeypatc
     tabs = await tool.browser_read(action="tabs")
 
     assert isinstance(plain_snapshot, str)
+    assert json.loads(plain_snapshot)["warning"] == "Accessibility snapshot unavailable (timeout)."
     assert isinstance(opened, str)
     assert json.loads(opened)["provider"] == "playwright_mcp_extension"
     assert json.loads(tabs)["result"] == "tab list"
@@ -1554,6 +1754,7 @@ async def test_desktop_target_first_call_probes_status_and_respects_false_ttl(
         ("browser_read", "status", {"profile": "chrome"}, "does not support: profile"),
         ("browser_read", "tabs", {"frame": "main"}, "does not support: frame"),
         ("browser_read", "tabs", {"targetId": "1"}, "does not support targetId for action=tabs"),
+        ("browser_read", "snapshot", {"maxChars": -1}, "maxChars must be a non-negative integer"),
         ("browser_control", "open", {"timeoutMs": 1000}, "does not support: timeoutMs"),
         ("browser_control", "open", {}, "targetUrl required for action=open"),
         ("browser_control", "navigate", {"targetUrl": "file:///etc/passwd"}, "URL|scheme|http"),
@@ -1607,7 +1808,9 @@ async def test_desktop_snapshot_forwards_only_what_the_extension_honors(
 
     result = await tool.browser_read(action="snapshot", **arguments)
 
-    assert json.loads(result) == {"action": "snapshot", "provider": "playwright_mcp_extension"}
+    payload = json.loads(result)
+    assert payload.pop("computer")["device_id"] == "DESKTOP"
+    assert payload == {"action": "snapshot", "provider": "playwright_mcp_extension"}
     command = request.await_args.args[1]
     assert command.action == "browser_observe"
     assert command.parameters == {"browser_action": "snapshot", "browser_parameters": expected}
@@ -1683,8 +1886,8 @@ async def test_desktop_first_snapshot_interactive_false_probes_and_respects_capa
 
     ext_first = json.loads(await ext_tool.browser_read(action="snapshot", target="desktop", interactive=False))
     ext_second = json.loads(await ext_tool.browser_read(action="snapshot", target="desktop", interactive=False))
-    assert ext_first == {"action": "snapshot", "provider": "playwright_mcp_extension"}
-    assert ext_second == {"action": "snapshot", "provider": "playwright_mcp_extension"}
+    assert ext_first.pop("computer") == ext_second.pop("computer")
+    assert ext_first == ext_second == {"action": "snapshot", "provider": "playwright_mcp_extension"}
     ext_commands = [call.args[1] for call in ext_request.await_args_list]
     assert [
         (cmd.action, cmd.parameters["browser_action"], cmd.parameters["browser_parameters"]) for cmd in ext_commands
@@ -1853,14 +2056,21 @@ async def test_act_click_uses_resolved_selector(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("accept", [True, False])
-async def test_dialog_action_answers_only_the_next_dialog(monkeypatch: pytest.MonkeyPatch, accept: bool) -> None:
+@pytest.mark.parametrize(("accept", "expired"), [(True, False), (False, False), (True, True)])
+async def test_dialog_action_answers_only_the_next_dialog(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    accept: bool,
+    expired: bool,
+) -> None:
     """A dialog action pre-arms only the next dialog; later unarmed dialogs surface live without auto-dismiss."""
     tool = BrowserTools(TEST_RUNTIME_PATHS)
     tab = _BrowserTabState(target_id="tab-1", page=SimpleNamespace(url="https://example.test/"))
     monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=object()))
     monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=("tab-1", tab)))
 
+    clock = Mock(return_value=10.0)
+    monkeypatch.setattr(pc, "time", SimpleNamespace(monotonic=clock), raising=False)
     payload = json.loads(await tool.browser_control(action="dialog", accept=accept, promptText="yes", timeoutMs=500))
 
     assert payload == {
@@ -1887,8 +2097,16 @@ async def test_dialog_action_answers_only_the_next_dialog(monkeypatch: pytest.Mo
         accept=AsyncMock(),
         dismiss=AsyncMock(),
     )
-    await pc.handle_dialog(tab, first)
-    await pc.handle_dialog(tab, later)
+    clock.return_value = 10.5 if expired else 10.499
+    await pc._handle_dialog(tab, first)
+    if expired:
+        first.accept.assert_not_awaited()
+        first.dismiss.assert_not_awaited()
+        assert tab.active_dialog is not None
+        assert tab.active_dialog.dialog is first
+        assert tab.pending_dialog is None
+        return
+    await pc._handle_dialog(tab, later)
     if accept:
         first.accept.assert_awaited_once_with("yes")
         first.dismiss.assert_not_awaited()
@@ -1901,6 +2119,18 @@ async def test_dialog_action_answers_only_the_next_dialog(monkeypatch: pytest.Mo
     assert tab.active_dialog.dialog is later
     assert tab.active_dialog.dialog_type == "alert"
     assert tab.dialog_opened_event.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_timeout", [0, -1, True, 1.5, "500"])
+async def test_host_dialog_rejects_invalid_timeout(monkeypatch: pytest.MonkeyPatch, invalid_timeout: object) -> None:
+    """Invalid arm lifetimes fail before launching a host browser or answering a dialog."""
+    tool = BrowserTools(TEST_RUNTIME_PATHS)
+    ensure_profile = AsyncMock()
+    monkeypatch.setattr(tool, "_ensure_profile", ensure_profile)
+    with pytest.raises(ValueError, match="timeoutMs must be a positive integer"):
+        await tool.browser_control(action="dialog", timeoutMs=cast("int", invalid_timeout))
+    ensure_profile.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1921,7 +2151,7 @@ async def test_dialog_action_resolves_open_dialog_immediately(monkeypatch: pytes
         accept=AsyncMock(),
         dismiss=AsyncMock(),
     )
-    pc.record_active_dialog(tab, live_dialog)
+    page_snapshot.record_active_dialog(tab, live_dialog)
     monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=object()))
     monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=("tab-1", tab)))
 
@@ -1934,6 +2164,24 @@ async def test_dialog_action_resolves_open_dialog_immediately(monkeypatch: pytes
     assert payload["armed"] is False
     assert payload["dialogType"] == "prompt"
     assert "snapshot" in payload
+
+
+@pytest.mark.asyncio
+async def test_host_pdf_during_prompt_fails_the_tool_call(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Host PDF must raise the known refusal instead of returning a successful tool result with no file."""
+    tool = BrowserTools(TEST_RUNTIME_PATHS, output_dir=tmp_path)
+    page = SimpleNamespace(pdf=AsyncMock())
+    tab = _BrowserTabState(target_id="tab-1", page=page)
+    page_snapshot.record_active_dialog(tab, SimpleNamespace(type="prompt", message="Continue?", default_value=""))
+    monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=object()))
+    monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=(tab.target_id, tab)))
+
+    with pytest.raises(ValueError, match="active JavaScript prompt dialog") as failure:
+        await tool.browser_control(action="pdf", target="host", targetId=tab.target_id)
+
+    assert "may have completed" not in str(failure.value)
+    page.pdf.assert_not_awaited()
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.asyncio
@@ -2131,6 +2379,38 @@ async def test_act_fill_requires_at_least_one_valid_field(monkeypatch: pytest.Mo
             request={"kind": "fill", "fields": [{"value": "hello"}]},
             fallback_target_id=None,
         )
+
+
+@pytest.mark.asyncio
+async def test_host_partial_batch_preserves_retry_warning_with_dom_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A degraded recovery snapshot must not replace the warning about replaying a partial batch."""
+    tool = BrowserTools(TEST_RUNTIME_PATHS)
+    page = SimpleNamespace(
+        keyboard=SimpleNamespace(press=AsyncMock()),
+        wait_for_selector=AsyncMock(side_effect=TimeoutError("Confirmation did not appear")),
+        evaluate=AsyncMock(return_value=[{"selector": "#go", "role": "button", "name": "Go"}]),
+        title=AsyncMock(return_value="Page"),
+        url="https://example.com/",
+    )
+    tab = _BrowserTabState(target_id="tab-1", page=page)
+    monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=object()))
+    monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=(tab.target_id, tab)))
+
+    payload = json.loads(
+        await tool.browser_control(
+            action="act",
+            target="host",
+            request={
+                "kind": "batch",
+                "steps": [{"kind": "press", "key": "Enter"}, {"kind": "wait", "text": "Confirmed"}],
+            },
+        ),
+    )
+
+    assert (payload["status"], payload["action_outcome"], payload["completedSteps"]) == ("error", "partial", 1)
+    assert payload["warning"] == "Do not retry the batch automatically. Inspect its effects first."
+    assert "Accessibility snapshot unavailable (error)." in payload["snapshotWarning"]
+    assert "[e1] button: Go" in payload["snapshot"]
 
 
 class _FakePage:
@@ -2513,7 +2793,7 @@ def _chromium_executable() -> str:
     return executable
 
 
-@pytest_asyncio.fixture
+@pytest_asyncio.fixture(loop_scope="module")
 async def loopback_service() -> AsyncIterator[tuple[int, list[str]]]:
     """Serve an observable loopback page and WebSocket endpoint standing in for an internal service."""
     hits: list[str] = []
@@ -2540,7 +2820,42 @@ async def loopback_service() -> AsyncIterator[tuple[int, list[str]]]:
         await runner.cleanup()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
+async def test_shared_chromium_keeps_browser_proxy_fail_closed(
+    loopback_service: tuple[int, list[str]],
+    shared_chromium: SharedChromium,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the per-test context can use its proxy; unproxied tests still get a direct browser."""
+    _clear_proxy_env(monkeypatch)
+    executable = _chromium_executable()
+    port, hits = loopback_service
+    origin = f"http://127.0.0.1:{port}"
+    args = ("--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE 127.0.0.1",)
+    async with shared_chromium.context(executable, args=args, proxy={"server": origin}) as context:
+        assert context.browser is not None
+        # A context without an override inherits the process proxy, as does Chromium's background traffic.
+        async with await context.browser.new_context() as default_context:
+            page = await default_context.new_page()
+            with pytest.raises(PlaywrightError, match="ERR_PROXY_CONNECTION_FAILED"):
+                await page.goto(f"{origin}/blocked")
+        assert hits == []
+
+        page = await context.new_page()
+        # The origin cannot resolve, so the request can only succeed via the proxy.
+        await page.goto("http://proxy-check.invalid/through-proxy")
+        assert await page.title() == "Internal service"
+        assert "/through-proxy" in hits
+
+    async with shared_chromium.context(executable, args=args) as context:
+        page = await context.new_page()
+        await page.goto(f"{origin}/direct")
+        assert await page.title() == "Internal service"
+        assert "/direct" in hits
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.usefixtures("reuse_chromium_profiles")
 async def test_headless_host_browser_dials_only_validated_addresses(
     loopback_service: tuple[int, list[str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -2551,7 +2866,7 @@ async def test_headless_host_browser_dials_only_validated_addresses(
     _clear_proxy_env(monkeypatch)
     port, hits = loopback_service
     real_getaddrinfo = socket.getaddrinfo
-    real_connect_addresses = browser_proxy.validated_connect_addresses
+    real_connect_addresses = validated_connect_addresses
     dialing = threading.local()
 
     def connect_time_addresses(
@@ -2657,7 +2972,7 @@ def _headless_real_browser(
     return tool
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 @pytest.mark.parametrize(("binding", "expected"), [("unbound", "error"), ("headless", "error"), ("computer", "open")])
 async def test_page_websockets_follow_browser_destination_policy(
     binding: str,
@@ -2751,7 +3066,7 @@ async def _socks_connect_status(proxy: BrowserDestinationProxy, host: str, port:
     return status
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 @pytest.mark.parametrize("allow_private_networks", [False, True])
 async def test_host_browser_launches_through_connect_time_destination_proxy(
     allow_private_networks: bool,
@@ -2862,7 +3177,7 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
         writer.write_eof()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_egress_proxy_cannot_rebind_a_validated_hostname_to_loopback(
     loopback_service: tuple[int, list[str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -2901,7 +3216,8 @@ async def test_egress_proxy_cannot_rebind_a_validated_hostname_to_loopback(
         await forwarder.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.usefixtures("reuse_chromium_profiles")
 async def test_page_websocket_to_loopback_is_refused_beside_an_egress_proxy(
     loopback_service: tuple[int, list[str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -2925,7 +3241,8 @@ async def test_page_websocket_to_loopback_is_refused_beside_an_egress_proxy(
         await forwarder.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.usefixtures("reuse_chromium_profiles")
 async def test_primary_browser_uses_scheme_proxies_beside_an_unused_socks_all_proxy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2982,7 +3299,8 @@ async def test_per_scheme_proxies_are_chained_only_outside_sandbox_runners(
         await tool.aclose()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.usefixtures("reuse_chromium_profiles")
 async def test_private_network_browser_reaches_loopback_directly_beside_an_egress_proxy(
     loopback_service: tuple[int, list[str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -4875,10 +5193,7 @@ async def test_desktop_target_resolves_paired_credentials_with_precedence_and_wo
         ),
     )
     monkeypatch.setattr("mindroom.custom_tools.browser.get_tool_runtime_context", lambda: runtime_context)
-    monkeypatch.setattr(
-        "mindroom.custom_tools.browser.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
-    )
+    _mock_desktop_browser_request(monkeypatch, request)
 
     paired_only = BrowserTools(
         paths,
@@ -4887,11 +5202,40 @@ async def test_desktop_target_resolves_paired_credentials_with_precedence_and_wo
         worker_target=worker_target,
     )
     # 1. No paired credentials and no static pin -> clear setup error.
-    with pytest.raises(ValueError, match="/desktop setup"):
-        await paired_only.browser_read(action="tabs")
+    error = await paired_only.browser_read(action="tabs")
+    assert isinstance(error, ToolOutcome)
+    assert json.loads(error.content)["code"] == "setup_required"
+
+    with_static = BrowserTools(
+        paths,
+        default_target="desktop",
+        device_user_id="@static:example.org",
+        device_id="STATICDEV",
+        device_ed25519="static-key",
+        credentials_manager=credentials_manager,
+        worker_target=worker_target,
+    )
+    # Without a scoped document, the standalone pin still works in a normal runtime turn.
+    result = await with_static.browser_read(action="tabs")
+    assert isinstance(result, str)
+    assert json.loads(result)["computer"]["device_id"] == "STATICDEV"
+    assert request.await_args.args[0] == PinnedMatrixDevice("@static:example.org", "STATICDEV", "static-key")
+
+    # A pre-upgrade dashboard timeout setting does not mean a pairing was made or revoked.
+    seed_desktop_document(
+        credentials_manager,
+        {"timeout_seconds": 42, "_source": "ui"},
+        requester_id="@alice:example.org",
+        agent_name="routed_agent",
+    )
+    request.reset_mock()
+    result = await with_static.browser_read(action="tabs")
+    assert isinstance(result, str)
+    assert json.loads(result)["computer"]["device_id"] == "STATICDEV"
+    request.assert_awaited_once()
 
     # 2. Paired READY beats stale static YAML pin and preserves BrowserTools's own 90s timeout + routing_agent_name.
-    save_desktop_credentials(
+    seed_desktop_document(
         credentials_manager,
         {
             "device_user_id": "@paired:example.org",
@@ -4902,23 +5246,21 @@ async def test_desktop_target_resolves_paired_credentials_with_precedence_and_wo
         requester_id="@alice:example.org",
         agent_name="routed_agent",
     )
-    with_static = BrowserTools(
-        paths,
-        default_target="desktop",
-        device_user_id="@static:example.org",
-        device_id="STATICDEV",
-        device_ed25519="static-key",
-        credentials_manager=credentials_manager,
-        worker_target=worker_target,
-    )
     await with_static.browser_read(action="tabs")
     sent_target, sent_command = request.await_args.args
     assert sent_target == PinnedMatrixDevice("@paired:example.org", "PAIREDDEV", "paired-key")
     assert (sent_command.requester_id, sent_command.agent_name) == ("@alice:example.org", "routed_agent")
     assert request.await_args.kwargs["timeout_seconds"] == 90.0
 
+    # A static pin cannot satisfy an explicit miss against the requester's saved roster.
+    request.reset_mock()
+    error = await with_static.browser_read(action="tabs", computer="STATICDEV")
+    assert isinstance(error, ToolOutcome)
+    assert json.loads(error.content)["code"] == "computer_not_found"
+    request.assert_not_awaited()
+
     # 3. Paired INVALID fails closed and does NOT fall back to static config.
-    save_desktop_credentials(
+    seed_desktop_document(
         credentials_manager,
         {
             "device_user_id": "@paired:example.org",
@@ -4929,25 +5271,31 @@ async def test_desktop_target_resolves_paired_credentials_with_precedence_and_wo
         requester_id="@alice:example.org",
         agent_name="routed_agent",
     )
-    with pytest.raises(ValueError, match="timeout_seconds must be a number"):
-        await with_static.browser_read(action="tabs")
+    error = await with_static.browser_read(action="tabs")
+    assert isinstance(error, ToolOutcome)
+    assert "timeout_seconds must be a number" in json.loads(error.content)["error"]
+    assert DESKTOP_REQUESTER_REPAIR_GUIDANCE in json.loads(error.content)["error"]
 
-    # 4. Paired SETUP_REQUIRED falls back to static config when configured.
-    delete_desktop_credentials(
+    # 4. Revocation leaves a tombstone; a stale static pin must not silently restore access.
+    seed_desktop_document(
         credentials_manager,
+        {"v": 2, "legacy_untargeted_ok": False, "devices": []},
         requester_id="@alice:example.org",
         agent_name="routed_agent",
     )
     request.reset_mock()
-    await with_static.browser_read(action="tabs")
-    fallback_target, _ = request.await_args.args
-    assert fallback_target == PinnedMatrixDevice("@static:example.org", "STATICDEV", "static-key")
+    error = await with_static.browser_read(action="tabs")
+    assert isinstance(error, ToolOutcome)
+    assert json.loads(error.content)["code"] == "setup_required"
+    request.assert_not_awaited()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("static_pin", [False, True], ids=["scoped-only", "static-pin"])
 async def test_desktop_target_corrupt_paired_credentials_fails_closed_without_static_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    static_pin: bool,
 ) -> None:
     """A corrupt/unreadable scoped Desktop pairing file fails closed and never falls back to a static pin."""
     paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state")
@@ -4983,23 +5331,22 @@ async def test_desktop_target_corrupt_paired_credentials_fails_closed_without_st
     )
     request = AsyncMock()
     monkeypatch.setattr("mindroom.custom_tools.browser.get_tool_runtime_context", lambda: runtime_context)
-    monkeypatch.setattr(
-        "mindroom.custom_tools.browser.desktop_response_router",
-        lambda _client: SimpleNamespace(request=request),
-    )
+    _mock_desktop_browser_request(monkeypatch, request)
 
     browser = BrowserTools(
         paths,
-        default_target="desktop",
-        device_user_id="@static:example.org",
-        device_id="STATICDEV",
-        device_ed25519="static-key",
+        device_user_id="@static:example.org" if static_pin else None,
+        device_id="STATICDEV" if static_pin else None,
+        device_ed25519="static-key" if static_pin else None,
         credentials_manager=credentials_manager,
         worker_target=worker_target,
     )
-
-    with pytest.raises(ValueError, match="could not be read"):
-        await browser.browser_read(action="tabs")
+    for name in ("browser_read", "browser_control"):
+        assert {"target", "computer"} <= toolkit_offers(browser, name).parameters["properties"].keys()
+    error = await browser.browser_read(action="tabs", target="desktop")
+    assert isinstance(error, ToolOutcome)
+    assert "could not be read" in json.loads(error.content)["error"]
+    assert DESKTOP_REQUESTER_REPAIR_GUIDANCE in json.loads(error.content)["error"]
 
     request.assert_not_awaited()
 
@@ -5300,8 +5647,8 @@ def test_browser_exclude_browser_control_alone_fails_closed(
     """Excluding browser_control without browser_read fails closed in authored overrides and stored settings."""
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
     from mindroom.credentials.manager import get_runtime_credentials_manager  # noqa: PLC0415
-    from mindroom.tool_system.catalog import ToolConfigOverrideError, get_tool_by_name  # noqa: PLC0415
-    from tests.conftest import test_runtime_paths  # noqa: PLC0415
+    from mindroom.tool_system.metadata import get_tool_by_name  # noqa: PLC0415
+    from tests.runtime_fixture_helpers import test_runtime_paths  # noqa: PLC0415
 
     runtime_paths = test_runtime_paths(tmp_path)
     config_data: dict[str, object] = {
@@ -5434,8 +5781,14 @@ async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pyt
             ok=True,
             result={"action": "ok", "mode": "profile", "stable_targeting": True, "status": "ok"},
         )
-        for idx in range(5)
+        for idx in range(4)
     ]
+    completed_batch = {
+        **host_act.return_value,
+        "stable_targeting": True,
+        "steps": [{"index": 0, "kind": "click"}, {"index": 1, "kind": "wait"}],
+    }
+    responses.append(DesktopResponse("obs-batch", "session", True, result=completed_batch))
     desktop_request = AsyncMock(side_effect=responses)
     desktop_tool = _desktop_browser(monkeypatch, desktop_request)
     # Cold capability probe triggers automatically for action=open(focus=True, observation='none') and action=snapshot(diff=True).
@@ -5454,13 +5807,16 @@ async def test_browser_control_observation_and_batch_forwarding(monkeypatch: pyt
         targetUrl="https://example.org/page",
         observation="snapshot",
     )
-    await desktop_tool.browser_control(
+    desktop_batch = await desktop_tool.browser_control(
         action="act",
         target="desktop",
         targetId="tab-1",
         observation="snapshot",
         request=batch_req,
     )
+    batch_payload = json.loads(desktop_batch)
+    assert batch_payload.pop("computer")["selector"].startswith("pair:")
+    assert batch_payload == completed_batch
     cmds = [call.args[1] for call in desktop_request.await_args_list]
     assert cmds[0].parameters["browser_action"] == "status"
     assert cmds[1].parameters["browser_parameters"] == {

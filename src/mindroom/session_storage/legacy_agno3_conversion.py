@@ -5,9 +5,9 @@ the current layout, and the startup sweep hands it every such database under the
 one write transaction, after the byte-for-byte backup beside it (``legacy_conversion_backup``), so a crash or an error
 leaves the file as it was and the next open converts it again.
 
-Worker code can write session directories, so every database is untrusted input: the conversion follows no link to the
-file, reads text that is not UTF-8 with replacement characters, decodes each run row on its own, and leaves out a row it
-cannot read, which the backup keeps.
+Legacy databases from earlier releases are untrusted input. Startup discovery follows no links to sessions directories
+or database files. Conversion reads non-UTF-8 text with replacement characters, decodes each run row on its own, and
+leaves out rows it cannot read, which the backup keeps.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import json
 import math
 import os
 import sqlite3
+import stat
 import sys
 import time
 from bisect import bisect_right
@@ -26,13 +27,20 @@ from itertools import count
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.constants import resolve_session_state_root
+from mindroom.constants import (
+    AGENT_NAME_PATTERN,
+    agent_session_namespace_for_roots,
+    normalize_worker_dir_part,
+    resolve_session_state_root,
+)
 from mindroom.history.legacy_stored_tool_calls import repair_legacy_tool_calls
 from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
-from mindroom.session_storage.codec import decode_json, run_kind
+from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES
+from mindroom.requester_identity import agent_execution_instances
+from mindroom.session_storage.codec import decode_json, decoded_mapping, run_kind, seen_event_ids, source_event_ids
 from mindroom.session_storage.legacy_agent_session_owners import adopt_agent_session_owners
 from mindroom.session_storage.legacy_agno2_runs import stored_timestamp
 from mindroom.session_storage.legacy_agno3_schema import (
@@ -64,29 +72,29 @@ from mindroom.session_storage.schema import (
     table_names,
 )
 from mindroom.session_storage.store import (
-    begun,
-    connect_by_name,
+    connect_conversation_database,
+    connect_read_only_conversation_database,
     database_owner,
-    decoded_mapping,
     flag_folded,
-    seen_event_ids,
     set_visible_messages,
-    source_event_ids,
     upsert_run,
 )
+from mindroom.sqlite_utils import begun
 from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 logger = get_logger(__name__)
 
 # The suffix of the backup a database in the Agno layout gets before its conversion.
-BACKUP_SUFFIX = ".pre-storage-v2"
+_BACKUP_SUFFIX = ".pre-storage-v2"
 # Startup skips a locked database at once; its owner converts it with the full timeout when it next opens it.
 _STARTUP_LOCK_TIMEOUT_SECONDS = 0.0
 # The dropped Agno tables leave their pages free; compacting the file pays off once they are a quarter of it.
@@ -119,7 +127,7 @@ def convert_conversation_database(
         # the converted file would replace the original's backup.
         if is_current_layout(connection, names):
             return
-        # SQLite keeps whatever bytes worker code stores as text; the conversion's own connection reads them.
+        # SQLite can store invalid UTF-8 as text; the conversion's own connection reads it.
         connection.text_factory = _TEXT_WITH_REPLACEMENT_CHARACTERS
         held_sessions = names.sessions in table_names(connection)
         _convert(connection, AgnoTableNames(names.storage_name), path, descriptors, owner)
@@ -165,54 +173,191 @@ def _compact(connection: sqlite3.Connection, path: Path) -> bool:
     return True
 
 
-async def migrate_conversation_storage(runtime_paths: RuntimePaths) -> None:
-    """Convert every conversation database under the session state root before the runtime starts."""
-    await run_blocking_until_complete(_migrate_databases, runtime_paths)
+async def migrate_conversation_storage(
+    runtime_paths: RuntimePaths,
+    *,
+    blockers: list[str] | None = None,
+    defer: bool = False,
+) -> None:
+    """Convert conversation databases under the session root, or report pending conversions without writing."""
+    await run_blocking_until_complete(partial(_migrate_databases, defer=defer), runtime_paths, blockers)
 
 
-def _migrate_databases(runtime_paths: RuntimePaths) -> None:
+async def migrate_configured_conversation_storage(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    database_path: Callable[[str, Config, RuntimePaths, ToolExecutionIdentity | None], Path],
+    *,
+    blockers: list[str] | None = None,
+    defer: bool = False,
+) -> None:
+    """Prepare existing configured databases the directory-based sweep could not identify."""
+    await run_blocking_until_complete(
+        partial(_migrate_configured_databases, defer=defer),
+        runtime_paths,
+        config,
+        database_path,
+        blockers,
+    )
+
+
+def _path_mode(path: Path) -> int:
+    """Probe a startup path without following links or mistaking an I/O error for absence."""
+    try:
+        return path.lstat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+
+
+def _is_startup_database(path: Path) -> bool:
+    """Check for a regular database without following links; malformed paths block the stamp."""
+    parent_mode = _path_mode(path.parent)
+    if not parent_mode:
+        return False
+    if not stat.S_ISDIR(parent_mode):
+        msg = f"Refusing to open non-directory sessions path: {path.parent}"
+        raise ValueError(msg)
+    mode = _path_mode(path)
+    if not mode:
+        return False
+    if not stat.S_ISREG(mode):
+        msg = f"Refusing to open non-regular conversation database: {path}"
+        raise ValueError(msg)
+    return True
+
+
+# LEGACY_COMPAT: Released conversation DBs whose names or owners the directory sweep cannot infer.
+# Legacy format and last releases: Agno 3 until v2026.10.608 and older owned layouts through v2026.10.725.
+# Handling: After config loads, resolve each verified agent instance's or configured team's canonical DB path.
+# Convert existing regular DBs; do not create a DB or follow a linked DB or sessions dir.
+# Coverage: tests/test_startup_convergence.py::test_post_config_sweep_upgrades_a_released_sibling_database and
+# tests/test_startup_convergence.py::test_post_config_sweep_upgrades_an_empty_configured_team_database.
+def _migrate_configured_databases(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    database_path: Callable[[str, Config, RuntimePaths, ToolExecutionIdentity | None], Path],
+    blockers: list[str] | None,
+    *,
+    defer: bool,
+) -> None:
+    for agent, identity in agent_execution_instances(config, runtime_paths, config.agents):
+        try:
+            path = database_path(agent, config, runtime_paths, identity)
+            if _is_startup_database(path):
+                _prepare_at_startup(
+                    path,
+                    TableNames(agent),
+                    HistoryScope(kind="agent", scope_id=agent),
+                    blockers,
+                    defer=defer,
+                )
+        except Exception as exc:
+            if blockers is not None:
+                blockers.append(f"conversation_storage: skipped agent {agent}: {type(exc).__name__}")
+            logger.warning("Configured conversation database conversion skipped", agent=agent, error=str(exc))
+    for team_name in config.teams:
+        try:
+            scope = HistoryScope(kind="team", scope_id=team_name)
+            names = TableNames.of_team(scope)
+            state_root = resolve_session_state_root(
+                runtime_paths.storage_root / "teams" / names.storage_name,
+                runtime_paths,
+            )
+            path = names.database_path(state_root)
+            if _is_startup_database(path):
+                _prepare_at_startup(path, names, scope, blockers, defer=defer)
+        except Exception as exc:
+            if blockers is not None:
+                blockers.append(f"conversation_storage: skipped team {team_name}: {type(exc).__name__}")
+            logger.warning("Configured conversation database conversion skipped", team=team_name, error=str(exc))
+
+
+def _migrate_databases(runtime_paths: RuntimePaths, blockers: list[str] | None, *, defer: bool) -> None:
     root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
-    # Each agent's directory, shared or in a private instance, is named after its agent, its database's owner.
-    agents = _directories(root / "agents")
-    for scope in _directories(root / "private_instances"):
-        agents.extend(_directories(scope))
-    stores: list[tuple[Path, HistoryScope | None]] = [
-        (directory, HistoryScope(kind="agent", scope_id=directory.name)) for directory in agents
+    agent_root = agent_session_namespace_for_roots(runtime_paths.storage_root, root)
+    stores: list[tuple[Path, TableNames, HistoryScope | None]] = [
+        (directory, names, HistoryScope(kind="agent", scope_id=names.storage_name))
+        for directory in _directories(agent_root / "agents", blockers)
+        for names in _shared_agent_databases(directory, blockers)
     ]
+    for scope in _directories(agent_root / "private_instances", blockers):
+        stores.extend(
+            (directory, TableNames(directory.name), HistoryScope(kind="agent", scope_id=directory.name))
+            for directory in _directories(scope, blockers)
+        )
     # A team scope's directory is named after a digest of its scope, so its rows name the owner.
-    stores.extend((directory, None) for directory in _directories(root / "teams"))
+    stores.extend((directory, TableNames(directory.name), None) for directory in _directories(root / "teams", blockers))
     # The system usage store, which records internal provider calls, is a conversation database of its own.
     system = root / SYSTEM_USAGE_STORAGE_NAME
-    if not system.is_symlink() and system.is_dir():
-        stores.append((system, SYSTEM_USAGE_OWNER))
-    for directory, owner in stores:
-        names = TableNames(directory.name)
+    try:
+        if stat.S_ISDIR(_path_mode(system)):
+            stores.append((system, TableNames(system.name), SYSTEM_USAGE_OWNER))
+    except OSError as error:
+        if blockers is not None:
+            blockers.append(f"conversation_storage: cannot inspect {system}")
+        logger.warning("conversation_conversion_skipped_store", path=str(system), error=str(error))
+    for directory, names, owner in stores:
         path = names.database_path(directory)
         try:
             # A store that never wrote has no database to convert; its first open creates one.
-            if path.is_symlink() or path.exists():
-                _convert_at_startup(path, names, owner)
+            if _is_startup_database(path):
+                _prepare_at_startup(path, names, owner, blockers, defer=defer)
         except Exception as error:
-            # Worker code can write session databases, so one that is linked, unreadable, locked, or malformed must not
-            # stop startup. Its owner converts it with the full lock timeout when it next opens it, or fails alone.
+            # An unreadable, locked, or malformed store should fail on its own, not stop all of startup.
+            if blockers is not None:
+                blockers.append(f"conversation_storage: skipped {path}")
             logger.warning("conversation_conversion_skipped_store", path=str(path), error=str(error))
 
 
-def _convert_at_startup(path: Path, names: TableNames, owner: HistoryScope | None) -> None:
-    """Convert one database the sweep found, ``owner``'s, or a team's, whose rows name it, when it needs converting."""
-    with (
-        ExitStack() as descriptors,
-        closing(connect_by_name(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS)) as connection,
-    ):
+def _shared_agent_databases(directory: Path, blockers: list[str] | None) -> list[TableNames]:
+    """Shared state directories normalize agent names, but their database names keep the original spelling."""
+    names = {directory.name}
+    sessions = TableNames(directory.name).database_path(directory).parent
+    try:
+        if stat.S_ISDIR(_path_mode(sessions)):
+            for candidate in sessions.iterdir():
+                if candidate.suffix != ".db":
+                    continue
+                name = TableNames.of_database(candidate).storage_name
+                if AGENT_NAME_PATTERN.fullmatch(name) and normalize_worker_dir_part(name) == directory.name:
+                    names.add(name)
+    except OSError as error:
+        if blockers is not None:
+            blockers.append(f"conversation_storage: cannot list {sessions}")
+        logger.warning("Could not list shared agent session databases", path=str(sessions), error=str(error))
+    return [TableNames(name) for name in sorted(names)]
+
+
+def _prepare_at_startup(
+    path: Path,
+    names: TableNames,
+    owner: HistoryScope | None,
+    blockers: list[str] | None,
+    *,
+    defer: bool,
+) -> None:
+    """Convert a discovered database when it needs converting, or record why the stamp must wait."""
+    connection = (
+        connect_read_only_conversation_database(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS)
+        if defer
+        else connect_conversation_database(path, timeout=_STARTUP_LOCK_TIMEOUT_SECONDS, create=False)
+    )
+    if connection is None:
+        return
+    with ExitStack() as descriptors, closing(connection):
         version = layout_version(connection, names)
         if (version is not None and version >= LOG_VERSION) or not table_names(connection):
+            return
+        if defer:
+            if blockers is not None:
+                blockers.append(f"conversation_storage: start with session_storage.backend=sqlite to convert {path}")
             return
         if version is not None and version >= OWNER_VERSION:
             # The meta row names the owner from version 4 on, and a team's rows no longer do.
             owner = database_owner(connection, names)
         owner = owner or team_owner(connection, names)
         if owner is None:
-            # A team's database with no session row naming its scope converts at that scope's next store open.
+            # An unnamed team DB needs the configured sweep or that scope's next store open.
             return
         if version is not None:
             upgrade_layout(connection, path, names, descriptors, owner)
@@ -220,18 +365,24 @@ def _convert_at_startup(path: Path, names: TableNames, owner: HistoryScope | Non
             convert_conversation_database(connection, path, names, descriptors, owner=owner)
 
 
-def _directories(root: Path) -> list[Path]:
-    if root.is_symlink() or not root.is_dir():
-        return []
+def _directories(root: Path, blockers: list[str] | None) -> list[Path]:
     try:
-        return [child for child in sorted(root.iterdir()) if not child.is_symlink() and child.is_dir()]
+        if not stat.S_ISDIR(_path_mode(root)):
+            return []
+        return [
+            child
+            for child in sorted(root.iterdir())
+            if child.name not in OS_NOISE_ENTRY_NAMES and stat.S_ISDIR(_path_mode(child))
+        ]
     except OSError as error:
-        # Worker code can make a state directory unlistable; skip the stores beneath it instead of stopping startup.
+        # Skip stores beneath an unlistable directory instead of stopping startup.
+        if blockers is not None:
+            blockers.append(f"conversation_storage: cannot list {root}")
         logger.warning("conversation_conversion_skipped_store", path=str(root), error=str(error))
         return []
 
 
-# Decodes text that is not UTF-8, which worker code can store, with replacement characters instead of failing the read.
+# Decodes non-UTF-8 text from legacy databases with replacement characters instead of failing the read.
 _TEXT_WITH_REPLACEMENT_CHARACTERS = partial(str, encoding="utf-8", errors="replace")
 
 
@@ -251,7 +402,7 @@ def _convert(
     write_conversion_backup(
         path,
         descriptors,
-        suffix=BACKUP_SUFFIX,
+        suffix=_BACKUP_SUFFIX,
         size_factor=2.5,
         copied_bytes=adoption_copy_bytes(connection, names),
     )
@@ -853,7 +1004,7 @@ def _write_meta(connection: sqlite3.Connection, names: TableNames, next_seq: int
 
 
 __all__ = [
-    "BACKUP_SUFFIX",
     "convert_conversation_database",
+    "migrate_configured_conversation_storage",
     "migrate_conversation_storage",
 ]

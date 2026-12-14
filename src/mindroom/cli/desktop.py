@@ -18,9 +18,16 @@ from rich.console import Console
 from mindroom import constants
 from mindroom.cli.config import activate_cli_runtime, print_literal
 from mindroom.cli.help_format import PanelOrderedGroup
-from mindroom.desktop.command_journal import DesktopCommandJournalError, check_controller_binding
+from mindroom.desktop.command_journal import (
+    DesktopCommandJournalError,
+    check_controller_binding,
+    controller_journal_key,
+    retire_offline_controller,
+)
 from mindroom.desktop.login_method import DesktopLoginMethod
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
+from mindroom.desktop.native_messaging_framing import MINDROOM_CHROME_WEB_STORE_URL
+from mindroom.desktop.protocol import DesktopProtocolError, desktop_metadata_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -33,14 +40,22 @@ if TYPE_CHECKING:
 _console = Console()
 _error_console = Console(stderr=True)
 _DESKTOP_EXTRA = "desktop"
-_DESKTOP_DEPENDENCIES = ["pyautogui"]
+_DESKTOP_DEPENDENCIES = ["pillow"]
 _MACOS_DESKTOP_DEPENDENCIES = [
     "pyobjc-framework-applicationservices",
     "pyobjc-framework-cocoa",
+    "pyobjc-framework-quartz",
+    "pyobjc-framework-screencapturekit",
 ]
 
-_SETUP_MISSING = "Complete setup in the MindRoom app or run the `mindroom desktop setup` command from your agent chat."
-_SETUP_DISABLED = "Desktop access is disabled in the saved setup. Enable it in the MindRoom app before starting."
+_SETUP_MISSING = (
+    "For GUI setup, open Computer access in MindRoom Chat. For CLI setup, run the `mindroom desktop setup` "
+    "command shown in your agent chat."
+)
+_SETUP_DISABLED = (
+    "Desktop access is disabled in the saved configuration. Rerun `mindroom desktop setup` for CLI use, "
+    "or use Computer access in MindRoom Chat for GUI setup."
+)
 _SHELL_WARNING = (
     "Warning: shell commands run as your user account with its full access, including files outside the "
     "selected folders, the network, and anything your login shell profile exports. Selected folders and the "
@@ -377,6 +392,7 @@ def _claim_pairing(
     *,
     runtime_paths: RuntimePaths,
     code: str,
+    label: str | None = None,
     controller_user_id: str,
     controller_device_id: str,
     controller_ed25519: str,
@@ -404,6 +420,7 @@ def _claim_pairing(
                 runtime_paths=runtime_paths,
                 session=session,
                 code=code,
+                label=label,
                 controller_user_id=controller_user_id,
                 controller_device_id=controller_device_id,
                 controller_ed25519=controller_ed25519,
@@ -449,6 +466,7 @@ def desktop_pair(
 @desktop_app.command("setup", rich_help_panel="Set up and run")
 def desktop_setup(
     code: str = _CODE_OPTION,
+    label: str | None = typer.Option(None, "--label", help="Display name for this computer in the agent chat."),
     controller_user_id: str = _CONTROLLER_USER_ID_OPTION,
     controller_device_id: str = _CONTROLLER_DEVICE_ID_OPTION,
     controller_ed25519: str = _CONTROLLER_ED25519_OPTION,
@@ -467,7 +485,7 @@ def desktop_setup(
     allow_app: list[str] | None = typer.Option(  # noqa: B008
         None,
         "--allow-app",
-        help="Save allowed app IDs, or choose apps later in the macOS app.",
+        help="Save allowed app IDs for CLI runs. Use Computer access in MindRoom Chat for GUI setup.",
         rich_help_panel="Access",
     ),
     user_id: str | None = _USER_ID_OPTION,
@@ -477,25 +495,30 @@ def desktop_setup(
     config_path: Path | None = _CONFIG_PATH_OPTION,
     storage_path: Path | None = _STORAGE_PATH_OPTION,
 ) -> None:
-    """Pair and save the connection shared with the macOS app."""
+    """Pair and save the desktop connection for CLI use."""
     from mindroom.constants import runtime_matrix_homeserver  # noqa: PLC0415
     from mindroom.desktop.native_config import (  # noqa: PLC0415
         NativeConfigError,
         NativeControllerEntry,
         NativeDesktopConfig,
-        load_native_config,
         native_config_path,
         new_pairing_id,
         save_native_config,
     )
+    from mindroom.desktop.native_host import desktop_host_lock  # noqa: PLC0415
     from mindroom.desktop.session import (  # noqa: PLC0415
         DesktopSessionError,
         desktop_session_path,
         load_desktop_session,
         save_desktop_session,
     )
-    from mindroom.matrix.olm_to_device import PinnedMatrixDevice  # noqa: PLC0415
+    from mindroom.matrix.device_identity import PinnedMatrixDevice  # noqa: PLC0415
 
+    try:
+        label = desktop_metadata_text(label, "label")
+    except DesktopProtocolError as exc:
+        print_literal("[red]Desktop setup failed:[/red] ", exc, console=_error_console)
+        raise typer.Exit(1) from None
     if allow_agent is None:
         allow_agent = [typer.prompt("Agent name from the setup message").strip()]
     runtime_paths = _activate_desktop_runtime(config_path, storage_path=storage_path)
@@ -521,17 +544,9 @@ def desktop_setup(
         )
     try:
         path = native_config_path(runtime_paths.storage_root)
-        try:
-            previous = load_native_config(path)
-            base_revision = previous.revision
-        except NativeConfigError as exc:
-            # Setup saves fresh settings, so it also repairs a malformed or exposed file.
-            if exc.code not in {"configuration_missing", "configuration_repair_required"}:
-                raise
-            previous = None
-            base_revision = exc.revision
+        previous, base_revision = _load_setup_config(path)
         controller = PinnedMatrixDevice(controller_user_id, controller_device_id, controller_ed25519)
-        check_controller_binding(runtime_paths.storage_root, controller)
+        check_controller_binding(runtime_paths.storage_root)
         session = load_desktop_session(session_path)
         entry = NativeControllerEntry(
             controller=controller,
@@ -544,29 +559,66 @@ def desktop_setup(
         verification = _claim_pairing(
             runtime_paths=runtime_paths,
             code=code,
+            label=label,
             controller_user_id=controller_user_id,
             controller_device_id=controller_device_id,
             controller_ed25519=controller_ed25519,
             cloudflare_access=cloudflare_access,
             matrix_http_headers_file=matrix_http_headers_file,
         )
-        _print_pairing_confirmation(code, verification)
-        save_desktop_session(
-            session_path,
-            replace(session, cloudflare_access=cloudflare_access or session.cloudflare_access),
-            expected_session=session,
-        )
-        save_native_config(path, config, expected_revision=config.revision)
+        with desktop_host_lock(runtime_paths.storage_root):
+            # A competing edit during pairing must not cause us to retire a currently saved pin.
+            if _load_setup_config(path)[1] != base_revision:
+                raise NativeConfigError(
+                    "revision_conflict",
+                    "Native desktop configuration changed; reload it and try again.",
+                )
+            previous_keys = _config_controller_keys(previous)
+            new_keys = _config_controller_keys(config)
+            for key in new_keys - previous_keys:
+                retire_offline_controller(runtime_paths.storage_root, key)
+            save_desktop_session(
+                session_path,
+                replace(session, cloudflare_access=cloudflare_access or session.cloudflare_access),
+                expected_session=session,
+            )
+            save_native_config(path, config, expected_revision=base_revision)
+            for key in previous_keys - new_keys:
+                retire_offline_controller(runtime_paths.storage_root, key)
     except (DesktopCommandJournalError, DesktopSessionError, ValueError) as exc:
         print_literal("[red]Desktop setup failed:[/red] ", exc, console=_error_console)
         raise typer.Exit(1) from None
-    _console.print("Setup saved for both the terminal and MindRoom app.")
+    _print_pairing_confirmation(code, verification)
+    _console.print("Desktop connection saved.")
     if not config.has_local_capability:
         _console.print(
-            "In MindRoom, open Computer access and choose apps, folders, or shell access, "
-            "or run `mindroom desktop access`.",
+            "Choose what to share before starting: use `mindroom desktop run --allow-app APPLICATION_ID` for one run, "
+            "or save folder or shell access with `mindroom desktop access --allow-folder PATH` or "
+            "`mindroom desktop access --shell`.",
         )
-    _console.print("After confirming in chat, start access in the app or run `mindroom desktop run`.")
+    _console.print("After confirming in chat, run `mindroom desktop run` to start this connection.")
+    _console.print("To start from MindRoom Chat instead, set up a separate connection under Computer access.")
+
+
+def _load_setup_config(path: Path) -> tuple[NativeDesktopConfig | None, int]:
+    from mindroom.desktop.native_config import NativeConfigError, load_native_config  # noqa: PLC0415
+
+    try:
+        config = load_native_config(path)
+    except NativeConfigError as exc:
+        # Setup can replace malformed JSON, but must not overwrite unsafe permissions.
+        if exc.code not in {"configuration_missing", "configuration_repair_required"}:
+            raise
+        return None, exc.revision
+    return config, config.revision
+
+
+def _config_controller_keys(config: NativeDesktopConfig | None) -> frozenset[str]:
+    return (
+        frozenset(controller_journal_key(entry.controller) for entry in config.controllers)
+        if config is not None
+        else frozenset()
+    )
 
 
 def _build_setup_config(
@@ -635,6 +687,7 @@ async def _pair_desktop(
     runtime_paths: RuntimePaths,
     session: DesktopMatrixSession,
     code: str,
+    label: str | None = None,
     controller_user_id: str,
     controller_device_id: str,
     controller_ed25519: str,
@@ -642,7 +695,7 @@ async def _pair_desktop(
 ) -> str:
     from mindroom.desktop.pairing_client import send_desktop_pairing_claim  # noqa: PLC0415
     from mindroom.desktop.session import open_desktop_client  # noqa: PLC0415
-    from mindroom.matrix.olm_to_device import PinnedMatrixDevice  # noqa: PLC0415
+    from mindroom.matrix.device_identity import PinnedMatrixDevice  # noqa: PLC0415
 
     controller = PinnedMatrixDevice(
         user_id=controller_user_id,
@@ -655,6 +708,7 @@ async def _pair_desktop(
             owner,
             controller,
             code=code,
+            label=label,
         )
     finally:
         await owner.close()
@@ -676,7 +730,7 @@ def desktop_access(
     config_path: Path | None = _CONFIG_PATH_OPTION,
     storage_path: Path | None = _STORAGE_PATH_OPTION,
 ) -> None:
-    """Save the read-only folders and shell access shared with the macOS app.
+    """Show or save read-only folders and shell access for the CLI bridge.
 
     Options you leave out keep their saved values.
     """
@@ -835,8 +889,7 @@ def desktop_run(
     browser_user_data_dir: Path | None = typer.Option(  # noqa: B008
         None,
         "--browser-user-data-dir",
-        help="Existing browser user-data root containing the profile where the extension is installed.",
-        rich_help_panel="Browser extension",
+        hidden=True,
     ),
     browser_timeout_seconds: int | None = typer.Option(
         None,
@@ -892,35 +945,35 @@ def desktop_run(
     from mindroom.logging_config import setup_logging  # noqa: PLC0415
     from mindroom.matrix.olm_to_device import OlmToDeviceError  # noqa: PLC0415
 
+    if browser_user_data_dir is not None:
+        _error_console.print("[yellow]Warning:[/yellow] --browser-user-data-dir is deprecated and ignored.")
     runtime_paths = _activate_desktop_runtime(config_path, storage_path=storage_path)
     setup_logging(level=log_level.upper(), runtime_paths=runtime_paths)
     try:
-        config = _resolve_run_config(
-            runtime_paths.storage_root,
-            controller_fields=(controller_user_id, controller_device_id, controller_ed25519),
-            allow_requester=allow_requester,
-            allow_agent=allow_agent,
-            allow_app=allow_app,
-            max_screenshot_width=max_screenshot_width,
-            jpeg_quality=jpeg_quality,
-            browser_extension=browser_extension,
-            browser_executable=browser_executable,
-            browser_user_data_dir=browser_user_data_dir,
-            browser_timeout_seconds=browser_timeout_seconds,
-        )
-        _require_saved_shell_for_auto_approval(config, shell_auto_approve_minutes)
-        _validate_browser_options(
-            enabled=config.browser.enabled,
-            executable_path=config.browser.executable_path if config.browser.enabled else browser_executable,
-            user_data_dir=config.browser.user_data_dir if config.browser.enabled else browser_user_data_dir,
-        )
-        session = load_desktop_session(desktop_session_path(runtime_paths))
-        http_headers = desktop_http_headers(
-            session.homeserver,
-            matrix_http_headers_file,
-            cloudflare_access=cloudflare_access or session.cloudflare_access,
-        )
         with desktop_host_lock(runtime_paths.storage_root):
+            config, preserved_controller_keys, defer_legacy_import = _resolve_run_config(
+                runtime_paths.storage_root,
+                controller_fields=(controller_user_id, controller_device_id, controller_ed25519),
+                allow_requester=allow_requester,
+                allow_agent=allow_agent,
+                allow_app=allow_app,
+                max_screenshot_width=max_screenshot_width,
+                jpeg_quality=jpeg_quality,
+                browser_extension=browser_extension,
+                browser_executable=browser_executable,
+                browser_timeout_seconds=browser_timeout_seconds,
+            )
+            _require_saved_shell_for_auto_approval(config, shell_auto_approve_minutes)
+            _validate_browser_options(
+                enabled=config.browser.enabled,
+                executable_path=config.browser.executable_path if config.browser.enabled else browser_executable,
+            )
+            session = load_desktop_session(desktop_session_path(runtime_paths))
+            http_headers = desktop_http_headers(
+                session.homeserver,
+                matrix_http_headers_file,
+                cloudflare_access=cloudflare_access or session.cloudflare_access,
+            )
             # Folder and shell access need no GUI runtime or macOS GUI permissions.
             if config.allowed_app_ids:
                 _ensure_desktop_dependencies(runtime_paths)
@@ -929,6 +982,8 @@ def desktop_run(
                     runtime_paths=runtime_paths,
                     session=session,
                     config=config,
+                    preserved_controller_keys=preserved_controller_keys,
+                    defer_legacy_import=defer_legacy_import,
                     allow_control=allow_control,
                     lease_minutes=lease_minutes,
                     shell_auto_approve_minutes=shell_auto_approve_minutes,
@@ -961,19 +1016,19 @@ def _resolve_run_config(
     jpeg_quality: int | None,
     browser_extension: bool | None,
     browser_executable: Path | None,
-    browser_user_data_dir: Path | None,
     browser_timeout_seconds: int | None,
-) -> NativeDesktopConfig:
-    """Resolve one run without combining a new controller with saved authority."""
+) -> tuple[NativeDesktopConfig, frozenset[str], bool]:
+    """Resolve a run, which saved pins to preserve, and whether to defer legacy receipt import."""
     from mindroom.desktop.native_config import (  # noqa: PLC0415
         NativeBrowserConfig,
         NativeCaptureConfig,
         NativeConfigError,
+        NativeControllerEntry,
         NativeDesktopConfig,
         load_native_config,
         native_config_path,
     )
-    from mindroom.matrix.olm_to_device import PinnedMatrixDevice  # noqa: PLC0415
+    from mindroom.matrix.device_identity import PinnedMatrixDevice  # noqa: PLC0415
 
     try:
         config = load_native_config(native_config_path(storage_root))
@@ -981,6 +1036,8 @@ def _resolve_run_config(
         if exc.code != "configuration_missing":
             raise
         config = None
+    saved_keys = _config_controller_keys(config)
+    saved_primary = controller_journal_key(config.controller) if config is not None and config.controllers else None
     if any(field is not None for field in controller_fields):
         user_id, device_id, fingerprint = controller_fields
         if user_id is None or device_id is None or fingerprint is None:
@@ -999,9 +1056,7 @@ def _resolve_run_config(
             config = NativeDesktopConfig(
                 revision=0,
                 enabled=True,
-                controller=controller,
-                allowed_requester_ids=tuple(allow_requester),
-                allowed_agent_names=tuple(allow_agent),
+                controllers=(NativeControllerEntry(controller, tuple(allow_requester), tuple(allow_agent)),),
                 allowed_app_ids=tuple(allow_app),
                 capture=NativeCaptureConfig(),
                 browser=NativeBrowserConfig(),
@@ -1039,9 +1094,6 @@ def _resolve_run_config(
             executable_path=browser_executable.expanduser().resolve()
             if browser_executable is not None
             else config.browser.executable_path,
-            user_data_dir=browser_user_data_dir.expanduser().resolve()
-            if browser_user_data_dir is not None
-            else config.browser.user_data_dir,
             timeout_seconds=browser_timeout_seconds
             if browser_timeout_seconds is not None
             else config.browser.timeout_seconds,
@@ -1049,11 +1101,13 @@ def _resolve_run_config(
     )
     if not config.has_local_capability:
         msg = (
-            "Choose and save apps, folders, or shell access in MindRoom > Computer access, run "
-            "`mindroom desktop access`, or pass --allow-app APPLICATION_ID for this run."
+            "Choose and save apps, folders, or shell access in MindRoom Chat > Computer access, use "
+            "`mindroom desktop run --allow-app APPLICATION_ID` for one run, or save folder or shell access with "
+            "`mindroom desktop access --allow-folder PATH` or `mindroom desktop access --shell` before `mindroom desktop run`."
         )
         raise NativeConfigError("configuration_missing", msg)
-    return NativeDesktopConfig.from_payload(config.to_payload(), validate_browser_paths=False)
+    defer_legacy_import = saved_primary is not None and saved_primary != controller_journal_key(config.controller)
+    return config, saved_keys - _config_controller_keys(config), defer_legacy_import
 
 
 def _require_saved_shell_for_auto_approval(config: NativeDesktopConfig, minutes: int | None) -> None:
@@ -1067,23 +1121,15 @@ def _validate_browser_options(
     *,
     enabled: bool,
     executable_path: Path | None,
-    user_data_dir: Path | None,
 ) -> None:
-    """Reject browser-extension options that cannot describe a usable local profile."""
-    if not enabled and (executable_path is not None or user_data_dir is not None):
+    """Reject a browser executable override that cannot be used."""
+    if not enabled and executable_path is not None:
         _error_console.print(
-            "[red]Error:[/red] --browser-executable and --browser-user-data-dir require --browser-extension.",
+            "[red]Error:[/red] --browser-executable requires --browser-extension.",
         )
         raise typer.Exit(2)
     if executable_path is not None and not executable_path.expanduser().is_file():
         print_literal("[red]Error:[/red] Browser executable does not exist: ", executable_path, console=_error_console)
-        raise typer.Exit(2)
-    if user_data_dir is not None and not user_data_dir.expanduser().is_dir():
-        print_literal(
-            "[red]Error:[/red] Browser user-data directory does not exist: ",
-            user_data_dir,
-            console=_error_console,
-        )
         raise typer.Exit(2)
 
 
@@ -1106,6 +1152,8 @@ async def _run_bridge(
     allow_control: bool,
     lease_minutes: int,
     shell_auto_approve_minutes: int | None = None,
+    preserved_controller_keys: frozenset[str] = frozenset(),
+    defer_legacy_import: bool = False,
     http_headers: Mapping[str, str] | None = None,
     deps: _BridgeRunDeps = _DEFAULT_BRIDGE_RUN_DEPS,
 ) -> None:
@@ -1120,6 +1168,8 @@ async def _run_bridge(
         session,
         runtime_paths=runtime_paths,
         http_headers=http_headers,
+        preserved_controller_keys=preserved_controller_keys,
+        defer_legacy_import=defer_legacy_import,
         control_lease_seconds=lease_minutes * 60 if allow_control else None,
         shell_auto_approve_seconds=None if shell_auto_approve_minutes is None else shell_auto_approve_minutes * 60,
         deps=deps.session,
@@ -1223,11 +1273,15 @@ def desktop_install_browser_extension(
     """Install the MindRoom browser extension and native host."""
     from mindroom.desktop.browser_extension_install import install_browser_extension  # noqa: PLC0415
 
-    result = install_browser_extension(
-        extension_dir=extension_dir,
-        host_executable=host_executable,
-        include_missing_browsers=all_browsers,
-    )
+    try:
+        result = install_browser_extension(
+            extension_dir=extension_dir,
+            host_executable=host_executable,
+            include_missing_browsers=all_browsers,
+        )
+    except (ValueError, OSError) as exc:
+        print_literal("Could not install browser extension: ", exc, console=_error_console)
+        raise typer.Exit(1) from exc
     print_literal("Extension directory: ", result.extension_dir, console=_console)
     _print_plain(f"Extension ID: {result.extension_id}")
     print_literal("Native Messaging host: ", result.host_executable, console=_console)
@@ -1235,14 +1289,25 @@ def desktop_install_browser_extension(
         _print_plain("Registered Native Messaging manifests:")
         for item in result.manifests:
             print_literal(f"  - {item.browser_name}: ", item.manifest_path, console=_console)
-    else:
+    if not result.inspection["browsers"]:
         _print_plain(
-            "No installed Chromium-family browser profile directories were detected. "
-            "Pass --all-browsers to pre-register manifests.",
+            "No installed Chromium-family browsers were detected. Pass --all-browsers to pre-register manifests.",
         )
+    registration_failed = False
+    for browser in result.inspection["browsers"]:
+        if error := browser["error"]:
+            print_literal(f"{browser['browser_name']}: ", error["message"], console=_error_console)
+            registration_failed = True
+    if registration_failed:
+        raise typer.Exit(1)
+    _print_plain(f"Chrome Web Store: {MINDROOM_CHROME_WEB_STORE_URL}")
     _print_plain(
-        "Next step: open chrome://extensions (or brave://extensions), enable Developer mode, "
-        "click 'Load unpacked', and select the Extension directory shown above.",
+        "Next step: install MindRoom Browser Control from the Chrome Web Store above, or use 'Load unpacked' "
+        "in chrome://extensions or brave://extensions with Developer mode enabled, then select the Extension directory.",
+    )
+    _print_plain(
+        "Already using the unpacked extension? Choose Reload in its popup. If there is no prompt, "
+        "reload it once from your browser's extensions page.",
     )
 
 

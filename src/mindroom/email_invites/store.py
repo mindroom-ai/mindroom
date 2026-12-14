@@ -15,6 +15,23 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "EmailInvite",
+    "EmailInviteLimitError",
+    "Request",
+    "abandon_sending",
+    "bind_claim",
+    "create_request",
+    "find_by_code",
+    "issue_code",
+    "mark_invited",
+    "open_invite",
+    "open_invites",
+    "revoke",
+    "start_sending",
+    "used_invite",
+]
+
 # Caps: 5 requests per asker and 3 sends per address per 24 hours, 20 open requests per room, 50 sends per day.
 _DAY = 86400
 # A request is open, then `sending` (its one Matrix invite is on its way), then used or revoked; never open again.

@@ -12,6 +12,13 @@ if TYPE_CHECKING:
     from .backend import Transaction
     from .upgrades import SchemaInspector
 
+__all__ = [
+    "upgrade_hydration_walk_version",
+    "upgrade_legacy_journal",
+    "upgrade_outbox_reply_rows",
+    "upgrade_outbox_response_intent",
+]
+
 logger = get_logger(__name__)
 
 # LEGACY_COMPAT: Application-owned journal ingestion before durable Matrix consumers.
@@ -78,9 +85,8 @@ def upgrade_legacy_journal(transaction: Transaction, inspector: SchemaInspector)
 # missed sat at its placeholder under a marker that said the thread was whole.
 # Last legacy release: v2026.10.564, the newest release before walk versions; replacement: the next release writes
 # walk_version 1, whose thread walk looks up the edits of every message it left mid-stream.
-# Handling: adds walk_version as 0 to every existing marker, then sets room markers to 1 because the room walk did not
-# change. Each thread an older walk marked is walked again on its next read, and the new walk replaces its coverage.
-# Coverage: tests/test_journal_upgrade_boundary.py::test_thread_markers_from_before_walk_versions_are_walked_again,
+# Handling: adds walk_version as 0 to every existing marker. Rooms and threads walk again on their next read.
+# Coverage: tests/test_journal_upgrade_boundary.py::test_unversioned_hydration_markers_no_longer_stand,
 # tests/test_conversation_hydration.py::TestMarkersFromAnOlderWalk.
 def upgrade_hydration_walk_version(transaction: Transaction, inspector: SchemaInspector) -> None:
     """Version the hydration markers of a journal created before walk versions, inside the schema transaction."""
@@ -88,7 +94,6 @@ def upgrade_hydration_walk_version(transaction: Transaction, inspector: SchemaIn
     if not hydration_columns or "walk_version" in hydration_columns:
         return
     transaction.execute("ALTER TABLE conversation_hydration ADD COLUMN walk_version BIGINT NOT NULL DEFAULT 0")
-    transaction.execute("UPDATE conversation_hydration SET walk_version = 1 WHERE thread_id = ''")
 
 
 _PRE_REPLY_OUTBOX_COLUMNS = (

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import os
 import random
 import re
 import shutil
@@ -46,21 +47,18 @@ from mindroom.plugin_worker_services import (
     stop_worker_service,
 )
 from mindroom.previews import listeners
+from mindroom.previews.listeners import group_sockets
 from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target, subagent_worker_key
-from mindroom.workers.compatibility import WORKER_PROTOCOL_VERSION
 from mindroom.workers.in_flight import touch_workers_in_flight
 from mindroom.workers.models import WorkerHandle, WorkerSpec
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
+from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import (
-    bind_runtime_paths,
-    make_conversation_reader_mock,
-    make_relation_lookup,
-    publish_test_plugins,
-)
 from tests.process_helpers import linux_pid_is_running
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
+from tests.support.plugins import publish_test_plugins
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
@@ -165,6 +163,8 @@ def _body(module: str = "hello.py", idle_timeout_seconds: float = 600.0) -> dict
 @asynccontextmanager
 async def _runner(tmp_path: Path, *, dedicated: bool = True) -> AsyncIterator[_Runner]:
     """Serve the runner app over TCP as a dedicated worker's runner whose config loads the ``demo`` plugin."""
+    if sys.platform != "linux":
+        pytest.skip("Worker services require Linux.")
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
     (plugin_root / "mindroom.plugin.json").write_text('{"name": "demo"}')
@@ -1211,7 +1211,7 @@ async def test_the_relay_reads_a_services_holders_again_only_once_another_socket
 ) -> None:
     """Relaying to a running service reads which processes hold its port once, and again once another socket joins it."""
     reads: list[int] = []
-    read = worker_preview.group_sockets
+    read = group_sockets
 
     def counted(sockets: frozenset[int], group: int) -> frozenset[int]:
         reads.append(group)
@@ -1260,7 +1260,7 @@ def _end_holders(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     def ended(pid: int) -> int:
         raise ProcessLookupError(pid)
 
-    monkeypatch.setattr(listeners.os, "getpgid", ended)
+    monkeypatch.setattr(os, "getpgid", ended)
 
 
 @pytest.mark.parametrize("unknown", [_hide_holders, _end_holders], ids=["unreadable", "ended"])

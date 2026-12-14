@@ -19,7 +19,7 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.contacts import ContactsConfig
 from mindroom.config.main import Config
 from mindroom.config.personal_agents import PersonalAgentInstance
-from mindroom.constants import CONVERSATION_CONTENT_KEY, EXACT_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
+from mindroom.constants import EXACT_MENTIONS_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.parent_updates import undelivered_updates
@@ -27,14 +27,16 @@ from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import (
     ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
     MESSAGE_SOURCE_KIND,
+    REACTIVE_TRIGGER_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
 )
 from mindroom.entity_resolution import current_entity_id
-from mindroom.event_journal import EventJournalStore
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
 from mindroom.matrix.provenance import stamped
+from mindroom.matrix_content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.reply_scope import SpanHandle, SpanSlot, _current_slot
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator, _Conversation
@@ -69,7 +71,8 @@ from mindroom.tool_jobs.runtime import (
     parent_channel,
     register_background_runtime,
 )
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, ResponseAction, TurnPolicy
 from mindroom.turn_record import TurnRecord
@@ -81,21 +84,17 @@ from mindroom.turn_restrictions import (
 )
 from mindroom.turn_store import TurnClaim
 from tests.bot_helpers import unique_room_send_responses
-from tests.conftest import (
-    install_model_providers,
-    make_pending_event,
-    make_turn_context,
-    message_origin,
-    patch_response_runner_module,
-    test_runtime_paths,
-    unwrap_extracted_collaborator,
-)
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.response_runner_helpers import _bot, _envelope, _noop_typing, _target
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.turn_deps import unwrap_extracted_collaborator
+from tests.support.turn_inputs import make_pending_event, message_origin
+from tests.support.turn_mocks import install_model_providers, make_turn_context, patch_response_runner_module
 from tests.tool_job_helpers import (
     awaiting_approval,
     completed_delegation_job,
+    intercept_job_saves,
     job_context,
     job_coordinator,
     job_owner,
@@ -110,7 +109,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import JournalEvent, PrincipalStore
+    from mindroom.event_journal.models import JournalEvent
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_turn import ResponseTurnContext, TurnRunState
@@ -190,6 +190,7 @@ async def _ended(
     kind: str = "tool",
     adapter: dict[str, object] | None = None,
     source_kind: str = MESSAGE_SOURCE_KIND,
+    silent: bool = False,
 ) -> None:
     """Start a job that ends with ``outcome`` at once, as the turn ``source_event_id`` started it."""
 
@@ -208,6 +209,7 @@ async def _ended(
         source_event_id=source_event_id,
         reply_id=reply_id,
         source_kind=source_kind,
+        silent=silent,
     )
     await wait_for_status(runtime, job_id, outcome.status)
 
@@ -232,6 +234,49 @@ async def test_jobs_ending_together_share_one_follow_up(tmp_path: Path) -> None:
         jobs = [job for job in runtime.retained_jobs() if job.job_id in {"job_a", "job_b"}]
         assert follow_up_id == _follow_up_event_id(key, jobs, 1)
         assert _follow_up_streak(follow_up_id) == 1
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_services_never_enter_follow_up_or_held_queue(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    restart: bool,
+) -> None:
+    """Neither clean exit nor crash recovery queues services, even those started at the follow-up limit."""
+    runtime = await tool_job_runtime(tmp_path)
+    key = _key(job_owner())
+
+    def lose_outcome(job: dict[str, object], _payload: object) -> None:
+        if restart and job["status"] == "completed":
+            msg = "process died before saving outcome"
+            raise OSError(msg)
+
+    with monkeypatch.context() as patch_save:
+        intercept_job_saves(patch_save, before=lose_outcome)
+        for streak in (0, _FOLLOW_UP_LIMIT):
+            await _ended(
+                runtime,
+                f"service-{streak}",
+                BackgroundOutcome("completed", "server exited"),
+                source_event_id=_follow_up_event_id(key, [], streak),
+                adapter={"service": True},
+            )
+    if restart:
+        await runtime.close_journal()
+        runtime = await tool_job_runtime(tmp_path)
+        await runtime.recover()
+    try:
+        status = "interrupted" if restart else "completed"
+        assert [(job.status, job.is_service) for job in runtime.retained_jobs()] == [(status, True)] * 2
+        assert runtime.follow_up_candidate_revisions() == {}
+        bot = _admitting_bot()
+        with patch(_SEND, AsyncMock()) as send:
+            await job_coordinator(tmp_path, runtime, bot)._admit_follow_ups(runtime)
+            bot.admit_job_follow_up.assert_not_awaited()
+            send.assert_not_awaited()
     finally:
         await runtime.shutdown()
 
@@ -283,8 +328,8 @@ async def test_no_cancel_starts_a_follow_up(tmp_path: Path, route: str) -> None:
         await runtime.shutdown()
 
 
-async def test_a_silent_schedules_jobs_get_a_silent_follow_up(tmp_path: Path) -> None:
-    """Work a silent schedule started gets a silent follow-up that does not yield to a waiting human message."""
+async def test_a_silent_triggers_jobs_get_a_silent_follow_up(tmp_path: Path) -> None:
+    """Work a silent trigger started gets a silent follow-up that does not yield to a waiting human message."""
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     key = replace(_runner_key(bot), silent=True)
@@ -299,7 +344,8 @@ async def test_a_silent_schedules_jobs_get_a_silent_follow_up(tmp_path: Path) ->
             "job_a",
             BackgroundOutcome("completed", "a"),
             owner=owner,
-            source_kind=SILENT_SCHEDULE_SOURCE_KIND,
+            source_kind=REACTIVE_TRIGGER_SOURCE_KIND,
+            silent=True,
         )
         await coordinator._admit_follow_ups(runtime)
         admitting.admit_job_follow_up.assert_awaited_once()
@@ -312,7 +358,7 @@ async def test_a_silent_schedules_jobs_get_a_silent_follow_up(tmp_path: Path) ->
         legacy = replace(event, source={"requester_id": key.requester_id})
         assert follow_up_key(legacy, key.recipient) == replace(key, silent=False)
         request = runner._job_follow_up_request(key, follow_up_id)
-        assert request.response_envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND
+        assert request.response_envelope.origin.silent
         assert request.response_envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP
         assert request.quiet
         assert request.prompt == bot.config.get_prompt("BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT")

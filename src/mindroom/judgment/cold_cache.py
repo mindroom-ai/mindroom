@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from mindroom.llm.prompt_cache import SessionWarmKey
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = ["idle_seconds_before_turn", "select_cold_cache_model"]
+
 logger = get_logger(__name__)
 
 # The cheap model takes over the whole thread, so the judge sees as much of it as the request budget fits.

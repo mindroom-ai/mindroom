@@ -56,7 +56,7 @@ def main(args):
         "Then reply with the single word: two. Never run the echo command a second time, whatever happens.",
         name="second",
     )
-    agent("Reply with the single word: three", name="third", agent="{room_agent}")
+    agent("Reply with the single word: three", name="third", agent_name="{room_agent}")
     return {{"report": "{report}"}}
 """
 _SHELL_AUTO_APPROVE = "    - match: run_shell_command\n      action: auto_approve\n"

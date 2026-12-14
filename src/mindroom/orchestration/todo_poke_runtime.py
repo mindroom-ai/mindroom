@@ -11,7 +11,7 @@ import nio
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import SupervisedLoop, run_coroutine_until_complete
-from mindroom.constants import ORIGINAL_SENDER_KEY, TODO_POKE_CONTENT_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY
 from mindroom.custom_tools.todo_poke import (
     ThreadHumanActivity,
     TodoPokeDeliveryUnavailableError,
@@ -20,18 +20,23 @@ from mindroom.custom_tools.todo_poke import (
     TodoPokeWorker,
     todo_poke_policy,
 )
+from mindroom.custom_tools.todo_state import read_json, todo_turn_restrictions, todos_path
 from mindroom.custom_tools.todo_state import state_root as todo_state_root
 from mindroom.entity_resolution import (
     MissingManagedEntityAccountError,
     current_internal_sender_ids,
-    mindroom_user_id,
     persisted_bot_user_ids,
 )
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_room_admin import get_joined_rooms
-from mindroom.requester_identity import is_human_requester_id
+from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
+from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE, TODO_POKE_CONTENT_KEY, is_member_notification
+from mindroom.matrix_filtered_state import read_filtered_room_state
+from mindroom.requester_identity import is_human_requester_id, mindroom_user_id
 from mindroom.scheduling.tasks import pending_schedule_thread_ids_from_state
+from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.thread_workflow import suppressed_lifecycle_thread_ids
 
 if TYPE_CHECKING:
@@ -43,8 +48,9 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.custom_tools.todo_poke import MessageCursor
-    from mindroom.event_journal import ConversationCursor
+    from mindroom.event_journal.models import ConversationCursor
 
+__all__ = ["TodoPokeRuntimeCoordinator"]
 
 logger = get_logger(__name__)
 _HUMAN_ACTIVITY_WINDOW_MESSAGES = 50
@@ -157,7 +163,11 @@ class TodoPokeRuntimeCoordinator:
         agent_bot = await self._joined_agent_bot(room_id, agent_names)
         if agent_bot is None or agent_bot.client is None:
             return None
-        response = await agent_bot.client.room_get_state(room_id)
+        response = await read_filtered_room_state(
+            agent_bot.client,
+            room_id,
+            (SCHEDULED_TASK_EVENT_TYPE, THREAD_TAGS_EVENT_TYPE),
+        )
         if not isinstance(response, nio.RoomGetStateResponse):
             msg = f"Failed to read room state for {room_id}: {response}"
             raise RuntimeError(msg)  # noqa: TRY004 - Matrix returned a read error response.
@@ -191,6 +201,7 @@ class TodoPokeRuntimeCoordinator:
                     thread_id=thread_id,
                     limit=_HUMAN_ACTIVITY_WINDOW_MESSAGES,
                     before=before,
+                    exclude_event_types=POLL_START_EVENT_TYPES,
                 )
                 for msg in reversed(page.messages):
                     cursor = (msg.created_ts, msg.logical_event_id)
@@ -198,6 +209,7 @@ class TodoPokeRuntimeCoordinator:
                         poke_cursor = cursor
                     if (
                         latest_human_cursor is None
+                        and not is_member_notification(msg.content)
                         and msg.sender not in former_bot_ids
                         and is_human_requester_id(msg.sender, config, self.runtime_paths)
                         and not carries_agent_authored_marker(msg.content)
@@ -285,6 +297,14 @@ class TodoPokeRuntimeCoordinator:
             extra_content[ORIGINAL_SENDER_KEY] = original_sender
         if todo_poke_metadata is not None:
             extra_content[TODO_POKE_CONTENT_KEY] = dict(todo_poke_metadata)
+        path = todos_path(todo_state_root(self.runtime_paths), room_id, thread_id)
+        try:
+            data = await asyncio.to_thread(read_json, path)
+        except (OSError, ValueError) as exc:
+            raise TodoPokeDeliveryUnavailableError from exc
+        if not isinstance(data, dict):
+            raise TodoPokeDeliveryUnavailableError
+        denials = todo_turn_restrictions(data)
         return await agent_bot.hook_context.send_message(
             room_id,
             body,
@@ -292,4 +312,5 @@ class TodoPokeRuntimeCoordinator:
             "todo_poke",
             extra_content or None,
             trigger_dispatch=True,
+            provenance=TurnOutput(denials) if denials.is_restricted else None,
         )

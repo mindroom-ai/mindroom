@@ -29,8 +29,8 @@ from mindroom.model_catalog_receiver import (
 )
 from mindroom.room_steward import room_poster
 from mindroom.thread_models import set_thread_model_override
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.room_settings_helpers import set_room_model_override
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.test_model_selection_scope import ROOM, USER, joined_response, picker_client, picker_setup, root_event
 from tests.test_olm_to_device import olm_transport
 
@@ -467,8 +467,8 @@ async def test_completed_requests_from_many_devices_share_one_rate_window(
         await callback(device_request(USER, name, name))
 
     assert admitted == [USER] * _MAX_USER_REQUESTS
-    assert not receivers[0].active
-    assert list(receivers[0].rates) == [USER]
+    assert not receivers[0].admission.active
+    assert list(receivers[0].admission.rates) == [USER]
     await callback(device_request(other, "OTHER", "other"))
     assert admitted[-1] == other
 

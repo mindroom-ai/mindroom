@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, Protocol
 import httpx
 import httpx2
 import pytest
-from openai import APIStatusError, InternalServerError, RateLimitError
+from openai import APIStatusError, AsyncOpenAI, InternalServerError, OpenAI, RateLimitError
 from structlog.testing import capture_logs
 
 import mindroom.embeddings.batching as embedding_batching_module
@@ -54,11 +54,14 @@ from mindroom.knowledge.collections import (
     CollectionSpace,
     _collection_name_for_base,
     candidate_collection_name,
+    cleanup_superseded_collections,
 )
+from mindroom.knowledge.corpus_signature import scan_corpus
 from mindroom.knowledge.file_indexer import FileIndexer, _PreparedFile, max_concurrent_file_indexes
-from mindroom.knowledge.index_metadata import load_publication, publication_path
+from mindroom.knowledge.index_metadata import load_publication, publication_path, save_publication
 from mindroom.knowledge.index_retry import EmbeddingRetryPolicy, run_with_embedding_retry
 from mindroom.knowledge.manager import KnowledgeManager
+from mindroom.knowledge.readers import read_knowledge_file
 from mindroom.knowledge.refresh_outcome import RefreshOutcome
 from mindroom.knowledge.refresh_runner import refresh_knowledge_binding_in_subprocess
 from mindroom.knowledge.refresh_worker import _refresh_knowledge_binding as refresh_knowledge_binding
@@ -68,12 +71,11 @@ from mindroom.knowledge.registry import (
     resolve_published_index_key,
 )
 from mindroom.knowledge.status import get_knowledge_index_status
-from mindroom.knowledge.utils import resolve_agent_knowledge_access
+from mindroom.knowledge.utils import _resolve_agent_knowledge_access
 from mindroom.knowledge.vector_store import KnowledgeCollection, StoredRow, list_collection_names
 from mindroom.llm.errors import ProviderUnavailable
 from mindroom.model_defaults import SENTENCE_TRANSFORMERS_DEFAULT
 from mindroom.providers.errors import classify_provider_error
-from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.knowledge_test_support import (
     collection_meta,
     install_knowledge_embedder,
@@ -81,6 +83,7 @@ from tests.knowledge_test_support import (
     seed_collection,
     stored_rows,
 )
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -797,7 +800,7 @@ async def test_source_change_during_final_verification_reconciles_without_losing
     _write_corpus(docs_path, 3)
     config = _config(tmp_path, docs_path)
     manager = _manager(config)
-    original_scan = knowledge_manager_module.scan_corpus
+    original_scan = scan_corpus
     mutated = False
 
     def _mutate_during_verification(*args: Any, **kwargs: Any) -> dict[str, tuple[FileSignature, Path]]:  # noqa: ANN401
@@ -927,7 +930,7 @@ async def test_a_failed_publication_write_never_produces_a_false_publication(
     _write_corpus(docs_path, 2)
     config = _config(tmp_path, docs_path)
     manager = _manager(config)
-    original_save = knowledge_manager_module.save_publication
+    original_save = save_publication
 
     def _save(storage: Path, publication: Publication) -> None:
         if publication_save_fails:
@@ -1170,7 +1173,7 @@ async def test_a_refresh_sends_a_request_the_account_s_billing_stops_once(
         }
         return httpx2.Response(429, headers={"retry-after-ms": "1"}, json={"error": error})
 
-    sdk_client = openai_embedder_module.OpenAI
+    sdk_client = OpenAI
     monkeypatch.setattr(
         openai_embedder_module,
         "OpenAI",
@@ -1203,7 +1206,7 @@ async def test_a_knowledge_search_keeps_the_sdk_s_retry_of_a_failed_query(
             return httpx2.Response(503, headers={"retry-after-ms": "1"}, json={"error": {"message": "overloaded"}})
         return httpx2.Response(200, json={"object": "list", "data": [{"embedding": [4.0, 1.0], "index": 0}]})
 
-    sdk_client = openai_embedder_module.AsyncOpenAI
+    sdk_client = AsyncOpenAI
     monkeypatch.setattr(
         openai_embedder_module,
         "AsyncOpenAI",
@@ -2211,7 +2214,7 @@ async def test_config_mismatched_index_stays_unavailable_until_the_candidate_pub
     lookup = get_published_index("docs", config=changed_config, runtime_paths=runtime_paths)
     assert lookup.availability is KnowledgeAvailability.CONFIG_MISMATCH
     assert lookup.reader is None, "incompatible vectors must not be queryable"
-    resolution = resolve_agent_knowledge_access("helper", changed_config, runtime_paths)
+    resolution = _resolve_agent_knowledge_access("helper", changed_config, runtime_paths)
     assert resolution.knowledge is None
 
     embedder.short_batch = True
@@ -2569,7 +2572,7 @@ async def test_each_file_is_read_once_per_refresh(
     names = _write_corpus(docs_path, 5)
     config = _config(tmp_path, docs_path)
     reads: list[str | None] = []
-    original_read = knowledge_file_indexer.read_knowledge_file
+    original_read = read_knowledge_file
 
     def _record_read(file: Path, *, name: str | None = None, **kwargs: object) -> list[KnowledgeChunk]:
         reads.append(name)
@@ -2593,7 +2596,7 @@ async def test_reader_failure_fails_its_file_instead_of_passing_as_vanished(
     docs_path = tmp_path / "docs"
     _write_corpus(docs_path, 3)
     config = _config(tmp_path, docs_path)
-    original_read = knowledge_file_indexer.read_knowledge_file
+    original_read = read_knowledge_file
 
     def _fail_one(file: Path, *, name: str | None = None, **kwargs: object) -> list[KnowledgeChunk]:
         if name == "doc0001.md":
@@ -2623,7 +2626,7 @@ async def test_an_empty_chunk_fails_only_its_own_file(
     _write_corpus(docs_path, 3)
     config = _config(tmp_path, docs_path)
     embedder.failures[""] = [EmbedderRequestError("embedder request failed (HTTP 400)") for _ in range(10)]
-    original_read = knowledge_file_indexer.read_knowledge_file
+    original_read = read_knowledge_file
 
     def _add_empty_chunk(file: Path, *, name: str | None = None, **kwargs: object) -> list[KnowledgeChunk]:
         chunks = original_read(file, name=name, **kwargs)
@@ -3531,7 +3534,7 @@ def _inject_crash(patch: pytest.MonkeyPatch, crash_point: str) -> None:
         "create_copy": (KnowledgeCollection, KnowledgeCollection.create_copy),
         "reconcile": (KnowledgeCollection, KnowledgeCollection.reconcile),
         "mark_complete": (KnowledgeCollection, KnowledgeCollection.mark_complete),
-        "save_publication": (knowledge_manager_module, knowledge_manager_module.save_publication),
+        "save_publication": (knowledge_manager_module, save_publication),
     }
     if crash_point in landed:
         owner, target = landed[crash_point]
@@ -3558,7 +3561,7 @@ def _inject_crash(patch: pytest.MonkeyPatch, crash_point: str) -> None:
         patch.setattr(KnowledgeCollection, "write_file", _crash_after_added_rows)
     else:
         assert crash_point == "sweep"
-        original_cleanup = knowledge_manager_module.cleanup_superseded_collections
+        original_cleanup = cleanup_superseded_collections
 
         def _crash_before_sweeping(
             space: CollectionSpace,
@@ -3834,7 +3837,7 @@ async def test_a_cancelled_refresh_finishes_its_store_call_before_it_returns(
             patch.setattr(
                 knowledge_manager_module,
                 "save_publication",
-                _blocking(knowledge_manager_module.save_publication),
+                _blocking(save_publication),
             )
         refresh = asyncio.create_task(_manager(config).reindex_all())
         assert await asyncio.to_thread(started.wait, 10)

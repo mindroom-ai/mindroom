@@ -6,29 +6,50 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.agents import create_agent
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.models import ToolConfigEntry
 from mindroom.config.plugin import PluginEntryConfig
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.tool_jobs.authorization import authority_snapshot
+from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_jobs.execution_authority import (
     JobCall,
     JobTool,
     authorized_tool_call,
     check_current_execution_authority,
 )
-from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
+from mindroom.tool_jobs.instances import (
+    get_background_runtime,
+    get_execution_authorizer,
+    pin_background_tool_jobs,
+    release_background_tool_jobs,
+    tool_job_instance,
+)
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
 from mindroom.tool_system import plugins as plugins_module
-from mindroom.tool_system.invocation import ToolCallContext
+from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import ConfigPlugins, config_plugins, prepare_plugins, publish_plugins
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
-from tests.conftest import publish_test_plugins, test_runtime_paths
+from mindroom.tool_system.runtime_context import (
+    DetachedRequesterContext,
+    ToolRuntimeContext,
+    detached_authority_scope,
+    tool_runtime_context,
+)
+from mindroom.turn_model import TurnModel
+from mindroom.workers.models import WorkerSandboxConfig
 from tests.delegation_helpers import _delegate_runtime_context
+from tests.fakes.scripted_model import ScriptedModel
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.plugins import publish_test_plugins
 from tests.tool_job_helpers import (
     ResolvingMembership,
     completed_delegation_job,
@@ -42,8 +63,9 @@ from tests.tool_job_helpers import (
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import ToolBeforeCallContext
     from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.tool_system.worker_routing import ExecutionChannel, ToolExecutionIdentity
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 
@@ -197,6 +219,126 @@ async def test_execution_authorizers_are_scoped_to_runtime(tmp_path: Path) -> No
     finally:
         await first_runtime.shutdown()
         await second_runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("channel", "job_phase", "revocation"),
+    [
+        pytest.param("matrix", "disabled", "function", id="matrix-function"),
+        pytest.param("matrix", "disabled", "authorizer", id="matrix-no-authorizer"),
+        pytest.param("openai_compat", "disabled", "placement", id="api-worker-placement"),
+        pytest.param("openai_compat", "running", "function", id="api-coordinator-function"),
+        pytest.param("openai_compat", "disabled", "api-unavailable", id="api-config-unavailable"),
+        pytest.param("openai_compat", "disabled", "authorizer", id="api-no-authorizer"),
+        pytest.param("openai_compat", "published", "function", id="api-before-matrix"),
+    ],
+)
+async def test_sandbox_child_rechecks_grant_before_body(  # noqa: PLR0915 - exercise real tool hooks and both runtime scopes
+    tmp_path: Path,
+    *,
+    channel: ExecutionChannel,
+    job_phase: str,
+    revocation: str,
+) -> None:
+    """Revoking a retained worker proxy's grant during its before-call hook blocks entry into its body."""
+    config = managed_team_config(tmp_path)
+    config.background_tool_jobs.enabled = job_phase != "disabled"
+    worker = config.agents["worker"]
+    worker.worker_scope = "user_agent"
+    worker.tools = worker.worker_tools = ["shell"]
+    live = config
+    api: Config | None = config
+    coordinator = team_coordinator(tmp_path, config)
+    coordinator.config_provider = lambda: live
+    journal_provider = Mock(wraps=coordinator.journal_provider)
+    coordinator.journal_provider = journal_provider
+    paths = coordinator.runtime_paths
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def revoke(context: ToolBeforeCallContext) -> None:
+        nonlocal live, api
+        if context.arguments["args"] != "echo revoke":
+            return
+        if revocation == "authorizer":
+            await coordinator.stop()
+        elif revocation == "api-unavailable":
+            api = None
+        elif revocation == "placement":
+            api = config.model_copy(deep=True)
+            api.agents["worker"].worker_tools = []
+        else:
+            live = config.model_copy(deep=True)
+            live.agents["worker"].tools = [
+                ToolConfigEntry(name="shell", overrides={"exclude_tools": ["run_shell_command"]}),
+            ]
+
+    hooks = HookRegistry.empty().with_callbacks((revoke,))
+    owner = replace(completed_delegation_job().owner, agent_name="worker", transport_agent_name="lead")
+    ctx = _delegate_runtime_context(config, paths, execution_identity=owner, agent_name="worker", hook_registry=hooks)
+    if channel == "openai_compat":
+        owner = replace(owner, channel=channel, room_id=None, thread_id=None, resolved_thread_id=None)
+        assert owner.requester_id is not None
+        scope = detached_authority_scope(
+            DetachedRequesterContext(
+                requester_id=owner.requester_id,
+                runtime_paths=paths,
+                config=config,
+                config_provider=lambda: api,
+                agent_reply_memberships=coordinator.agent_reply_memberships,
+                budget_monitor=None,
+                hooks=ctx.hooks,
+            ),
+            owner,
+        )
+    else:
+        scope = tool_runtime_context(replace(ctx, config_provider=lambda: live, transport_agent_name="lead"))
+    try:
+        published = coordinator.publish_authorizer()
+        journal_provider.assert_not_called()
+        if job_phase != "published":
+            await coordinator.initialize()
+            assert tool_job_instance(paths) is published
+        jobs_running = job_phase == "running"
+        if jobs_running:
+            register_background_runtime(paths, coordinator.runtime)
+        build = create_agent(
+            "worker",
+            config,
+            paths,
+            owner,
+            knowledge=None,
+            model=TurnModel("default", "default", None, False),
+            provider=ScriptedModel([]),
+            plugins=config_plugins(config, paths),
+            delegation_depth=1,
+            worker_sandbox=WorkerSandboxConfig(),
+        )
+        assert get_background_runtime(paths) is (coordinator.runtime if jobs_running else None)
+        assert (build.tool_jobs is None) == (job_phase == "disabled")
+        assert build.tool_jobs is None or build.tool_jobs.inline_only
+        assert "job" not in build.spec.functions
+        shell = build.spec.functions["run_shell_command"]
+        assert "background_after" not in shell.parameters["properties"]
+        body = AsyncMock(return_value="ran")
+        shell = replace(shell, entrypoint=body)
+        call = ToolCallContext(run_id="run", session_id=owner.session_id, user_id=owner.requester_id)
+        middleware = agent_tool_middleware(build)
+        if channel == "matrix" and revocation == "authorizer":
+            unowned = await run_tool_call(shell, {"args": "echo ok"}, call, middleware=middleware)
+            assert isinstance(unowned.error, PermissionError)
+            assert "without an execution identity" in str(unowned.error)
+        with scope:
+            allowed = await run_tool_call(shell, {"args": "echo ok"}, call, middleware=middleware)
+            assert allowed.succeeded, allowed.error
+            refused = await run_tool_call(shell, {"args": "echo revoke"}, call, middleware=middleware)
+        expected = PermissionError if revocation == "authorizer" else JobAccessError
+        assert isinstance(refused.error, expected)
+        body.assert_awaited_once_with(args="echo ok")
+    finally:
+        await coordinator.stop()
+    assert get_execution_authorizer(paths) is None
+    assert tool_job_instance(paths) is None
 
 
 def test_mid_turn_plugin_api_version_mismatch_reports_plugin_not_loaded(tmp_path: Path) -> None:

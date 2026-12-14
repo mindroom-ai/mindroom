@@ -13,7 +13,7 @@ import nio
 
 from mindroom.logging_config import get_logger
 from mindroom.matrix.joined_members import read_joined_members
-from mindroom.matrix.room_history_reads import enumerate_room_thread_root_ids
+from mindroom.matrix.room_thread_reads import enumerate_room_thread_root_ids
 from mindroom.thread_export.models import (
     ThreadExportAccumulator,
     ThreadExportRoom,
@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.thread_export.projected_history import ProjectedThreadReader
     from mindroom.thread_export.storage import FileIdentity, WrittenIndexEntry
+
+__all__ = ["ExportedThreads", "export_threads_for_targets_for_client", "retract_room_export"]
 
 # A thread's summary, and whether it follows from the thread's messages and trusted senders alone.
 type _CurrentSummary = Callable[[str, str, Sequence[ResolvedVisibleMessage]], tuple[str | None, bool]]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -13,8 +14,9 @@ import nio
 import pytest
 import pytest_asyncio
 
+from mindroom.custom_tools import workflow as workflow_module
 from mindroom.custom_tools.workflow import _handle_workflow_control, handle_workflow_event
-from mindroom.event_journal import EventKind
+from mindroom.event_journal.models import EventKind
 from mindroom.journal_dispatch import _BINDINGS
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE, WORKFLOW_CONTROL_EVENT_TYPE
 from mindroom.script_runs import manager as manager_module
@@ -25,8 +27,8 @@ from mindroom.tool_jobs.publication import _jobs_state_content
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
-from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import Await, answer
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.workflow_helpers import WorkflowStack, tool_args, workflow_stack
 
 if TYPE_CHECKING:
@@ -191,12 +193,21 @@ async def test_report_of_a_run_that_a_resume_control_resumed_is_delivered(stack:
 
 
 @pytest.mark.asyncio
-async def test_resume_control_delivered_again_after_its_job_is_gone_starts_nothing(stack: WorkflowStack) -> None:
-    """The run remembers the event that took it: the same event resumes it once, whatever is kept of its job."""
+@pytest.mark.parametrize("id_length", [16, 64], ids=["current", "legacy"])
+async def test_resume_control_delivered_again_after_its_job_is_gone_starts_nothing(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    id_length: int,
+) -> None:
+    """The run's durable claims remember both formats even if the event's job has expired."""
     await _fail(stack)
-    assert await _control(stack) is True
+    with monkeypatch.context() as patch:
+        if id_length == 64:
+            patch.setattr(workflow_module, "JOB_ID_LENGTH", 64)
+        assert await _control(stack) is True
     await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == 2)
     job_id = stack.store.get_run(stack.run_id).job_id
+    assert job_id == hashlib.sha256(b"workflow_control:$control").hexdigest()[:id_length]
     await stack.end_attempt(ScriptRunState.FAILED, output="KeyError: 'tide'")
     kept = lambda: [job for job in stack.jobs.retained_jobs() if job.job_id == job_id]  # noqa: E731
     await stack.until(lambda: [job.status for job in kept()] == ["failed"])
@@ -207,8 +218,13 @@ async def test_resume_control_delivered_again_after_its_job_is_gone_starts_nothi
     await stack.jobs.expire_ended(now=datetime.now(UTC) + timedelta(days=365), source_finished=finished)
     assert kept() == []
 
-    assert await _control(stack) is False
-    assert stack.store.get_run(stack.run_id).attempt == 2
+    assert await _control(stack) is False  # Still the run's owner.
+    assert await _control(stack, event_id="$later-control") is True
+    await stack.until(lambda: stack.store.get_run(stack.run_id).attempt == 3)
+    await _fail(stack)
+    assert job_id in stack.store.get_run(stack.run_id).claims
+    assert await _control(stack) is False  # Now only in its claims.
+    assert stack.store.get_run(stack.run_id).attempt == 3
 
 
 @pytest.mark.asyncio

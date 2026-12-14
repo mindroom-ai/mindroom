@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from mindroom.memory import strip_user_turn_time_prefix
+from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.timestamp_formatting import format_timestamp_ms
+
+__all__ = ["prefix_user_turn_time"]
 
 
 def prefix_user_turn_time(

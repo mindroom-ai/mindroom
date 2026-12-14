@@ -32,6 +32,22 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "SUBAGENT_BUSY",
+    "SUBAGENT_PREFIX_PATTERN",
+    "PausedChildTools",
+    "SubagentSessionError",
+    "load_paused_child_tools",
+    "load_retained_subagent_turn",
+    "load_subagent",
+    "reserve_subagent_turn",
+    "resolve_subagent_id",
+    "subagent_liveness",
+    "subagent_recovery_lock",
+    "update_subagent_turn",
+    "update_subagent_turn_sync",
+]
+
 _UNAVAILABLE = "Subagent ID is not available in this conversation."
 SUBAGENT_BUSY = "Subagent is busy or awaiting approval. Finish its current turn before sending a follow-up."
 _SUBAGENT_ID_PATTERN = re.compile(r"[a-f0-9]{32}")
@@ -198,14 +214,23 @@ async def load_subagent(
     return child
 
 
-async def load_retained_subagent_turn(child: DelegationChild, runtime_paths: RuntimePaths) -> DelegationChild | None:
-    """Read a trusted wait's latest attempt without crossing into a later follow-up."""
+async def load_retained_subagent_turn(
+    child: DelegationChild,
+    runtime_paths: RuntimePaths,
+    *,
+    owner: ToolExecutionIdentity | None = None,
+) -> DelegationChild | None:
+    """Read the latest attempt for this turn, verifying ownership for untrusted waits."""
     path = _path(child.subagent_id, runtime_paths)
 
     def read() -> DelegationChild | None:
         if not path.exists():
             return None
-        retained = DelegationChild.from_dict(json.loads(path.read_text())["child"])
+        retained = (
+            _read(path, owner)
+            if owner is not None
+            else DelegationChild.from_dict(json.loads(path.read_text())["child"])
+        )
         return retained if retained.delegation_id == child.delegation_id else None
 
     return await asyncio.to_thread(read)

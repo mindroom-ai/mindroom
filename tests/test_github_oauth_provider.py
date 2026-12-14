@@ -24,7 +24,7 @@ from mindroom.oauth.credential_lifecycle import (
     oauth_account_label,
     refresh_oauth_credentials,
 )
-from mindroom.oauth.github import GITHUB_USER_API_URL, LOGIN_LOOKUP_TIMEOUT_SECONDS, github_oauth_provider
+from mindroom.oauth.github import _GITHUB_USER_API_URL, _LOGIN_LOOKUP_TIMEOUT_SECONDS, github_oauth_provider
 from mindroom.oauth.providers import OAuthRefreshRejectedError
 from tests.oauth_test_utils import oauth_authorization_url, publish_oauth_credentials
 
@@ -58,7 +58,7 @@ def _answer_login_lookup(
     monkeypatch.setattr(
         github_oauth,
         "_login_lookup_client",
-        lambda: httpx.Client(transport=httpx.MockTransport(record), timeout=LOGIN_LOOKUP_TIMEOUT_SECONDS),
+        lambda: httpx.Client(transport=httpx.MockTransport(record), timeout=_LOGIN_LOOKUP_TIMEOUT_SECONDS),
     )
 
 
@@ -93,6 +93,7 @@ def test_github_provider_declares_github_app_user_oauth_contract() -> None:
     assert provider.token_url == "https://github.com/login/oauth/access_token"  # noqa: S105
     assert provider.scopes == ()
     assert provider.allow_empty_scopes is True
+    assert provider.extra_auth_params == {"prompt": "select_account"}
     assert provider.pkce_code_challenge_method == "S256"
     assert provider.credential_service == "github_oauth"
     assert provider.tool_config_service == "github"
@@ -102,7 +103,7 @@ def test_github_provider_declares_github_app_user_oauth_contract() -> None:
     assert provider.tool_config_oauth_fallback_fields == ("access_token",)
 
 
-def test_github_authorization_url_omits_classic_oauth_scope(tmp_path: Path) -> None:
+def test_github_authorization_url_prompts_for_account_selection(tmp_path: Path) -> None:
     runtime_paths = _runtime_paths(tmp_path)
     _save_client_config(runtime_paths)
 
@@ -114,11 +115,16 @@ def test_github_authorization_url_omits_classic_oauth_scope(tmp_path: Path) -> N
             code_verifier="v" * 64,
         ),
     )
-    query = parse_qs(urlparse(authorization_url).query, keep_blank_values=True)
+    parsed = urlparse(authorization_url)
+    query = parse_qs(parsed.query, keep_blank_values=True)
 
+    assert parsed._replace(query="").geturl() == "https://github.com/login/oauth/authorize"
+    assert query.get("prompt") == ["select_account"]
     assert query["client_id"] == ["github-client-id"]
     assert query["state"] == ["opaque-state"]
     assert query["code_challenge_method"] == ["S256"]
+    assert query["code_challenge"][0]
+    assert query["redirect_uri"] == ["https://mindroom.example.test/api/oauth/github/callback"]
     assert "scope" not in query
 
 
@@ -275,8 +281,8 @@ def _exchange(runtime_paths: RuntimePaths) -> object:
 
 
 def test_github_login_lookup_targets_the_user_api_with_a_five_second_timeout() -> None:
-    assert GITHUB_USER_API_URL == "https://api.github.com/user"
-    assert LOGIN_LOOKUP_TIMEOUT_SECONDS == 5.0
+    assert _GITHUB_USER_API_URL == "https://api.github.com/user"
+    assert _LOGIN_LOOKUP_TIMEOUT_SECONDS == 5.0
     client = _REAL_LOGIN_LOOKUP_CLIENT()
     try:
         assert isinstance(client, httpx.Client)

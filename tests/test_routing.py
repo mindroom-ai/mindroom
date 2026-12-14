@@ -14,24 +14,20 @@ import pytest
 
 import mindroom.routing
 import mindroom.thread_utils
-from mindroom.agents import describe_agent
+from mindroom.agent_descriptions import describe_agent
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
-from mindroom.entity_resolution import entity_identity_registry, mindroom_user_id
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.llm.errors import ProviderError
 from mindroom.matrix.identity import MatrixID
+from mindroom.requester_identity import mindroom_user_id
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.tool_system.registry import builtin_tool_registry
-from tests.conftest import (
-    bind_runtime_paths,
-    install_model_providers,
-    make_visible_message,
-    runtime_paths_for,
-    test_runtime_paths,
-)
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.support.turn_mocks import install_model_providers, make_visible_message
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

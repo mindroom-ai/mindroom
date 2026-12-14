@@ -18,6 +18,8 @@ from mindroom.atomic_file import atomic_write_file_at
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+__all__ = ["main"]
+
 _BEGIN = "*** Begin Patch"
 _END = "*** End Patch"
 _ENVIRONMENT = "*** Environment ID:"

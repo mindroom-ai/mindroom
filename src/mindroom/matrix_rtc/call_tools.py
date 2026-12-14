@@ -55,9 +55,11 @@ from mindroom.history.interrupted_replay import (
 from mindroom.history.storage import new_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EnrichmentItem, render_system_enrichment_block
+from mindroom.hooks.enrichment import render_system_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.utils import knowledge_runtime_identity, resolve_agent_knowledge_access_async
-from mindroom.llm.messages import ModelProvenance, system_text
+from mindroom.llm.message_meta import ModelProvenance
+from mindroom.llm.messages import system_text
 from mindroom.llm.provider import Capabilities, ModelIdentity, TokenCounter
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import HelperUsage, MessageMetrics, ModelMetrics, RequestUsage, RunMetrics, VoiceDuration
@@ -107,6 +109,13 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolkitClose
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "CallAgentTooling",
+    "build_call_tools",
+    "call_helper_usage",
+    "record_call_token_usage",
+    "record_call_voice_usage",
+]
 
 type _CallAuthorizationGuard = Callable[[], AbstractAsyncContextManager[bool]]
 
@@ -439,6 +448,7 @@ class _CallResponseTracker:
                     self.execution_identity,
                 ),
                 functools.partial(self._persist, state, spoken_text, original_status),
+                session_id=state.session_id,
             )
 
     def _pop(self, token: str | None) -> _CallAgentRunState | None:
@@ -615,6 +625,7 @@ async def build_call_tools(
     requester_id: str,
     authorize_operation: _CallAuthorizationGuard,
     session_id: str | None = None,
+    thread_id: str | None = None,
     enable_responder: bool = False,
     reconcile_spoken_response: bool = True,
     voice_instructions: str | None = None,
@@ -631,12 +642,12 @@ async def build_call_tools(
     ``origin_brief`` renders the call's origin for the responder, sized as the responder's model counts tokens.
     """
     session_id = session_id or create_session_id(room_id, None)
-    scope = ModelScope(entity=agent_name, room_id=room_id, explicit=active_model_name)
+    scope = ModelScope(entity=agent_name, room_id=room_id, thread_id=thread_id, explicit=active_model_name)
     requested_model_name = (await asyncio.to_thread(resolve_turn_model, config, runtime_paths, scope, None)).model_name
     target = MessageTarget(
         room_id=room_id,
-        source_thread_id=None,
-        resolved_thread_id=None,
+        source_thread_id=thread_id,
+        resolved_thread_id=thread_id,
         reply_to_event_id=None,
         session_id=session_id,
     )
@@ -918,12 +929,13 @@ async def _run_authorized_call_agent(
     from mindroom.response_turn import ResponseTurnContext, TurnSinks  # noqa: PLC0415 - heavy optional call path
 
     config = context.current_config
+    thread_id = context.target.resolved_thread_id
     if active_model_name is not None:
         # Spend can cross the cap during a call, so each reply checks the budget again.
         active_model_name = resolve_turn_model(
             config,
             runtime_paths,
-            ModelScope(entity=context.agent_name, room_id=room_id, explicit=active_model_name),
+            ModelScope(entity=context.agent_name, room_id=room_id, thread_id=thread_id, explicit=active_model_name),
             TurnBudget(monitor=context.budget_monitor, requester_id=requester_id),
         ).model_name
         context = replace(context, active_model_name=active_model_name)
@@ -965,7 +977,7 @@ async def _run_authorized_call_agent(
             correlation_id=uuid4().hex,
             reply_to_event_id=None,
             room_id=room_id,
-            thread_id=None,
+            thread_id=thread_id,
             requester_id=requester_id,
             matrix_run_metadata=None,
             active_model_name=active_model_name,

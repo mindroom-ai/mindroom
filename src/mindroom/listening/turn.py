@@ -40,6 +40,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["HeardMessage", "heard_within_window", "run_silent_turn"]
+
 # What the heard messages may take of the turn model's context window; the rest holds the agent's instructions, its
 # memory, its tools, and the turn's own requests and answer.
 _HEARD_WINDOW_SHARE = 0.5

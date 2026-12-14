@@ -13,6 +13,8 @@ from __future__ import annotations
 import math
 import re
 
+__all__ = ["MEMORY_ENTRIES_STRATEGY_ID", "split_memory_entries"]
+
 MEMORY_ENTRIES_STRATEGY_ID = "memory_entries:v2"
 
 _ENTRY_START_RE = re.compile(r"^(?:- )?\[(?:id=m_\d{14}_|auto_flush:)")

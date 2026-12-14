@@ -6,28 +6,54 @@ import json
 import os
 import stat
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, NoReturn, cast
 
-from mindroom.durable_write import create_directory_durable, write_json_file_durable
+from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.file_locks import advisory_file_lock
 from mindroom.json_utils import DuplicateJSONKeyError, object_with_unique_keys
+from mindroom.path_confinement import (
+    OS_NOISE_ENTRY_NAMES,
+    open_directory_within_root,
+    open_durable_directory_within_root,
+    read_regular_file_within_root,
+)
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     WorkerScope,
-    agent_state_root_path,
+    agent_scope_root_path,
     private_instance_scope_root_path,
-    private_instances_root_path,
     resolve_worker_key,
     shared_storage_root,
 )
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterator
 
-_RECORD_FILENAME: Final = ".mindroom-private-instance.json"
+__all__ = [
+    "PRIVATE_INSTANCE_RECORD_FILENAME",
+    "PrivateInstance",
+    "PrivateInstanceIdentity",
+    "PrivateInstanceIdentityError",
+    "PrivateInstanceListing",
+    "ensure_private_instance_identity",
+    "is_recorded_private_instance",
+    "load_private_instance_identity",
+    "load_private_instance_record_payload",
+    "load_private_instance_tracking_payload",
+    "parse_private_instance_identity_payload",
+    "private_instance_identity_payload",
+    "private_instance_record_path",
+    "private_instances_for_agent",
+    "reconstruct_private_instance_worker_key",
+    "scan_private_instances_for_agent",
+]
+
+PRIVATE_INSTANCE_RECORD_FILENAME: Final = ".mindroom-private-instance.json"
 _LOCK_FILENAME: Final = ".mindroom-private-instance.lock"
 _RECORD_FORMAT: Final = "mindroom-private-instance"
 _RECORD_VERSION: Final = 1
+_MAX_RECORD_BYTES = 65536
 _RECORD_FIELDS: Final = frozenset({"format", "version", "worker_key", "requester_id"})
 
 
@@ -47,13 +73,33 @@ class PrivateInstanceIdentityError(ValueError):
 class PrivateInstance:
     """One private-instance root on disk and the requester the primary recorded when it materialized the scope.
 
-    ``requester_id`` is ``None`` when the primary's copy of the scope record is missing,
+    ``requester_id`` is ``None`` when the primary scope record is missing,
     unreadable, invalid, or belongs to a different worker scope than the agent runs under
-    today; sandbox runner code can write a record into the scope itself, but not that copy.
+    today. ``scope_root`` is the workspace parent on the workspace volume.
     """
 
-    state_root: Path
+    scope_root: Path
     requester_id: str | None
+
+
+@dataclass(frozen=True)
+class PrivateInstanceListing:
+    """Private instances found by a scan, with I/O failures that require a retry."""
+
+    instances: tuple[PrivateInstance, ...]
+    directory_errors: tuple[OSError, ...] = ()
+    owner_errors: tuple[PrivateInstanceIdentityError | OSError, ...] = ()
+    uncertain_scopes: frozenset[Path | None] = frozenset()  # None means the namespace could not be listed.
+
+    @property
+    def errors(self) -> tuple[Exception, ...]:
+        """Return all failures that require retrying requester discovery."""
+        return self.directory_errors + self.owner_errors
+
+    @property
+    def complete(self) -> bool:
+        """Return whether the scan finished without an I/O failure."""
+        return not self.errors
 
 
 def private_instances_for_agent(
@@ -61,31 +107,111 @@ def private_instances_for_agent(
     agent_name: str,
     worker_scope: WorkerScope,
 ) -> tuple[PrivateInstance, ...]:
-    """Return every private-instance root that exists on disk for one agent, sorted by path."""
+    """Return the private-instance roots, sorted by path, or raise if directory traversal was incomplete."""
+    listing = scan_private_instances_for_agent(base_storage_path, agent_name, worker_scope)
+    if listing.directory_errors:
+        raise listing.directory_errors[0]
+    return listing.instances
+
+
+def scan_private_instances_for_agent(
+    base_storage_path: Path,
+    agent_name: str,
+    worker_scope: WorkerScope,
+) -> PrivateInstanceListing:
+    """Scan the private namespace, keeping healthy siblings when individual entries cannot be read."""
     trusted_base_path = shared_storage_root(base_storage_path)
-    instances_root = private_instances_root_path(trusted_base_path)
-    if not instances_root.is_dir() or instances_root.is_symlink():
-        return ()
-    instance_dir_names = {agent_name, agent_state_root_path(trusted_base_path, agent_name).name}
-    instances = [
-        PrivateInstance(state_root, _instance_requester(trusted_base_path, scope_root, worker_scope))
-        for scope_root in instances_root.iterdir()
-        if scope_root.is_dir() and not scope_root.is_symlink()
-        for state_root in scope_root.iterdir()
-        if state_root.is_dir() and not state_root.is_symlink() and state_root.name in instance_dir_names
-    ]
-    return tuple(sorted(instances, key=lambda instance: instance.state_root))
+    names = {agent_name, agent_scope_root_path(trusted_base_path, agent_name).name}
+    instances: list[PrivateInstance] = []
+    directory_errors: list[OSError] = []
+    owner_errors: list[PrivateInstanceIdentityError | OSError] = []
+    uncertain_scopes: set[Path | None] = set()
+    # Workspace-only and state-only instances both count, but only tracking can identify an owner.
+    scopes: set[Path] = set()
+    for namespace in (Path("private_instances"), Path("agent_state/private_instances")):
+        for scope, path in _instance_scope_paths(trusted_base_path / namespace, names):
+            if isinstance(path, OSError):
+                directory_errors.append(path)
+                uncertain_scopes.add(trusted_base_path / "private_instances" / scope if scope is not None else None)
+            else:
+                scopes.add(path.relative_to(trusted_base_path / namespace))
+    for relative in sorted(scopes):
+        logical_path = trusted_base_path / "private_instances" / relative
+        try:
+            identity = load_private_instance_identity(trusted_base_path, logical_path.parent)
+            requester_id = (
+                identity.requester_id
+                if identity is not None and _worker_key_scope(identity.worker_key) == worker_scope
+                else None
+            )
+        except (PrivateInstanceIdentityError, OSError) as exc:
+            if _is_record_io_error(exc):
+                owner_errors.append(exc)
+                uncertain_scopes.add(logical_path.parent)
+            requester_id = None
+        instances.append(PrivateInstance(logical_path, requester_id))
+    return PrivateInstanceListing(
+        tuple(instances),
+        directory_errors=tuple(directory_errors),
+        owner_errors=tuple(owner_errors),
+        uncertain_scopes=frozenset(uncertain_scopes),
+    )
 
 
-def _instance_requester(trusted_base_path: Path, scope_root: Path, worker_scope: WorkerScope) -> str | None:
-    """Return the requester the primary's copy of one scope record names, when it is valid for ``worker_scope``."""
+def _instance_scope_paths(instances_root: Path, names: set[str]) -> Iterator[tuple[str | None, Path | OSError]]:
     try:
-        identity = _load_identity(trusted_base_path, scope_root, _primary_record_path(trusted_base_path, scope_root))
-    except (PrivateInstanceIdentityError, OSError):
-        return None
-    if identity is None or _worker_key_scope(identity.worker_key) != worker_scope:
-        return None
-    return identity.requester_id
+        if _is_real_directory(instances_root):
+            for scope_root in instances_root.iterdir():
+                if scope_root.name not in OS_NOISE_ENTRY_NAMES:
+                    yield from ((scope_root.name, entry) for entry in _instance_agent_roots(scope_root, names))
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as exc:
+        yield None, exc
+
+
+def _instance_agent_roots(scope_root: Path, names: set[str]) -> Iterator[Path | OSError]:
+    try:
+        if not _is_real_directory(scope_root):
+            return
+        for path in scope_root.iterdir():
+            if path.name not in names:
+                continue
+            try:
+                if _is_real_directory(path):
+                    yield path
+            except OSError as exc:
+                yield exc
+    except OSError as exc:
+        yield exc
+
+
+def _is_real_directory(path: Path) -> bool:
+    # Unlike Path.is_dir() on Python 3.14, lstat preserves I/O failures and does not follow symlinks.
+    return stat.S_ISDIR(path.lstat().st_mode)
+
+
+def is_recorded_private_instance(
+    base_storage_path: Path,
+    worker_key: str,
+    requester_id: str,
+    *,
+    strict: bool = False,
+) -> bool:
+    """Check one instance's owner record, propagating I/O failures in strict mode so callers can retry."""
+    trusted_base_path = shared_storage_root(base_storage_path)
+    scope_root = private_instance_scope_root_path(trusted_base_path, worker_key)
+    try:
+        identity = load_private_instance_identity(trusted_base_path, scope_root)
+    except (PrivateInstanceIdentityError, OSError) as exc:
+        if strict and _is_record_io_error(exc):
+            raise
+        return False
+    return identity == PrivateInstanceIdentity(worker_key, requester_id)
+
+
+def _is_record_io_error(error: PrivateInstanceIdentityError | OSError) -> bool:
+    return isinstance(error, OSError) or isinstance(error.__cause__, OSError)
 
 
 def _worker_key_scope(worker_key: str) -> str:
@@ -93,30 +219,28 @@ def _worker_key_scope(worker_key: str) -> str:
     return worker_key.split(":")[2]
 
 
+def load_private_instance_tracking_payload(base: Path, scope_root: Path) -> object | None:
+    """Read the primary-owned record for a scope without yet interpreting its payload."""
+    record_path = private_instance_record_path(base, scope_root)
+    return load_private_instance_record_payload(record_path.relative_to(base), dir_fd_root=base)
+
+
 def load_private_instance_identity(base_storage_path: Path, scope_root: Path) -> PrivateInstanceIdentity | None:
     """Load and validate the identity record for one private scope, if it exists."""
-    trusted_base_path = shared_storage_root(base_storage_path)
-    trusted_scope_root = _trusted_scope_root(trusted_base_path, scope_root, create=False)
-    return _load_identity(trusted_base_path, trusted_scope_root, trusted_scope_root / _RECORD_FILENAME)
-
-
-def _load_identity(trusted_base_path: Path, scope_root: Path, record_path: Path) -> PrivateInstanceIdentity | None:
-    payload = load_private_instance_record_payload(record_path)
+    base = shared_storage_root(base_storage_path)
+    payload = load_private_instance_tracking_payload(base, scope_root)
     if payload is None:
         return None
     identity = parse_private_instance_identity_payload(payload)
-    _validate_identity(identity, trusted_base_path, scope_root)
+    _validate_identity(identity, base, scope_root)
     return identity
 
 
-def _primary_record_path(trusted_base_path: Path, scope_root: Path) -> Path:
-    """Return the primary's copy of one scope record, below the tracking directory that no worker mounts."""
-    # Same storage-relative layout as `constants.primary_records_dir`, which needs runtime paths this store lacks.
-    return trusted_base_path / "tracking" / scope_root.relative_to(trusted_base_path) / _RECORD_FILENAME
-
-
-def _write_record(record_path: Path, identity: PrivateInstanceIdentity) -> None:
-    write_json_file_durable(record_path, _identity_payload(identity), indent=2, sort_keys=True, trailing_newline=True)
+def private_instance_record_path(base: Path, scope_root: Path) -> Path:
+    """Map a logical private scope to its sole owner record in primary tracking."""
+    if scope_root.parent != base / "private_instances" or scope_root.name == "..":
+        _raise_invalid_record("is outside the trusted private-instance namespace")
+    return base / "tracking" / scope_root.relative_to(base) / PRIVATE_INSTANCE_RECORD_FILENAME
 
 
 def ensure_private_instance_identity(
@@ -127,35 +251,55 @@ def ensure_private_instance_identity(
 ) -> PrivateInstanceIdentity | None:
     """Create, validate, or deliberately leave undiscoverable one private scope record."""
     requested_identity = parse_private_instance_identity_payload(
-        {"format": _RECORD_FORMAT, "version": _RECORD_VERSION, "worker_key": worker_key, "requester_id": requester_id},
+        private_instance_identity_payload(worker_key, requester_id),
     )
     trusted_base_path = shared_storage_root(base_storage_path)
     scope_root = private_instance_scope_root_path(trusted_base_path, worker_key)
     _validate_identity(requested_identity, trusted_base_path, scope_root)
     existing_identity = load_private_instance_identity(trusted_base_path, scope_root)
     if existing_identity is not None:
-        identity = _matching_identity(existing_identity, requested_identity)
-        # LEGACY_COMPAT: Private scope records without the primary's copy below `tracking/`.
-        # Legacy format: only `private_instances/<scope>/.mindroom-private-instance.json`, which the static-runner sidecar can write.
-        # Last legacy release: v2026.10.52; replacement: v2026.10.53 also keeps a copy at `tracking/private_instances/<scope>/.mindroom-private-instance.json`.
-        # Handling: the requester's next turn copies its matching record; until then the thread exporter gives that instance no target and clears its export tree.
-        # Coverage: tests/test_private_instance_identity.py::test_private_instances_for_agent_ignores_a_record_the_primary_never_wrote.
-        if not _primary_record_path(trusted_base_path, scope_root).exists():
-            _write_record(_primary_record_path(trusted_base_path, scope_root), identity)
-        return identity
+        return _matching_identity(existing_identity, requested_identity)
 
-    trusted_scope_root = _trusted_scope_root(trusted_base_path, scope_root, create=True)
-    # Sandbox runners can write private scopes and could hold a lock there forever, so it lives in the storage root.
-    with advisory_file_lock(trusted_base_path / _LOCK_FILENAME):
-        existing_identity = load_private_instance_identity(trusted_base_path, trusted_scope_root)
+    with advisory_file_lock(trusted_base_path / "tracking" / _LOCK_FILENAME):
+        existing_identity = load_private_instance_identity(trusted_base_path, scope_root)
         if existing_identity is not None:
             return _matching_identity(existing_identity, requested_identity)
-        if _scope_has_preexisting_data(trusted_scope_root):
+        relative_scope = scope_root.relative_to(trusted_base_path)
+        # LEGACY_COMPAT: v2026.10.52 and earlier kept the owner only in the worker-writable scope.
+        # Only an authenticated materialization can backfill its matching record into primary tracking.
+        legacy = load_private_instance_record_payload(
+            relative_scope / PRIVATE_INSTANCE_RECORD_FILENAME,
+            dir_fd_root=trusted_base_path,
+        )
+        if legacy is not None:
+            legacy_identity = parse_private_instance_identity_payload(legacy)
+            _validate_identity(legacy_identity, trusted_base_path, scope_root)
+            _matching_identity(legacy_identity, requested_identity)
+        elif any(
+            _scope_has_preexisting_data(trusted_base_path, relative)
+            for relative in (
+                relative_scope,
+                Path("agent_state") / relative_scope,
+            )
+        ):
             return None
-        # The copy comes first, so a scope record the primary wrote always has one.
-        _write_record(_primary_record_path(trusted_base_path, trusted_scope_root), requested_identity)
-        _write_record(trusted_scope_root / _RECORD_FILENAME, requested_identity)
-        return requested_identity
+        record = private_instance_record_path(trusted_base_path, scope_root)
+        payload = (
+            json.dumps(private_instance_identity_payload(worker_key, requester_id), indent=2, sort_keys=True) + "\n"
+        ).encode()
+        with open_durable_directory_within_root(
+            trusted_base_path,
+            record.parent.relative_to(trusted_base_path),
+            mode=0o700,
+        ) as directory:
+            atomic_write_bytes_at(directory, record.name, payload)
+            os.fsync(directory)
+    if legacy is not None:
+        # Keep registry imports free of session storage.
+        from mindroom.session_storage.activity import PrivateOwnerBackfill, notify_session_activity  # noqa: PLC0415
+
+        notify_session_activity(PrivateOwnerBackfill(trusted_base_path))
+    return requested_identity
 
 
 def _matching_identity(
@@ -169,23 +313,24 @@ def _matching_identity(
     return existing_identity
 
 
-def _scope_has_preexisting_data(scope_root: Path) -> bool:
-    """Return whether a recordless scope contains data beyond identity bookkeeping."""
-    for entry in scope_root.iterdir():
-        if entry.name == _RECORD_FILENAME:
-            continue
-        if entry.name.startswith(f"{_RECORD_FILENAME}.") and entry.name.endswith(".tmp"):
-            continue
-        return True
-    return False
+def _scope_has_preexisting_data(base: Path, scope: Path) -> bool:
+    """Do not grant ownership of existing workspace or agent data without a record."""
+    try:
+        with open_directory_within_root(base, scope) as directory:
+            return bool(set(os.listdir(directory)) - {PRIVATE_INSTANCE_RECORD_FILENAME})  # noqa: PTH208
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        _raise_unreadable_record(exc)
 
 
-def _identity_payload(identity: PrivateInstanceIdentity) -> dict[str, object]:
+def private_instance_identity_payload(worker_key: str, requester_id: str) -> dict[str, object]:
+    """Build the current owner-record payload."""
     return {
         "format": _RECORD_FORMAT,
         "version": _RECORD_VERSION,
-        "worker_key": identity.worker_key,
-        "requester_id": identity.requester_id,
+        "worker_key": worker_key,
+        "requester_id": requester_id,
     }
 
 
@@ -205,77 +350,48 @@ def parse_private_instance_identity_payload(payload: object) -> PrivateInstanceI
     return PrivateInstanceIdentity(worker_key, requester_id)
 
 
-def load_private_instance_record_payload(record_path: Path, *, max_bytes: int = 65536) -> object | None:  # noqa: C901
-    """Read a bounded strict record; callers must separately validate owner and location."""
+def load_private_instance_record_payload(
+    record_path: Path,
+    *,
+    dir_fd_root: Path | None = None,
+) -> object | None:
+    """Read bounded, strict JSON without following links below the supplied root."""
+    root = record_path.parent if dir_fd_root is None else dir_fd_root
+    relative = Path(record_path.name) if dir_fd_root is None else record_path
     try:
-        record_stat = record_path.lstat()
+        with open_directory_within_root(root, relative.parent) as directory:
+            info = os.stat(relative.name, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                _raise_invalid_record("must be a regular file")
+            raw_payload = read_regular_file_within_root(directory, relative.name, max_bytes=_MAX_RECORD_BYTES)
     except FileNotFoundError:
         return None
-    except OSError as error:
+    except PrivateInstanceIdentityError:
+        raise
+    except (OSError, ValueError) as error:
         _raise_unreadable_record(error)
-    if not stat.S_ISREG(record_stat.st_mode):
-        _raise_invalid_record("must be a regular file")
-    if record_stat.st_size > max_bytes:
-        _raise_invalid_record("exceeds the size limit")
+    return _decode_record(raw_payload)
+
+
+def _decode_record(raw_payload: bytes) -> object:
+    """Decode the exact bytes of a size-bounded owner record."""
     try:
-        # Non-blocking, so a FIFO swapped in after the type check fails the check below instead of stalling here.
-        descriptor = os.open(record_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    except OSError as error:
-        _raise_unreadable_record(error)
-    try:
-        descriptor_stat = os.fstat(descriptor)
-        if not stat.S_ISREG(descriptor_stat.st_mode) or (descriptor_stat.st_dev, descriptor_stat.st_ino) != (
-            record_stat.st_dev,
-            record_stat.st_ino,
-        ):
-            _raise_invalid_record("changed while being opened")
-        with os.fdopen(descriptor, encoding="utf-8") as record_file:
-            descriptor = -1
-            raw_payload = record_file.read(max_bytes + 1)
-            if len(raw_payload.encode("utf-8")) > max_bytes:
-                _raise_invalid_record("exceeds the size limit")
-    except (OSError, UnicodeDecodeError) as error:
-        _raise_unreadable_record(error)
-    finally:
-        if descriptor != -1:
-            os.close(descriptor)
-    try:
-        return json.loads(raw_payload, object_pairs_hook=object_with_unique_keys)
+        payload = json.loads(raw_payload.decode("utf-8"), object_pairs_hook=object_with_unique_keys)
     except DuplicateJSONKeyError:
         _raise_invalid_record("contains duplicate JSON fields")
-    except (json.JSONDecodeError, RecursionError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         _raise_unreadable_record(error)
+    if payload is None:
+        _raise_invalid_record("must not be null")
+    return payload
 
 
-def _trusted_scope_root(base_storage_path: Path, scope_root: Path, *, create: bool) -> Path:
-    namespace_path = base_storage_path / "private_instances"
-    candidate_scope_root = scope_root.expanduser().absolute()
-    if candidate_scope_root.parent != namespace_path:
-        _raise_invalid_record("is outside the trusted private-instance namespace")
-    if not _validate_directory_entry(namespace_path, "private-instance namespace"):
-        if not create:
-            return candidate_scope_root
-        create_directory_durable(namespace_path, mode=0o700)
-        _validate_directory_entry(namespace_path, "private-instance namespace")
-    if not _validate_directory_entry(candidate_scope_root, "private-instance scope root") and create:
-        create_directory_durable(candidate_scope_root, mode=0o700)
-        _validate_directory_entry(candidate_scope_root, "private-instance scope root")
-    return candidate_scope_root
-
-
-def _validate_directory_entry(path: Path, name: str) -> bool:
-    try:
-        path_stat = path.lstat()
-    except FileNotFoundError:
-        return False
-    except OSError as error:
-        _raise_unreadable_record(error)
-    if stat.S_ISLNK(path_stat.st_mode) or not stat.S_ISDIR(path_stat.st_mode):
-        _raise_invalid_record(f"has an invalid {name}")
-    return True
-
-
-def _validate_identity(identity: PrivateInstanceIdentity, base_storage_path: Path, scope_root: Path) -> None:
+def _validate_identity(
+    identity: PrivateInstanceIdentity,
+    base_storage_path: Path,
+    scope_root: Path,
+) -> None:
+    """Verify that the identity reconstructs exactly and matches its logical scope directory."""
     if reconstruct_private_instance_worker_key(identity.worker_key, identity.requester_id) != identity.worker_key:
         _raise_invalid_record("does not match its requester")
     if scope_root.expanduser().absolute() != private_instance_scope_root_path(base_storage_path, identity.worker_key):

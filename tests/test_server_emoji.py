@@ -16,14 +16,9 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.matrix.rooms import ensure_server_emoji_room
 from mindroom.matrix.state import MatrixState
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from tests.conftest import (
-    bind_runtime_paths,
-    load_config_yaml,
-    orchestrator_runtime_paths,
-    published_config_load,
-    runtime_paths_for,
-)
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
+from tests.support.config_reload import load_config_yaml, orchestrator_runtime_paths, published_config_load
 
 if TYPE_CHECKING:
     from pathlib import Path

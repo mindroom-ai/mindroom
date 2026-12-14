@@ -24,11 +24,12 @@ from mindroom.terminal.client import TerminalDetachedError
 from mindroom.terminal.resolution import agent_terminals
 from mindroom.terminal.session import TerminalEvent
 from mindroom.tool_system import agent_tool_calls
+from mindroom.tool_system.sandbox_proxy import worker_call
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
 from mindroom.tool_system.tool_function import AdaptedToolkit
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
+from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
 from tests.terminal.conftest import IDENTITY, agent_toolkit, primary_paths
 from tests.tool_approval_helpers import gated_functions
 
@@ -369,7 +370,7 @@ async def test_typing_reaches_the_shell_in_the_order_it_was_recorded(
     session_id = await _open(functions)
     kept = agent_workspace_root_path(tmp_path / "storage", "code") / "tmp"
     kept.mkdir()
-    real_worker_call = client_module.worker_call
+    real_worker_call = worker_call
     async with _late_first_keys(runner) as proxy:
 
         def through_proxy(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401

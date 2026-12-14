@@ -6,8 +6,8 @@ import os
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from mindroom.browser.destination_proxy import browser_egress
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
-from mindroom.worker_computer.browser_proxy import browser_egress
 from mindroom.worker_computer.mcp_catalog import browser_mcp_catalog
 
 if TYPE_CHECKING:
@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.worker_computer.mcp_provider import WorkerBrowserMCP
+
+__all__ = ["BrowserMCPTools"]
 
 
 class BrowserMCPTools(Toolkit):

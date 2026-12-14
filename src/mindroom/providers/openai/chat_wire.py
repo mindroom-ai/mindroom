@@ -18,7 +18,7 @@ from functools import cache
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, ProviderError, ProviderUnavailable
-from mindroom.llm.messages import tool_result_view, with_joined_system
+from mindroom.llm.messages import is_context_gauge_message, tool_result_view, with_joined_system
 from mindroom.llm.provider import (
     STRUCTURED_OUTPUT_TOOL,
     ReasoningDelta,
@@ -27,22 +27,27 @@ from mindroom.llm.provider import (
     StructuredOutput,
     TextDelta,
     UsageReported,
+    hosted_tool_started,
     structured_output_tools,
 )
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.assistant_turn import ThinkTagSplitter
 from mindroom.providers.errors import GEMINI_FILTERED_FINISH_REASONS, MALFORMED_FUNCTION_CALL_FINISH_REASON
-from mindroom.providers.names import is_openrouter_gemini_model
+from mindroom.providers.names import (
+    is_openrouter_anthropic_model,
+    is_openrouter_gemini_model,
+    is_unpinned_openrouter_route,
+)
+from mindroom.providers.openai.adapter_common import native_tool_kind, stream_int
 from mindroom.providers.openai.media import chat_audio_part, chat_file_part, chat_image_part, chat_video_part
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.tool_ids import chat_call_id, reformat_tool_call_ids
-from mindroom.providers.tool_policy import disable_tool_selection, disables_tools
+from mindroom.providers.tool_policy import disable_tool_selection
 from mindroom.providers.wire_options import merge_body_layers, merge_headers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from openai.types.chat import ChatCompletion, ChatCompletionChunk
     from pydantic import BaseModel
 
     from mindroom.llm.messages import Message, ToolResultView
@@ -60,8 +65,11 @@ __all__ = [
     "chat_request_kwargs",
     "chat_stop_reason",
     "chat_turn_error",
+    "configured_chat_native_tool_kind",
     "deepseek_request_thinks",
+    "folds_chat_tool_context_gauge",
     "function_definition",
+    "is_empty_keepalive_chunk",
     "sdk_call_kwargs",
     "wraps_openrouter_gemini_tool_results",
 ]
@@ -69,14 +77,12 @@ __all__ = [
 # The two SDK endpoints the OpenAI family calls: ``chat.completions.create`` and ``responses.create``.
 type _SDKEndpoint = Literal["chat", "responses"]
 
-# Groq Compound runs hosted tools on its own, which a decision that must not run tools cannot allow.
-_GROQ_COMPOUND_MODELS = frozenset({"groq/compound", "groq/compound-mini", "compound-beta", "compound-beta-mini"})
 # Cerebras rejects parallel tool calls on this model.
 _CEREBRAS_SERIAL_TOOL_MODEL = "llama-4-scout-17b-16e-instruct"
 # Routes that stream usage in the last chunk unasked; Cerebras does not take the ``stream_options`` that ask for it.
 _UNASKED_STREAM_USAGE_ROUTES = frozenset({"groq", "cerebras"})
-# Routes whose thinking models need each assistant message's ``reasoning_content`` sent back, as their APIs document.
-_REASONING_CONTENT_ROUTES = frozenset({"deepseek", "kimi"})
+# Routes that replay assistant ``reasoning_content`` by default.
+_REASONING_CONTENT_ROUTES = frozenset({"deepseek", "kimi", "llama_cpp"})
 # The ``create`` arguments that are request options, not body fields; ``extra_body`` merges into the body.
 SDK_OPTION_KEYS = ("extra_headers", "extra_query", "extra_body", "timeout")
 _CHAT_STOP_REASONS: dict[str, StopReason] = {
@@ -84,7 +90,6 @@ _CHAT_STOP_REASONS: dict[str, StopReason] = {
     "length": "output_limit",
     "tool_calls": "tool_use",
     "function_call": "tool_use",
-    "content_filter": "content_filter",
 }
 
 
@@ -92,14 +97,23 @@ _CHAT_STOP_REASONS: dict[str, StopReason] = {
 class ChatWire:
     """How one route shapes Chat Completions requests and reads responses.
 
-    The route selects the rules its API differs by, such as ``deepseek``, ``kimi``, and ``openrouter`` replaying their
-    reasoning fields and ``groq`` streaming its usage in its own chunk extension. ``system_role`` is the role the system
-    prompt goes as: ``developer`` to OpenAI's own API, ``system`` to every other endpoint, an OpenAI-compatible server
-    behind the ``openai`` route included.
+    The route selects the reasoning replay format and defaults: ``deepseek``, ``kimi``, and ``llama_cpp`` replay
+    assistant ``reasoning_content`` by default, while ``openrouter`` has separate ``reasoning_details`` replay.
+    ``replay_reasoning_content`` overrides the route default when set. ``system_role`` is ``developer`` for OpenAI's
+    own API and ``system`` for other endpoints, including compatible servers behind the ``openai`` route.
     """
 
     route: str
     system_role: Literal["system", "developer"]
+    replay_reasoning_content: bool | None = None
+    endpoint: str | None = None
+
+    @property
+    def replays_reasoning_content(self) -> bool:
+        """Return whether to send stored assistant reasoning text in the request history."""
+        if self.replay_reasoning_content is None:
+            return self.route in _REASONING_CONTENT_ROUTES
+        return self.replay_reasoning_content
 
 
 @dataclass(slots=True, kw_only=True)
@@ -108,6 +122,7 @@ class ChatTurnParts:
 
     content: str | None = None
     reasoning: str | None = None
+    refused: bool = False
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     provider_data: dict[str, Any] = field(default_factory=dict)
     usage: MessageMetrics | None = None
@@ -115,11 +130,20 @@ class ChatTurnParts:
     native_finish_reason: str | None = None
 
 
-def chat_stop_reason(finish_reason: str | None, native_finish_reason: str | None = None) -> StopReason | None:
+def chat_stop_reason(
+    finish_reason: str | None,
+    native_finish_reason: str | None = None,
+    *,
+    refused: bool = False,
+) -> StopReason | None:
     """Map a Chat Completions ``finish_reason`` and native reason to the normalized stop vocabulary."""
     if native_finish_reason in GEMINI_FILTERED_FINISH_REASONS:
         return "content_filter"
     if native_finish_reason == "refusal":
+        return "refusal"
+    if finish_reason == "content_filter":
+        return "content_filter"
+    if refused:
         return "refusal"
     if finish_reason is None:
         return None
@@ -139,6 +163,7 @@ def chat_turn_error(parts: ChatTurnParts, *, provider: str) -> ProviderError | N
         parts.finish_reason == "error"
         and parts.native_finish_reason not in GEMINI_FILTERED_FINISH_REASONS
         and parts.native_finish_reason != "refusal"
+        and not parts.refused
     ):
         detail = f" ({parts.native_finish_reason})" if parts.native_finish_reason else ""
         return ProviderUnavailable(
@@ -205,17 +230,26 @@ def _wrap_gemini_tool_result(result: ToolResultView) -> str | list[Any]:
     return [first, *other_parts]
 
 
-def wraps_openrouter_gemini_tool_results(wire: ChatWire, params: Mapping[str, Any], model_id: str) -> bool:
-    """Return whether OpenRouter routes this request's requested ``model`` through its Gemini converter.
+def wraps_openrouter_gemini_tool_results(wire: ChatWire, body: Mapping[str, Any], model_id: str) -> bool:
+    """Return whether the effective body names an OpenRouter model that uses its Gemini converter."""
+    model = body.get("model", model_id)
+    return wire.route == "openrouter" and isinstance(model, str) and is_openrouter_gemini_model(model)
 
-    The requested model is the one the SDK sends (``sdk_request_body``): an authored ``extra_body`` ``model``, even
-    a null or empty one, then a ``request_params`` one, then ``model_id``. Server-selected fallback entries in
-    OpenRouter's ``models`` list are not inspected.
-    """
+
+def folds_chat_tool_context_gauge(wire: ChatWire, body: Mapping[str, Any], model_id: str) -> bool:
+    """Return whether the effective body can fold meters, independently of the history it carries."""
     if wire.route != "openrouter":
+        return True
+    model = body.get("model", model_id)
+    # An unpinned route can reach Gemini (which parses tool JSON) or Claude (whose ladder omits the meter).
+    if not isinstance(model, str) or not model or is_unpinned_openrouter_route(model, body):
         return False
-    effective_model = merge_body_layers(params, params.get("extra_body")).get("model", model_id)
-    return isinstance(effective_model, str) and is_openrouter_gemini_model(effective_model)
+    # The ladder follows the configured ID even when the requested model overrides it.
+    return (
+        not is_openrouter_gemini_model(model)
+        and not is_openrouter_anthropic_model(model)
+        and not is_openrouter_anthropic_model(model_id)
+    )
 
 
 def _message_content(message: Message, *, wrap_gemini_tool_results: bool = False) -> str | list[Any] | None:
@@ -252,7 +286,7 @@ def _chat_message(
         "tool_call_id": message.tool_call_id,
         "tool_calls": [_chat_call(call) for call in message.tool_calls or ()] or None,
     }
-    if wire.route in _REASONING_CONTENT_ROUTES:
+    if message.role == "assistant" and wire.replays_reasoning_content:
         values["reasoning_content"] = message.reasoning_content
     formatted = {key: value for key, value in values.items() if value is not None}
     images = [part for image in message.images or () if (part := chat_image_part(image, provider=provider)) is not None]
@@ -319,21 +353,42 @@ def _chat_messages(
     wire: ChatWire,
     provider: str,
     *,
+    fold_tool_context_gauge: bool,
     wrap_gemini_tool_results: bool = False,
     fallback_model: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return the request's messages: the system prompt joined, in the wire's ``system_role``, and foreign ids fitted."""
     canonical = reformat_tool_call_ids(with_joined_system(messages), "chat")
-    return [
-        _chat_message(
-            message,
-            wire,
-            provider,
-            wrap_gemini_tool_results=wrap_gemini_tool_results,
-            fallback_model=fallback_model,
+    sent: list[dict[str, Any]] = []
+    for message in canonical:
+        if (
+            fold_tool_context_gauge
+            and sent
+            and sent[-1]["role"] == "tool"
+            and not (message.images or message.audio or message.videos or message.files)
+            and is_context_gauge_message(message)
+        ):
+            # A user boundary can make the chat template discard earlier assistant reasoning.
+            # Compaction status stays separate: a summary fork may already have sent the preceding tool result.
+            if not (meter_text := message.get_content_string()):
+                continue
+            content = sent[-1]["content"]
+            if isinstance(content, str):
+                sent[-1]["content"] = f"{content}\n\n{meter_text}" if content else meter_text
+                continue
+            if isinstance(content, list):
+                sent[-1]["content"] = [*content, {"type": "text", "text": meter_text}]
+                continue
+        sent.append(
+            _chat_message(
+                message,
+                wire,
+                provider,
+                wrap_gemini_tool_results=wrap_gemini_tool_results,
+                fallback_model=fallback_model,
+            ),
         )
-        for message in canonical
-    ]
+    return sent
 
 
 def function_definition(tool: ToolSpec) -> dict[str, Any]:
@@ -418,33 +473,6 @@ def _deepseek_thinking(params: dict[str, Any], settings: ChatSettings) -> None:
     params["extra_body"] = {"thinking": switch, **(params.get("extra_body") or {})}
 
 
-def _reject_native_search(params: Mapping[str, Any], model_id: str) -> None:
-    """Fail a no-tools decision whose model or request runs hosted search or tools regardless of ``tool_choice``."""
-    extra_body = params.get("extra_body")
-    sources = [params, extra_body] if isinstance(extra_body, Mapping) else [params]
-    model_ids = [model_id, *(str(source.get("model", "")) for source in sources)]
-    if any(candidate.casefold() in _GROQ_COMPOUND_MODELS for candidate in model_ids) or any(
-        source.get("compound_custom") is not None for source in sources
-    ):
-        msg = "Participation decisions cannot disable native Groq Compound tools"
-        raise ValueError(msg)
-    model_ids.extend(str(candidate) for source in sources for candidate in source.get("models") or [])
-    if any(source.get("web_search_options") is not None for source in sources) or any(
-        marker in candidate.casefold() for candidate in model_ids for marker in ("-search-api", "-search-preview")
-    ):
-        msg = "Participation decisions cannot disable native Chat Completions search"
-        raise ValueError(msg)
-    plugins = (
-        extra_body.get("plugins", params.get("plugins")) if isinstance(extra_body, Mapping) else params.get("plugins")
-    )
-    if any("online" in candidate.casefold().split(":")[1:] for candidate in model_ids) or any(
-        isinstance(plugin, Mapping) and plugin.get("id") == "web" and plugin.get("enabled") is not False
-        for plugin in plugins or []
-    ):
-        msg = "Participation decisions cannot disable native OpenRouter search"
-        raise ValueError(msg)
-
-
 def _add_tools(
     params: dict[str, Any],
     tool_dicts: list[dict[str, Any]],
@@ -463,24 +491,37 @@ def _add_tools(
         params["parallel_tool_calls"] = settings.parallel_tool_calls
 
 
+def _authored_body(params: dict[str, Any], settings: ChatSettings, route: str) -> None:
+    params.update(settings.request_params or {})
+    if route == "openrouter" and settings.models:
+        params["extra_body"] = {**(params.get("extra_body") or {}), "models": settings.models}
+
+
+def configured_chat_native_tool_kind(
+    model_id: str,
+    settings: ChatSettings,
+    *,
+    route: str,
+    openrouter: bool = False,
+) -> str | None:
+    """Detect hosted tools from authored Chat settings without building an adapter or sending a request."""
+    params = {key: value for key, value in settings.request_fields().items() if value is not None}
+    _authored_body(params, settings, route)
+    return native_tool_kind(params, model_id, chat_completions=True, openrouter=openrouter)
+
+
 def _add_route_params(
     params: dict[str, Any],
     *,
-    model_id: str,
     settings: ChatSettings,
     wire: ChatWire,
-    tool_choice: ToolChoice | None,
 ) -> None:
     """Apply authored request parameters, then the route's own rules on top of them."""
-    params.update(settings.request_params or {})
-    if wire.route == "openrouter" and settings.models:
-        params["extra_body"] = {**(params.get("extra_body") or {}), "models": settings.models}
+    _authored_body(params, settings, wire.route)
     if wire.route == "deepseek":
         _deepseek_thinking(params, settings)
     if wire.route == "kimi" and settings.prompt_cache_key:
         params.setdefault("prompt_cache_key", settings.prompt_cache_key)
-    if disables_tools(tool_choice):
-        _reject_native_search(params, model_id)
 
 
 @cache
@@ -528,12 +569,15 @@ def chat_request_kwargs(
     wire: ChatWire,
     provider: str,
     fallback_model: str | None = None,
+    plain_text: bool = False,
 ) -> dict[str, Any]:
     """Return the ``chat.completions.create`` keyword arguments for one streamed request.
 
     Fields the SDK names are its keywords and the rest travel in ``extra_body`` (``sdk_call_kwargs``). ``provider``
     names the adapter in the error for an attachment file that cannot be read.
     """
+    if plain_text:
+        output_schema = None
     response_format = _response_format(output_schema, structured_output, strict=settings.strict_output)
     fields = {**settings.request_fields(), "response_format": response_format}
     params = {key: value for key, value in fields.items() if value is not None}
@@ -547,15 +591,21 @@ def chat_request_kwargs(
     )
     if output_tool:
         params["tool_choice"] = {"type": "function", "function": {"name": STRUCTURED_OUTPUT_TOOL}}
-    _add_route_params(params, model_id=model_id, settings=settings, wire=wire, tool_choice=tool_choice)
-    wrap_gemini_tool_results = wraps_openrouter_gemini_tool_results(wire, params, model_id)
+    _add_route_params(params, settings=settings, wire=wire)
+    if plain_text:
+        params.pop("response_format", None)
+        if isinstance(extra_body := params.get("extra_body"), Mapping):
+            params["extra_body"] = {key: value for key, value in extra_body.items() if key != "response_format"}
+    # Inspect the same routing fields as the final body, including SDK extra_body overrides.
+    body = merge_body_layers(params, params.get("extra_body")) if wire.route == "openrouter" else params
     params = {
         "model": model_id,
         "messages": _chat_messages(
             messages,
             wire,
             provider,
-            wrap_gemini_tool_results=wrap_gemini_tool_results,
+            fold_tool_context_gauge=folds_chat_tool_context_gauge(wire, body, model_id),
+            wrap_gemini_tool_results=wraps_openrouter_gemini_tool_results(wire, body, model_id),
             fallback_model=fallback_model,
         ),
         **disable_tool_selection(params, tool_choice),
@@ -570,12 +620,13 @@ def chat_body_parts(body: Mapping[str, Any], messages: Sequence[Message], parts:
     """Add what a Chat request body gives its model to ``parts``.
 
     ``body`` is the body ``chat_request_kwargs`` built from ``messages`` with ``extra_body`` merged
-    (``sdk_request_body``), so its messages are ``with_joined_system(messages)`` one for one. Message text, reasoning
-    text, and tool-result text count as text, and tool calls and, with ``static``, tool definitions as JSON; encrypted
-    reasoning details count the reasoning tokens their answer reported.
+    (``sdk_request_body``). Message text, reasoning text, and tool-result text count as text, and tool calls and, with
+    ``static``, tool definitions as JSON; encrypted reasoning details count the reasoning tokens their answer reported.
     """
-    sent = body.get("messages") or []
-    for formatted, source in zip(sent, with_joined_system(messages), strict=True):
+    # Tool results absorb some notices, but the assistant messages still correspond one for one.
+    answers = (message for message in messages if message.role == "assistant" and not message.meta.prompt_update)
+    for formatted in body.get("messages") or ():
+        answer = next(answers) if formatted["role"] == "assistant" else None
         content = formatted.get("content")
         if isinstance(content, str):
             parts.text(content)
@@ -591,8 +642,8 @@ def chat_body_parts(body: Mapping[str, Any], messages: Sequence[Message], parts:
             for name in _REASONING_DETAIL_TEXT.values():
                 if isinstance(text := detail.get(name), str):
                     parts.text(text)
-        if any(detail.get("data") for detail in details):
-            parts.cost(source.metrics.tokens.reasoning_tokens)
+        if answer is not None and any(detail.get("data") for detail in details):
+            parts.cost(answer.metrics.tokens.reasoning_tokens)
         parts.value(formatted.get("tool_calls"))
     if static:
         parts.value(body.get("tools"))
@@ -601,20 +652,38 @@ def chat_body_parts(body: Mapping[str, Any], messages: Sequence[Message], parts:
 # --- Replies --------------------------------------------------------------------------------------------------
 
 
-def _extra(model: BaseModel | None) -> dict[str, Any]:
-    return dict(model.model_extra or {}) if model is not None else {}
+type _ChatChunk = Mapping[str, Any]
+
+# Match ChatCompletionChunk.model_fields so declared SDK fields do not leak into model_extra.
+_CHAT_CHUNK_FIELDS = frozenset(
+    {
+        "choices",
+        "created",
+        "id",
+        "model",
+        "moderation",
+        "obfuscation",
+        "object",
+        "service_tier",
+        "system_fingerprint",
+        "usage",
+    },
+)
+
+
+def _mapping(value: object) -> Mapping[str, Any] | None:
+    return value if isinstance(value, Mapping) else None
 
 
 def _detail(usage: Mapping[str, Any], section: str, name: str) -> int | None:
-    details = usage.get(section)
-    value = details.get(name) if isinstance(details, Mapping) else None
-    return value if isinstance(value, int) else None
+    details = _mapping(usage.get(section))
+    return stream_int(details.get(name)) if details is not None else None
 
 
 def _usage_metrics(usage: Mapping[str, Any]) -> MessageMetrics:
     counts = TokenCounts(
-        input_tokens=usage.get("prompt_tokens") or 0,
-        output_tokens=usage.get("completion_tokens") or 0,
+        input_tokens=stream_int(usage.get("prompt_tokens")) or 0,
+        output_tokens=stream_int(usage.get("completion_tokens")) or 0,
         cache_read_tokens=_detail(usage, "prompt_tokens_details", "cached_tokens") or 0,
         cache_write_tokens=_detail(usage, "prompt_tokens_details", "cache_write_tokens") or 0,
         reasoning_tokens=_detail(usage, "completion_tokens_details", "reasoning_tokens") or 0,
@@ -622,40 +691,67 @@ def _usage_metrics(usage: Mapping[str, Any]) -> MessageMetrics:
         audio_output_tokens=_detail(usage, "completion_tokens_details", "audio_tokens") or 0,
     ).with_totals()
     # ``with_totals`` derives the audio total; the token total is the one the provider reports.
-    return MessageMetrics(tokens=replace(counts, total_tokens=usage.get("total_tokens") or 0))
+    return MessageMetrics(tokens=replace(counts, total_tokens=stream_int(usage.get("total_tokens")) or 0))
 
 
-def chat_completion_parts(reply: ChatCompletion) -> ChatTurnParts:
+def chat_completion_parts(reply: Mapping[str, Any]) -> ChatTurnParts:
     """Read non-streaming usage and all choices, so unexpected output cannot pass as a cache-only reply."""
-    choice = reply.choices[0] if reply.choices else None
-    native = _extra(choice).get("native_finish_reason")
+    choices = [choice for choice in (reply.get("choices") or ()) if isinstance(choice, Mapping)]
+    choice = choices[0] if choices else {}
+    messages = [message for item in choices if (message := _mapping(item.get("message"))) is not None]
+    provider_data = _reply_metadata(reply)
+    if details := [detail for message in messages for detail in message.get("reasoning_details") or ()]:
+        provider_data["reasoning_details"] = details
+    error = reply.get("error") or any(item.get("error") or item.get("finish_reason") == "error" for item in choices)
+    usage = _mapping(reply.get("usage"))
     return ChatTurnParts(
-        content="".join(item.message.content or item.message.refusal or "" for item in reply.choices) or None,
-        reasoning="".join(
-            value for item in reply.choices if isinstance(value := _reasoning_field(_extra(item.message)), str)
-        )
-        or None,
-        tool_calls=[call.model_dump() for item in reply.choices for call in item.message.tool_calls or ()],
-        provider_data=_reply_metadata(reply),
-        usage=_usage_metrics(reply.usage.model_dump()) if reply.usage is not None else None,
-        finish_reason=(
-            "error"
-            if _extra(reply).get("error") or _extra(choice).get("error")
-            else choice.finish_reason
-            if choice is not None
-            else None
+        content="".join(text for message in messages if isinstance(text := message.get("content"), str)) or None,
+        reasoning="".join(text for message in messages if isinstance(text := _reasoning_field(message), str)) or None,
+        refused=any(message.get("refusal") for message in messages),
+        tool_calls=_completed_tool_calls(
+            [
+                dict(call)
+                for message in messages
+                for call in (message.get("tool_calls") or ())
+                if isinstance(call, Mapping)
+            ],
         ),
-        native_finish_reason=native if isinstance(native, str) else None,
+        provider_data=provider_data,
+        usage=_usage_metrics(usage) if usage is not None else None,
+        finish_reason="error" if error else choice.get("finish_reason"),
+        native_finish_reason=choice.get("native_finish_reason"),
     )
 
 
-def _chunk_usage(chunk: ChatCompletionChunk, wire: ChatWire) -> Mapping[str, Any] | None:
+def _chunk_usage(chunk: _ChatChunk, route: str) -> Mapping[str, Any] | None:
     """Return the usage a chunk reports; Groq streams its usage in its own chunk extension."""
-    if wire.route == "groq":
-        groq = _extra(chunk).get("x_groq")
-        usage = groq.get("usage") if isinstance(groq, Mapping) else None
-        return usage if isinstance(usage, Mapping) else None
-    return None if chunk.usage is None else chunk.usage.model_dump()
+    fields = _mapping(chunk.get("x_groq")) if route == "groq" else chunk
+    return _mapping(fields.get("usage")) if fields is not None else None
+
+
+def _executed_tool_name(tool: object) -> str:
+    """Read a Groq executed tool's name."""
+    fields = _mapping(tool) or {}
+    kind = fields.get("type")
+    if isinstance(kind, str) and kind:
+        return kind
+    name = fields.get("name")
+    return name if isinstance(name, str) and name else "executed_tool"
+
+
+def _hosted_tool_progress(usage: Mapping[str, Any] | None, executed_tools: object) -> StreamProgress | None:
+    """Report one hosted tool marker per chunk, preferring a tool that commits the attempt."""
+    tool_use = _mapping(usage.get("server_tool_use")) if usage is not None else None
+    names: list[str] = []
+    if tool_use is not None:
+        names.extend(
+            name
+            for name, count in tool_use.items()
+            if isinstance(name, str) and isinstance(count, int | float) and not isinstance(count, bool) and count > 0
+        )
+    if isinstance(executed_tools, list | tuple):
+        names.extend(_executed_tool_name(tool) for tool in executed_tools)
+    return max(map(hosted_tool_started, names), key=lambda event: event.commits, default=None)
 
 
 def _completed_tool_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -669,12 +765,12 @@ def _completed_tool_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return calls
 
 
-def _reply_metadata(reply: ChatCompletion | ChatCompletionChunk) -> dict[str, Any]:
-    """Return the response ID and provider extensions, including the reported upstream."""
+def _reply_metadata(chunk: _ChatChunk) -> dict[str, Any]:
+    """Return the ``id`` and unknown fields a chunk carried, for stored provider data."""
     data: dict[str, Any] = {}
-    if reply.id:
-        data["id"] = reply.id
-    if extra := _extra(reply):
+    if reply_id := chunk.get("id"):
+        data["id"] = reply_id
+    if extra := {key: value for key, value in chunk.items() if key not in _CHAT_CHUNK_FIELDS}:
         data["model_extra"] = extra
     return data
 
@@ -683,6 +779,36 @@ def _reasoning_field(fields: Mapping[str, Any]) -> object:
     """Return the reasoning text servers send as ``reasoning_content`` (DeepSeek, Kimi) or ``reasoning``."""
     reasoning = fields.get("reasoning_content")
     return fields.get("reasoning") if reasoning is None else reasoning
+
+
+def is_empty_keepalive_chunk(chunk: object) -> bool:
+    """Return whether the chunk has no usage, stop reason, or semantic delta on any choice."""
+    if not isinstance(chunk, Mapping):
+        return True
+    if _chunk_usage(chunk, "openai") is not None or _chunk_usage(chunk, "groq") is not None:
+        return False
+    if not isinstance(choices := chunk.get("choices"), list):
+        return True
+    for choice in choices:
+        if not isinstance(choice, Mapping):
+            continue
+        if choice.get("finish_reason") is not None or choice.get("native_finish_reason"):
+            return False
+        if not isinstance(delta := choice.get("delta"), Mapping):
+            continue
+        legacy_call = _mapping(delta.get("function_call")) or {}
+        if (
+            delta.get("content")
+            or delta.get("refusal")
+            or (isinstance(calls := delta.get("tool_calls"), list) and calls)
+            or legacy_call.get("name")
+            or legacy_call.get("arguments")
+            or _reasoning_field(delta)
+            or delta.get("reasoning_details")
+            or delta.get("executed_tools")
+        ):
+            return False
+    return True
 
 
 def _thinking_text(thinking: object) -> str:
@@ -710,45 +836,57 @@ class ChatStream:
     _content: list[str] = field(default_factory=list)
     _reasoning: list[str] = field(default_factory=list)
     _calls: dict[int, dict[str, Any]] = field(default_factory=dict)
+    _call_args: dict[int, list[str]] = field(default_factory=dict)
     _think: ThinkTagSplitter = field(default_factory=ThinkTagSplitter)
     # When the call was sent or last sent text. OpenRouter sends a call's reasoning in one burst once the model has
     # finished it, so its reasoning carries this as the thought's start; other routes stream reasoning as it is written.
     _output_at: float = field(default_factory=time.monotonic)
 
-    def add(self, chunk: ChatCompletionChunk) -> list[StreamEvent]:
+    def add(self, chunk: object) -> list[StreamEvent]:
         """Fold one chunk and return the events it carried: a partial report of usage it carried, then its deltas.
 
         The usage comes first, so a reply stopped while the chunk's deltas are delivered still settles it.
         """
-        events = self._add_usage(chunk)
-        if chunk.choices:
-            choice = chunk.choices[0]
-            if choice.finish_reason is not None:
-                self.parts.finish_reason = choice.finish_reason
-            native = _extra(choice).get("native_finish_reason")
-            if isinstance(native, str) and native:
-                self.parts.native_finish_reason = native
-            if (delta := choice.delta) is not None:
-                events.extend(self._add_content(chunk, delta.content))
-                for position, call in enumerate(delta.tool_calls or ()):
-                    self._add_call_delta(call, position)
-                if delta.tool_calls:
-                    events.append(StreamProgress(produced_work=True))
-                events.extend(self._add_reasoning(_extra(delta)))
+        if not isinstance(chunk, Mapping):
+            return []
+        events: list[StreamEvent] = []
+        usage = _chunk_usage(chunk, self.wire.route)
+        if usage is not None:
+            events.append(self._add_usage(usage))
+        choices = chunk.get("choices")
+        choice = (_mapping(choices[0]) or {}) if isinstance(choices, list) and choices else {}
+        delta = _mapping(choice.get("delta")) or {}
+        if (progress := _hosted_tool_progress(usage, delta.get("executed_tools"))) is not None:
+            events.append(progress)
+        if (finish := choice.get("finish_reason")) is not None:
+            self.parts.finish_reason = finish
+        if isinstance(native := choice.get("native_finish_reason"), str) and native:
+            self.parts.native_finish_reason = native
+        self.parts.refused |= bool(delta.get("refusal"))
+        events.extend(self._add_content(chunk, delta.get("content")))
+        if isinstance(calls := delta.get("tool_calls"), list) and calls:
+            work = [
+                progress
+                for position, call in enumerate(calls)
+                if isinstance(call, Mapping) and (progress := self._add_call_delta(call, position)) is not None
+            ]
+            events.extend(work or [StreamProgress(produced_work=True)])
+        events.extend(self._add_reasoning(delta))
         return events
 
-    def _add_content(self, chunk: ChatCompletionChunk, content: str | list[Any] | None) -> list[StreamEvent]:
-        if content is None:
+    def _add_content(self, chunk: _ChatChunk, content: object) -> list[StreamEvent]:
+        if not isinstance(content, str | list):
             return []
         self.parts.provider_data.update(_reply_metadata(chunk))
+        if not content:
+            # OpenRouter's reasoning chunks carry empty content, which is no output.
+            return []
         if isinstance(content, list):
             # Mistral's GLM models send content as typed parts: ``text`` and ``thinking`` (whose text is a part list).
             return [event for part in content for event in self._add_content_part(part)]
-        if content:
-            # OpenRouter's reasoning chunks carry an empty content, which is no output.
-            self._output_at = time.monotonic()
+        self._output_at = time.monotonic()
         events = self._add_text(self._think.add(content))
-        return events or ([StreamProgress(produced_work=True)] if content else [])
+        return events or [StreamProgress(produced_work=True)]
 
     def _add_content_part(self, part: object) -> list[StreamEvent]:
         """Fold one typed content part: a ``text`` part is reply text, a ``thinking`` part is reasoning."""
@@ -773,29 +911,32 @@ class ChatStream:
         reasoning = _reasoning_field(fields)
         if not isinstance(reasoning, str):
             return []
-        self._reasoning.append(reasoning)
+        if reasoning or not self._reasoning:
+            self._reasoning.append(reasoning)
         started_at = self._output_at if self.wire.route == "openrouter" else None
         return [ReasoningDelta(reasoning, started_at=started_at)] if reasoning else []
 
-    def _add_call_delta(self, call: Any, position: int) -> None:  # noqa: ANN401 - SDK tool-call delta model
-        """Fold one call delta into the call at its index; a server that sends no index places it by its position."""
-        function = call.function
-        name = function.name if function is not None else None
-        arguments = function.arguments if function is not None else None
-        index = call.index if call.index is not None else position
+    def _add_call_delta(self, call: Mapping[str, Any], position: int) -> StreamProgress | None:
+        """Fold one call delta by index, falling back to its position if the index is missing or invalid."""
+        function = _mapping(call.get("function")) or {}
+        name, arguments = function.get("name"), function.get("arguments")
+        idx = call.get("index")
+        if isinstance(idx, float | str):
+            idx = stream_int(idx)
+        index = idx if isinstance(idx, int) and not isinstance(idx, bool) else position
         entry = self._calls.setdefault(index, {"id": None, "type": None, "function": {"name": "", "arguments": ""}})
         if name:
             entry["function"]["name"] = name
-        if arguments:
-            entry["function"]["arguments"] += arguments
-        if call.id:
-            entry["id"] = call.id
-        if call.type:
-            entry["type"] = call.type
+        if call_id := call.get("id"):
+            entry["id"] = call_id
+        if kind := call.get("type"):
+            entry["type"] = kind
+        if isinstance(arguments, str) and arguments:
+            self._call_args.setdefault(index, []).append(arguments)
+            return StreamProgress(produced_work=True, tool_args=arguments, tool_call_key=index)
+        return None
 
-    def _add_usage(self, chunk: ChatCompletionChunk) -> list[StreamEvent]:
-        if (usage := _chunk_usage(chunk, self.wire)) is None:
-            return []
+    def _add_usage(self, usage: Mapping[str, Any]) -> UsageReported:
         metrics = _usage_metrics(usage)
         if self.parts.usage is not None:
             metrics = self.parts.usage + metrics
@@ -811,7 +952,7 @@ class ChatStream:
             ):
                 metrics.context = TokenCounts(input_tokens=metrics.tokens.input_tokens)
         self.parts.usage = metrics
-        return [UsageReported(metrics, final=False)]
+        return UsageReported(metrics, final=False)
 
     def finish(self) -> list[StreamEvent]:
         """End the consumed stream and return the text it held back; ``parts`` then holds the finished turn."""
@@ -821,6 +962,9 @@ class ChatStream:
         self.parts.reasoning = "".join(self._reasoning) if self._reasoning else None
         if details := self.parts.provider_data.get("reasoning_details"):
             self.parts.provider_data["reasoning_details"] = _joined_reasoning_details(details)
+        for index, parts in self._call_args.items():
+            self._calls[index]["function"]["arguments"] = "".join(parts)
         calls = [self._calls[index] for index in sorted(self._calls)]
         self.parts.tool_calls = _completed_tool_calls(calls)
+        self.parts.refused &= not ((self.parts.content or "").strip() or self.parts.tool_calls)
         return events

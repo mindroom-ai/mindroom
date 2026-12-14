@@ -27,12 +27,13 @@ from mindroom.message_target import MessageTarget
 from mindroom.response_turn import AttemptResolved, CompletedAttempt
 from mindroom.tool_jobs.resources import ExecutionResourceReference, current_execution_resources, execution_resources
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
-from mindroom.tool_system.catalog import builtin_tool_registry
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
+from mindroom.tool_system.worker_proxy_client import execute_worker_proxy_request
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     pinned_worker_kind,
@@ -53,8 +54,9 @@ from mindroom.workers.named import (
 )
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, make_conversation_reader_mock, make_relation_lookup
 from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_kubernetes_worker_backend import _FakeAppsApi, _named_backend
 from tests.test_response_turn import _collect_turn, _ctx
 from tests.test_sandbox_proxy import (
@@ -1120,8 +1122,8 @@ async def test_a_cli_call_reads_saved_output_from_its_named_worker(  # noqa: PLR
     from mindroom.agent_cli.session import CliTurnOwner  # noqa: PLC0415
     from mindroom.agent_cli.shell_contract import AgentCliShellEnv  # noqa: PLC0415
     from mindroom.tool_system.output_files import ToolOutputFilePolicy  # noqa: PLC0415
-    from tests.conftest import live_turn_tools_for_test  # noqa: PLC0415
     from tests.minimal_agent_fixtures import settled_receipt  # noqa: PLC0415
+    from tests.support.turn_inputs import live_turn_tools_for_test  # noqa: PLC0415
     from tests.test_agent_tool_calls import _catalog, _toolkit  # noqa: PLC0415
 
     worker_paths = resolve_primary_runtime_paths(
@@ -1233,8 +1235,8 @@ async def test_cli_catalog_explains_why_named_workers_are_not_offered(
     from mindroom.agent_cli.shell_contract import AgentCliShellEnv  # noqa: PLC0415
     from mindroom.tool_system.output_files import ToolOutputFilePolicy  # noqa: PLC0415
     from mindroom.tool_system.tool_access import ToolKey  # noqa: PLC0415
-    from tests.conftest import live_turn_tools_for_test  # noqa: PLC0415
     from tests.minimal_agent_fixtures import settled_receipt  # noqa: PLC0415
+    from tests.support.turn_inputs import live_turn_tools_for_test  # noqa: PLC0415
     from tests.test_agent_tool_calls import _catalog  # noqa: PLC0415
 
     config = Config(agents={"code": AgentConfig(display_name="Code", named_workers=named_workers, worker_scope=scope)})
@@ -1882,7 +1884,7 @@ async def test_sandboxed_shell_proxy_strips_all_trust_surfaces_including_followu
 
     posts = _route_through(monkeypatch, backend)
     captured_lease_args: list[tuple[object, object]] = []
-    real_execute = sandbox_proxy_module.execute_worker_proxy_request
+    real_execute = execute_worker_proxy_request
 
     def _spy_execute(**kwargs: Any) -> object:  # noqa: ANN401
         captured_lease_args.append((kwargs["credentials_manager"], kwargs["worker_grantable_credentials"]))

@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Literal, Protocol
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+__all__ = ["Embedder", "EmbeddingPurpose"]
+
 #: Why a text is embedded; models such as EmbeddingGemma 2 embed queries and documents with different prompts.
 EmbeddingPurpose = Literal["query", "document"]
 

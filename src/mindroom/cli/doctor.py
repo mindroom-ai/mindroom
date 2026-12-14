@@ -54,6 +54,7 @@ from mindroom.providers.ollama.settings import ollama_client_options
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.runtime_env_policy import VERTEXAI_CLAUDE_ENV_BY_KEY
 from mindroom.startup_errors import PermanentStartupError
+from mindroom.storage_format import CURRENT_STORAGE_FORMAT_VERSION, StorageFormatError, check_storage_format
 
 from .config import (
     activate_cli_runtime,
@@ -74,6 +75,8 @@ if TYPE_CHECKING:
 
 from mindroom.config.main import CONFIG_LOAD_USER_ERROR_TYPES, Config, iter_config_validation_messages
 
+__all__ = ["doctor"]
+
 
 def doctor(config_path: Path | None = None, storage_path: Path | None = None) -> None:
     """Check your environment for common issues.
@@ -92,21 +95,28 @@ def doctor(config_path: Path | None = None, storage_path: Path | None = None) ->
     config_path = runtime_paths.config_path
     print_literal("[dim]Config directory:[/dim] ", runtime_paths.config_dir)
 
-    # Open the credential store before the checks so a failure to open it is reported once, here.
-    # Credential-store failures must not abort the remaining diagnostics, but
-    # they are counted because the general storage check may target another path.
-    try:
-        get_runtime_credentials_manager(runtime_paths)
-    except (OSError, ValueError) as exc:
-        print_literal("[yellow]![/yellow] ", f"Could not open the credential store ({exc})")
-        add((0, 0, 1))
+    storage_compatible, *counts = _run_doctor_step(
+        "Checking storage format...",
+        lambda: _check_storage_format(runtime_paths),
+    )
+    add(counts)
+    if storage_compatible:
+        # Report credential-store failures once without aborting the other checks.
+        try:
+            get_runtime_credentials_manager(runtime_paths)
+        except (OSError, ValueError) as exc:
+            print_literal("[yellow]![/yellow] ", f"Could not open the credential store ({exc})")
+            add((0, 0, 1))
+    else:
+        # Full config validation can run plugins and provider checks can open credential stores.
+        console.print("[dim]Skipping checks that can modify storage until the storage format is compatible.[/dim]")
 
     # 1. Config file exists
     add(_run_doctor_step("Checking config file...", lambda: _check_config_exists(config_path)))
 
     # 2+. Config validity + provider API key validation (skip if file missing)
     config: Config | None = None
-    if config_path.is_file():
+    if storage_compatible and config_path.is_file():
         config, *counts = _run_doctor_step("Validating configuration...", lambda: _check_config_valid(runtime_paths))
         add(counts)
         if config is not None:
@@ -117,14 +127,15 @@ def doctor(config_path: Path | None = None, storage_path: Path | None = None) ->
             ):
                 add(_run_doctor_step(message, check))
 
-    # 5+. Matrix homeserver, hosted pairing, storage, and encryption stores
+    # Matrix homeserver and hosted pairing do not modify local storage.
     for message, check in (
         ("Checking Matrix homeserver...", lambda: _check_matrix_homeserver(runtime_paths=runtime_paths, config=config)),
         ("Checking pairing...", lambda: _check_pairing(runtime_paths)),
-        ("Checking storage...", lambda: _check_storage_writable(runtime_paths)),
-        ("Checking encryption stores...", lambda: _check_e2ee_stores(runtime_paths)),
     ):
         add(_run_doctor_step(message, check))
+    if storage_compatible:
+        add(_run_doctor_step("Checking storage...", lambda: _check_storage_writable(runtime_paths)))
+        add(_run_doctor_step("Checking encryption stores...", lambda: _check_e2ee_stores(runtime_paths)))
 
     # Summary
     passed, failed, warnings = totals
@@ -132,6 +143,30 @@ def doctor(config_path: Path | None = None, storage_path: Path | None = None) ->
 
     if failed > 0:
         raise typer.Exit(1)
+
+
+def _check_storage_format(runtime_paths: RuntimePaths) -> tuple[bool, int, int, int]:
+    """Report the read-only storage-format inspection before any other diagnostics."""
+    try:
+        statuses = check_storage_format(runtime_paths)
+    except StorageFormatError as exc:
+        print_literal("[red]✗[/red] ", exc)
+        return False, 0, len(exc.volumes), 0
+
+    target = CURRENT_STORAGE_FORMAT_VERSION
+    summaries = []
+    for volume in statuses:
+        label = "Storage format" if len(statuses) == 1 else f"Storage format ({volume.label})"
+        if volume.status == "fresh":
+            summary = f"fresh (will initialize as v{target} on first run)"
+        elif volume.status == "older_supported":
+            summary = f"v{volume.format_version} (will be stamped to v{target} once startup migrations converge)"
+        else:
+            summary = f"v{volume.format_version} (current)"
+        summaries.append(f"{label}: {summary}")
+    pending = any(volume.status == "older_supported" for volume in statuses)
+    print_literal("[yellow]⚠[/yellow] " if pending else "[green]✓[/green] ", "\n".join(summaries))
+    return (True, 0, 0, 1) if pending else (True, 1, 0, 0)
 
 
 def _check_e2ee_stores(runtime_paths: RuntimePaths) -> tuple[int, int, int]:
@@ -193,17 +228,21 @@ def _check_config_exists(config_path: Path) -> tuple[int, int, int]:
 def _check_config_valid(runtime_paths: RuntimePaths) -> tuple[Config | None, int, int, int]:
     """Validate the config file. Returns (config, passed, failed, warnings).
 
-    The config is None when it does not load. A config with bad automation references still comes back, with one
-    failure, so the remaining checks run against it.
+    A config that loads but fails plugin or automation validation still goes through the remaining checks.
     """
+    from mindroom.tool_system.plugin_imports import PluginValidationError  # noqa: PLC0415
+
     try:
         config = load_config_quiet(runtime_paths=runtime_paths)
     except CONFIG_LOAD_USER_ERROR_TYPES as exc:
         issues = "; ".join(f"{location}: {message}" for location, message in iter_config_validation_messages(exc))
         print_literal("[red]✗[/red] Config invalid: ", issues)
         return None, 0, 1, 0
-    if reference_issues := automation_reference_issues(config, runtime_paths):
-        # The config loads, so the remaining checks still run against it.
+    try:
+        reference_issues = automation_reference_issues(config, runtime_paths)
+    except PluginValidationError as exc:
+        reference_issues = [str(exc)]
+    if reference_issues:
         print_literal("[red]✗[/red] Config invalid: ", "; ".join(reference_issues))
         return config, 0, 1, 0
     agents = len(config.agents)
@@ -642,13 +681,13 @@ def _check_claude_code(models: Mapping[str, ModelConfig], runtime_paths: Runtime
 
     passed = failed = warnings = 0
     checked: set[str | None] = set()
+    sdk_unavailable = False
     for model_config in models.values():
         try:
             provider = build_provider(
                 apply_reasoning_level(model_config),
                 runtime_paths,
                 execution_identity=None,
-                auto_install=False,
             )
             if provider.cli_path in checked:
                 continue
@@ -658,6 +697,7 @@ def _check_claude_code(models: Mapping[str, ModelConfig], runtime_paths: Runtime
             # A process that did not start may start the next time. A refusal, a wrong setting, or a missing or
             # unfit Claude Agent SDK needs the user.
             valid, detail = (None if isinstance(exc, ProviderError) and exc.retryable else False), str(exc)
+            sdk_unavailable = isinstance(exc, ImportError)
         else:
             valid, detail = True, ""
         p, f, w = _print_validation(
@@ -668,6 +708,8 @@ def _check_claude_code(models: Mapping[str, ModelConfig], runtime_paths: Runtime
             "claude_code: could not check Claude Code",
         )
         passed, failed, warnings = passed + p, failed + f, warnings + w
+        if sdk_unavailable:
+            break
     return passed, failed, warnings
 
 
@@ -681,6 +723,7 @@ def _check_github_copilot(
     from mindroom.providers.registry import configured_model  # noqa: PLC0415 - loads the provider families
 
     passed = failed = warnings = 0
+    sdk_unavailable = False
     valid: bool | None
     for name in model_names:
         try:
@@ -688,7 +731,18 @@ def _check_github_copilot(
             if variable := unset_api_key_variable(resolved, runtime_paths):
                 valid, detail = False, f"{variable} not set"
             else:
-                provider = build_provider(resolved, runtime_paths, execution_identity=None, auto_install=False)
+                try:
+                    provider = build_provider(
+                        resolved,
+                        runtime_paths,
+                        execution_identity=None,
+                        auto_install=not sdk_unavailable,
+                    )
+                except ImportError:
+                    if sdk_unavailable:
+                        continue
+                    sdk_unavailable = True
+                    raise
                 asyncio.run(provider.preflight())
                 valid, detail = True, ""
         except OSError as exc:
@@ -777,13 +831,13 @@ def _check_memory_config(config: Config, runtime_paths: RuntimePaths) -> tuple[i
     """Check memory LLM and embedder configuration. Returns (passed, failed, warnings)."""
     backends = {memory_backend(config, name) for name in config.agents or (None,)}
 
-    if backends == {"none"}:
-        console.print("[green]✓[/green] Memory backend: disabled")
-    elif backends == {"file"}:
-        console.print("[green]✓[/green] Memory backend: file (markdown)")
-    elif len(backends) > 1:
+    if len(backends) > 1:
         labels = "/".join("disabled" if backend == "none" else backend for backend in sorted(backends))
         console.print(f"[green]✓[/green] Memory backend: mixed (per-agent {labels})")
+    elif "mem0" not in backends:
+        backend = next(iter(backends))
+        label = {"none": "disabled", "file": "file (markdown)"}.get(backend, backend)
+        console.print(f"[green]✓[/green] Memory backend: {label}")
     uses_mem0 = "mem0" in backends
     passed, failed, warnings = _check_memory_llm(config, runtime_paths=runtime_paths) if uses_mem0 else (1, 0, 0)
     if uses_mem0 or semantic_embedder_configured(config):

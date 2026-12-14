@@ -11,7 +11,8 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import RunMetrics
 
@@ -105,11 +106,13 @@ def resumed[RecordT: AnyRunRecord](
     decided: ToolExecution,
     added: Sequence[Message],
     answered: tuple[str, MessageMetrics],
+    model_calls: int,
 ) -> RecordT:
     """Return ``paused`` resumed into a completed run.
 
     Its one waiting call ends as ``decided``, ``added`` follows its messages, and ``answered`` is the final reply's
     text and usage, from the model that ran it; its content is the paused content and that text, a blank line apart.
+    ``model_calls`` counts model requests across both legs.
     """
     text, metrics = answered
     assert paused.model is not None
@@ -120,6 +123,7 @@ def resumed[RecordT: AnyRunRecord](
         messages=[*paused.messages, *added, reply(text, model=paused.model, metrics=metrics)],
         tools=[decided],
         metrics=run_metrics((paused.model, metrics), start=paused.metrics),
+        model_calls=model_calls,
     )
 
 

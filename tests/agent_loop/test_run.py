@@ -16,36 +16,50 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
+from unittest.mock import Mock
 
 import pytest
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
-from mindroom.agent_loop.run import resume_agent, run_agent
+from mindroom.agent_loop.run import resume_agent, resumed_record, run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
 from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request, scope_history_messages
 from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
-from mindroom.history.types import HistoryScope, ScopeSummary
+from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope, MidTurnCompactionRequest, ScopeSummary
+from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import RateLimited
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
-from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelIdentity, TextDelta, UsageReported
+from mindroom.llm.messages import COMPACTION_STATUS_KEY, CONTEXT_GAUGE_KEY, Message
+from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
+from mindroom.providers.openai.responses_wire import ResponsesWire, conversation_digest, responses_request_kwargs
+from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import persist_to
-from mindroom.tool_system.authoring import current_call
 from mindroom.tool_system.context_bound_streams import closing_async_stream
+from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.agent_loop.helpers import add, boom, collect, context, echo, external, gated, spec, toolkit
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.llm.agno_dict_helpers import stored_requirement, with_requirements
-from tests.run_record_helpers import PRODUCT, approved_call, denied_call, result, resumed, settled, waiting_call
+from tests.run_record_helpers import (
+    PRODUCT,
+    approved_call,
+    denied_call,
+    execution,
+    result,
+    resumed,
+    settled,
+    waiting_call,
+)
 from tests.session_storage.goldens import loaded_sessions
 from tests.session_storage.layout_4 import store_rows, upgrade_from_layout
 
@@ -101,6 +115,8 @@ async def test_a_run_whose_terminal_store_fails_counts_its_time_once(
     readings = iter([100.0])
     monkeypatch.setattr("mindroom.agent_loop.run.time", SimpleNamespace(monotonic=lambda: next(readings, 103.0)))
     store = _FailingFirstStore()
+    end_hook = Mock()
+    hooks = LoopHooks(on_loop_end=end_hook)
     paused = _paused_record(_gated_add()) if carried is not None else None
     if paused is not None:
         paused.metrics = RunMetrics(duration=carried)
@@ -112,7 +128,7 @@ async def test_a_run_whose_terminal_store_fails_counts_its_time_once(
             denied={},
             external_results={},
             context=lambda run_id: context(run_id=run_id, session_id="session-1"),
-            hooks=NO_HOOKS,
+            hooks=hooks,
             persist=store,
             request_template=EMPTY_REQUEST,
         )
@@ -121,6 +137,7 @@ async def test_a_run_whose_terminal_store_fails_counts_its_time_once(
             spec(ScriptedModel([answer("Done.")])),
             _prompt(),
             ctx=context(),
+            hooks=hooks,
             persist=store,
             request_template=EMPTY_REQUEST,
         )
@@ -131,6 +148,7 @@ async def test_a_run_whose_terminal_store_fails_counts_its_time_once(
     [stored] = store.saved
     assert stored["status"] == "ERROR"
     assert stored["metrics"]["duration"] == (carried or 0.0) + 3.0
+    end_hook.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -752,6 +770,40 @@ async def _resume(
     return events, record, store
 
 
+@pytest.mark.parametrize("stored_count", [None, 0, 3])
+def test_a_resumed_record_copy_does_not_infer_a_model_call_count(stored_count: int | None) -> None:
+    """A bare copy preserves an older row's missing count and a newer row's exact count."""
+    paused = RunRecord.from_dict(_golden_run("agent_code", "!room:example.org:$conversation", "run-paused-approval"))
+    paused.model_calls = stored_count
+
+    copied = resumed_record(paused).to_dict()
+
+    assert ("model_calls" in copied) is (stored_count is not None)
+    assert copied.get("model_calls") == stored_count
+
+
+@pytest.mark.asyncio
+async def test_resuming_a_legacy_approval_counts_the_paused_call_against_the_limit() -> None:
+    """Actual resumes account for requests from paused rows predating the explicit count."""
+    paused = RunRecord.from_dict(_golden_run("agent_code", "!room:example.org:$conversation", "run-paused-approval"))
+    assert paused.model_calls is None
+    model = _model("code-model", answer("Must not run"))
+    agent = replace(_agent(model, [_gated_calculator()]), max_model_calls_per_turn=1)
+
+    _events, record, store = await _resume(
+        agent,
+        paused,
+        approved=[_approval("call-multiply", "multiply", {"a": 6, "b": 7})],
+    )
+
+    assert model.requests == []
+    assert record.status is RunStatus.completed
+    assert record.model_calls == 1
+    assert record.messages[-1].role == "tool"
+    assert record.messages[-1].content == PRODUCT
+    assert store.saved == [record.to_dict()]
+
+
 @pytest.mark.asyncio
 async def test_an_approved_call_resumes_into_a_completed_run_with_its_result() -> None:
     paused = RunRecord.from_dict(_golden_run("agent_code", "!room:example.org:$conversation", "run-paused-approval"))
@@ -772,6 +824,7 @@ async def test_an_approved_call_resumes_into_a_completed_run_with_its_result() -
             decided=approved_call(waiting, PRODUCT),
             added=[result(call, PRODUCT)],
             answered=answered,
+            model_calls=2,
         ),
     )
     assert record.messages[: len(paused.messages)] == paused.messages
@@ -827,6 +880,7 @@ async def test_a_denied_call_resumes_into_a_completed_run_that_answers_it_with_t
             decided=denied_call(waiting, reason),
             added=[result(call, reason, is_error=True)],
             answered=answered,
+            model_calls=2,
         ),
     )
     assert not any(isinstance(event, ToolStarted | ToolCompleted) for event in events)
@@ -866,6 +920,7 @@ async def test_a_team_member_s_approved_call_resumes_into_the_member_s_completed
             decided=approved_call(waiting, PRODUCT),
             added=[result(call, PRODUCT)],
             answered=answered,
+            model_calls=2,
         ),
     )
     assert record.parent_run_id == "team-paused"
@@ -893,6 +948,7 @@ async def test_an_external_result_resumes_into_a_completed_run_that_answers_the_
             decided=executed,
             added=[result(call, helper_result, is_error=None)],
             answered=answered,
+            model_calls=2,
         ),
     )
     assert not any(isinstance(event, ToolStarted | ToolCompleted) for event in events)
@@ -1381,16 +1437,28 @@ def switch_thread_model(model_name: str) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("folded", [False, True], ids=["ordinary", "scope-folded"])
-async def test_a_run_that_stopped_after_a_call_keeps_only_the_scope_summary_stem(
+async def test_a_run_that_stopped_after_a_call_keeps_the_sent_meter_and_scope_summary_stem(
     tmp_path: Path,
     *,
     folded: bool,
 ) -> None:
-    """A model switch drops ordinary context, but replay must preserve the scoped fold's request prefix."""
-    model = ScriptedModel([calls(tool_call("switch_thread_model", "c-switch", model_name="opus"))])
+    """A model switch drops ordinary context but keeps runtime status and the marked stem."""
+    reply = calls(tool_call("switch_thread_model", "c-switch", model_name="opus"))
+    completed = reply[-1]
+    assert isinstance(completed, TurnCompleted)
+
+    async def stamp_response() -> None:
+        completed.message.provider_data = {
+            "response_id": "resp_switch",
+            "mindroom_conversation_sha256": conversation_digest(model.requests[-1].messages),
+        }
+
+    model = ScriptedModel([[Await(stamp_response), *reply]])
     switch = toolkit(switch_thread_model, name="thread_model", stop_after_call=True)
     [prompt] = _prompt()
     standing = Message(role="user", content="standing context", is_turn_context=True)
+    status = runtime_enrichment_message(key=COMPACTION_STATUS_KEY, text="Compacted", event="notice")
+    meter = runtime_enrichment_message(key=CONTEXT_GAUGE_KEY, text="[meter] ctx ~1k/2k 50% | step 2", event="notice")
     summary = (
         ScopeSummary(text="The earlier exchanges.", updated_at=datetime(2027, 1, 15, tzinfo=UTC)) if folded else None
     )
@@ -1406,7 +1474,7 @@ async def test_a_run_that_stopped_after_a_call_keeps_only_the_scope_summary_stem
     _, record = await collect(
         run_agent(
             spec(model, switch),
-            [prompt, standing, *rendered],
+            [prompt, standing, *rendered, status, meter],
             ctx=ctx,
             persist=persist_to(store, session),
             request_template=EMPTY_REQUEST,
@@ -1418,7 +1486,9 @@ async def test_a_run_that_stopped_after_a_call_keeps_only_the_scope_summary_stem
     assert completed_switch.stop_after_call
     stored = store.get_run(record.run_id)
     assert stored is not None
-    assert [message.id for message in stored.messages if message.is_turn_context] == ([standing.id] if folded else [])
+    expected_context = [standing.id, status.id, meter.id] if folded else [status.id, meter.id]
+    assert [message.id for message in record.messages if message.is_turn_context] == expected_context
+    assert [message.id for message in stored.messages if message.is_turn_context] == expected_context
     history = scope_history_messages(
         [stored],
         scope=scope,
@@ -1436,6 +1506,23 @@ async def test_a_run_that_stopped_after_a_call_keeps_only_the_scope_summary_stem
     assert [(message.content, message.meta) for message in replay[: len(stem)]] == [
         (message.content, message.meta) for message in stem
     ]
+
+    [sent] = model.requests
+    assert sent.messages[-1] is meter
+    replay_request = replace(
+        sent,
+        messages=(*(message for message in sent.messages if message.role == "system"), *replay),
+        portable_replay=False,
+    )
+    wire = responses_request_kwargs(
+        model_id="test-model",
+        request=replay_request,
+        settings=ResponsesSettings(),
+        wire=ResponsesWire(route="openai", store=True, explicit_breakpoint=False, default_instructions=""),
+        provider="OpenAI Responses",
+    )
+    # Only the marked case replays every message sent before the stopping call.
+    assert wire.get("previous_response_id") == ("resp_switch" if folded else None)
 
 
 @pytest.mark.parametrize("stopping", ["approved", "before-pause"])
@@ -1642,6 +1729,68 @@ async def test_a_resume_connects_before_the_approved_call_runs() -> None:
     )
 
     assert log == ["database connect", "approved call", "request", "database close"]
+
+
+@pytest.mark.parametrize("live", [True, False], ids=["same-turn", "after-restart"])
+@pytest.mark.parametrize(
+    ("failure", "status"),
+    [(OSError, RunStatus.error), (asyncio.CancelledError, RunStatus.cancelled), (GeneratorExit, RunStatus.cancelled)],
+)
+@pytest.mark.asyncio
+async def test_a_resume_interrupted_while_connecting_tools_settles_compaction(
+    *,
+    live: bool,
+    failure: type[BaseException],
+    status: RunStatus,
+) -> None:
+    fold = tool_call("compact_context", "fold")
+    paused = _paused_record(execution(fold, result=MID_TURN_COMPACTION_QUEUED_TEXT), _gated_add())
+    paused.messages[-1].tool_calls = [fold, tool_call("add", "c1", a=1, b=2)]
+    paused.messages.append(result(fold, MID_TURN_COMPACTION_QUEUED_TEXT))
+    paused.metadata = {"mindroom_pending_compaction": True}
+    run = context(run_id=paused.run_id)
+    assert run.compaction_requests is not None
+    if live:
+        scope = HistoryScope(kind="agent", scope_id="code")
+        run.compaction_requests[scope] = MidTurnCompactionRequest(tool_call_ids=("fold",))
+
+    async def connect() -> None:
+        msg = "Tool setup interrupted"
+        raise failure(msg)
+
+    model, store = ScriptedModel([]), _Store()
+    events = resume_agent(
+        spec(model, replace(gated(add), connect=connect)),
+        paused,
+        build_resume_request(paused=paused.messages, summary=None, history=[]),
+        approved=[_approval("c1", "add", {"a": 1, "b": 2})],
+        denied={},
+        external_results={},
+        context=lambda _run_id: run,
+        hooks=LoopHooks(on_run_start=carry_live_compaction_request, on_loop_end=settle_compaction_at_loop_end),
+        persist=store,
+        request_template=EMPTY_REQUEST,
+    )
+    with pytest.raises(failure, match="Tool setup interrupted"):
+        await collect(events)
+
+    [saved] = store.saved
+    record = RunRecord.from_dict(saved)
+    [message] = [item for item in record.messages if item.tool_call_id == "fold"]
+    [tool] = [item for item in record.tools or () if item.tool_call_id == "fold"]
+    assert record.status is status
+    assert (
+        message.content
+        == tool.result
+        == (
+            "Mid-turn compaction skipped: the run was interrupted before compaction could finish."
+            if live
+            else "Mid-turn compaction skipped: the run paused before compaction could run."
+        )
+    )
+    assert "mindroom_pending_compaction" not in (record.metadata or {})
+    assert not run.compaction_requests
+    assert not model.requests
 
 
 @pytest.mark.asyncio

@@ -20,6 +20,19 @@ from mindroom.agent_cli.json_io import MAX_LONG_POLL_SECONDS
 from mindroom.agent_cli.json_io import canonical_json as _canonical_json
 from mindroom.config.tool_aliases import canonical_tool_name
 
+__all__ = [
+    "AgentCliOperation",
+    "CallResultAckOperation",
+    "ContextListOperation",
+    "ContextReadOperation",
+    "ToolCallOperation",
+    "ToolCallReceipt",
+    "ToolDescribeOperation",
+    "ToolListOperation",
+    "ToolSearchOperation",
+    "parse_operation",
+]
+
 _SELECTOR = Annotated[str, Field(min_length=1, max_length=128)]
 # A toolkit's other names select the one toolkit the turn's catalog offers.
 _TOOLKIT = Annotated[_SELECTOR, AfterValidator(canonical_tool_name)]
@@ -40,6 +53,7 @@ class ToolListOperation(_Operation):
     """List lightweight metadata with explicit pagination."""
 
     operation: Literal["tools.list"]
+    toolkit: _TOOLKIT | None = None
     cursor: str | None = Field(default=None, max_length=1024)
     limit: int = Field(default=100, ge=1, le=1000)
 
@@ -54,11 +68,12 @@ class ToolSearchOperation(_Operation):
 
 
 class ToolDescribeOperation(_Operation):
-    """Load one exact toolkit/function descriptor."""
+    """Describe a toolkit or one function; shorthand calls require a singleton."""
 
     operation: Literal["tools.describe"]
     toolkit: _TOOLKIT
     function: _SELECTOR | None = None
+    require_single: bool = False
 
 
 class ToolCallOperation(_Operation):

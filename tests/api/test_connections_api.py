@@ -5,26 +5,30 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlparse
 
+import httpx
 import jwt
 import nio
 import pytest
 import yaml
 from aiohttp import ClientConnectionError
-from aioresponses import aioresponses
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle, connections, main, oauth
+from mindroom.api.app_state import app_state
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.matrix.state import MatrixState
 from mindroom.oauth import credential_lifecycle
+from mindroom.oauth import discovery as oauth_discovery
 from mindroom.oauth import registry as oauth_registry
 from mindroom.oauth import service as oauth_service
-from mindroom.oauth.providers import OAuthConsentGroup, OAuthProviderError
+from mindroom.oauth.google import google_oauth_provider
+from mindroom.oauth.providers import OAuthAccessVerificationResult, OAuthConsentGroup, OAuthProviderError
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.api.conftest import (
@@ -35,6 +39,7 @@ from tests.api.conftest import (
     trusted_upstream_jwt_key,
 )
 from tests.api.test_oauth_api import (
+    _expect_opener_notice,
     _fail_connection_status,
     _fake_provider,
     _runtime_paths,
@@ -47,10 +52,10 @@ from tests.test_personal_agents_config import _entry as personal_agent_entry
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import httpx
+    from aioresponses import aioresponses
 
     from mindroom.constants import RuntimePaths
-    from mindroom.oauth.providers import OAuthProvider, OAuthRuntimeEndpoints
+    from mindroom.oauth.providers import OAuthAccessVerificationContext, OAuthProvider, OAuthRuntimeEndpoints
 
 
 @pytest.fixture
@@ -217,12 +222,13 @@ def test_avatar_serves_current_matrix_thumbnail(
     content_type: str,
     body: bytes,
     expected: int,
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """Visible private and management-only shared agents use their saved Matrix identity."""
     state = MatrixState()
     state.add_account(f"agent_{agent_name}", "custom_bot", None, domain="example.org", access_token="avatar-token")  # noqa: S106
     save_matrix_state(state, shared_portal["paths"])
-    with aioresponses() as matrix:
+    with aioresponse_factory() as matrix:
         matrix.get(
             "http://localhost:8008/_matrix/client/v3/profile/@custom_bot:example.org",
             payload={"avatar_url": "mxc://example.org/current-avatar"},
@@ -253,12 +259,16 @@ def test_avatar_serves_current_matrix_thumbnail(
 
 
 @pytest.mark.parametrize("avatar_url", [None, "https://example.org/picture.png", "mxc://example.org/"])
-def test_avatar_without_image_is_204(portal: dict[str, Any], avatar_url: str | None) -> None:
+def test_avatar_without_image_is_204(
+    portal: dict[str, Any],
+    avatar_url: str | None,
+    aioresponse_factory: type[aioresponses],
+) -> None:
     """An absent or non-Matrix picture is "no avatar", never an arbitrary URL proxy, and never a 404 in the console."""
     state = MatrixState()
     state.add_account("agent_personal", "personal", None, domain="example.org", access_token="avatar-token")  # noqa: S106
     save_matrix_state(state, portal["paths"])
-    with aioresponses() as matrix:
+    with aioresponse_factory() as matrix:
         matrix.get(
             re.compile(r"http://localhost:8008/_matrix/client/v3/profile/.*"),
             payload={"avatar_url": avatar_url},
@@ -312,9 +322,10 @@ def test_avatar_requires_visible_agent(
     user: str | None,
     agent_name: str,
     expected: int,
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """Signed-in access alone cannot reveal agents the user may not use, including private ones."""
-    with aioresponses() as matrix:
+    with aioresponse_factory() as matrix:
         response = shared_portal["client"].get(
             f"/api/connections/agents/{agent_name}/avatar",
             headers=shared_portal["headers"][user] if user else {},
@@ -359,7 +370,7 @@ def _read_profiles_as_running_agent(portal: dict[str, Any], monkeypatch: pytest.
     state = MatrixState()
     state.add_account("agent_general", "mindroom_general", None, domain="example.org", access_token="agent-token")  # noqa: S106
     save_matrix_state(state, portal["paths"])
-    monkeypatch.setattr(config_lifecycle.app_state(main.app), "room_bots", {"general": Mock(running=True)})
+    monkeypatch.setattr(app_state(main.app), "room_bots", {"general": Mock(running=True)})
 
 
 @pytest.mark.parametrize(
@@ -372,13 +383,14 @@ def test_me_names_the_user_by_matrix_display_name(
     status: int,
     payload: dict[str, str],
     expected: str,
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """The header greets the user by their Matrix display name, and by their localpart when the profile has none.
 
     With no owner account, the profile is read as a running agent.
     """
     _read_profiles_as_running_agent(portal, monkeypatch)
-    with aioresponses() as matrix:
+    with aioresponse_factory() as matrix:
         matrix.get(
             "http://localhost:8008/_matrix/client/v3/profile/@bob:example.org/displayname",
             status=status,
@@ -403,10 +415,11 @@ def test_me_falls_back_at_once_when_the_homeserver_fails(
     portal: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
     failure: dict[str, Any],
+    aioresponse_factory: type[aioresponses],
 ) -> None:
     """A homeserver that is down or rate limiting gets one try, so the header links are not held up by retries."""
     _read_profiles_as_running_agent(portal, monkeypatch)
-    with aioresponses() as matrix:
+    with aioresponse_factory() as matrix:
         matrix.get(re.compile(r"http://localhost:8008/_matrix/client/v3/profile/.*"), repeat=True, **failure)
         started = time.monotonic()
         response = portal["client"].get("/api/connections/me", headers=portal["headers"]["bob"])
@@ -647,6 +660,9 @@ def test_shared_service_account_is_not_a_personal_connection(portal: dict[str, A
         "connected": False,
         "can_connect": False,
         "reset_required": False,
+        "has_saved_grant": False,
+        "issue": None,
+        "issue_detail": None,
         "account_label": None,
         "service_account": True,
     }
@@ -755,7 +771,10 @@ def test_catalog_lists_generated_personal_agent_as_personal(portal: dict[str, An
     }
 
 
-def test_agent_user_sees_shared_connection_without_management(shared_portal: dict[str, Any]) -> None:
+def test_agent_user_sees_shared_connection_without_management(
+    shared_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Using a shared agent reveals the connected account without shared-account mutation authority."""
     shared_portal["payload"]["agents"]["research"]["access"] = {"users": ["@bob:example.org"]}
     publish_api_payload(main.app, shared_portal["payload"])
@@ -790,6 +809,20 @@ def test_agent_user_sees_shared_connection_without_management(shared_portal: dic
             == 403
         )
     assert client.get(f"{base}/status", headers=headers["alice"]).json()["connected"] is True
+
+    monkeypatch.setattr(oauth, "refresh_oauth_credentials", AsyncMock(side_effect=OAuthProviderError("provider error")))
+    viewer = client.get(f"{base}/status", headers=headers["bob"]).json()
+    assert viewer["connected"] is False
+    assert viewer["issue"] is None
+    assert viewer["issue_detail"] is None
+    assert viewer["account_label"] is None
+    assert viewer["has_saved_grant"] is False
+    manager = client.get(f"{base}/status", headers=headers["alice"]).json()
+    assert manager["connected"] is False
+    assert manager["issue"] == "temporarily_unavailable"
+    assert manager["issue_detail"]
+    assert manager["account_label"] == "alice@example.com"
+    assert manager["has_saved_grant"] is True
 
 
 @pytest.mark.parametrize("requester_provider", [False, True])
@@ -1148,6 +1181,126 @@ def test_state_never_bootstraps_an_oauth_client_to_read_connected_state(
     assert bootstrapped == []
 
 
+@pytest.mark.parametrize(
+    ("client_registration", "registration_status", "expected_detail"),
+    [
+        pytest.param(
+            "auto",
+            403,
+            "The authorization server refused automatic OAuth client registration. "
+            "An administrator can configure a custom OAuth client in the MindRoom dashboard.",
+            id="refused",
+        ),
+        pytest.param("auto", 408, "Could not start account connection", id="request-timeout"),
+        pytest.param("auto", 429, "Could not start account connection", id="rate-limited"),
+        pytest.param("auto", 502, "Could not start account connection", id="server-error"),
+        pytest.param("auto", "network", "Could not start account connection", id="network-error"),
+        pytest.param("auto", 201, None, id="registered"),
+        pytest.param(
+            "auto",
+            None,
+            "This service needs its OAuth client saved in the MindRoom dashboard before it can connect.",
+            id="no-registration",
+        ),
+        *[
+            pytest.param(
+                mode,
+                None,
+                "Automatic OAuth client setup is unavailable. "
+                "An administrator can configure a custom OAuth client in the MindRoom dashboard.",
+                id=f"unsupported-{mode}",
+            )
+            for mode in ("dcr", "cimd")
+        ],
+    ],
+)
+def test_mcp_oauth_status_defers_registration_to_connect(
+    portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    client_registration: Literal["auto", "dcr", "cimd"],
+    registration_status: int | Literal["network"] | None,
+    expected_detail: str | None,
+) -> None:
+    """Only Connect discovers setup options, then registers a client or explains why setup is needed."""
+    origin = "https://portal.example.dev"
+    issuer = f"https://auth-{client_registration}-{registration_status or 'manual'}.example.test"
+    metadata_url = f"{issuer}/.well-known/oauth-authorization-server"
+    registration_url = f"{issuer}/register"
+    redirect_uri = f"{origin}/api/oauth/mcp_wiki/callback"
+    paths = replace(portal["paths"], process_env={**portal["paths"].process_env, "MINDROOM_PUBLIC_URL": origin})
+    main.initialize_api_app(main.app, paths)
+    bind_test_embedded_runtime(main.app)
+    portal["payload"]["mcp_servers"] = {
+        "wiki": {
+            "transport": "streamable-http",
+            "url": "https://mcp.example.test/mcp",
+            "auth": {
+                "type": "oauth",
+                "discovery": "auto",
+                "authorization_server": issuer,
+                "dynamic_client_registration": True,
+                "client_registration": client_registration,
+            },
+        },
+    }
+    portal["payload"]["agents"]["personal"]["tools"].append("mcp_wiki")
+    publish_api_payload(main.app, portal["payload"])
+    requests: list[tuple[str, str]] = []
+
+    def provider_response(request: httpx.Request) -> httpx.Response:
+        operation = (request.method, str(request.url))
+        requests.append(operation)
+        if operation == ("GET", metadata_url):
+            metadata = {"authorization_endpoint": f"{issuer}/authorize", "token_endpoint": f"{issuer}/token"}
+            if registration_status is not None:
+                metadata["registration_endpoint"] = registration_url
+            return httpx.Response(200, json=metadata)
+        assert operation == ("POST", registration_url)
+        assert registration_status is not None
+        if registration_status == "network":
+            msg = "Private network error"
+            raise httpx.ConnectError(msg, request=request)
+        return httpx.Response(
+            registration_status,
+            json=(
+                {"client_id": "registered-client", "redirect_uris": [redirect_uri]}
+                if registration_status == 201
+                else {"error_description": "Private provider detail"}
+            ),
+        )
+
+    monkeypatch.setattr(
+        oauth_discovery,
+        "_http_client",
+        lambda *_args: httpx.AsyncClient(transport=httpx.MockTransport(provider_response)),
+    )
+    client = TestClient(main.app, base_url=origin)
+    headers = {**portal["headers"]["alice"], "Origin": origin}
+    path = "/api/connections/agents/personal/mcp_wiki"
+    status = client.get(f"{path}/status", headers=headers)
+    assert status.status_code == 200, status.text
+    assert status.json()["connected"] is False
+    assert status.json()["can_connect"] is True
+    dashboard = client.get("/api/oauth/mcp_wiki/status", headers=portal["headers"]["admin"])
+    assert dashboard.status_code == 200, dashboard.text
+    assert dashboard.json()["has_client_config"] is False
+    assert dashboard.json()["can_provision_client"] is True
+    assert dashboard.json()["client_config_secret_required"] is False
+    assert not requests
+
+    connect = client.post(f"{path}/connect", headers=headers, json={})
+    assert requests == [("GET", metadata_url)] + ([("POST", registration_url)] if registration_status else [])
+    if expected_detail is not None:
+        assert connect.status_code == 503
+        assert connect.json()["detail"] == expected_detail
+        assert "no-store" in connect.headers["cache-control"]
+    else:
+        assert connect.status_code == 200, connect.text
+        query = parse_qs(urlparse(connect.json()["auth_url"]).query)
+        assert query["client_id"] == ["registered-client"]
+        assert query["redirect_uri"] == [redirect_uri]
+
+
 def test_state_shows_a_shared_account_as_connected_to_managers_and_to_users(shared_portal: dict[str, Any]) -> None:
     """Everyone who uses a shared agent sees its connection, whether or not they may change it."""
     shared_portal["payload"]["agents"]["research"]["access"] = {"users": ["@bob:example.org"]}
@@ -1356,14 +1509,15 @@ def _oauth_callback(portal: dict[str, Any], user: str, state: str, provider: str
     )
 
 
-def _finish_group_connect(portal: dict[str, Any], user: str, *, agent: str = "personal") -> httpx.Response:
+def _finish_group_connect(portal: dict[str, Any], user: str, *, agent: str = "personal") -> tuple[httpx.Response, str]:
     """Start a group connect and complete its sign-in, as the popup does."""
     response = _group_connect(portal, user, agent=agent)
-    return _oauth_callback(portal, user, _auth_query(response)["state"][0], response.json()["provider"])
-
-
-# The script with which a popup's last page closes itself after telling its opener.
-_POPUP_SELF_CLOSE = "window.setTimeout(() => window.close(), 1500);"
+    state = _auth_query(response)["state"][0]
+    flow_id = response.json()["flow_id"]
+    assert isinstance(flow_id, str)
+    assert flow_id
+    assert flow_id != state
+    return _oauth_callback(portal, user, state, response.json()["provider"]), flow_id
 
 
 def _connect_one(portal: dict[str, Any], user: str, provider: str) -> None:
@@ -1398,6 +1552,43 @@ def test_group_connect_asks_for_every_member_scope_in_one_sign_in(google_group_p
     assert "no-store" in response.headers["cache-control"]
 
 
+def test_group_connect_bootstraps_a_paired_google_client_before_any_live_status(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Listing stays offline, but a group Connect may fetch and save the client needed for consent."""
+    portal = google_group_portal
+    origin = "http://localhost:8765"
+    portal["client"] = TestClient(main.app, base_url=origin)
+    portal["headers"]["alice"]["Origin"] = origin
+    paths = replace(
+        portal["paths"],
+        process_env={
+            **portal["paths"].process_env,
+            "MINDROOM_PUBLIC_URL": origin,
+            "MINDROOM_PROVISIONING_URL": "https://provisioning.example",
+            "MINDROOM_LOCAL_CLIENT_ID": "test-local-client",
+            "MINDROOM_LOCAL_CLIENT_SECRET": "test-local-secret",
+        },
+    )
+    main.initialize_api_app(main.app, paths)
+    bind_test_embedded_runtime(main.app)
+    drive, sheets = (google_oauth_provider(name) for name in ("google_drive", "google_sheets"))
+    _use_providers(portal, monkeypatch, drive, sheets)
+    fetch_client = AsyncMock(return_value=("paired-google-client", "paired-google-secret"))
+    monkeypatch.setattr("mindroom.oauth.google._fetch_provisioned_google_client", fetch_client)
+
+    assert _agent_state(portal, "alice", "personal")["connected"] == {drive.id: False, sheets.id: False}
+    assert drive.client_config(paths) is None
+    fetch_client.assert_not_awaited()
+
+    query = _auth_query(_group_connect(portal, "alice"))
+    assert query["client_id"] == ["paired-google-client"]
+    assert set(query["scope"][0].split()) == set(drive.required_scopes) | set(sheets.required_scopes)
+    assert sheets.client_config(paths) is not None
+    fetch_client.assert_awaited_once()
+
+
 def test_group_connect_requires_same_origin_and_empty_body(google_group_portal: dict[str, Any]) -> None:
     """Cross-site requests and hidden body selectors cannot start a group connect."""
     client, headers = google_group_portal["client"], google_group_portal["headers"]["alice"]
@@ -1410,15 +1601,80 @@ def test_group_connect_requires_same_origin_and_empty_body(google_group_portal: 
 
 def test_group_connect_connects_every_member(google_group_portal: dict[str, Any]) -> None:
     """One sign-in stores the account for every member, in the requester's own private scope."""
-    page = _finish_group_connect(google_group_portal, "alice")
+    page, flow_id = _finish_group_connect(google_group_portal, "alice")
     assert page.status_code == 200, page.text
     assert "<title>Google connected</title>" in page.text
     assert "Connected Test Drive, Test Sheets. You can close this window." in page.text
-    assert '"status": "connected", "provider": "google_drive"' in page.text
-    assert _POPUP_SELF_CLOSE in page.text
+    _expect_opener_notice(
+        page,
+        provider_id="google_drive",
+        status="connected",
+        opener_origin="https://portal.example.org",
+        flow_id=flow_id,
+    )
     for provider in ("google_drive", "google_sheets"):
         assert _connected(google_group_portal, "alice", "personal", provider) is True
         assert _connected(google_group_portal, "bob", "personal", provider) is False
+
+
+@pytest.mark.parametrize("group", [False, True], ids=["single", "group"])
+@pytest.mark.parametrize(
+    ("failure", "error_type"),
+    [
+        ("timeout", "TimeoutError"),
+        ("exception", "RuntimeError"),
+        ("wrong-type", "TypeError"),
+        ("bad-status", "ValueError"),
+    ],
+)
+def test_broken_access_verifier_keeps_the_grant_removable(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    error_type: str,
+    *,
+    group: bool,
+) -> None:
+    """A verifier failure after exchange keeps the grant and never blocks status or disconnect."""
+    sensitive_detail = "private provider diagnostic"
+
+    async def broken_verifier(_context: OAuthAccessVerificationContext) -> object:
+        if failure == "timeout":
+            raise TimeoutError(sensitive_detail)
+        if failure == "exception":
+            raise RuntimeError(sensitive_detail)
+        if failure == "bad-status":
+            return OAuthAccessVerificationResult(sensitive_detail)
+        return {"status": "ok"}
+
+    portal = google_group_portal
+    verifier = AsyncMock(side_effect=broken_verifier)
+    _use_providers(portal, monkeypatch, replace(_drive(), access_verifier=verifier), _sheets())
+    client, headers = portal["client"], portal["headers"]["alice"]
+    path = "/api/connections/agents/personal/google_drive"
+    with capture_logs() as logs:
+        if group:
+            page, _ = _finish_group_connect(portal, "alice")
+            assert page.status_code == 200, page.text
+            assert "Connected Test Drive, Test Sheets." in page.text
+            assert _connected(portal, "alice", "personal", "google_sheets")
+        else:
+            _connect_one(portal, "alice", "google_drive")
+        response = client.get(f"{path}/status", headers=headers)
+
+    assert [call.args[0].is_callback for call in verifier.await_args_list] == [True, False]
+    failures = [log for log in logs if log["event"] == "oauth_access_verification_failed"]
+    assert [log["error_type"] for log in failures] == [error_type, error_type]
+    assert sensitive_detail not in repr(logs)
+    assert response.status_code == 200, response.text
+    status = response.json()
+    assert status["connected"] is False
+    assert status["has_saved_grant"] is True
+    assert status["reset_required"] is False
+    assert status["issue"] == "temporarily_unavailable"
+    assert status["issue_detail"] == "MindRoom could not verify this connection. Try again shortly."
+    assert client.post(f"{path}/disconnect", headers=headers, json={}).status_code == 200
+    assert not _connected(portal, "alice", "personal", "google_drive")
 
 
 def test_group_connect_names_a_service_the_user_did_not_grant(
@@ -1428,15 +1684,20 @@ def test_group_connect_names_a_service_the_user_did_not_grant(
     """A member whose scope the user unticked stays unconnected, and the page stays open to say so."""
     # The lead's exchange answers for the whole sign-in.
     _use_providers(google_group_portal, monkeypatch, _drive(granted_scopes=("drive.scope",)), _sheets())
-    page = _finish_group_connect(google_group_portal, "alice")
+    page, flow_id = _finish_group_connect(google_group_portal, "alice")
     assert page.status_code == 200, page.text
     assert (
         "Connected Test Drive. Not connected: Test Sheets (access was not granted). You can close this window."
         in page.text
     )
-    # The opener still hears that the flow connected, but the page leaves closing to the user.
-    assert '"status": "connected", "provider": "google_drive"' in page.text
-    assert _POPUP_SELF_CLOSE not in page.text
+    _expect_opener_notice(
+        page,
+        provider_id="google_drive",
+        status="connected",
+        opener_origin="https://portal.example.org",
+        flow_id=flow_id,
+        auto_close=False,
+    )
     assert _connected(google_group_portal, "alice", "personal", "google_drive") is True
     assert _connected(google_group_portal, "alice", "personal", "google_sheets") is False
 
@@ -1448,12 +1709,18 @@ def test_group_connect_that_connects_nothing_is_an_error_page(
     """When every member refuses the account, the page is an error that stays open, and its opener hears so."""
     refused = {"allowed_email_domains": ("other.example",)}
     _use_providers(google_group_portal, monkeypatch, _drive(**refused), _sheets(**refused))
-    page = _finish_group_connect(google_group_portal, "alice")
+    page, flow_id = _finish_group_connect(google_group_portal, "alice")
     assert page.status_code == 400, page.text
     assert "<title>Google not connected</title>" in page.text
     assert "Nothing was connected: Test Drive, Test Sheets (this account is not allowed)." in page.text
-    assert '"status": "error", "provider": "google_drive"' in page.text
-    assert _POPUP_SELF_CLOSE not in page.text
+    _expect_opener_notice(
+        page,
+        provider_id="google_drive",
+        status="error",
+        opener_origin="https://portal.example.org",
+        flow_id=flow_id,
+        auto_close=False,
+    )
     for provider in ("google_drive", "google_sheets"):
         assert _connected(google_group_portal, "alice", "personal", provider) is False
 
@@ -1502,12 +1769,46 @@ def test_group_callback_refuses_a_member_whose_connection_moved(
         assert stored is None
 
 
-def test_group_connect_leaves_a_connected_member_alone(google_group_portal: dict[str, Any]) -> None:
-    """Only members that are not connected join the sign-in, so it never replaces a connected account."""
-    _connect_one(google_group_portal, "alice", "google_drive")
-    response = _group_connect(google_group_portal, "alice")
+def test_group_connect_leaves_a_saved_grant_with_a_failed_refresh_alone(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live refresh failure does not make an otherwise usable grant a group sign-in candidate."""
+    portal = google_group_portal
+    _connect_one(portal, "alice", "google_drive")
+    refresh = AsyncMock(side_effect=OAuthProviderError("transient failure"))
+    monkeypatch.setattr(oauth, "refresh_oauth_credentials", refresh)
+    status = portal["client"].get(
+        "/api/connections/agents/personal/google_drive/status",
+        headers=portal["headers"]["alice"],
+    )
+    assert status.json()["issue"] == "temporarily_unavailable"
+    response = _group_connect(portal, "alice")
     assert response.json()["provider"] == "google_sheets"
     assert _requested_scopes(response) == {"sheets.scope"}
+    refresh.assert_awaited_once()
+
+
+def test_group_connect_leaves_a_saved_grant_that_failed_access_verification_alone(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The live status flags a retained grant, but group selection skips it without a live check."""
+    portal = google_group_portal
+    _connect_one(portal, "alice", "google_drive")
+    verify = AsyncMock(return_value=OAuthAccessVerificationResult("reauth_required"))
+    _use_providers(portal, monkeypatch, replace(_drive(), access_verifier=verify), _sheets())
+
+    response = portal["client"].get(
+        "/api/connections/agents/personal/google_drive/status",
+        headers=portal["headers"]["alice"],
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["connected"] is False
+    assert response.json()["issue"] == "reauth_required"
+    assert response.json()["has_saved_grant"] is True
+    assert _requested_scopes(_group_connect(portal, "alice")) == {"sheets.scope"}
+    verify.assert_awaited_once()
 
 
 @pytest.mark.parametrize("difference", ["oauth_client", "authorization_url", "token_url"])
@@ -1532,7 +1833,8 @@ def test_group_connect_skips_a_member_that_signs_in_elsewhere(
 
 def test_group_connect_with_nothing_to_connect_is_409(google_group_portal: dict[str, Any]) -> None:
     """A group with no member left to connect, or an unknown group, is refused; an unlisted agent is not found."""
-    assert _finish_group_connect(google_group_portal, "alice").status_code == 200
+    page, _ = _finish_group_connect(google_group_portal, "alice")
+    assert page.status_code == 200
     for response in (
         _group_connect(google_group_portal, "alice"),
         _group_connect(google_group_portal, "alice", group="microsoft"),
@@ -1563,7 +1865,8 @@ def test_group_connect_on_a_shared_agent_needs_a_credential_manager(google_group
     }
     publish_api_payload(main.app, google_group_portal["payload"])
     assert _group_connect(google_group_portal, "bob", agent="research").status_code == 409
-    assert _finish_group_connect(google_group_portal, "admin", agent="research").status_code == 200
+    page, _ = _finish_group_connect(google_group_portal, "admin", agent="research")
+    assert page.status_code == 200
     for provider in ("google_drive", "google_sheets"):
         assert _connected(google_group_portal, "bob", "research", provider) is True
 

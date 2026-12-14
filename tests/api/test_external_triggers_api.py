@@ -29,6 +29,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import config_lifecycle
 from mindroom.api import external_triggers as external_triggers_api
 from mindroom.api import main as api_main
+from mindroom.api.app_state import app_state as get_app_state
 from mindroom.config.main import Config
 from mindroom.delivery_replay import DeliveryEventClaim, DeliveryReplayStore
 from mindroom.external_triggers import executor as trigger_executor
@@ -36,7 +37,7 @@ from mindroom.external_triggers import heartbeat as trigger_heartbeat
 from mindroom.external_triggers import store as trigger_store
 from mindroom.external_triggers.auth import (
     TriggerSignatureHeaders,
-    canonical_trigger_signing_payload,
+    _canonical_trigger_signing_payload,
     mint_trigger_capability,
     sign_trigger_request,
 )
@@ -51,6 +52,7 @@ from mindroom.external_triggers.store import (
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.state import MatrixState, resolve_room_id
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
+from mindroom.thread_tags import ThreadTagsError, ThreadTagsPermissionError
 from tests.access_schema_support import refresh_memberships
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state
@@ -249,9 +251,10 @@ def _bind_runtime(
     response_admission_gate: ResponseAdmissionGate | None = None,
     wait_for_admission_or_shutdown: Callable[[], Awaitable[bool]] | None = None,
     keep_target_bot: bool = False,
+    conversation_reader: object | None = None,
 ) -> object:
     client = object()
-    bound = config_lifecycle.app_state(api_main.app).external_trigger_runtime
+    bound = get_app_state(api_main.app).external_trigger_runtime
     admission_gate = response_admission_gate or ResponseAdmissionGate()
     runtime_config = config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config
     assert runtime_config is not None
@@ -268,7 +271,7 @@ def _bind_runtime(
     target_bot = SimpleNamespace(
         client=client,
         running=True,
-        conversation_reader=object(),
+        conversation_reader=conversation_reader or object(),
         new_work_admission_fence=partial(
             admitted_response_decision,
             admission_gate,
@@ -665,7 +668,7 @@ def test_oversized_nonce_or_event_id_is_refused_before_replay_claim(
     body, nonce, timestamp = _body(), "n" * 257, str(int(time.time()))
     # The bundled signer refuses long nonces, so sign the canonical payload directly as a hostile client would.
     signature = trigger_api.private_key.sign(
-        canonical_trigger_signing_payload(
+        _canonical_trigger_signing_payload(
             method="POST",
             path="/api/triggers/campground",
             timestamp=timestamp,
@@ -678,7 +681,7 @@ def test_oversized_nonce_or_event_id_is_refused_before_replay_claim(
         timestamp=timestamp,
         nonce=nonce,
         signature=base64.b64encode(signature).decode("ascii"),
-    ).to_mapping()
+    )._to_mapping()
 
     long_nonce = trigger_api.client.post("/api/triggers/campground", content=body, headers=headers)
     long_event_id = _post_signed(trigger_api, body=_body(event_id="e" * 257))
@@ -935,7 +938,7 @@ def test_delivery_snapshot_read_runs_off_event_loop(
 ) -> None:
     """Blocking trigger-store snapshot reads should not run on the event loop."""
     to_thread_calls: list[str] = []
-    real_to_thread = external_triggers_api.asyncio.to_thread
+    real_to_thread = asyncio.to_thread
 
     async def record_to_thread(call: _NamedThreadCall, *args: object, **kwargs: object) -> object:
         to_thread_calls.append(call.__name__)
@@ -944,7 +947,7 @@ def test_delivery_snapshot_read_runs_off_event_loop(
     async def execute_external_trigger(**_kwargs: object) -> str:
         return "$matrix-event"
 
-    monkeypatch.setattr(external_triggers_api.asyncio, "to_thread", record_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", record_to_thread)
     monkeypatch.setattr("mindroom.api.external_triggers.execute_external_trigger", execute_external_trigger)
 
     response = _post_signed(trigger_api)
@@ -1220,6 +1223,55 @@ def test_private_owner_not_joined_blocks_delivery_before_replay_claim(
     assert not (private_trigger_api.runtime_paths.control_state_root / "external_triggers" / "replay").exists()
 
 
+@pytest.mark.parametrize(
+    ("reopen_error", "status_code", "detail"),
+    [
+        (ThreadTagsError("still resolved"), 502, "External trigger delivery failed"),
+        (
+            ThreadTagsPermissionError("insufficient power level"),
+            403,
+            "External trigger cannot reopen resolved thread due to insufficient permissions",
+        ),
+    ],
+    ids=["concurrent-tag-change", "permission-denied"],
+)
+def test_draft_delivery_reopen_failure_releases_replay_claim(
+    trigger_api: TriggerApiContext,
+    monkeypatch: pytest.MonkeyPatch,
+    reopen_error: ThreadTagsError,
+    status_code: int,
+    detail: str,
+) -> None:
+    """A failed reopen posts nothing and the same event can be retried with a fresh nonce."""
+    ExternalTriggerStore(trigger_api.runtime_paths).update_settings(
+        "campground",
+        draft_only=True,
+        actor_user_id=_OWNER,
+        config=Config.model_validate(_config_payload()),
+    )
+    state = MatrixState.load(runtime_paths=trigger_api.runtime_paths)
+    state.add_account("agent_research", "mindroom_research", "fixture", domain="example.org")
+    save_matrix_state(state, trigger_api.runtime_paths)
+    _bind_runtime(conversation_reader=SimpleNamespace(latest_thread_event_id=AsyncMock(return_value="$thread-root")))
+    reopen = AsyncMock(side_effect=[reopen_error, True])
+    send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$draft", content_sent={}))
+    monkeypatch.setattr(trigger_executor, "reopen_thread_if_resolved", reopen)
+    monkeypatch.setattr(trigger_executor, "send_matrix_message", send)
+    body = _body()
+    headers = _sign(trigger_api.private_key, body=body, nonce="draft-retry")
+    url = "/api/triggers/campground"
+
+    failed = trigger_api.client.post(url, content=body, headers=headers)
+    assert (failed.status_code, failed.json()["detail"]) == (status_code, detail)
+    send.assert_not_awaited()
+    assert trigger_api.client.post(url, content=body, headers=headers).status_code == 409
+    retry = _post_signed(trigger_api, body=body, nonce="draft-fresh")
+    assert retry.status_code == 202
+    assert retry.json()["duplicate"] is False
+    assert retry.json()["matrix_event_id"] == "$draft"
+    send.assert_awaited_once()
+
+
 def test_webhook_delivery_records_last_fired_at_only_on_non_duplicate_success(
     trigger_api: TriggerApiContext,
     monkeypatch: pytest.MonkeyPatch,
@@ -1252,7 +1304,7 @@ def test_webhook_delivery_records_last_fired_at_only_on_non_duplicate_success(
     assert first_fired_at is not None
 
     later = first_fired_at + 10
-    monkeypatch.setattr(external_triggers_api.time, "time", lambda: float(later))
+    monkeypatch.setattr(time, "time", lambda: float(later))
     duplicate = trigger_api.client.post(
         "/api/triggers/campground",
         content=body,
@@ -1334,7 +1386,7 @@ def test_heartbeat_monitor_and_signed_deliveries_share_activity(
     monkeypatch.setattr(external_triggers_api, "execute_external_trigger", execute)
 
     store = ExternalTriggerStore(runtime_paths)
-    armed = store.update_heartbeat("campground", heartbeat_interval_seconds=60, actor_user_id=_OWNER, config=config)
+    armed = store.update_settings("campground", heartbeat_interval_seconds=60, actor_user_id=_OWNER, config=config)
     now = armed.updated_at
     clock = SimpleNamespace(time=lambda: now)
     monkeypatch.setattr(external_triggers_api, "time", clock)
@@ -1344,7 +1396,7 @@ def test_heartbeat_monitor_and_signed_deliveries_share_activity(
         api_enabled=True,
         config_provider=lambda: config,
         bots=lambda: {"research": heartbeat_target},
-        memberships=config_lifecycle.app_state(api_main.app).runtime.agent_reply_memberships,
+        memberships=get_app_state(api_main.app).runtime.agent_reply_memberships,
     )
 
     def check(timestamp: int) -> int:
@@ -1425,7 +1477,7 @@ async def test_heartbeat_monitor_preserves_deadline_and_alert_across_restarts(
     config, runtime_paths = config_lifecycle.read_app_committed_runtime_config(api_main.app)
     store = ExternalTriggerStore(runtime_paths)
     interval = 7 * 86400
-    armed = store.update_heartbeat(
+    armed = store.update_settings(
         "campground",
         heartbeat_interval_seconds=interval,
         actor_user_id=_OWNER,
@@ -1445,7 +1497,7 @@ async def test_heartbeat_monitor_preserves_deadline_and_alert_across_restarts(
             api_enabled=api_enabled,
             config_provider=lambda: config,
             bots=lambda: {"research": heartbeat_target},
-            memberships=config_lifecycle.app_state(api_main.app).runtime.agent_reply_memberships,
+            memberships=get_app_state(api_main.app).runtime.agent_reply_memberships,
         )
         await monitor.sync(config)
         try:
@@ -1488,7 +1540,7 @@ async def test_heartbeat_monitor_prunes_callbacks_only_after_expiry(trigger_api:
 @pytest.fixture
 def heartbeat_target(trigger_api: TriggerApiContext, monkeypatch: pytest.MonkeyPatch) -> AgentBot:
     """Give the bound fake bot a thread and live Matrix membership for the trigger owner."""
-    runtime = config_lifecycle.app_state(api_main.app).external_trigger_runtime
+    runtime = get_app_state(api_main.app).external_trigger_runtime
     assert runtime is not None
     bot = runtime.target_bot("research")
     assert bot is not None
@@ -1858,7 +1910,7 @@ def test_trigger_endpoint_requires_live_human_equivalent_membership(
         usernames={"router": "persisted_router", "research": "persisted_research"},
     )
     _bind_runtime()
-    app_state = config_lifecycle.app_state(api_main.app)
+    app_state = get_app_state(api_main.app)
     runtime = app_state.external_trigger_runtime
     assert runtime is not None
     matrix_client = AsyncMock(spec=nio.AsyncClient)

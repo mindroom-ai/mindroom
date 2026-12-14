@@ -12,6 +12,7 @@ import pytest
 
 from mindroom.knowledge import collections, index_reader, registry
 from mindroom.knowledge.availability import KnowledgeAvailability
+from mindroom.knowledge.collection_lifetime import collection_lifetime_lock, read_collection
 from mindroom.knowledge.collections import (
     CollectionSpace,
     candidate_collection_name,
@@ -26,8 +27,8 @@ from mindroom.knowledge.index_metadata import (
     write_json_atomic,
 )
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
-from tests.conftest import runtime_paths_for
 from tests.knowledge_test_support import _config, _FakeEmbedder, publish, seed_collection
+from tests.runtime_fixture_helpers import runtime_paths_for
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -68,12 +69,6 @@ def _published_collection(space: CollectionSpace) -> str:
     assert current is not None
     assert current.collection is not None
     return current.collection
-
-
-def _delete_directly(space: CollectionSpace, name: str) -> None:
-    """Delete one collection the way a refresh's cleanup does, under the exclusive lifetime lock."""
-    with collections.collection_lifetime_lock(space.storage_path, exclusive=True):
-        open_collection(space, name).delete()
 
 
 @pytest.mark.asyncio
@@ -161,7 +156,7 @@ async def test_cleanup_waits_for_selected_reader_and_releases_after_read(
     selected: list[str] = []
     selection_made = Event()
     release = Event()
-    original_read_collection = index_reader.read_collection
+    original_read_collection = read_collection
 
     @contextmanager
     def gated_read_collection(storage_path: Path, settings: IndexingSettings) -> Iterator[str]:
@@ -172,13 +167,17 @@ async def test_cleanup_waits_for_selected_reader_and_releases_after_read(
             yield selection
 
     cleanup_started = Event()
-    original_lock = collections.collection_lifetime_lock
+    original_lock = collection_lifetime_lock
 
     @contextmanager
     def observed_lock(path: Path, *, exclusive: bool) -> Iterator[None]:
         cleanup_started.set()
         with original_lock(path, exclusive=exclusive):
             yield
+
+    def delete_directly() -> None:
+        with observed_lock(space.storage_path, exclusive=True):
+            open_collection(space, original).delete()
 
     monkeypatch.setattr(index_reader, "read_collection", gated_read_collection)
     monkeypatch.setattr(collections, "collection_lifetime_lock", observed_lock)
@@ -188,7 +187,7 @@ async def test_cleanup_waits_for_selected_reader_and_releases_after_read(
         assert await asyncio.to_thread(selection_made.wait, 10)
         assert selected == [original]
         refresh_task = asyncio.create_task(
-            asyncio.to_thread(_delete_directly, space, original)
+            asyncio.to_thread(delete_directly)
             if direct_delete
             else asyncio.to_thread(_publish, space, key, "replacement"),
         )
@@ -250,7 +249,7 @@ async def test_a_lookup_that_read_the_publication_before_a_refresh_still_serves(
     """A refresh between a lookup's publication read and its handle check cannot hide the index."""
     space, key, _reader = publication
     config = _config(tmp_path, bases={"docs": tmp_path / "docs"}, agent_bases=["docs"])
-    real_load = registry.load_publication
+    real_load = load_publication
 
     def load_then_refresh(storage_path: Path) -> object:
         snapshot = real_load(storage_path)

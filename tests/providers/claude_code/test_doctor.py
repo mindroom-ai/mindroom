@@ -121,20 +121,37 @@ def test_doctor_fails_a_model_with_a_wrong_setting_and_goes_on_to_the_next(
     assert "effort must be one of" in capsys.readouterr().out.replace("\n", " ")
 
 
-def test_doctor_reports_a_missing_claude_agent_sdk_and_installs_nothing(
+@pytest.mark.parametrize("install_result", [True, False, None], ids=["installed", "install-failed", "disabled"])
+def test_doctor_handles_a_missing_claude_agent_sdk(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    install_result: bool | None,
 ) -> None:
-    installed: list[object] = []
-    monkeypatch.delenv("MINDROOM_NO_AUTO_INSTALL_TOOLS", raising=False)
-    monkeypatch.setattr(dependencies, "check_deps_installed", lambda _dependencies: False)
-    monkeypatch.setattr(dependencies, "_install_optional_extras", lambda extras: installed.append(extras) or True)
+    installs: list[list[str]] = []
+    if install_result is None:
+        monkeypatch.setenv("MINDROOM_NO_AUTO_INSTALL_TOOLS", "1")
+    else:
+        monkeypatch.delenv("MINDROOM_NO_AUTO_INSTALL_TOOLS", raising=False)
 
-    assert _check(fake_cli(tmp_path, {})) == (0, 1, 0)
+    def install(extras: list[str]) -> bool:
+        installs.append(extras)
+        return install_result is True
 
-    assert installed == []
-    assert "mindroom[claude_agent]" in capsys.readouterr().out.replace("\n", " ")
+    monkeypatch.setattr(dependencies, "check_deps_installed", lambda _: install_result is True and bool(installs))
+    monkeypatch.setattr(dependencies, "_install_optional_extras", install)
+    cli = fake_cli(tmp_path, {})
+
+    assert _check(cli, "default", "opus", "haiku") == ((1, 0, 0) if install_result else (0, 1, 0))
+
+    assert installs == ([] if install_result is None else [["claude_agent"]])
+    output = capsys.readouterr().out
+    if install_result:
+        assert len(cli.events("spawn")) == 1
+    else:
+        assert output.count("Missing dependencies:") == 1
+        assert "mindroom[claude_agent]" in output
+        assert not cli.events("spawn")
 
 
 def test_optional_dependency_check_only_never_enters_the_installer(

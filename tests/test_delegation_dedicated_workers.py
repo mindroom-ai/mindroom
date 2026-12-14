@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
 
-from mindroom.ai_policy import allowed_tags, narrow_ai_policy_scope
+from mindroom.ai_policy import _narrow_ai_policy_scope, allowed_tags
 from mindroom.config.agent import AgentConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
@@ -168,7 +169,7 @@ def test_dedicated_options_are_offered_only_where_they_work(
         & {"dedicated_worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"}
         == offered
     )
-    assert ("dedicated_worker" in (function.description or "")) == bool(offered)
+    assert "dedicated_worker" not in (function.description or "")
 
 
 @pytest.mark.usefixtures("no_idle_cleanup")
@@ -394,7 +395,7 @@ async def test_child_execution_uses_live_caller_and_target_zones(tmp_path: Path)
     with tool_runtime_context(runtime):
         async with child_run_context(child, config=snapshot, runtime_paths=paths):
             assert allowed_tags(None, "chat") == {"local"}
-        with narrow_ai_policy_scope(["remote"], label="outer delegation"):
+        with _narrow_ai_policy_scope(["remote"], label="outer delegation"):
             async with child_run_context(child, config=snapshot, runtime_paths=paths):
                 assert allowed_tags(None, "chat") == set()
         live.agents["leader"].allow_ai_tags = "any"
@@ -472,7 +473,7 @@ async def test_a_direct_child_runs_placed_in_its_own_worker(tmp_path: Path) -> N
             dedicated_worker=True,
         )
 
-    assert direct_failure_text(result).startswith("done")
+    assert "Partial text (not a final answer):\ndone" in json.loads(direct_failure_text(result))["result"]
     [placement] = seen
     assert placement is not None
     assert placement.resource_profile is None

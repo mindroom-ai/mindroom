@@ -4,7 +4,17 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
+
+__all__ = [
+    "compaction_summary_message",
+    "compaction_summary_text",
+    "is_compaction_summary",
+    "is_scope_summary",
+    "mark_summary_follows",
+    "summary_follows",
+]
 
 
 def compaction_summary_message(summary: str, *, run_local: bool) -> Message:

@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["agent_terminals"]
+
 
 def agent_terminals(
     agent_name: str,

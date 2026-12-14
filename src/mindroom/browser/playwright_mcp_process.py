@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from types import FrameType
 
+__all__ = []
+
 _PR_SET_CHILD_SUBREAPER = 36
 
 

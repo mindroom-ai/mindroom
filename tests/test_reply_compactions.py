@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock
 import nio
 import pytest
 
-from mindroom.constants import COMPACTIONS_CONTENT_KEY
 from mindroom.history.reply_compactions import (
     _MAX_REPLY_COMPACTIONS,
     _MAX_REPLY_COMPACTIONS_BYTES,
@@ -26,6 +25,7 @@ from mindroom.history.types import (
     PendingIdleCompaction,
 )
 from mindroom.matrix.large_messages import prepare_large_message
+from mindroom.matrix_content_keys import COMPACTIONS_CONTENT_KEY
 from tests.history_helpers import RecordingCompactionLifecycle
 from tests.test_large_messages import _UploadClient
 

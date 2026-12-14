@@ -16,6 +16,8 @@ from typing import Any, Literal, get_args, get_type_hints
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity, WorkerScope
 
+__all__ = ["TokenSigner", "WorkerClaims"]
+
 _TOKEN_PREFIX = "mrb1"  # noqa: S105
 _TOKEN_VERSION_TAG = b"mindroom-egress-broker-token-v1"
 _MAX_TOKEN_LENGTH = 4096

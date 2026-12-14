@@ -16,7 +16,8 @@ from mindroom import reply_lifecycle as rl
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.event_journal import ApprovalFailure, DeliveryStage, EventClass, EventKind
+from mindroom.event_journal.approval_continuations import ApprovalFailure
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.final_delivery import Failed, FailureCause, TurnProgress
 from mindroom.history.types import HistoryScope
@@ -27,6 +28,7 @@ from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_scope import ReplyRuntime, current_span
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
@@ -34,18 +36,17 @@ from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from mindroom.turn_record import TurnRecord
 from mindroom.user_stop_reconciliation import UserStopReconciler, UserStopReconcilerDeps
 from tests.approval_continuation_helpers import claim_continuation, dispatch_approval
-from tests.conftest import (
+from tests.reply_span_helpers import reply_span, response_span, seed_finished_reply
+from tests.reply_turn_helpers import runner_for
+from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target, streamed_answer
+from tests.support.approvals import handle_card_response_for_test, initialize_approval_store_for_test
+from tests.support.turn_deps import (
     finish_edit_regenerations,
-    handle_card_response_for_test,
-    initialize_approval_store_for_test,
-    patch_response_runner_module,
     replace_response_runner_deps,
     unwrap_extracted_collaborator,
     update_turn_owner_deps,
 )
-from tests.reply_span_helpers import reply_span, response_span, seed_finished_reply
-from tests.reply_turn_helpers import runner_for
-from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target, streamed_answer
+from tests.support.turn_mocks import patch_response_runner_module
 from tests.test_response_runner_focused import _admit_approval_source
 from tests.test_turn_store import _store
 
@@ -57,7 +58,9 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.delivery_gateway import DeliveryGateway
-    from mindroom.event_journal import ApprovalContinuation, EventJournalStore, MatrixDelivery, PrincipalStore
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.response_runner import ResponseRunner
     from mindroom.turn_store import TurnStore
     from mindroom.turns.ingress import TurnIngress
@@ -444,7 +447,7 @@ class TestEditApprovalOwnership:
         failing = await case.principal.approvals.approval_continuation(case.approval.approval_id)
         assert failing is not None
         assert failing.state == "failing"
-        assert failing.failure == ApprovalFailure(ApprovalFailureKind.USER_STOP)
+        assert failing.failure == ApprovalFailure(ApprovalFailureKind.SUPERSEDED_BY_EDIT)
         # The regeneration waits for the approval's settlement, which the Stop woke.
         assert await case.principal.is_pending("$newer-edit")
         assert ("$newer-edit",) not in retried
@@ -619,7 +622,6 @@ async def test_failed_pause_handoff_keeps_the_regenerated_answer(
         ):
             await runner.locked.run_and_settle_locked_response(
                 request,
-                target=request.response_envelope.target,
                 lifecycle=lifecycle,
                 progress=progress,
                 response_function=AsyncMock(),

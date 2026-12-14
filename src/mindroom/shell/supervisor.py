@@ -38,6 +38,20 @@ from mindroom.shell.runner import SUPERVISOR_MAX_LINE_BYTES, ShellRunResult, run
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
+__all__ = [
+    "SHELL_SUPERVISOR_SOCKET_ENV",
+    "ShellSupervisorStartupError",
+    "background_script_supervision_supported",
+    "bind_shell_dispatch_context",
+    "check_command_via_supervisor",
+    "current_shell_dispatch_context",
+    "ensure_shell_supervisor",
+    "kill_command_via_supervisor",
+    "kill_shell_supervisor_namespace",
+    "run_command_via_supervisor",
+    "spawn_background_via_supervisor",
+]
+
 logger = get_logger(__name__)
 
 SHELL_SUPERVISOR_SOCKET_ENV = "MINDROOM_SANDBOX_SHELL_SUPERVISOR_SOCKET"

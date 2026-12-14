@@ -11,9 +11,11 @@ from mindroom.tool_system.worker_routing import private_instance_scope_root_path
 if TYPE_CHECKING:
     from pathlib import Path
 
+__all__ = ["private_scope_alias_paths"]
+
 
 def private_scope_alias_paths(base_storage_path: Path, worker_key: str) -> tuple[Path, ...]:
-    """Return verified additional mount paths for an owned canonical scope."""
+    """Return additional workspace mounts only for scopes with a primary tracking owner."""
     canonical = private_instance_scope_root_path(base_storage_path, worker_key)
     if load_private_instance_identity(base_storage_path, canonical) is None:
         return ()

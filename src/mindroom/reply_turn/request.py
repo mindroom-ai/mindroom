@@ -3,20 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 from contextlib import asynccontextmanager, nullcontext, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
-from mindroom.constants import ATTACHMENT_IDS_KEY, MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.constants import ATTACHMENT_IDS_KEY
 from mindroom.matrix.typing import typing_indicator
 from mindroom.mid_turn import MidTurnMode
-from mindroom.owner_run_options import OwnerRun, OwnerRunOption
+from mindroom.owner_run_options import OwnerRun, owner_run_invocation
 from mindroom.response_sources import ResponseSources
 from mindroom.turn_record import SourceDisposition
 
@@ -33,17 +30,27 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactRecord, SideName
     from mindroom.dispatch_source import ScheduledHistoryBudget
-    from mindroom.hooks import EnrichmentItem, MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.media_inputs import MediaInputs
     from mindroom.participation import ParticipationGate
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_payload_preparation import ResponsePayloadPreparation
-    from mindroom.skill_learning.capture import SkillReviewCapture
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_store import SourcePreparation
+
+__all__ = [
+    "PreparedResponseRuntime",
+    "ResponseRequest",
+    "correlation_id_for_request",
+    "merge_response_extra_content",
+    "reply_authorization_entity_names",
+    "requester_remains_authorized",
+    "response_typing_indicator",
+]
 
 
 def merge_response_extra_content(
@@ -99,7 +106,9 @@ class ResponseRequest:
     sources: ResponseSources
     participation: ParticipationConfig | None = None
     disposition: SourceDisposition | None = None
-    owner_run_fulfilled: bool = False
+    mention_names: tuple[str, ...] = ()
+    goal_open: bool = False
+    recovered_owner_run: OwnerRun | None = None
     # Runs once ``participation`` approves this reply, before it shows anything.
     on_participation_approved: Callable[[], Awaitable[None]] | None = None
     member_display_names: Mapping[str, str] = field(default_factory=dict)
@@ -122,6 +131,7 @@ class ResponseRequest:
     # The turn's own ID, which its hooks and tool calls carry; unlike the correlation ID, no other turn shares it.
     turn_id: str = field(default_factory=lambda: uuid4().hex)
     matrix_run_metadata: Mapping[str, Any] | None = None
+    recovered_model_calls: int = 0
     participating_agent_names: tuple[str, ...] = ()
     transient_enrichment_items: tuple[EnrichmentItem, ...] = ()
     system_enrichment_items: tuple[EnrichmentItem, ...] = ()
@@ -131,13 +141,19 @@ class ResponseRequest:
     # The person's messages a route names, which the prompt holds: the thread's copy of each is no history beside it.
     prompt_source_event_ids: tuple[str, ...] = ()
     scheduled_model: str | None = None
+    # Audit attribution for a silent wake or an eligible visible automation's no-report answer.
+    silent_schedule: dict[str, str] | None = None
     payload_preparation: ResponsePayloadPreparation | None = None
+    # A threaded question supplies history even if the selection's reply is delivered at room level.
+    selection_thread_id: str | None = None
     current_timestamp_ms: float | None = None
     current_prompt_is_structured: bool = False
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO
     # Override which events show that this response waits, without changing which sources it owns.
     visible_event_ids: tuple[str, ...] | None = None
-    # Runs once the response holds its conversation's lock, so its dispatcher knows the turn left the lane.
+    # Room-scope dispatch can leave the batching lane once the runner acquires or queues on the thread lock.
+    on_lifecycle_reserved: Callable[[], None] | None = None
+    # A lane that plans turns in one conversation waits until the response holds the lock and passes authorization.
     on_lifecycle_lock_acquired: Callable[[], None] | None = None
     # This turn's own queued-human notices, held across pre-lock dispatch until the conversation lock is acquired
     # (or released on early failure/cancellation before lock acquisition).
@@ -170,8 +186,12 @@ class ResponseRequest:
 
     @property
     def requires_model_loop(self) -> bool:
-        """A saved workflow cannot answer this reply, even after its obligation is fulfilled."""
-        return self.disposition is SourceDisposition.GOAL
+        """Whether this reply must use the model loop rather than a saved workflow."""
+        return (
+            self.owner_run is not None
+            or self.disposition in {SourceDisposition.GOAL, SourceDisposition.GOAL_RESUME}
+            or self.response_envelope.origin.restrictions.no_tools
+        )
 
     @property
     def can_refresh_route(self) -> bool:
@@ -179,16 +199,20 @@ class ResponseRequest:
         return self.payload_preparation is not None and bool(self.prompt_source_event_ids)
 
     @property
+    def owner_run_invocation(self) -> str:
+        """Name the exact turn that may start or recover an owner run."""
+        sources = self.sources
+        if self.edit_regeneration and self.disposition is SourceDisposition.GOAL:
+            # An edit has its own pending event, but revises the original delivery's objective.
+            sources = replace(sources, pending_event_ids=sources.logical_source_event_ids)
+        return owner_run_invocation(sources.delivery_id, self.matrix_run_metadata)
+
+    @property
     def owner_run(self) -> OwnerRun | None:
-        """Start a new obligation for the selected authored revision or reuse this invocation's fulfillment."""
-        if not self.requires_model_loop:
-            return None
-        invocation = self.sources.delivery_id
-        if revisions := (self.matrix_run_metadata or {}).get(MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY):
-            # A routed edit can change the task without changing the reply's delivery identity.
-            digest = hashlib.sha256(json.dumps(revisions, sort_keys=True).encode()).hexdigest()
-            invocation = f"{invocation}:{digest}"
-        return OwnerRun(OwnerRunOption.GOAL, invocation, self.owner_run_fulfilled)
+        """Return the authorized projection only when it matches this invocation."""
+        if self.recovered_owner_run is not None and self.recovered_owner_run.invocation == self.owner_run_invocation:
+            return self.recovered_owner_run
+        return None
 
     @property
     def room_id(self) -> str:
@@ -216,8 +240,13 @@ class ResponseRequest:
 
     @property
     def quiet(self) -> bool:
-        """Return whether the turn shows no placeholder, stream, or typing: a silent schedule's or a contact turn's."""
-        return self.response_envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND or self.contact is not None
+        """Return whether the turn shows no placeholder, stream, or typing: a silent wake or a contact turn."""
+        return self.response_envelope.origin.silent or self.contact is not None
+
+    @property
+    def collect_reply(self) -> bool:
+        """Hold reply publication until the final answer, without changing typing or tool policy."""
+        return self.quiet or self.silent_schedule is not None
 
 
 def correlation_id_for_request(request: ResponseRequest) -> str:
@@ -256,10 +285,9 @@ async def response_typing_indicator(
     """Expose typing only for a response whose progress may be visible, which a quiet one's never is.
 
     A contact turn, quiet as it is, sends ``contact_receipt`` instead, once its participation lets it become visible,
-    unless it runs a silent schedule, whose hidden trigger nobody waits on.
+    unless it runs from a silent wake, whose hidden trigger nobody waits on.
     """
-    silent_schedule = request.response_envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND
-    if silent_schedule or (request.quiet and contact_receipt is None):
+    if request.response_envelope.origin.silent or (request.quiet and contact_receipt is None):
         yield
         return
 
@@ -318,6 +346,5 @@ class PreparedResponseRuntime:
     tool_context: ToolRuntimeContext
     participation: ParticipationGate | None = None
     budget_fallback_from: str | None = None
-    skill_review_capture: SkillReviewCapture | None = None
     planned_agent_mode: AgentMode | None = None
     routing_metadata: dict[str, Any] | None = None

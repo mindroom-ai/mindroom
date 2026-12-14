@@ -14,6 +14,18 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Coroutine
     from contextvars import Context
 
+__all__ = [
+    "SupervisedLoop",
+    "create_background_task",
+    "drain_tasks",
+    "retry_delay_seconds",
+    "run_blocking_or_compensate",
+    "run_blocking_until_complete",
+    "run_coroutine_until_complete",
+    "wait_for_background_tasks",
+    "wait_for_future_until_complete",
+]
+
 logger = get_logger(__name__)
 _MAX_BACKGROUND_TASK_CANCEL_ROUNDS = 3
 _BACKGROUND_TASK_CANCEL_ROUND_TIMEOUT_SECONDS = 0.1
@@ -183,7 +195,6 @@ class SupervisedLoop:
 def create_background_task(
     coro: Coroutine[Any, Any, Any],
     name: str | None = None,
-    error_handler: Callable[[Exception], None] | None = None,
     *,
     owner: object | None = None,
     log_exceptions: bool = True,
@@ -194,7 +205,6 @@ def create_background_task(
     Args:
         coro: The coroutine to run in the background
         name: Optional name for the task (for logging)
-        error_handler: Optional error handler function
         owner: Optional logical owner used for scoped shutdown waits
         log_exceptions: Whether unhandled task exceptions should be logged automatically
         context: Execution context for the task and its completion callback. ``None``
@@ -227,11 +237,6 @@ def create_background_task(
             task_name = task.get_name()
             if log_exceptions:
                 logger.exception("Background task failed", task_name=task_name, error=str(e))
-            if error_handler:
-                try:
-                    error_handler(e)
-                except Exception as handler_error:
-                    logger.exception("Error handler for task failed", task_name=task_name, error=str(handler_error))
 
     # Otherwise the callback captures the creator's context, which a detached task would keep until it finishes.
     task.add_done_callback(_task_done_callback, context=context)

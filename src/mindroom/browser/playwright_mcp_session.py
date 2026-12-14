@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
     from mcp.types import CallToolResult, Tool
 
+__all__ = ["PlaywrightMCPSession"]
+
 logger = logging.getLogger(__name__)
 
 

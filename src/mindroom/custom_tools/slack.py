@@ -63,6 +63,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["SlackTools"]
+
 _TOOL_NAME = "slack"
 _WRITE_FUNCTIONS = frozenset({"slack_send", "slack_manage"})
 _MAX_LIMIT = 100

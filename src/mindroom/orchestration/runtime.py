@@ -17,8 +17,6 @@ import httpx
 from mindroom import constants
 from mindroom.background_tasks import retry_delay_seconds
 from mindroom.cancellation import (
-    SYNC_RESTART_CANCEL_MSG,
-    USER_STOP_CANCEL_MSG,
     CancelSource,
     classify_cancel_source,
     current_task_is_process_shutdown,
@@ -83,23 +81,15 @@ def _stalled_restart_jitter_seconds() -> float:
 __all__ = [
     "STARTUP_RETRY_INITIAL_DELAY_SECONDS",
     "STARTUP_RETRY_MAX_DELAY_SECONDS",
-    "SYNC_RESTART_CANCEL_MSG",
-    "USER_STOP_CANCEL_MSG",
-    "CancelSource",
     "cancel_logged_task",
     "cancel_task",
-    "classify_cancel_source",
     "create_logged_task",
-    "current_task_is_process_shutdown",
     "is_permanent_startup_error",
-    "is_sync_restart_cancel",
     "log_cancelled_response",
-    "log_cancelled_response_source",
     "log_startup_phase_finished",
     "log_startup_phase_started",
     "matrix_ingestion_grace_seconds",
     "matrix_sync_startup_timeout_seconds",
-    "request_task_cancel",
     "run_shutdown_step",
     "run_with_retry",
     "sync_forever_with_restart",
@@ -107,7 +97,7 @@ __all__ = [
 ]
 
 
-def is_sync_restart_cancel(exc: asyncio.CancelledError) -> bool:
+def _is_sync_restart_cancel(exc: asyncio.CancelledError) -> bool:
     """Return whether one cancellation was caused by a sync restart."""
     return classify_cancel_source(exc) == "sync_restart"
 
@@ -126,7 +116,7 @@ def log_cancelled_response(
         process_shutdown = current_task_is_process_shutdown()
     except RuntimeError:
         process_shutdown = False
-    log_cancelled_response_source(
+    _log_cancelled_response_source(
         logger,
         cancel_source=classify_cancel_source(exc),
         message_id=message_id,
@@ -137,7 +127,7 @@ def log_cancelled_response(
     )
 
 
-def log_cancelled_response_source(
+def _log_cancelled_response_source(
     logger: structlog.stdlib.BoundLogger,
     *,
     cancel_source: CancelSource,
@@ -211,14 +201,13 @@ def is_permanent_startup_error(exc: Exception) -> bool:
 async def cancel_task(
     task: asyncio.Task | None,
     *,
-    suppress_exceptions: tuple[type[BaseException], ...] = (asyncio.CancelledError,),
     shutdown_intent: RuntimeShutdownIntent = GENERIC_SHUTDOWN,
 ) -> None:
     """Cancel a detached task and wait for it to finish."""
     if task is None:
         return
     request_task_cancel(task, cancel_source=shutdown_intent.cancel_source)
-    with suppress(*suppress_exceptions):
+    with suppress(asyncio.CancelledError):
         await task
 
 
@@ -446,7 +435,7 @@ async def _run_sync_iteration(bot: AgentBot, *, attempt: int) -> _SyncIterationO
             outcome = _SyncIterationOutcome(restart_reason_category="unexpected_sync_return")
     except asyncio.CancelledError as exc:
         logger.info("sync_task_cancelled", agent=bot.agent_name)
-        if is_sync_restart_cancel(exc):
+        if _is_sync_restart_cancel(exc):
             # A replacement runtime is taking over, so its predecessor's responses
             # must carry sync-restart provenance into the drain below.
             outcome = _SyncIterationOutcome(shutdown_intent=SYNC_RESTART_SHUTDOWN)

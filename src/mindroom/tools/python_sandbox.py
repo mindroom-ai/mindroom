@@ -10,6 +10,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.python_sandbox import PythonSandboxTools
 
+__all__ = ["python_sandbox_tools"]
+
 
 @register_tool_with_metadata(
     name="python_sandbox",

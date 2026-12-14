@@ -193,6 +193,9 @@ def test_release_workflow_publishes_signed_desktop_helper_tarball_and_sha256() -
         raise AssertionError(msg)
 
     build_pos = _locate("NOTARIZE=1 macos/build-macos-app.sh --dmg")
+    helper_path = "dist/macos/MindRoom.app/Contents/Helpers/MindRoom Desktop Helper.app"
+    verify_pos = _locate(f'macos/verify-desktop-helper.sh "{helper_path}"')
+    validate_pos = _locate(f'xcrun stapler validate "{helper_path}"')
     tar_command = (
         "tar -C dist/macos/MindRoom.app/Contents/Helpers "
         '-czf dist/macos/MindRoom-Desktop-Helper-arm64.tar.gz "MindRoom Desktop Helper.app"'
@@ -206,13 +209,34 @@ def test_release_workflow_publishes_signed_desktop_helper_tarball_and_sha256() -
     checksum_pos = _locate(checksum_command)
     upload_pos = _locate("gh release upload")
 
-    assert build_pos[:2] < tar_pos[:2] < checksum_pos[:2] < upload_pos[:2]
+    assert build_pos[:2] < verify_pos[:2] < validate_pos[:2] < tar_pos[:2] < checksum_pos[:2] < upload_pos[:2]
 
     upload_tokens = shlex.split(upload_pos[2].replace("\\\n", " "))
     assert "dist/macos/MindRoom.dmg" in upload_tokens
     assert "dist/macos/MindRoom.zip" in upload_tokens
     assert "dist/macos/MindRoom-Desktop-Helper-arm64.tar.gz" in upload_tokens
     assert "dist/macos/MindRoom-Desktop-Helper-arm64.tar.gz.sha256" in upload_tokens
+
+
+def test_dmg_notarization_staples_nested_helper_before_parent_app() -> None:
+    """Staple and validate all release artifacts and verify the modified signed app."""
+    script = Path(__file__).resolve().parents[1] / "macos" / "build-macos-app.sh"
+    source = script.read_text(encoding="utf-8")
+    notarize = source.split("\nnotarize_dmg() {\n", 1)[1].split("\n}", 1)[0]
+    commands = [
+        'local helper_path="$3"',
+        'xcrun notarytool submit "$dmg_path"',
+        'xcrun stapler staple "$helper_path"',
+        'xcrun stapler validate "$helper_path"',
+        'xcrun stapler staple "$app_path"',
+        'xcrun stapler validate "$app_path"',
+        'codesign --verify --deep --strict "$app_path"',
+        'xcrun stapler staple "$dmg_path"',
+        'xcrun stapler validate "$dmg_path"',
+    ]
+    positions = [notarize.index(command) for command in commands]
+    assert positions == sorted(positions)
+    assert 'notarize_dmg "$DMG_PATH" "$APP_DIR" "$HELPER_APP"' in source
 
 
 def test_macos_app_resources_declare_apple_events_entitlement_and_usage_description() -> None:

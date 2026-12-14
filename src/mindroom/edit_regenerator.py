@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.coalescing.batch import coalesced_prompt, tagged_coalesced_prompt
 from mindroom.entity_resolution import persisted_bot_user_ids
-from mindroom.hooks import hook_ingress_policy
+from mindroom.hooks.ingress import hook_ingress_policy
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import extract_visible_edit_body, latest_visible_sources
 from mindroom.matrix.member_display_names import room_member_display_names
@@ -34,8 +34,8 @@ if TYPE_CHECKING:
     from mindroom.coalescing.batch import TimestampFormatter
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver, MessageContext
-    from mindroom.event_journal import PrincipalStore
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.event_journal.store import PrincipalStore
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.hooks.ingress import IngressHookRunner
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.event_info import EventInfo
@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from mindroom.turn_store import TurnStore
     from mindroom.turns.facts import IngressFacts
 
+__all__ = ["EditRegenerator", "EditRegeneratorDeps"]
 
 logger = get_logger(__name__)
 
@@ -260,6 +261,7 @@ class EditRegenerator:
             _EditedSource(original_event_id, revision, reply.event_id, edited_content, live_sources),
             prompt,
             structured=structured,
+            mention_names=facts.mention_names,
         )
         self._regenerate(request)
         return True
@@ -333,6 +335,7 @@ class EditRegenerator:
         prompt: str,
         *,
         structured: bool,
+        mention_names: tuple[str, ...],
     ) -> ResponseRequest:
         requester_id = envelope.requester_id
         revision = edited.revision
@@ -369,8 +372,10 @@ class EditRegenerator:
                 membership_index=self.deps.runtime.agent_reply_memberships,
             ),
             thread_history=context.thread_history,
+            requires_model_history_refresh=context.requires_model_history_refresh,
             member_display_names=room_member_display_names(room),
             prompt=prompt,
+            mention_names=mention_names,
             disposition=record.disposition_for(edited.live_source_event_ids),
             response_envelope=envelope,
             sources=ResponseSources(

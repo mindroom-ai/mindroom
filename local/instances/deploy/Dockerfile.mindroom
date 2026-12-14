@@ -14,11 +14,6 @@ RUN node node_modules/playwright/cli.js install chromium --no-shell \
 COPY src/mindroom/worker_computer/browser_guard.cjs ./browser_guard.cjs
 COPY src/mindroom/worker_computer/browser_mcp_config.json ./browser_mcp_config.json
 
-# SQLite library the final stage links instead of Debian's (see build-sqlite.sh)
-FROM mirror.gcr.io/library/python:3.13-slim AS sqlite
-COPY local/instances/deploy/build-sqlite.sh /tmp/build-sqlite.sh
-RUN sh /tmp/build-sqlite.sh
-
 # Builder stage with uv for dependencies
 FROM mirror.gcr.io/library/python:3.13-slim AS builder
 # Copy uv from the uv image
@@ -36,9 +31,10 @@ ENV UV_COMPILE_BYTECODE=1
 # Copy project files
 COPY pyproject.toml uv.lock README.md hatch_build.py /app/
 
-# Install dependencies
+# Keep the sentence_transformers extra runtime-only so the full image doesn't
+# pull torch and CUDA wheels into the smoke-stack build.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-install-project --no-dev
+    uv sync --locked --no-install-project --no-dev --all-extras --no-extra sentence_transformers
 
 # Copy source code
 COPY src /app/src
@@ -52,8 +48,6 @@ COPY assets/logo/logo-mark-animated.svgz /app/assets/logo/logo-mark-animated.svg
 # `/app/frontend/dist` without carrying Bun into the runtime stage.
 ENV MINDROOM_BUILD_FRONTEND=1
 ENV PUPPETEER_SKIP_DOWNLOAD=true
-# Keep the sentence_transformers extra runtime-only so the full image doesn't
-# pull torch and CUDA wheels into the smoke-stack build.
 # Set pretend version for setuptools-scm (no .git in container)
 ARG VERSION=0.0.0
 ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
@@ -66,13 +60,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # Final production stage
 FROM mirror.gcr.io/library/python:3.13-slim AS final
-# Copy uv for runtime
-COPY --from=uv /uv /uvx /bin/
-
-# Set version for setuptools-scm at runtime (no .git in container)
-ARG VERSION=0.0.0
-ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
-
 WORKDIR /app
 
 # Install runtime dependencies:
@@ -90,9 +77,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends bash bubblewrap
     && printf 'set-option -g exit-empty off\n' > /etc/tmux.conf \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Debian's SQLite deletes files that journals planted beside a database name; 3.53.3 and later do not.
-COPY --from=sqlite /sqlite/ /
-RUN ldconfig && python3 -c "import sqlite3; assert sqlite3.sqlite_version_info >= (3, 53, 3), sqlite3.sqlite_version"
+# Copy uv for runtime after apt so uv updates don't invalidate the package layer.
+COPY --from=uv /uv /uvx /bin/
 
 # Root-owned MCP package and init hook stay outside agent-writable workspaces.
 COPY --from=browser-mcp /opt/mindroom-browser-mcp /opt/mindroom-browser-mcp
@@ -113,6 +99,10 @@ COPY --chown=1000:1000 scripts /app/scripts/
 RUN chmod +x /app/run-sandbox-runner.sh \
     && mkdir -p /app/logs /app/mindroom_data /app/.cache/uv \
     && chown 1000:1000 /app /app/logs /app/mindroom_data /app/.cache /app/.cache/uv
+
+# Set version for setuptools-scm at runtime without invalidating earlier layers.
+ARG VERSION=0.0.0
+ENV SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION}
 
 # Set environment variable to indicate Docker mode
 ENV DOCKER_CONTAINER=1

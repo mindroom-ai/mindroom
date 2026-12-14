@@ -18,7 +18,7 @@ from typer.testing import CliRunner
 from mindroom import debug_report as debug_report_module
 from mindroom.cli.debug_report import _resolve_sources
 from mindroom.cli.main import app
-from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths
 from mindroom.debug_report import (
     DebugReportSources,
     _postgres_query,
@@ -30,7 +30,7 @@ from mindroom.debug_report import (
     build_debug_report,
     collect_ids,
 )
-from mindroom.event_journal.opening import event_journal_sqlite_path
+from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.event_journal.schema import POSTGRES_DIALECT, SQLITE_DIALECT, schema_statements
 from mindroom.history.session_context import _team_scope_state_root
 from mindroom.history.types import HistoryScope
@@ -39,21 +39,28 @@ from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.providers.pipeline import request_log as request_log_stage
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage import summary_rows
-from mindroom.session_storage.agent_storage import create_agent_state_storage, prepare_conversation_database
-from mindroom.session_storage.legacy_agno3_conversion import BACKUP_SUFFIX
+from mindroom.session_storage.agent_storage import (
+    create_agent_state_storage,
+    prepare_conversation_database,
+    state_store_key,
+)
+from mindroom.session_storage.legacy_agno3_conversion import _BACKUP_SUFFIX
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
+from mindroom.storage_format import CURRENT_STORAGE_FORMAT_VERSION
 from mindroom.tool_system import tool_calls
 from mindroom.tool_system.worker_routing import (
-    agent_state_root_path,
+    agent_scope_root_path,
     agent_workspace_root_path,
     private_instance_scope_root_path,
 )
 from mindroom.usage.storage import SYSTEM_USAGE_STORAGE_NAME
-from tests.conftest import postgres_journal_schema_url, seed_session, test_runtime_paths
 from tests.history_helpers import store_fold
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.session_storage.agno_layout import recorded_owner
 from tests.session_storage.goldens import golden_stores
+from tests.support.postgres import postgres_journal_schema_url
+from tests.support.sessions import seed_session
 
 if sys.version_info >= (3, 14):
     from compression import zstd
@@ -62,7 +69,9 @@ else:
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
-    from typing import TextIO
+    from typing import Any, TextIO
+
+    from mindroom.config.database import ResolvedStoreDatabase
 
 ROOM = "!room:example.com"
 
@@ -134,7 +143,6 @@ _OUTBOX_INSERT = (
 
 def test_runtime_names_and_paths_copied_by_the_reader_match_the_runtime(tmp_path: Path) -> None:
     """The reader stays stdlib-only, so its copies of runtime names and file layouts are pinned to the originals."""
-    assert debug_report_module._AI_RUN_KEY == AI_RUN_METADATA_KEY
     assert collect_ids(None, room_id=ROOM, thread_id="$root").session_ids == {create_session_id(ROOM, "$root")}
     assert collect_ids(None, room_id=ROOM).session_ids == {create_session_id(ROOM, None)}
     assert debug_report_module._TOOL_CALL_ROTATIONS == tool_calls._TOOL_CALL_LOG_BACKUPS
@@ -147,7 +155,7 @@ def test_runtime_names_and_paths_copied_by_the_reader_match_the_runtime(tmp_path
     sources = _resolve_sources(runtime_paths)
     assert sources.llm_request_log_dir == runtime_paths.storage_root / "logs" / "llm_requests"
 
-    tool_call_log = tool_calls._tool_call_log_path(runtime_paths)
+    tool_call_log = tool_calls._tool_call_log_path(runtime_paths.storage_root)
     request_log = request_log_stage._daily_log_path(None, runtime_paths.storage_root, datetime.now().astimezone())
     for log in (tool_call_log, request_log):
         log.parent.mkdir(parents=True)
@@ -156,7 +164,7 @@ def test_runtime_names_and_paths_copied_by_the_reader_match_the_runtime(tmp_path
     assert document["sources"]["tool_calls"]["paths"] == [str(tool_call_log)]
     assert document["sources"]["llm_requests"]["paths"] == [str(request_log)]
     # No journal exists yet, so the missing source names where the reader looked.
-    assert document["sources"]["turns"]["paths"] == [str(event_journal_sqlite_path(runtime_paths.storage_root))]
+    assert document["sources"]["turns"]["paths"] == [str(_event_journal_sqlite_path(runtime_paths.storage_root))]
 
 
 def _seed_turn(db: sqlite3.Connection, source: str, *, aliases: Sequence[str] = ()) -> None:
@@ -338,15 +346,19 @@ def _seed_runs(state_root: Path, session_id: str, runs: Sequence[tuple[str, int]
 
 
 def _seed_general_runs(storage_root: Path) -> None:
-    _seed_runs(storage_root / "agents" / "general", f"{ROOM}:$root", [("run-1", 1_723_837_600)])
-    _seed_runs(storage_root / "agents" / "general", "!other:example.com", [("run-other", 1_723_837_600)])
+    _seed_runs(storage_root / "agent_state" / "agents" / "general", f"{ROOM}:$root", [("run-1", 1_723_837_600)])
+    _seed_runs(
+        storage_root / "agent_state" / "agents" / "general",
+        "!other:example.com",
+        [("run-other", 1_723_837_600)],
+    )
 
 
 def test_read_runs_matches_session_and_decodes_its_rows(tmp_path: Path) -> None:
     """Runs match by session id, and each run row comes with its message and tool rows, JSON columns as nested objects."""
     _seed_general_runs(tmp_path)
     ids = collect_ids(None, room_id=ROOM, thread_id="$root")
-    result = _read_runs(tmp_path, ids)
+    result = _read_runs(tmp_path, ids, agent_root=tmp_path / "agent_state")
     assert result.status == "ok"
     [item] = result.items
     assert item["run_id"] == "run-1"
@@ -362,11 +374,15 @@ def test_read_runs_matches_session_and_decodes_its_rows(tmp_path: Path) -> None:
 def test_read_runs_names_the_fold_that_took_a_message(tmp_path: Path) -> None:
     """A message a mid-turn fold took follows the run's stored messages and names that fold's summary row."""
     _seed_general_runs(tmp_path)
-    storage = create_agent_state_storage("general", tmp_path / "agents" / "general")
+    storage = create_agent_state_storage("general", tmp_path / "agent_state" / "agents" / "general")
     scope = HistoryScope(kind="agent", scope_id="general")
     fold_id = store_fold(storage, f"{ROOM}:$root", scope, "run-1", tool_call_ids=["call-1"])
 
-    result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM, thread_id="$root"))
+    result = _read_runs(
+        tmp_path,
+        collect_ids(None, room_id=ROOM, thread_id="$root"),
+        agent_root=tmp_path / "agent_state",
+    )
 
     [item] = result.items
     assert [(message["folded_by"], message["data"].get("tool_call_id")) for message in item["messages"]] == [
@@ -375,9 +391,22 @@ def test_read_runs_names_the_fold_that_took_a_message(tmp_path: Path) -> None:
     ]
 
 
-def test_read_runs_lists_a_folds_messages_in_its_order_when_some_were_stored(tmp_path: Path) -> None:
+def test_read_runs_lists_a_folds_messages_in_its_order_when_some_were_stored(
+    tmp_path: Path,
+    conversation_database: ResolvedStoreDatabase,
+) -> None:
     """A fold that takes messages the run already stored, beside ones it did not, lists them in the fold's order."""
-    storage = create_agent_state_storage("general", tmp_path / "agents" / "general")
+    state_root = tmp_path / "agent_state" / "agents" / "general"
+    scope = HistoryScope(kind="agent", scope_id="general")
+    storage = (
+        ConversationStore.from_database(
+            state_root / "sessions" / "general.db",
+            conversation_database,
+            state_store_key("general", scope),
+        )
+        if conversation_database.backend == "postgres"
+        else create_agent_state_storage("general", state_root)
+    )
     session = ConversationSession(kind="agent", session_id=f"{ROOM}:$root", owner_id="general")
     stored = [Message(role="user", content=f"m{index}", id=f"m{index}") for index in range(1, 6)]
     run = RunRecord(
@@ -394,16 +423,16 @@ def test_read_runs_lists_a_folds_messages_in_its_order_when_some_were_stored(tmp
     fold_id = summary_rows.append_summary(
         storage,
         session_id=session.session_id,
-        scope_key=HistoryScope(kind="agent", scope_id="general").key,
-        based_on=None,
-        covered=[],
+        scope_key=scope.key,
+        proof=summary_rows.StoredPrefixProof(based_on=None, covered=()),
         summary="S",
         fold=summary_rows.Fold(run=run, messages=folded, member_run_ids=frozenset()),
     )
 
-    result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM, thread_id="$root"))
+    sources = dataclasses.replace(_sources(tmp_path), session_storage=conversation_database)
+    result = build_debug_report(sources, collect_ids(None, room_id=ROOM, thread_id="$root"), generated_at="now")
 
-    [item] = result.items
+    [item] = result["sources"]["runs"]["items"]
     assert [(message["folded_by"], message["data"]["content"]) for message in item["messages"]] == [
         (None, "m1"),
         (None, "m2"),
@@ -418,13 +447,17 @@ def test_read_runs_lists_a_folds_messages_in_its_order_when_some_were_stored(tmp
 def test_read_runs_reads_converted_goldens_and_names_unconverted_databases(tmp_path: Path) -> None:
     """A database from before storage v2 is an error until it is converted; then its runs read, its backup never."""
     goldens = [store for store in golden_stores() if store.db_path.startswith(("agents/", "teams/"))]
-    databases = [store.restore(tmp_path) for store in goldens]
+    assert any(store.db_path.startswith("agents/") and store.sessions for store in goldens)
+    databases = [
+        store.restore(tmp_path / "agent_state" if store.db_path.startswith("agents/") else tmp_path)
+        for store in goldens
+    ]
     ids = dataclasses.replace(
         collect_ids(None, event_ids=["$x"]),
         session_ids=frozenset(session_id for store in goldens for session_id in store.sessions),
     )
 
-    unconverted = _read_runs(tmp_path, ids)
+    unconverted = _read_runs(tmp_path, ids, agent_root=tmp_path / "agent_state")
 
     assert unconverted.status == "error"
     assert unconverted.error is not None
@@ -432,8 +465,8 @@ def test_read_runs_reads_converted_goldens_and_names_unconverted_databases(tmp_p
 
     for store, database in zip(goldens, databases, strict=True):
         prepare_conversation_database(database, store.names, recorded_owner(database))
-        assert database.with_name(f"{database.name}{BACKUP_SUFFIX}").is_file()
-    converted = _read_runs(tmp_path, ids)
+        assert database.with_name(f"{database.name}{_BACKUP_SUFFIX}").is_file()
+    converted = _read_runs(tmp_path, ids, agent_root=tmp_path / "agent_state")
 
     assert converted.status == "ok"
     assert converted.error is None
@@ -443,6 +476,8 @@ def test_read_runs_reads_converted_goldens_and_names_unconverted_databases(tmp_p
         for session_id in store.sessions:
             reported = {item["run_id"]: item for item in converted.items if item["session_id"] == session_id}
             runs = stored.list_runs(session_id)
+            if store.db_path.startswith("agents/"):
+                assert reported
             assert sorted(reported) == sorted(run.run_id for run in runs)
             for run in runs:
                 replayed = [message["data"] for message in reported[run.run_id]["messages"] if not message["folded_by"]]
@@ -455,7 +490,7 @@ def test_read_runs_matches_a_run_id_alone(tmp_path: Path) -> None:
     _seed_general_runs(tmp_path)
     ids = dataclasses.replace(collect_ids(None, event_ids=["$x"]), run_ids=frozenset({"run-other"}))
     assert ids.session_ids == frozenset()
-    result = _read_runs(tmp_path, ids)
+    result = _read_runs(tmp_path, ids, agent_root=tmp_path / "agent_state")
     assert [item["run_id"] for item in result.items] == ["run-other"]
 
 
@@ -465,10 +500,14 @@ def test_read_runs_keeps_the_newest_runs_across_databases(tmp_path: Path, monkey
     The kept runs come oldest first.
     """
     monkeypatch.setattr(debug_report_module, "_MAX_RUNS", 2)
-    _seed_runs(tmp_path / "agents" / "general", ROOM, [("run-300", 300), ("run-100", 100), ("run-200", 200)])
+    _seed_runs(
+        tmp_path / "agent_state" / "agents" / "general",
+        ROOM,
+        [("run-300", 300), ("run-100", 100), ("run-200", 200)],
+    )
     _seed_runs(tmp_path / "teams" / "crew", ROOM, [("run-250", 250)])
 
-    result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM))
+    result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM), agent_root=tmp_path / "agent_state")
 
     assert result.status == "ok"
     assert [item["run_id"] for item in result.items] == ["run-250", "run-300"]
@@ -484,15 +523,15 @@ def test_read_runs_reads_only_the_runtime_session_database_layouts(tmp_path: Pat
     runtime_paths = test_runtime_paths(tmp_path)
     root = runtime_paths.storage_root
     state_roots = [
-        agent_state_root_path(root, "general"),
+        agent_scope_root_path(root / "agent_state", "general"),
         _team_scope_state_root(storage_name="crew", runtime_paths=runtime_paths),
-        private_instance_scope_root_path(root, "worker-1") / "helper",
+        private_instance_scope_root_path(root / "agent_state", "worker-1") / "helper",
         root / SYSTEM_USAGE_STORAGE_NAME,
     ]
     for state_root in [*state_roots, agent_workspace_root_path(root, "general")]:
         _seed_runs(state_root, f"{ROOM}:$root", [(f"run-{state_root.name}", 1_723_837_600)])
 
-    result = _read_runs(root, collect_ids(None, room_id=ROOM, thread_id="$root"))
+    result = _read_runs(root, collect_ids(None, room_id=ROOM, thread_id="$root"), agent_root=root / "agent_state")
 
     assert result.paths == sorted(str(state_root / "sessions" / f"{state_root.name}.db") for state_root in state_roots)
     assert sorted(item["run_id"] for item in result.items) == ["run-crew", "run-general", "run-helper", "run-system"]
@@ -500,7 +539,7 @@ def test_read_runs_reads_only_the_runtime_session_database_layouts(tmp_path: Pat
 
 def test_read_runs_reports_missing_databases(tmp_path: Path) -> None:
     """A session root without databases is reported as missing."""
-    result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM))
+    result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM), agent_root=tmp_path / "agent_state")
     assert result.status == "missing"
 
 
@@ -760,6 +799,79 @@ def test_build_debug_report_marks_missing_sources(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("relative", ["agents/example", "private_instances/user/example"])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_debug_report_explains_pending_agent_state_relocation(tmp_path: Path, relative: str, interrupted: bool) -> None:
+    """Explain why a legacy SQLite store was not read instead of reporting missing sessions."""
+    database = tmp_path / relative / "sessions/example.db"
+    database.parent.mkdir(parents=True)
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE example (id text)")
+    if interrupted:
+        _seed_runs(tmp_path / "agent_state/agents/example", f"{ROOM}:$root", [("partial", 1)])
+    ids = collect_ids(None, event_ids=["$x"])
+    result = build_debug_report(_sources(tmp_path), ids, generated_at="now")["sources"]["runs"]
+    assert result["status"] == "error"
+    assert result["paths"] == [str(tmp_path / "agent_state")]
+    assert "Agent state v2 relocation is pending" in result["error"]
+
+
+@pytest.mark.parametrize("current", [False, True], ids=["staging-only", "stamped-v2"])
+def test_debug_report_checks_staging_and_format_stamp(tmp_path: Path, current: bool) -> None:
+    """An interrupted copy can outlast the source DB; a v2 stamp makes stray legacy files irrelevant."""
+    session_id = f"{ROOM}:$root"
+    _seed_runs(tmp_path / "agent_state/agents/example", session_id, [("relocated", 1)])
+    if current:
+        _seed_runs(tmp_path / "agents/example", session_id, [("stray", 2)])
+        stamp = tmp_path / "tracking/storage_format.json"
+        stamp.parent.mkdir()
+        stamp.write_text(json.dumps({"format_version": CURRENT_STORAGE_FORMAT_VERSION}), encoding="utf-8")
+    else:
+        (tmp_path / "agent_state/.migration-v2").mkdir()
+    ids = collect_ids(None, room_id=ROOM, thread_id="$root")
+    result = build_debug_report(_sources(tmp_path), ids, generated_at="now")["sources"]["runs"]
+    if current:
+        assert result["status"] == "ok"
+        assert [item["run_id"] for item in result["items"]] == ["relocated"]
+        assert result["error"] is None
+    else:
+        assert result["status"] == "error"
+        assert "relocation is pending" in result["error"]
+
+
+@pytest.mark.parametrize("safe_db", ["teams/ops", "system", "corrupt"])
+def test_pending_relocation_still_reads_non_agent_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    safe_db: str,
+) -> None:
+    """Report healthy team/system runs and errors without opening legacy or partially copied agent databases."""
+    session_id = f"{ROOM}:$root"
+    for root in ("agents/legacy", "agent_state/agents/partial"):
+        _seed_runs(tmp_path / root, session_id, [(root, 1)])
+    broken = tmp_path / "teams/broken/sessions/broken.db"
+    _write_corrupt_database(broken)
+    if safe_db != "corrupt":
+        _seed_runs(tmp_path / safe_db, session_id, [("safe-run", 2)])
+    original = debug_report_module._read_run_database
+
+    def read(path: Path, conditions: Sequence[str], params: Sequence[object]) -> tuple[int, list[dict[str, Any]]]:
+        assert path.is_relative_to(tmp_path / "teams") or path.is_relative_to(tmp_path / "system")
+        return original(path, conditions, params)
+
+    monkeypatch.setattr(debug_report_module, "_read_run_database", read)
+    ids = collect_ids(None, room_id=ROOM, thread_id="$root")
+    result = build_debug_report(_sources(tmp_path), ids, generated_at="now")["sources"]["runs"]
+    assert "Agent state v2 relocation is pending" in result["error"]
+    assert str(broken) in result["error"]
+    if safe_db == "corrupt":
+        assert result["status"] == "error"
+        assert result["paths"] == [str(tmp_path / "agent_state"), str(broken)]
+    else:
+        assert result["status"] == "ok"
+        assert [item["run_id"] for item in result["items"]] == ["safe-run"]
+
+
 def _write_corrupt_database(path: Path) -> None:
     path.parent.mkdir(parents=True)
     path.write_bytes(b"this is not a sqlite database" * 100)
@@ -768,16 +880,65 @@ def _write_corrupt_database(path: Path) -> None:
 def test_read_runs_keeps_healthy_databases_when_one_fails(tmp_path: Path) -> None:
     """A corrupt session database is named in `error` while the runs of a healthy one are still returned."""
     _seed_general_runs(tmp_path)
-    broken = tmp_path / "agents" / "x" / "sessions" / "x.db"
+    broken = tmp_path / "agent_state" / "agents" / "x" / "sessions" / "x.db"
     _write_corrupt_database(broken)
 
-    result = _read_runs(tmp_path, collect_ids(None, room_id=ROOM, thread_id="$root"))
+    result = _read_runs(
+        tmp_path,
+        collect_ids(None, room_id=ROOM, thread_id="$root"),
+        agent_root=tmp_path / "agent_state",
+    )
 
     assert result.status == "ok"
     assert [item["run_id"] for item in result.items] == ["run-1"]
     assert result.error is not None
     assert result.error.startswith(f"{broken}: DatabaseError")
     assert "general.db" not in result.error
+
+
+@pytest.mark.parametrize("inaccessible", [False, True], ids=["overlapping", "inaccessible"])
+def test_debug_report_keeps_journal_and_logs_when_session_volume_is_unsafe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inaccessible: bool,
+) -> None:
+    """An invalid SQLite path must not hide other sources or silently read a fallback DB."""
+    root = tmp_path / "storage"
+    session_parent = tmp_path / "restricted"
+    session_root = session_parent / "sessions" if inaccessible else root
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=root,
+        process_env={"MINDROOM_SESSION_STORAGE_PATH": str(session_root)},
+    )
+    paths.config_path.write_text("{}", encoding="utf-8")
+    _seed_runs(root / "agent_state/agents/general", f"{ROOM}:$root", [("fallback", 1)])
+    _seed_journal(_event_journal_sqlite_path(root))
+    log = tool_calls._tool_call_log_path(paths.storage_root)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(json.dumps({"correlation_id": "$user"}) + "\n", encoding="utf-8")
+
+    expected_error = "MINDROOM_SESSION_STORAGE_PATH must not be the storage root"
+    if inaccessible:
+        expected_error = "Cannot inspect session volume parent"
+        original_stat = Path.stat
+
+        def deny_session_parent(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == session_parent:
+                raise PermissionError(expected_error)
+            return original_stat(path, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "stat", deny_session_parent)
+    monkeypatch.setattr(debug_report_module, "_read_sqlite_session_source", lambda *_: pytest.fail("read fallback DB"))
+    ids = collect_ids(None, room_id=ROOM, thread_id="$root", event_ids=["$user"])
+    sources = build_debug_report(_resolve_sources(paths), ids, generated_at="now")["sources"]
+    assert sources["runs"]["status"] == "error"
+    assert expected_error in sources["runs"]["error"]
+    assert not sources["runs"]["items"]
+    assert sources["turns"]["status"] == "ok"
+    assert "$user" in [item["anchor_event_id"] for item in sources["turns"]["items"]]
+    assert sources["tool_calls"]["status"] == "ok"
+    assert [item["correlation_id"] for item in sources["tool_calls"]["items"]] == ["$user"]
 
 
 def test_build_debug_report_marks_every_journal_source_when_the_journal_cannot_be_read(tmp_path: Path) -> None:
@@ -924,7 +1085,7 @@ def test_cli_shows_the_error_of_a_source_that_could_not_be_read(tmp_path: Path) 
     _write_config(config)
     storage = tmp_path / "storage"
     _seed_journal(storage / "tracking" / "event_journal.db")
-    _write_corrupt_database(storage / "agents" / "x" / "sessions" / "x.db")
+    _write_corrupt_database(storage / "agent_state" / "agents" / "x" / "sessions" / "x.db")
     output = tmp_path / "backend.json"
 
     result = runner.invoke(
@@ -946,7 +1107,7 @@ def test_cli_shows_the_error_of_a_source_that_is_ok_with_a_partial_failure(tmp_p
     _write_config(config)
     storage = tmp_path / "storage"
     _seed_general_runs(storage)
-    _write_corrupt_database(storage / "agents" / "x" / "sessions" / "x.db")
+    _write_corrupt_database(storage / "agent_state" / "agents" / "x" / "sessions" / "x.db")
     output = tmp_path / "backend.json"
 
     result = runner.invoke(
@@ -989,6 +1150,35 @@ def test_cli_reports_journal_errors_when_the_postgres_url_is_not_configured(
     assert sources["tool_calls"]["status"] == "ok"
     assert "Warning:" not in result.output
     assert "turns: error, 0 items (PostgreSQL event journal requires" in result.output
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "session_storage: false",
+        "session_storage: []",
+        "session_storage: {}\ndatabase: false",
+        "session_storage: {}\ndatabase: []",
+    ],
+)
+def test_cli_reports_invalid_falsy_session_database_settings(tmp_path: Path, section: str) -> None:
+    """A falsy section of the wrong type must not silently route the report to SQLite."""
+    config = tmp_path / "config.yaml"
+    _write_config(config)
+    config.write_text(config.read_text(encoding="utf-8") + section + "\n", encoding="utf-8")
+    storage = tmp_path / "storage"
+    _seed_general_runs(storage)
+    output = tmp_path / "backend.json"
+
+    result = runner.invoke(
+        app,
+        ["debug-report", "-r", ROOM, "-t", "$root", "-c", str(config), "-s", str(storage), "-o", str(output)],
+    )
+
+    assert result.exit_code == 0, result.output
+    runs = json.loads(output.read_text(encoding="utf-8"))["sources"]["runs"]
+    assert (runs["status"], runs["items"]) == ("error", [])
+    assert runs["error"] == "PostgreSQL session storage configuration could not be resolved"
 
 
 def _write_request_log(directory: Path, request_log_id: str) -> None:
@@ -1130,34 +1320,51 @@ def test_cli_notes_default_locations_when_the_default_config_is_missing(
 @pytest.mark.parametrize(
     "content",
     [
-        pytest.param("agents: [unclosed\n", id="unparseable"),
+        pytest.param("agents: [unclosed-test-marker\n", id="unparseable"),
         pytest.param("- not\n- a mapping\n", id="not-a-mapping"),
     ],
 )
-def test_cli_reports_journal_errors_when_the_config_exists_but_cannot_be_read(tmp_path: Path, content: str) -> None:
-    """A config that exists but is unreadable may select PostgreSQL, so the SQLite file is never read in its place."""
+def test_cli_reports_database_errors_when_the_config_exists_but_cannot_be_read(tmp_path: Path, content: str) -> None:
+    """An unreadable config may select PostgreSQL; stale SQLite journal and conversation data are never substituted."""
     config = tmp_path / "config.yaml"
     config.write_text(content, encoding="utf-8")
     storage = tmp_path / "storage"
     _seed_journal(storage / "tracking" / "event_journal.db")
+    _seed_general_runs(storage)
     _seed_files(storage)
     output = tmp_path / "backend.json"
 
     result = runner.invoke(
         app,
-        ["debug-report", "-e", "$user", "-c", str(config), "-s", str(storage), "-o", str(output)],
+        [
+            "debug-report",
+            "-e",
+            "$user",
+            "-r",
+            ROOM,
+            "-t",
+            "$root",
+            "-c",
+            str(config),
+            "-s",
+            str(storage),
+            "-o",
+            str(output),
+        ],
     )
 
     assert result.exit_code == 0, result.output
-    sources = json.loads(output.read_text(encoding="utf-8"))["sources"]
-    for name in ("turns", "event_redactions", "journal_events", "delivery_outbox"):
+    document = output.read_text(encoding="utf-8")
+    sources = json.loads(document)["sources"]
+    for name in ("turns", "event_redactions", "journal_events", "delivery_outbox", "runs"):
         assert sources[name]["status"] == "error"
         assert sources[name]["items"] == []
         assert sources[name]["error"].startswith("config could not be read: ")
-        assert sources[name]["paths"] == ["event journal"]
+        assert sources[name]["paths"] == ["session storage" if name == "runs" else "event journal"]
+    assert "unclosed-test-marker" not in document
     # The request-log directory stays at its default, so the sources that do not depend on the config are still read.
     assert sources["llm_requests"]["status"] == "ok"
-    assert [item["request_log_id"] for item in sources["llm_requests"]["items"]] == ["r1"]
+    assert {item["request_log_id"] for item in sources["llm_requests"]["items"]} == {"r1"}
     assert sources["tool_calls"]["status"] == "ok"
     assert "turns: error, 0 items (config could not be read: " in result.output
 

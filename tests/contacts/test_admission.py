@@ -11,7 +11,13 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.bot_runtime_view import BotRuntimeState
-from mindroom.constants import ACTING_REQUESTER_KEY, ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
+from mindroom.constants import (
+    ACTING_REQUESTER_KEY,
+    ORIGINAL_SENDER_KEY,
+    SKIP_MENTIONS_KEY,
+    SOURCE_KIND_KEY,
+    TURN_RESTRICTIONS_KEY,
+)
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, _contacts_path, update_contacts
 from mindroom.contacts.turns import _ContactAdmission, contact_admission
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -19,19 +25,22 @@ from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_replay_guard import has_newer_unresponded_in_thread
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
-from mindroom.event_journal import SemanticConsumer
-from mindroom.hooks import EVENT_REACTION_RECEIVED, HookRegistry, HookRegistryState, ReactionReceivedContext, hook
-from mindroom.hooks.context import HookContextSupport
+from mindroom.event_journal.models import SemanticConsumer
+from mindroom.hooks.context import HookContextSupport, ReactionReceivedContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import EVENT_REACTION_RECEIVED
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.reaction_dispatch import ReactionDispatcher, ReactionDispatcherDeps
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import TurnPolicy, TurnPolicyDeps
+from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import make_conversation_reader_mock, make_matrix_client_mock, test_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import ready_runtime
+from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock, test_runtime_paths
 from tests.test_generated_agents import CO_OWNER, OWNER, _load, _personal, _with_template
 
 if TYPE_CHECKING:
@@ -122,6 +131,36 @@ def test_a_person_counterparty_is_admitted_under_any_of_their_aliases(tmp_path: 
     assert _admission(config, paths, DAVE) == _ContactAdmission(CO_OWNER)
     assert _admission(config, paths, DAVE_BRIDGE) == _ContactAdmission(CO_OWNER)
     assert _admission(config, paths, _agent(paths, "mind_alice")) == _ContactAdmission(None)
+
+
+def test_active_remote_contact_authenticates_only_its_physical_senders_denials(tmp_path: Path) -> None:
+    """An admitted remote agent can only narrow a turn in its own contact room."""
+    config, paths = _setup(tmp_path)
+    remote = "@remote:other.org"
+    _contact(paths, requester=ContactParty(kind="remote_agent", id=remote, owner=None))
+    validator = _validator(config, paths)
+    scope = GitHubPRScope("github", ADMIN, "mind_bob", CONTACT_ROOM, "$thread", "1" * 64)
+    denied = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}), scope)
+    source = {
+        "content": {
+            SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+            ACTING_REQUESTER_KEY: ADMIN,
+            ORIGINAL_SENDER_KEY: remote,
+            TURN_RESTRICTIONS_KEY: denied.to_dict(),
+        },
+    }
+    admitted = validator.classify_source(remote, source, room_id=CONTACT_ROOM)
+    assert admitted.run_requester_id == CO_OWNER
+    assert admitted.restrictions == denied.derived()
+    assert admitted.source_kind == "message"
+    assert admitted.original_sender is None
+    assert not admitted.contact_refused
+    for sender, room in [(CO_OWNER, CONTACT_ROOM), (DAVE, CONTACT_ROOM), (remote, OTHER_ROOM)]:
+        assert not validator.classify_source(sender, source, room_id=room).restrictions.is_restricted
+    update_contacts(paths, lambda book: setattr(book.contacts[0], "status", "removed"))
+    removed = validator.classify_source(remote, source, room_id=CONTACT_ROOM)
+    assert removed.contact_refused
+    assert not removed.restrictions.is_restricted
 
 
 @pytest.mark.parametrize("status", ["pending", "declined"])
@@ -499,6 +538,7 @@ async def test_a_contact_turn_is_superseded_only_by_its_own_speaker(tmp_path: Pa
             is_handled=AsyncMock(return_value=frozenset()),
             # No message is for another participant, so only the speaker keeps the senders apart.
             for_another_participant=AsyncMock(return_value=False),
+            has_command_claim=AsyncMock(return_value=False),
             logger=get_logger(__name__),
         )
 

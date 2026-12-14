@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
     from .backend import Backend, Transaction
 
+__all__ = ["PrincipalRows"]
+
 
 @dataclass(frozen=True, slots=True)
 class PrincipalRows:

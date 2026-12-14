@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { subscribeOAuthConnected } from "@/lib/oauthCompletion";
 import { ConnectedClients } from "./ConnectedClients";
 import { ConnectionsHeader } from "./ConnectionsHeader";
 import { AgentTable } from "./AgentTable";
+import { ModelAccounts } from "./ModelAccounts";
 import { errorText, requestConnection } from "./request";
 import { useMcpSelection } from "./useMcpSelection";
 import type { AgentState, ConnectionList, ConnectionStatus } from "./types";
@@ -104,7 +106,11 @@ export function Connections() {
   // An account change reloads every agent's state, whose API key counts can
   // depend on the same account, and the tool statuses together.
   const [refreshVersion, setRefreshVersion] = useState(0);
-  const refresh = () => setRefreshVersion((version) => version + 1);
+  const refresh = useCallback(
+    () => setRefreshVersion((version) => version + 1),
+    [],
+  );
+  useEffect(() => subscribeOAuthConnected(() => refresh()), [refresh]);
   const { agents, onAccountStatus } = useAgentStates(
     connections,
     refreshVersion,
@@ -185,6 +191,7 @@ export function Connections() {
             onAccountStatus={onAccountStatus}
           />
         )}
+        <ModelAccounts />
         <ConnectedClients />
         {mcp.selection?.enabled && (
           <footer className="space-y-3 border-t pt-5 text-xs text-muted-foreground">

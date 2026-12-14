@@ -8,11 +8,13 @@ import socket
 import sys
 import time
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 from urllib.parse import quote
 
 import aiohttp
+import anyio
 import pytest
 import uvicorn
 from aiohttp import web
@@ -28,7 +30,9 @@ from mindroom.api.client_sessions import ClientSessionStore, client_session_stor
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.plugin_http import ClientUser
-from tests.conftest import bind_runtime_paths, publish_test_plugins
+from mindroom.previews.relay import relay_websocket
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.plugins import publish_test_plugins
 from tests.test_plugin_routes import _app, _write_plugin
 
 if TYPE_CHECKING:
@@ -87,6 +91,13 @@ async def waits(websocket: WebSocket) -> None:
         await websocket.send_text(user.user_id)
         await asyncio.Event().wait()
     _probe.after_block.append(user.user_id)
+
+
+@router.websocket("/native/{room_id}")
+async def native(websocket: WebSocket, room_id: str) -> None:
+    async with client_stream(websocket, room_id, allow_native_bearer=True) as user:
+        await websocket.send_text(user.user_id)
+        await asyncio.Event().wait()
 
 
 @router.websocket("/times-out")
@@ -262,6 +273,53 @@ def test_an_allowed_handshake_is_accepted_with_the_session_protocol_and_never_ec
         assert websocket.receive_text() == f"{ALICE}: hi"
         assert websocket.accepted_subprotocol == "mindroom-session"
         assert all(token not in value for _, value in websocket.extra_headers)
+
+
+_NATIVE = f"/api/plugins/demo/native/{quote(ROOM, safe='')}"
+
+
+def test_native_opt_in_keeps_browser_auth_and_rechecks_bearer(app: FastAPI, client: TestClient) -> None:
+    """Both transports work on the opted-in route, and native revocation cancels its active block."""
+    token = client_session_store(app).create(ALICE).token
+    with _connect(client, token, _NATIVE) as websocket:
+        assert websocket.receive_text() == ALICE
+        assert websocket.accepted_subprotocol == "mindroom-session"
+        _revoke(client, token)
+        assert websocket.receive()["code"] == 4401
+
+    token = client_session_store(app).create(ALICE).token
+    headers = {"Authorization": f"Bearer {token}"}
+    assert _denial(client, _echo_path(), [], headers).status_code == 403
+    with client.websocket_connect(_NATIVE, headers=headers) as websocket:
+        assert websocket.accepted_subprotocol is None
+        assert websocket.receive_text() == ALICE
+        _revoke(client, token)
+        assert websocket.receive()["code"] == 4401
+
+    store = client_session_store(app)
+    token = store.create(ALICE).token
+    _membership(app).during = lambda: store.revoke(token)
+    assert _denial(client, _NATIVE, [], {"Authorization": f"Bearer {token}"}).status_code == 401
+
+
+@pytest.mark.parametrize("origin", [CLIENT_ORIGIN, "https://wrong.test", "null", ""])
+def test_native_bearer_refuses_any_origin(app: FastAPI, client: TestClient, origin: str) -> None:
+    """Even an allowed browser or an empty Origin cannot opt into bearer auth."""
+    token = client_session_store(app).create(ALICE).token
+    assert (
+        _denial(client, _NATIVE, _offers(token), {"Authorization": f"Bearer {token}", "Origin": origin}).status_code
+        == 403
+    )
+
+
+def test_native_bearer_refuses_ambient_or_mixed_credentials(app: FastAPI, client: TestClient) -> None:
+    """Cookies, credential subprotocols and credential query fields never mix with native bearer."""
+    token = client_session_store(app).create(ALICE).token
+    headers = {"Authorization": f"Bearer {token}"}
+    assert _denial(client, _NATIVE, [], {**headers, "Cookie": ""}).status_code == 403
+    assert _denial(client, _NATIVE, [f"mindroom-session.{token}"], headers).status_code == 403
+    for key in ("token", "access_token", "session_token"):
+        assert _denial(client, f"{_NATIVE}?{key}=", [], headers).status_code == 403
 
 
 @pytest.mark.parametrize(
@@ -864,6 +922,102 @@ async def test_a_relayed_stream_closes_with_the_streams_own_code_when_the_sessio
                 await upstream_closed.wait()
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_at", [None, "drain", "upstream close"])
+async def test_relay_drains_upstream_on_disconnect(cancel_at: str | None) -> None:
+    """Only an uncancelled relay sends the client close frame after draining its upstream reader."""
+    started, draining, proceed, drained = (asyncio.Event() for _ in range(4))
+    messages: asyncio.Queue[dict] = asyncio.Queue()
+    messages.put_nowait({"type": "websocket.connect"})
+    send = AsyncMock()
+    websocket = WebSocket({"type": "websocket"}, messages.get, send)
+    await websocket.accept()
+    send.reset_mock()
+
+    async def receive_upstream() -> None:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            draining.set()
+            await proceed.wait()
+            drained.set()
+
+    scope = anyio.CancelScope()
+
+    async def close_upstream(**_kwargs: object) -> None:
+        if cancel_at == "upstream close":
+            scope.cancel()
+
+    upstream = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
+    upstream.receive.side_effect = receive_upstream
+    upstream.close.side_effect = close_upstream
+
+    async def disconnect_and_finish() -> None:
+        await started.wait()
+        messages.put_nowait({"type": "websocket.disconnect", "code": 4001})
+        await draining.wait()
+        if cancel_at == "drain":
+            scope.cancel()
+        proceed.set()
+
+    async with asyncio.timeout(5), anyio.create_task_group() as group:
+        group.start_soon(disconnect_and_finish)
+        with scope:
+            await relay_websocket(websocket, upstream)
+
+        assert scope.cancelled_caught is (cancel_at is not None)
+        assert drained.is_set()
+        upstream.close.assert_awaited_once_with(code=4001)
+        if cancel_at is not None:
+            send.assert_not_awaited()
+        else:
+            send.assert_awaited_once_with({"type": "websocket.close", "code": 4001, "reason": ""})
+
+
+@pytest.mark.asyncio
+async def test_cancelled_relay_times_out_stalled_upstream_close() -> None:
+    """A stalled upstream close cannot block relay cancellation or take over closing the client."""
+    close_cancelled, release_close = asyncio.Event(), asyncio.Event()
+    scope = anyio.CancelScope()
+    messages: asyncio.Queue[dict] = asyncio.Queue()
+    messages.put_nowait({"type": "websocket.connect"})
+    send = AsyncMock()
+    websocket = WebSocket({"type": "websocket"}, messages.get, send)
+    await websocket.accept()
+    send.reset_mock()
+
+    async def stall_close(**_kwargs: object) -> None:
+        scope.cancel()
+        try:
+            await release_close.wait()
+        except asyncio.CancelledError:
+            close_cancelled.set()
+            raise
+
+    upstream = AsyncMock(spec=aiohttp.ClientWebSocketResponse, _timeout=SimpleNamespace(ws_close=0.01))
+    upstream.receive.return_value = aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 4001, "")
+    upstream.close.side_effect = stall_close
+
+    async def watch_close() -> None:
+        try:
+            async with asyncio.timeout(2):
+                await close_cancelled.wait()
+        finally:
+            # A regression should fail the test, not leave the shielded close blocked.
+            release_close.set()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(watch_close)
+        with scope:
+            await relay_websocket(websocket, upstream)
+
+        assert scope.cancelled_caught
+        assert close_cancelled.is_set()
+        upstream.close.assert_awaited_once_with(code=4001)
+        send.assert_not_awaited()
 
 
 @pytest.mark.asyncio

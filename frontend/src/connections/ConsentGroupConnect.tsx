@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { FaGoogle, FaMicrosoft } from "react-icons/fa";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { hasExistingConnection } from "./ConnectionServiceRows";
 import { connectWithPopup, type OAuthAuthorization } from "./oauthPopup";
 import { errorText, requestConnection } from "./request";
 import { SharedAccountDialog } from "./SharedAccountDialog";
@@ -43,9 +44,9 @@ function connectableGroups(
       !service.consent_group ||
       !service.can_manage ||
       !status ||
-      status.connected ||
       !status.can_connect ||
-      status.reset_required
+      status.reset_required ||
+      hasExistingConnection(status)
     )
       continue;
     const entry = groups.get(service.consent_group.key) ?? {
@@ -76,6 +77,7 @@ function ConsentGroupRow({
 
   /** One abandoned by leaving the page or by Cancel changes nothing; any other end reloads the statuses. */
   const connect = async () => {
+    operation.current?.abort();
     const controller = new AbortController();
     const { signal } = controller;
     operation.current = controller;
@@ -92,14 +94,24 @@ function ConsentGroupRow({
             "POST",
           ),
         signal,
-        // A popup that closed after connecting is a connection, not a cancel.
-        async (lead) =>
-          (
-            await requestConnection<ConnectionStatus>(
-              `${agentPath}/${encodeURIComponent(lead)}/status`,
+        // The lead may have been skipped while another member was granted.
+        async (lead) => {
+          const providers = [
+            lead,
+            ...candidates
+              .map((service) => service.provider)
+              .filter((provider) => provider !== lead),
+          ];
+          for (const provider of providers) {
+            if (signal.aborted) return false;
+            const status = await requestConnection<ConnectionStatus>(
+              `${agentPath}/${encodeURIComponent(provider)}/status`,
               signal,
-            )
-          ).connected,
+            ).catch(() => null);
+            if (status?.connected) return true;
+          }
+          return false;
+        },
       );
       if (!signal.aborted) onConnectionChange();
     } catch (cause) {

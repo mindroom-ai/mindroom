@@ -21,7 +21,9 @@ from mindroom.scheduling.scheduled_run_records import (
 )
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
-from tests.conftest import plant_workspace_entry, request_envelope, test_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.plugins import plant_workspace_entry
+from tests.support.turn_inputs import request_envelope
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -389,7 +391,7 @@ async def test_silent_job_follow_up_writes_no_scheduled_run_receipts(tmp_path: P
         sender_id="@mindroom_watcher:localhost",
         prompt="Follow up silently.",
     )
-    assert envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND
+    assert envelope.origin.silent
     await record_silent_schedule_started_if_needed(
         entity_name="watcher",
         agent_names=("watcher",),

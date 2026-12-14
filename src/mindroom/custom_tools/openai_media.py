@@ -27,6 +27,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.models import FileAccess
 
+__all__ = ["OpenAITools"]
+
 logger = get_logger(__name__)
 
 _OpenAIImageSize = Literal["256x256", "512x512", "1024x1024", "1792x1024", "1024x1792"]

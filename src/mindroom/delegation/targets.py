@@ -28,8 +28,8 @@ from mindroom.delegation.workers import (
     validate_sandbox_child,
 )
 from mindroom.runtime_resolution import resolve_agent_runtime
-from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import live_plugins
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -43,6 +43,15 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.models import ScriptResourceProfileName, WorkerSandboxConfig
+
+__all__ = [
+    "DelegationTarget",
+    "lookup_follow_up_target",
+    "minimal_mode_refusal",
+    "resolve_delegation_target",
+    "resolve_follow_up_target",
+    "resolve_fresh_target",
+]
 
 
 @dataclass(frozen=True)
@@ -183,7 +192,7 @@ async def lookup_follow_up_target(
             previous_child.persona,
             owner.agent_name,
             live_config,
-            config_plugins(live_config, runtime_paths).tools,
+            live_plugins(live_config, runtime_paths).tools,
             delegation_depth=depth,
         ) or validate_sandbox_child(
             previous_child,
@@ -294,7 +303,7 @@ def resolve_fresh_target(
         available_toolkits=lambda: caller_toolkit_names(
             caller_name,
             (live_config := live_delegation_config(config)),
-            config_plugins(live_config, runtime_paths).tools,
+            live_plugins(live_config, runtime_paths).tools,
             delegation_depth=depth + 1,
         ),
         available_skills=lambda: caller_skill_names(
@@ -314,6 +323,13 @@ def resolve_fresh_target(
     if refusal is not None:
         return refusal
     assert not isinstance(request, str)
+    model = request.model
+    if (
+        model is None
+        and child_name == caller_name
+        and (caller := live_delegation_config(config).agents.get(caller_name))
+    ):
+        model = caller.default_subagent_model
     return DelegationTarget(
         child_name,
         task,
@@ -321,7 +337,7 @@ def resolve_fresh_target(
         title=display_title(title),
         agent_mode=request.agent_mode,
         persona=request.persona,
-        model=request.model,
+        model=model,
         dedicated_worker=dedicated_worker,
         resource_profile=resource_profile,
         sandbox=sandbox,

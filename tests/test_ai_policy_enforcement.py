@@ -13,10 +13,10 @@ from structlog.testing import capture_logs
 
 import mindroom.custom_tools.memory as memory_tool_module
 import mindroom.knowledge.rerank as rerank_module
-import mindroom.memory._file_backend as file_memory_module
 import mindroom.memory.config as memory_module
+import mindroom.memory.file_backend as file_memory_module
 from mindroom.ai import ai_response
-from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope, narrow_ai_policy_scope
+from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope, team_ai_policy_scope
 from mindroom.avatar_generation import _generate_missing_avatars
 from mindroom.budgets.monitor import budget_model
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
@@ -30,19 +30,30 @@ from mindroom.embeddings.embedder_health import probe_embedder
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.error_handling import describe_reply_error
-from mindroom.history.summarizer import _load_compaction_model
-from mindroom.hooks import HookBindings
+from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.summarizer import _load_compaction_model, load_summarizer, summarize_runs
+from mindroom.history.types import HistoryScope
+from mindroom.hooks.context import HookBindings
 from mindroom.judgment.evaluator import create_choice_evaluator, create_judgment_evaluator
-from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, JudgmentRequest, build_judgment_request
+from mindroom.judgment.state import (
+    ChoiceQuestion,
+    JudgmentMessage,
+    JudgmentQuestion,
+    JudgmentRequest,
+    build_judgment_request,
+)
 from mindroom.knowledge.retrieval import Candidate, Selection, retrieve
 from mindroom.knowledge.utils import configured_reranker
-from mindroom.llm.errors import AuthenticationFailed, ProviderError
+from mindroom.llm.errors import AuthenticationFailed, ModelSafeguardRefusal, ProviderError, ProviderUnavailable
+from mindroom.llm.media import File
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, TurnCompleted
+from mindroom.llm.provider import ModelRequest, ModelSelected, TurnCompleted
 from mindroom.matrix_rtc import call_backends
-from mindroom.memory import MemorySearchOutcome
+from mindroom.memory.shared import MemorySearchOutcome
 from mindroom.message_target import MessageTarget
 from mindroom.providers import registry
+from mindroom.providers.pipeline import fallback as fallback_stage
+from mindroom.providers.pipeline import remote_media, retry
 from mindroom.reactive_triggers.models import (
     ReactiveTriggerRecord,
     RoomMessageSourceSpec,
@@ -57,11 +68,13 @@ from mindroom.response_sources import ResponseSources
 from mindroom.token_counting import families
 from mindroom.tool_system import metadata, tool_hooks
 from mindroom.tool_system.agent_tools import resolve_agent_tools
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, execute_tool_call
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
-    detached_requester_context,
+    live_config_context,
+    live_runtime_config,
     tool_runtime_context,
 )
 from mindroom.tool_system.tool_function import ToolFunction
@@ -69,10 +82,14 @@ from mindroom.voice import handler as voice_handler
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
 from tests.ai_policy_helpers import forbid_outbound_network as forbid_outbound_network  # noqa: PLC0414 - pytest fixture
 from tests.authorization_helpers import isolated_membership_index, make_test_tool_runtime_context
-from tests.conftest import make_turn_context, request_envelope, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from tests.fakes.summary_model import summary_model
+from tests.history_helpers import _completed_run
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.bare_adapter import drain
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.turn_inputs import request_envelope
+from tests.support.turn_mocks import make_turn_context
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -171,7 +188,7 @@ async def test_outage_skips_blocked_fallback_before_build(
         return {"default": failed, "allowed": permitted}[model.id]
 
     monkeypatch.setattr(registry, "_build_adapter", build)
-    with narrow_ai_policy_scope(["local"], label="agents.helper") if scoped else nullcontext():
+    with _narrow_ai_policy_scope(["local"], label="agents.helper") if scoped else nullcontext():
         provider = registry.build_model_provider(config, runtime_paths)
     request = ModelRequest(messages=(Message(role="user", content="test"),))
     events = await drain(provider, request)
@@ -182,12 +199,161 @@ async def test_outage_skips_blocked_fallback_before_build(
     assert len(failed.requests) == 1
     if scoped:
         with (
-            narrow_ai_policy_scope([], label="agents.restricted"),
+            _narrow_ai_policy_scope([], label="agents.restricted"),
             pytest.raises(AIPolicyError, match=r"models\.default"),
         ):
             await drain(provider, request)
         assert len(failed.requests) == 1
     assert forbid_outbound_network == []
+
+
+@pytest.mark.asyncio
+async def test_retained_provider_denies_revoked_primary_in_cooldown(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A primary in cooldown must still be allowed before an eligible fallback can run."""
+    config = Config.model_validate(
+        {
+            "models": {
+                "primary": {"provider": "openai", "id": "primary", "tags": ["zdr"], "fallbacks": ["backup"]},
+                "backup": {"provider": "openai", "id": "backup", "tags": ["local"]},
+            },
+            "ai_policy": {"default": ["local", "zdr"]},
+        },
+    )
+    primary = ScriptedModel([answer("Primary response")])
+    backup = ScriptedModel([answer("Fallback response")])
+
+    def build(model: ModelConfig, *_args: object, **_kwargs: object) -> ScriptedModel:
+        return {"primary": primary, "backup": backup}[model.id]
+
+    monkeypatch.setattr(registry, "_build_adapter", build)
+    provider = registry.build_model_provider(config, runtime_paths, "primary")
+    cooldown_key = registry._cooldown_key(config, "primary", runtime_paths=runtime_paths)
+    monkeypatch.setitem(fallback_stage._COOLDOWN_UNTIL, cooldown_key, float("inf"))
+    live = config.model_copy(update={"ai_policy": AIPolicyConfig(default=["local"])})
+    request = ModelRequest(messages=(Message(role="user", content="test"),))
+
+    with (
+        capture_logs() as logs,
+        live_config_context(lambda: live),
+        pytest.raises(AIPolicyError, match=r"models\.primary"),
+    ):
+        await drain(provider, request)
+
+    assert primary.requests == backup.requests == []
+    assert [log["destination"] for log in logs if log["event"] == "ai_policy_blocked"] == ["models.primary"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", ["download", "retry"])
+async def test_coordinator_dispatch_rechecks_policy_after_pipeline_wait(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    during: str,
+) -> None:
+    """Download preparation and retry backoff cannot carry a revoked team grant into an adapter dispatch."""
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "openai", "id": "coordinator", "tags": ["local"]}},
+            "agents": {name: {"display_name": name, "allow_ai_tags": ["local"]} for name in ("writer", "checker")},
+        },
+    )
+    live = config
+    revoked = config.model_copy(deep=True)
+    revoked.agents["checker"].allow_ai_tags = []
+
+    async def download(*_args: object) -> tuple[bytes, str]:
+        nonlocal live
+        await asyncio.sleep(0)
+        live = revoked
+        return b"file contents", "text/plain"
+
+    async def outage() -> None:
+        nonlocal live
+        live = revoked
+        msg = "Transient outage"
+        raise ProviderUnavailable(msg, provider="openai")
+
+    if during == "download":
+        monkeypatch.setattr(remote_media, "_download", download)
+        message = Message(role="user", content="Read this", files=[File(url="https://media.example.test/notes")])
+        adapter = ScriptedModel([answer("Read it")])
+    else:
+        monkeypatch.setattr(retry, "_retry_delay_seconds", lambda _attempt: 0.0)
+        message = Message(role="user", content="Try this")
+        adapter = ScriptedModel([[Await(outage)], answer("Recovered")])
+    monkeypatch.setattr(registry, "_build_adapter", Mock(return_value=adapter))
+
+    with team_ai_policy_scope(config, ("writer", "checker")):
+        provider = registry.build_model_provider(config, runtime_paths)
+    with live_config_context(lambda: live), pytest.raises(AIPolicyError, match=r"models\.default"):
+        await drain(provider, ModelRequest(messages=(message,)))
+
+    assert live is revoked
+    assert len(adapter.requests) == (0 if during == "download" else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_build", [False, True], ids=["primary-outage", "before-fallback-dispatch"])
+async def test_outage_skips_fallback_revoked_during_request(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    during_build: bool,
+) -> None:
+    """Failover still reaches the next authorized route when the first fallback loses its grant."""
+    config = Config.model_validate(
+        {
+            "models": {
+                name: {
+                    "provider": "openai",
+                    "id": name,
+                    "tags": ["local"],
+                    "fallbacks": ["first", "second"] if name == "primary" else [],
+                }
+                for name in ("primary", "first", "second")
+            },
+            "ai_policy": {"default": ["local"]},
+        },
+    )
+    live = config
+    revoked = config.model_copy(deep=True)
+    revoked.models["first"].tags = []
+
+    async def outage() -> None:
+        nonlocal live
+        if not during_build:
+            live = revoked
+        msg = "Primary outage"
+        raise AuthenticationFailed(msg, provider="openai")
+
+    adapters = {
+        "primary": ScriptedModel([[Await(outage)]]),
+        "first": ScriptedModel([]),
+        "second": ScriptedModel([answer("Authorized fallback")]),
+    }
+    built: list[str] = []
+
+    def build(model: ModelConfig, *_args: object, **_kwargs: object) -> ScriptedModel:
+        nonlocal live
+        built.append(model.id)
+        if during_build and model.id == "first":
+            live = revoked
+        return adapters[model.id]
+
+    monkeypatch.setattr(registry, "_build_adapter", build)
+    provider = registry.build_model_provider(config, runtime_paths, "primary")
+    with live_config_context(lambda: live):
+        request = ModelRequest(messages=(Message(role="user", content="test"),))
+        events = await drain(provider, request)
+    [completed] = [event for event in events if isinstance(event, TurnCompleted)]
+    assert completed.message.meta.fallback_model == "second"
+    assert [event.model_name for event in events if isinstance(event, ModelSelected)] == ["primary", "second"]
+    assert built == (["primary", "first", "second"] if during_build else ["primary", "second"])
+    assert len(adapters["second"].requests) == 1
+    assert adapters["first"].requests == []
 
 
 def test_secondary_llm_targets_cannot_bypass_policy(
@@ -221,6 +387,199 @@ def test_secondary_llm_targets_cannot_bypass_policy(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ["primary", "backup"])
+async def test_load_summarizer_uses_reloaded_principal_caps(
+    runtime_paths: RuntimePaths,
+    blocked: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shared factory refuses a cloud primary or skips a cloud fallback under the new cap."""
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Agent", "model": "primary"}},
+            "models": {
+                name: {
+                    "provider": "openai",
+                    "id": f"test-{name}",
+                    "context_window": 48_000,
+                    "tags": ["cloud" if name == blocked else "local"],
+                }
+                for name in ("primary", "backup")
+            },
+        },
+    )
+    config.models["primary"].fallbacks = ["backup"]
+    live = config.model_copy(deep=True)
+    live.agents["agent"].allow_ai_tags = ["local"]
+    inputs = resolve_history_preparation_inputs(
+        config=live,
+        history_settings=live.resolve_scope("agent").history_settings,
+        active_model_name="primary",
+    )
+    refusal = ModelSafeguardRefusal(provider="OpenAI")
+    primary = summary_model(refusal, model_id="test-primary", provider="OpenAI")
+    build = Mock(return_value=primary)
+    monkeypatch.setattr(registry, "_build_adapter", build)
+    with (
+        agent_ai_policy_scope(config, "agent"),
+        pytest.raises(AIPolicyError, match="primary") if blocked == "primary" else nullcontext(),
+    ):
+        summarizer = load_summarizer(
+            inputs.execution_plan,
+            inputs.history_settings,
+            config=live,
+            runtime_paths=runtime_paths,
+            session_id="session",
+            scope=HistoryScope(kind="agent", scope_id="agent"),
+            on_usage=None,
+        )
+        if blocked == "backup":
+            assert summarizer.model.name == "primary"
+            [backup] = summarizer.fallbacks
+            assert backup.name == "backup"
+            assert backup.eligible is not None
+            assert backup.eligible() is False
+            with pytest.raises(ModelSafeguardRefusal) as raised:
+                await summarize_runs(summarizer, None, [_completed_run("old", agent_id="agent")])
+            assert raised.value is refusal
+    assert build.call_count == len(primary.requests) == int(blocked == "backup")
+
+
+@pytest.mark.asyncio
+async def test_summary_skips_bound_active_fallback_when_policy_scope_narrows(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A provider built under a wider cap is not a grant to reuse it for compaction."""
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Agent", "model": "active"}},
+            "defaults": {"compaction": {"model": "summary"}},
+            "models": {
+                "active": {"provider": "openai", "id": "test-active", "context_window": 48_000, "tags": ["cloud"]},
+                "summary": {"provider": "openai", "id": "test-summary", "context_window": 48_000, "tags": ["local"]},
+            },
+        },
+    )
+    refusal = ModelSafeguardRefusal(provider="OpenAI")
+    primary = summary_model(refusal, model_id="test-summary", provider="OpenAI")
+    backup = summary_model("Blocked fallback", model_id="test-active", provider="OpenAI")
+    adapters = {provider.identity.id: provider for provider in (primary, backup)}
+    monkeypatch.setattr(registry, "_build_adapter", lambda model, *_args, **_kwargs: adapters[model.id])
+    active = registry.build_model_provider(config, runtime_paths, "active")
+    inputs = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=config.resolve_scope("agent").history_settings,
+        active_model_name="active",
+    )
+    with _narrow_ai_policy_scope(["local"], label="delegated scope"):
+        summarizer = load_summarizer(
+            inputs.execution_plan,
+            inputs.history_settings,
+            config=config,
+            runtime_paths=runtime_paths,
+            session_id="session",
+            scope=HistoryScope(kind="agent", scope_id="agent"),
+            on_usage=None,
+            active_model=active,
+        )
+    assert summarizer.model.name == "summary"
+    [fallback] = summarizer.fallbacks
+    assert fallback.name == "active"
+    assert fallback.model is active
+    assert fallback.eligible is not None
+    assert fallback.eligible() is False
+    with pytest.raises(ModelSafeguardRefusal) as raised:
+        await summarize_runs(summarizer, None, [_completed_run("old", agent_id="agent")])
+    assert raised.value is refusal
+    assert len(primary.requests) == 1
+    assert not backup.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    ["allow-existing-tag", "replace-destination", "add-unpinned-tag", "narrow-agent-cap"],
+)
+async def test_lazy_compaction_fallback_build_uses_live_policy(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A new grant still requires a pinned tag, an unchanged route, and permission from the live agent cap."""
+    config = Config.model_validate(
+        {
+            "ai_policy": {"default": ["local"]},
+            "agents": {"agent": {"display_name": "Agent", "model": "primary", "allow_ai_tags": ["local", "cloud"]}},
+            "models": {
+                name: {"provider": "openai", "id": name, "context_window": 48_000} for name in ("primary", "backup")
+            },
+        },
+    )
+    config.models["primary"].fallbacks = ["backup"]
+    config.models["primary"].tags = ["local"]
+    config.models["backup"].tags = [] if change == "add-unpinned-tag" else ["cloud"]
+    reloaded = config.model_copy(deep=True)
+    reloaded.ai_policy = AIPolicyConfig(default=["local", "cloud"])
+    reloaded.models["backup"].tags = ["cloud"]
+    if change == "replace-destination":
+        reloaded.models["backup"].id = "replacement"
+    if change == "narrow-agent-cap":
+        reloaded.agents["agent"].allow_ai_tags = ["local"]
+    live = config
+    refusal = ModelSafeguardRefusal(provider="OpenAI")
+    built: list[str] = []
+
+    async def refuse_after_reload() -> None:
+        nonlocal live
+        assert built == ["primary"]
+        live = reloaded
+        raise refusal
+
+    primary = summary_model([Await(refuse_after_reload)], model_id="primary", provider="OpenAI")
+    backup = summary_model("Backup summary", model_id="backup", provider="OpenAI")
+    adapters = {provider.identity.id: provider for provider in (primary, backup)}
+
+    def build(model: ModelConfig, *_args: object, **_kwargs: object) -> ScriptedModel:
+        built.append(model.id)
+        return adapters[model.id]
+
+    monkeypatch.setattr(registry, "_build_adapter", build)
+    settings = config.resolve_scope("agent").history_settings
+    plan = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="primary")
+    with agent_ai_policy_scope(config, "agent"), live_config_context(lambda: live):
+        summarizer = load_summarizer(
+            plan.execution_plan,
+            settings,
+            config=config,
+            runtime_paths=runtime_paths,
+            session_id="session",
+            scope=HistoryScope(kind="agent", scope_id="agent"),
+            on_usage=None,
+        )
+        [route] = summarizer.fallbacks
+        assert route.model is None
+        assert route.loader is not None
+        assert route.eligible is not None
+        assert not route.eligible()
+        runs = [_completed_run("old", agent_id="agent")]
+        if change == "allow-existing-tag":
+            assert await summarize_runs(summarizer, None, runs) == ("Backup summary", "backup")
+            assert route.eligible()
+            assert built == ["primary", "backup"]
+            assert len(backup.requests) == 1
+        else:
+            with pytest.raises(ModelSafeguardRefusal) as raised:
+                await summarize_runs(summarizer, None, runs)
+            assert raised.value is refusal
+            assert not route.eligible()
+            with pytest.raises(AIPolicyError, match=r"models\.backup"):
+                route.load()
+            assert built == ["primary"]
+            assert not backup.requests
+
+
+@pytest.mark.asyncio
 async def test_embedder_probe_build_gate_and_mem0(
     runtime_paths: RuntimePaths,
     tmp_path: Path,
@@ -234,7 +593,7 @@ async def test_embedder_probe_build_gate_and_mem0(
     assert policy is not None
     signature = embedder_client_signature(config, runtime_paths)
     collection = memory_module.mem0_collection_name(config)
-    with narrow_ai_policy_scope([], label="agents.helper"):
+    with _narrow_ai_policy_scope([], label="agents.helper"):
         assert embedder_client_signature(config, runtime_paths) == signature
         with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
             create_configured_embedder(config, runtime_paths)
@@ -319,7 +678,7 @@ async def test_judgment_abstains_before_network(
         },
     )
     settings = config.judgments["judge"]
-    with narrow_ai_policy_scope([], label="agents.restricted") if denial == "creation-zone" else nullcontext():
+    with _narrow_ai_policy_scope([], label="agents.restricted") if denial == "creation-zone" else nullcontext():
         evaluate = create_judgment_evaluator(
             settings,
             config,
@@ -329,7 +688,7 @@ async def test_judgment_abstains_before_network(
             question_id="q",
         )
     assert evaluate is not None
-    with narrow_ai_policy_scope([], label="agents.restricted") if denial == "execution-zone" else nullcontext():
+    with _narrow_ai_policy_scope([], label="agents.restricted") if denial == "execution-zone" else nullcontext():
         result = await evaluate(_judgment_request())
     assert result.decision is None
     assert result.failure == "policy_blocked"
@@ -342,6 +701,46 @@ def _judgment_request() -> JudgmentRequest:
         (JudgmentMessage("user", "Sort apple and pear."),),
         instructions="",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope_at_creation", [True, False], ids=["bound", "ambient"])
+async def test_choice_judgment_uses_reloaded_principal_caps(
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    *,
+    scope_at_creation: bool,
+) -> None:
+    """Refresh both a captured principal and one supplied only when the evaluator runs."""
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Agent"}},
+            "judgments": {"judge": {"provider": "typesafe", "tags": ["cloud"]}},
+        },
+    )
+    live = config.model_copy(deep=True)
+    live.agents["agent"].allow_ai_tags = ["local"]
+    request = build_judgment_request(
+        ChoiceQuestion(id="q", instructions="Pick a subject.", options=(("math", "Math"), ("art", "Art"))),
+        (JudgmentMessage("user", "Add two and three."),),
+        instructions="",
+    )
+    # A denial at creation must report policy_blocked even when no credential is available.
+    paths = replace(runtime_paths, process_env={}) if scope_at_creation else runtime_paths
+    with agent_ai_policy_scope(config, "agent") if scope_at_creation else nullcontext():
+        evaluate = create_choice_evaluator(
+            live.judgments["judge"],
+            live,
+            paths,
+            owner="test",
+            question_id="q",
+            threshold=0.5,
+        )
+    assert evaluate is not None
+    with nullcontext() if scope_at_creation else agent_ai_policy_scope(config, "agent"):
+        result = await evaluate(request)
+    assert result.failure == "policy_blocked"
+    assert forbid_outbound_network == []
 
 
 @pytest.mark.asyncio
@@ -529,6 +928,32 @@ def _retained_tool_context(
         conversation_reader=Mock(),
         relations=Mock(),
     )
+
+
+def test_live_runtime_config_uses_only_live_sources(runtime_paths: RuntimePaths) -> None:
+    """A bound snapshot is not live, even with an outer request provider."""
+    snapshot, current = Config(), Config()
+    context = _retained_tool_context(snapshot, runtime_paths)
+    orchestrator = Mock(config=current)
+    detached = DetachedRequesterContext(
+        requester_id=context.requester_id,
+        config=snapshot,
+        runtime_paths=runtime_paths,
+        agent_reply_memberships=isolated_membership_index(),
+        config_provider=lambda: current,
+        budget_monitor=None,
+    )
+    assert live_runtime_config() is None
+    with live_config_context(lambda: snapshot):
+        assert live_runtime_config() is snapshot
+        with detached_requester_context(detached):
+            assert live_runtime_config() is current
+            with tool_runtime_context(context):
+                assert live_runtime_config() is None
+    with tool_runtime_context(replace(context, orchestrator=orchestrator)):
+        assert live_runtime_config() is current
+    with tool_runtime_context(replace(context, orchestrator=orchestrator, config_provider=lambda: snapshot)):
+        assert live_runtime_config() is snapshot
 
 
 @pytest.mark.asyncio
@@ -938,8 +1363,8 @@ async def test_retained_file_memory_search_applies_live_destination_tags(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["policy", "tags", "endpoint", "removed", "scoped-tags"])
-async def test_retained_reranker_keeps_search_order_after_live_denial(
+@pytest.mark.parametrize("change", ["policy", "source-policy", "tags", "endpoint", "removed", "scoped-tags"])
+async def test_retained_reranker_keeps_search_order_on_policy_denial(
     runtime_paths: RuntimePaths,
     forbid_outbound_network: list[str],
     change: str,
@@ -951,12 +1376,10 @@ async def test_retained_reranker_keeps_search_order_after_live_denial(
             "reranker": {"provider": "cohere", "model": "test", "api_key": "test-cohere-key", "tags": ["trusted"]},
         },
     )
-    reranker = configured_reranker(config, runtime_paths)
-    assert reranker is not None
     live = config.model_copy(deep=True)
     assert live.reranker is not None
     match change:
-        case "policy":
+        case "policy" | "source-policy":
             assert live.ai_policy is not None
             live.ai_policy.purposes["rerank"] = []
         case "tags" | "scoped-tags":
@@ -965,10 +1388,14 @@ async def test_retained_reranker_keeps_search_order_after_live_denial(
             live.reranker = live.reranker.model_copy(update={"url": "https://new-reranker.example.test"})
         case "removed":
             live.reranker = None
-    context = _retained_tool_context(config, runtime_paths, lambda: live)
+    # A detached tool snapshot cannot override the reranker's own source config.
+    source_policy = change == "source-policy"
+    context = _retained_tool_context(config, runtime_paths, None if source_policy else lambda: live)
+    reranker = configured_reranker(live if source_policy else config, runtime_paths)
+    assert reranker is not None
     candidates = [Candidate("first", "first document", 0.8), Candidate("second", "second document", 0.7)]
 
-    scope = narrow_ai_policy_scope(["trusted"], label="agents.helper") if change == "scoped-tags" else nullcontext()
+    scope = _narrow_ai_policy_scope(["trusted"], label="agents.helper") if change == "scoped-tags" else nullcontext()
     with tool_runtime_context(context), scope:
         with pytest.raises(AIPolicyError, match="reranker is blocked for rerank"):
             await reranker.ascore("query", [candidate.text for candidate in candidates])

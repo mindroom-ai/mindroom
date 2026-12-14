@@ -5,7 +5,9 @@
 
 import asyncio
 import json
+import threading
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,15 +18,18 @@ import pytest
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
-from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex, RefreshOutcome
+from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.bot import AgentBot
+from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.file_locks import async_exclusive_file_lock
 from mindroom.journal_dispatch import JournalDispatcher
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, send_message_result
@@ -45,19 +50,25 @@ from mindroom.matrix.personal_rooms import (
     PersonalRoomService,
     PersonalRoomValidationError,
 )
-from mindroom.matrix.state import MatrixState
+from mindroom.matrix.room_member_joins import RoomMemberJoin
+from mindroom.matrix.state import MatrixState, update_matrix_state
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.orchestration.config_updates import build_config_update_plan
+from mindroom.orchestration.rooms import RoomSetup
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from mindroom.personal_room_lifecycle import PersonalRoomLifecycle, PersonalRoomTarget
 from mindroom.runtime_resolution import resolve_agent_runtime
-from mindroom.tool_system.worker_routing import agent_state_root_path
+from mindroom.tool_system.worker_routing import agent_scope_root_path
 from mindroom.turn_record import TurnRecord
 from tests.bot_helpers import make_test_agent_bot
-from tests.conftest import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD, install_runtime_journal_support, test_runtime_paths
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
 from tests.matrix_state_helpers import save_matrix_state
-from tests.runtime_fakes import ready_runtime
+from tests.runtime_fakes import ReadyRuntime, ready_runtime
+from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.config_reload import swap_fleet_bot
+from tests.support.turn_deps import install_runtime_journal_support
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
 from tests.test_room_member_hooks import _dispatch_member, _room_member_event
@@ -132,6 +143,7 @@ class MatrixServer:
         # No token: room creation skips the capabilities probe and keeps the server's default version.
         self.access_token: str | None = None
         self.rooms: dict[str, Any] = {}
+        self.invited_rooms: dict[str, nio.MatrixInvitedRoom] = {}
         self.state: dict[str, list[dict[str, Any]]] = {}
         self.aliases: dict[str, str] = {}
         self.messages: dict[str, dict[str, Any]] = {}
@@ -302,7 +314,7 @@ def service(tmp_path: Path, server: MatrixServer, monkeypatch: pytest.MonkeyPatc
 
 def _lifecycle(service: PersonalRoomService, *, stewards_lobby: bool = False) -> PersonalRoomLifecycle:
     """Return a lifecycle on ``service``: the lobby's steward with a synced target, else a bot with neither."""
-    return PersonalRoomLifecycle(
+    lifecycle = PersonalRoomLifecycle(
         agent_name="router" if stewards_lobby else "helper",
         runtime=service.runtime,
         runtime_paths=service.runtime_paths,
@@ -313,7 +325,10 @@ def _lifecycle(service: PersonalRoomService, *, stewards_lobby: bool = False) ->
         is_steward=lambda _room_id: stewards_lobby,
         poster_client=lambda _room_id, _device_id: service.runtime.client,
         owner_client=lambda: service.runtime.client,
+        lookup_steward=lambda _room_id: lifecycle if stewards_lobby else None,
+        accepting_work=lambda: True,
     )
+    return lifecycle
 
 
 def move_onboarding_to_new_room(owner: PersonalRoomService, server: MatrixServer) -> None:
@@ -1542,6 +1557,198 @@ class RouterAccount(MatrixServer):
         return await super().room_put_state(room_id, event_type, content, state_key)
 
 
+async def _finish_root_space_setup(
+    steward: PersonalRoomLifecycle,
+    room_ids: dict[str, str],
+    space: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    managed_links_succeeded: bool = True,
+    setup_error: type[BaseException] | None = None,
+) -> None:
+    """Complete room setup after the first personal-room pass, as can happen at startup."""
+
+    def ensure_space(*_args: Any, **_kwargs: Any) -> str | None:
+        update_matrix_state(steward.runtime_paths, lambda state: state.set_space_room_id(space))
+        if setup_error is not None:
+            raise setup_error
+        return space if managed_links_succeeded else None
+
+    ensure = AsyncMock(side_effect=ensure_space)
+    monkeypatch.setattr("mindroom.orchestration.rooms.ensure_root_space", ensure)
+    setup = RoomSetup(
+        runtime_paths=steward.runtime_paths,
+        config_provider=lambda: steward.runtime.config,
+        owner_client=steward.owner_client,
+        refresh_agent_reply_memberships=AsyncMock(),
+        reconcile_room_states=AsyncMock(),
+        on_root_space_ready=steward.root_space_ready,
+    )
+    if setup_error is None:
+        await setup.link_root_space(room_ids)
+    else:
+        with pytest.raises(setup_error):
+            await setup.link_root_space(room_ids)
+    assert ensure.await_count == int(bool(room_ids))
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=steward.runtime)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unavailable",
+    [None, "space", "space-timeout", "space-cancelled", "limited", "queued", "template", "baseline"],
+)
+async def test_root_space_links_eligible_existing_and_new_personal_rooms(  # noqa: PLR0915 - one shared stateful flow
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unavailable: str | None,
+) -> None:
+    """Only the owner account links eligible rooms; onboarding still succeeds when linking is unavailable."""
+    server = MatrixServer()
+    service_owner = service(tmp_path, server, monkeypatch, welcome="Hello {user}", confirmation="Ready {user}")
+    router = _lifecycle(service_owner, stewards_lobby=True)
+    lobby, space = "!lobby:localhost", "!space:localhost"
+    alice, bob = "@alice:localhost", "@bob:localhost"
+    admin = RouterAccount(server, space)
+    router.owner_client = lambda: admin
+    power = {"type": "m.room.power_levels", "state_key": "", "content": {"users": {admin.user_id: 100}}}
+    server.state[space] = [power]
+    update_matrix_state(router.runtime_paths, lambda state: state.set_space_room_id(space))
+
+    await router._onboard_live(alice, lobby)
+    assert server.state[space] == [power]  # Default off, even with the root Space present.
+    departed = unavailable not in {None, "baseline"}
+    if departed:
+        server.set_member("!personal1:localhost", alice, "leave")
+
+    service_owner.runtime.config.matrix_space.include_personal_rooms = True
+    router.config_changed()
+    await router._reconcile()  # Existing intent, with backfill off.
+    assert server.create_count == 1
+    child = {"type": "m.space.child", "sender": admin.user_id, "content": {"via": ["localhost"], "suggested": False}}
+    expected = [power] if departed else [power, {**child, "state_key": "!personal1:localhost"}]
+    assert server.state[space] == expected
+
+    notices_at_first_read: dict[str, set[str]] = {}
+
+    async def read_child(room_id: str, event_type: str, state_key: str) -> object:
+        bodies = {message["content"]["body"] for message in server.messages.values()}
+        notices_at_first_read.setdefault(state_key, bodies)
+        return await server.room_get_state_event(room_id, event_type, state_key)
+
+    monkeypatch.setattr(admin, "room_get_state_event", read_child)
+    setup_error = {"space-timeout": TimeoutError, "space-cancelled": asyncio.CancelledError}.get(unavailable or "")
+    missing_space = unavailable == "space" or setup_error is not None
+    if missing_space:
+        update_matrix_state(router.runtime_paths, lambda state: state.set_space_room_id(None))
+    elif unavailable:
+        put_child = admin.room_put_state
+        limited_write = AsyncMock(return_value=nio.RoomPutStateError("retry", "M_LIMIT_EXCEEDED"))
+        monkeypatch.setattr(admin, "room_put_state", limited_write)
+    if departed:
+        server.fail_invite = unavailable == "queued"
+        await router._onboard_live(alice, lobby, reinvite_departed_owner=True)
+        if server.fail_invite:
+            server.fail_invite = False
+            await router._reconcile()  # A real queued re-invite succeeds, but its link still fails.
+        assert server.membership("!personal1:localhost", alice) == "invite"
+        server.set_member("!personal1:localhost", alice, "leave")
+    claim_holder = _lifecycle(service_owner) if unavailable == "baseline" else router
+    claim_holder.lookup_target = router.lookup_target
+    claim_holder.lookup_steward = router.lookup_steward
+    claim_holder.owner_client = router.owner_client
+    assert unavailable != "baseline" or router._settled()
+    await claim_holder.baseline_join(RoomMemberJoin(lobby, "$join", bob, bob, None, None, "join", None))
+    assert server.membership("!personal2:localhost", bob) == "invite"
+    expected_notices = {"Hello @bob:localhost", "Ready @bob:localhost"}
+    assert expected_notices <= {message["content"]["body"] for message in server.messages.values()}
+    assert expected_notices <= notices_at_first_read.get("!personal2:localhost", expected_notices)
+    linked = (
+        expected if unavailable == "space-cancelled" else [*expected, {**child, "state_key": "!personal2:localhost"}]
+    )
+    assert server.state[space] == (expected if unavailable else linked)
+    assert server.membership("!personal2:localhost", admin.user_id) is None
+
+    if unavailable == "template":
+        # A link failure for a shared agent is not a trigger for a newly configured template.
+        provision = AsyncMock(return_value=("mind_bob", False))
+        monkeypatch.setattr("mindroom.personal_room_lifecycle.provision_personal_agent", provision)
+        monkeypatch.setattr(server, "get_displayname", AsyncMock(return_value=None), raising=False)
+        router.runtime.config = validate_config_with_runtime(deepcopy(PERSONAL_AGENTS_BASE), router.runtime_paths)
+        router.config_changed()
+        await router._reconcile()
+        provision.assert_not_awaited()
+        return
+
+    notices = server.messages.copy()
+    invite = AsyncMock(wraps=server.room_invite)
+    monkeypatch.setattr(server, "room_invite", invite)
+    if missing_space:
+        assert router._settled()
+        await _finish_root_space_setup(
+            router,
+            {"lobby": lobby},
+            space,
+            monkeypatch,
+            managed_links_succeeded=False,
+            setup_error=setup_error,
+        )
+    elif unavailable:
+        monkeypatch.setattr(admin, "room_put_state", put_child)
+        monkeypatch.setattr("mindroom.personal_room_lifecycle.monotonic", lambda: 1_000_000_000.0)
+        await router._reconcile()  # Normal retry, with no config reload or new trigger.
+    assert not departed or server.membership("!personal1:localhost", alice) == "leave"
+    assert server.state[space] == linked
+    assert server.messages == notices
+    invite.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_managed_rooms", [True, False], ids=["same-id-success", "no-managed-rooms"])
+async def test_owner_recovery_reconciles_personal_rooms_for_the_same_root_space(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    has_managed_rooms: bool,
+) -> None:
+    """Owner recovery wakes the steward for a saved Space, even if no managed rooms resolve."""
+    server = MatrixServer()
+    owner = service(tmp_path, server, monkeypatch)
+    owner.runtime.config.matrix_space.include_personal_rooms = True
+    steward = _lifecycle(owner, stewards_lobby=True)
+    steward.agent_name = owner.agent_name
+    steward.owner_client = lambda: None
+    alice, lobby, space = "@alice:localhost", "!lobby:localhost", "!space:localhost"
+    owner.runtime.config.room_defaults.invite_users = [alice]
+    admin = RouterAccount(server, space)
+    power = {"type": "m.room.power_levels", "state_key": "", "content": {"users": {admin.user_id: 100}}}
+    server.state[space] = [power]
+    update_matrix_state(steward.runtime_paths, lambda state: state.set_space_room_id(space))
+
+    await steward._onboard_live(alice, lobby)
+    await steward._reconcile()
+    assert steward._settled()
+    assert server.membership("!personal1:localhost", alice) == "invite"
+    assert server.state[space] == [power]
+
+    steward.owner_client = lambda: admin
+    await _finish_root_space_setup(steward, {"lobby": lobby} if has_managed_rooms else {}, space, monkeypatch)
+    child = await server.room_get_state_event(space, "m.space.child", "!personal1:localhost")
+    assert isinstance(child, nio.RoomGetStateEventResponse)
+    assert child.content == {"via": ["localhost"], "suggested": False}
+    assert server.membership(space, alice) == ("invite" if has_managed_rooms else None)
+    previously_linked = server.state[space].copy()
+
+    async def disable_linking(*args: str) -> object:
+        owner.runtime.config.matrix_space.include_personal_rooms = False
+        return await server.room_get_state_event(*args)
+
+    monkeypatch.setattr(admin, "room_get_state_event", disable_linking)
+    await steward._onboard_live("@bob:localhost", lobby)
+    assert not owner.runtime.config.matrix_space.include_personal_rooms
+    assert server.state[space] == previously_linked
+    assert steward._settled()
+
+
 @pytest.mark.asyncio
 async def test_reconciliation_gives_an_older_room_the_managed_state_power_levels(
     tmp_path: Path,
@@ -1715,21 +1922,46 @@ async def test_notice_history_is_readable_after_invitation(tmp_path: Path, monke
 
 
 @pytest.mark.asyncio
-async def test_pending_welcome_refuses_changed_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An ambiguous welcome may not replay under another Matrix transaction scope."""
+@pytest.mark.parametrize("managed", [False, True])
+async def test_pending_welcome_refuses_changed_device(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    managed: bool,
+) -> None:
+    """An ambiguous welcome may not replay on a new device or block linking a validated room."""
     server = MatrixServer()
     server.fail_send = True
     owner = service(tmp_path, server, monkeypatch)
+    alice, lobby, space = "@alice:localhost", "!lobby:localhost", "!space:localhost"
+    room_id = "!personal1:localhost"
     with pytest.raises(RuntimeError, match="welcome"):
-        await owner.ensure("@alice:localhost", "!lobby:localhost", server)
+        await owner.ensure(alice, lobby, server)
     server.fail_send = False
     server.device_id = "OTHER"
+    server.set_member(room_id, alice, "join")
+    admin = RouterAccount(server, space)
+    server.state[space] = [
+        {"type": "m.room.power_levels", "state_key": "", "content": {"users": {admin.user_id: 100}}},
+    ]
+    update_matrix_state(owner.runtime_paths, lambda state: state.set_space_room_id(space))
+    owner.runtime.config.matrix_space.include_personal_rooms = True
+    if managed:
+        path = personal_room_record_path(owner.runtime_paths, "helper", alice)
+        record = read_personal_room(path)
+        record.adoption = PersonalRoomAdoption(creator_user_id=server.user_id, agent_user_id=server.user_id)
+        write_personal_room(path, record)
+        owner.runtime.config.rooms["adopted"] = owner.runtime.config.rooms["lobby"]
+        update_matrix_state(owner.runtime_paths, lambda s: s.add_room("adopted", room_id, record.alias, "Adopted"))
+        await admin.room_put_state(space, "m.space.child", {"via": ["localhost"], "suggested": True}, room_id)
+
     with pytest.raises(PersonalRoomValidationError, match="device"):
-        await owner.ensure("@alice:localhost", "!lobby:localhost", server)
+        await owner.ensure(alice, lobby, server, admin=admin)
+    child = await server.room_get_state_event(space, "m.space.child", room_id)
+    assert isinstance(child, nio.RoomGetStateEventResponse)
+    assert child.content == {"via": ["localhost"], "suggested": managed}
     # The owner's join must settle rather than hold the room's event lane, since the old device never returns.
-    server.set_member("!personal1:localhost", "@alice:localhost", "join")
     with pytest.raises(PersonalRoomValidationError, match="device"):
-        await owner.owner_membership_event("!personal1:localhost", "@alice:localhost", "join")
+        await owner.owner_membership_event(room_id, alice, "join")
     assert not server.messages
 
 
@@ -1764,6 +1996,296 @@ async def test_genuine_rejoin_reinvites_existing_personal_room(tmp_path: Path, m
     )
     assert membership["content"]["membership"] == "invite"
     assert server.create_count == 1
+
+
+_ALICE, _BOB, _LOBBY = "@alice:localhost", "@bob:localhost", "!lobby:localhost"
+
+
+@dataclass
+class _GrantOnboarding:
+    server: MatrixServer
+    router: AgentBot
+    target: AgentBot
+    runtime: ReadyRuntime
+    joined_rooms: AsyncMock
+    now: float = 1000.0
+
+    @property
+    def lifecycle(self) -> PersonalRoomLifecycle:
+        return self.router._personal_room_lifecycle
+
+    async def publish(self, *rooms: str) -> RefreshOutcome:
+        self.joined_rooms.return_value = nio.JoinedRoomsResponse(list(rooms))
+        return await self.runtime.refresh_agent_reply_memberships()
+
+    async def publish_live(self, room_id: str, event: nio.RoomMemberEvent) -> None:
+        await self.runtime.agent_reply_membership_sync.apply_live_transition(
+            self.runtime.config,
+            room_id,
+            event,
+            control_user_id=self.target.matrix_id.full_id,
+        )
+
+    async def join(self) -> None:
+        await self.lifecycle.member_event(nio.MatrixRoom(_LOBBY, self.router.agent_user.user_id), _room_member_event())
+
+    async def departed_owner(self) -> str:
+        assert await self.publish(_LOBBY) == "published"
+        room = await self.target.personal_rooms.ensure(_ALICE, _LOBBY, self.server)
+        assert room is not None
+        self.server.set_member(room, _ALICE, "leave")
+        sync = self.runtime.agent_reply_membership_sync
+        observer = self.target.matrix_id.full_id
+        sync.observer_loop_started(self.runtime.config, observer)  # The old grant cannot authorize the re-invite.
+        sync.observer_frame_settled(observer)
+        return room
+
+    async def drain(self) -> None:
+        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=self.router._runtime_view)
+
+    def reload(self, config: Config) -> None:
+        runtime = self.runtime
+        plan = build_config_update_plan(current_config=runtime.config, new_config=config, bots=runtime.agent_bots)
+        runtime._publish_config(plan, staged=None)
+
+
+@pytest.fixture
+def grant_onboarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _GrantOnboarding:
+    """Run onboarding and membership refresh through real bots on one test homeserver."""
+    server = MatrixServer()
+    router, target = bots(tmp_path, server, monkeypatch)
+    runtime = router.orchestrator
+    runtime.config.agents["helper"].access = ResponderAccessConfig(members_of_rooms=["lobby"])
+    joined = AsyncMock()
+    monkeypatch.setattr(server, "joined_rooms", joined, raising=False)
+    sync = runtime.agent_reply_membership_sync
+    sync.observer_loop_started(runtime.config, target.matrix_id.full_id)
+    sync.observer_frame_settled(target.matrix_id.full_id)
+    case = _GrantOnboarding(server, router, target, runtime, joined)
+    monkeypatch.setattr("mindroom.personal_room_lifecycle.monotonic", lambda: case.now)
+    return case
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publication", ["live", "refresh", "denied"])
+async def test_baseline_join_ahead_of_grant_observer(
+    grant_onboarding: _GrantOnboarding,
+    monkeypatch: pytest.MonkeyPatch,
+    publication: str,
+) -> None:
+    """The router can defer a baseline denial, but only a grant publication can authorize the invite."""
+    case = grant_onboarding
+    config = case.runtime.config
+    if publication == "denied":
+        config.agents["helper"].access = ResponderAccessConfig(users=[_BOB])
+    case.server.lobby_members.clear()
+    # Keep background replay from settling the join this test dispatches manually.
+    case.runtime.not_ready.add(case.router.agent_name)
+    assert await case.publish(_LOBBY) == "published"
+    case.server.lobby_members.add(_ALICE)
+    source = RouterAccount(case.server, _LOBBY)
+    source.lobby_members = case.server.lobby_members
+    case.router.client = source
+    room = source.rooms[_LOBBY]
+    room.add_member(_ALICE, None, None)
+    event = _room_member_event(prev_membership=None)
+    attempt = AsyncMock(wraps=case.target.personal_rooms.ensure)
+    monkeypatch.setattr(case.target.personal_rooms, "ensure", attempt)
+
+    await _dispatch_member(case.router, room, event)
+    await case.drain()
+    assert await case.router.journal_principal().is_room_member_join_suppressed(_LOBBY, event.event_id, _ALICE)
+    assert not personal_room_record_path(case.target.runtime_paths, "helper", _ALICE).exists()
+
+    await case.publish_live(_LOBBY, _room_member_event(user_id=_BOB))
+    await case.drain()
+    assert attempt.await_count == 1
+
+    if publication == "live":
+        await case.publish_live(_LOBBY, event)
+    else:
+        assert await case.publish(_LOBBY) == "published"
+    await case.drain()
+    admitted = publication != "denied"
+    assert attempt.await_count == (2 if admitted else 1)
+    assert case.server.create_count == int(admitted)
+    if admitted:
+        assert case.server.membership("!personal1:localhost", _ALICE) == "invite"
+
+
+@pytest.mark.asyncio
+async def test_lobby_publication_does_not_wake_pending_personal_room_welcome(
+    grant_onboarding: _GrantOnboarding,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A welcome pending on its own room's grant doesn't run a pass for an owner's lobby join."""
+    case = grant_onboarding
+    config = case.runtime.config
+    assert config.personal_rooms is not None
+    config.personal_rooms.welcome_dispatch = True
+    config.agents["helper"].access = ResponderAccessConfig(current_room_members=True)
+    assert await case.publish(_LOBBY) == "published"
+    await case.join()
+    personal = "!personal1:localhost"
+    case.server.set_member(personal, _ALICE, "join")
+
+    await case.publish_live(personal, _room_member_event())  # A new current-room grant awaits an authoritative read.
+    attempt = AsyncMock(wraps=case.target.personal_rooms.ensure)
+    monkeypatch.setattr(case.target.personal_rooms, "ensure", attempt)
+    await case.join()
+    await case.drain()
+
+    await case.publish_live(_LOBBY, _room_member_event(membership="leave", prev_membership="join"))
+    await case.publish_live(_LOBBY, _room_member_event())
+    await case.drain()
+    attempt.assert_awaited_once()
+    assert not any(message["room_id"] == personal for message in case.server.messages.values())
+
+    assert await case.publish(_LOBBY, personal) == "published"
+    await case.drain()
+    assert [m["room_id"] for m in case.server.messages.values() if m["content"].get(SOURCE_KIND_KEY)] == [personal]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backfill", [False, True], ids=["live", "backfill"])
+async def test_partial_publication_wakes_pending_onboarding_without_counting_a_failure(
+    grant_onboarding: _GrantOnboarding,
+    monkeypatch: pytest.MonkeyPatch,
+    backfill: bool,
+) -> None:
+    """An unrelated failed read holds neither a ready user nor a pending user whose grant has now resolved."""
+    case = grant_onboarding
+    config = case.runtime.config
+    assert config.personal_rooms is not None
+    config.personal_rooms.backfill = backfill
+    config.rooms["unavailable"] = config.rooms["lobby"].model_copy()
+    config.agents["helper"].access = ResponderAccessConfig(users=[_BOB], members_of_rooms=["lobby", "unavailable"])
+    attempt = AsyncMock(wraps=case.target.personal_rooms.ensure)
+    monkeypatch.setattr(case.target.personal_rooms, "ensure", attempt)
+    with capture_logs() as logs:
+        if backfill:
+            case.lifecycle.schedule_reconciliation()
+            await case.drain()
+            assert case.server.membership("!personal1:localhost", _BOB) == "invite"
+        else:
+            await case.join()
+        before = attempt.await_count
+        assert await case.publish() == "read_failed"
+        await case.drain()
+        assert attempt.await_count == before
+    assert not any(entry.get("user_id") == _ALICE and entry["log_level"] in {"warning", "error"} for entry in logs)
+
+    case.server.refused_invites.add(_ALICE)
+    with capture_logs() as logs:
+        assert await case.publish(_LOBBY) == "read_failed"
+        await case.drain()
+    personal = f"!personal{2 if backfill else 1}:localhost"
+    assert case.server.membership(personal, _ALICE) is None
+    assert [entry["attempt"] for entry in logs if entry["event"] == "Personal-room reconciliation failed"] == [1]
+
+    case.server.refused_invites.clear()
+    assert await case.publish(_LOBBY) == "read_failed"
+    case.lifecycle.schedule_reconciliation()
+    await case.drain()
+    assert case.server.membership(personal, _ALICE) is None
+    case.now += 30
+    case.lifecycle.schedule_reconciliation()
+    await case.drain()
+    assert case.server.membership(personal, _ALICE) == "invite"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", [False, True], ids=["same-config", "reloaded"])
+async def test_publication_while_pending_onboarding_unwinds(
+    grant_onboarding: _GrantOnboarding,
+    monkeypatch: pytest.MonkeyPatch,
+    reload: bool,
+) -> None:
+    """Publication before the lifecycle records the wait still wakes an immediate retry."""
+    case = grant_onboarding
+    ensure = case.target.personal_rooms.ensure
+
+    async def publish_before_retry(*args: Any, **kwargs: Any) -> str | None:
+        try:
+            return await ensure(*args, **kwargs)
+        except ReplyMembershipPendingError:
+            if reload:
+                config = case.runtime.config.model_copy(deep=True)
+                config.rooms["lobby"].description = "Updated lobby topic"
+                case.reload(config)
+            assert await case.publish(_LOBBY) == "published"
+            raise
+
+    monkeypatch.setattr(case.target.personal_rooms, "ensure", publish_before_retry)
+    await case.join()
+    await case.drain()
+    assert case.server.membership("!personal1:localhost", _ALICE) == "invite"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["topic", "disable", "revoke"])
+async def test_policy_change_during_grant_wakeup(
+    grant_onboarding: _GrantOnboarding,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """Reload cannot drop a still-enabled re-invite or let a queued retry use a stale grant."""
+    case = grant_onboarding
+    personal = await case.departed_owner()
+    await case.join()
+    assert case.server.membership(personal, _ALICE) == "leave"
+    reading, release = threading.Event(), threading.Event()
+
+    def pause_read(path: Path) -> PersonalRoomRecord | None:
+        reading.set()
+        assert release.wait(timeout=SETTLE_TIMEOUT_SECONDS)
+        return read_personal_room(path)
+
+    monkeypatch.setattr("mindroom.personal_room_lifecycle.read_personal_room", pause_read)
+    try:
+        assert await case.publish(_LOBBY) == "published"
+        assert await asyncio.to_thread(reading.wait, SETTLE_TIMEOUT_SECONDS)
+        config = case.runtime.config.model_copy(deep=True)
+        config.rooms["lobby"].description = "Updated lobby topic"
+        if change == "disable":
+            config.personal_rooms = None
+        elif change == "revoke":
+            config.agents["helper"].access = ResponderAccessConfig(users=[_BOB])
+        case.reload(config)
+        assert await case.publish(_LOBBY) == "published"
+    finally:
+        release.set()
+        await case.drain()
+    assert case.server.membership(personal, _ALICE) == ("invite" if change == "topic" else "leave")
+    assert case.server.create_count == 1
+
+
+@pytest.mark.asyncio
+async def test_static_target_restart_wakes_grant_blocked_reinvite(grant_onboarding: _GrantOnboarding) -> None:
+    """The replacement target's first sync lets the surviving lobby observer retry its re-invite."""
+    case = grant_onboarding
+    personal = await case.departed_owner()
+    runtime = case.runtime
+    sync = runtime.agent_reply_membership_sync
+    observer = case.target.matrix_id.full_id
+    sync.observer_closed(runtime.config, observer, reason="test_restart")
+    await case.join()
+    assert case.server.membership(personal, _ALICE) == "leave"
+
+    config = runtime.config.model_copy(deep=True)
+    config.agents["helper"].display_name = "New Helper"
+    plan = build_config_update_plan(current_config=runtime.config, new_config=config, bots=runtime.agent_bots)
+    assert plan.restart == {"helper"}
+    swap_fleet_bot(runtime, "helper", None)
+    runtime._publish_config(plan, staged=None)
+    replacement = make_test_agent_bot(case.target.agent_user, orchestrator=runtime)
+    install_runtime_journal_support(replacement)
+    replacement.client = case.server
+    sync.observer_loop_started(runtime.config, observer)
+    await replacement._on_ingestion_frame_completion(receipt_new=True)
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
+    assert case.server.membership(personal, _ALICE) == "invite"
+    assert case.server.create_count == 1
 
 
 @pytest.mark.asyncio
@@ -2292,6 +2814,24 @@ def test_durable_write_revalidates_mutated_import_attestation(tmp_path: Path) ->
     assert not path.exists()
 
 
+def test_retained_personal_rooms_follows_moved_storage(tmp_path: Path) -> None:
+    """A storage move behind the configured path must not hide existing room records."""
+    paths = test_runtime_paths(tmp_path)
+    record = PersonalRoomRecord(
+        user_id="@alice:localhost",
+        alias="#personal:localhost",
+        source_room_id="!lobby:localhost",
+        room_id="!personal:localhost",
+    )
+    write_personal_room(personal_room_record_path(paths, "helper", record.user_id), record)
+    assert retained_personal_rooms(paths, "helper") == {record.room_id}
+
+    moved = paths.storage_root.rename(tmp_path / "moved-storage")
+    paths.storage_root.symlink_to(moved, target_is_directory=True)
+
+    assert retained_personal_rooms(paths, "helper") == {record.room_id}
+
+
 def test_forged_record_in_a_worker_mounted_state_root_is_never_read(tmp_path: Path) -> None:
     """Sandbox runners write agents/, so a hook-dispatch welcome planted there never reaches the bot account."""
     paths = test_runtime_paths(tmp_path)
@@ -2307,7 +2847,7 @@ def test_forged_record_in_a_worker_mounted_state_root_is_never_read(tmp_path: Pa
             ORIGINAL_SENDER_KEY: "@admin:localhost",
         },
     )
-    planted = agent_state_root_path(paths.storage_root, "helper") / "personal_rooms"
+    planted = agent_scope_root_path(paths.storage_root, "helper") / "personal_rooms"
     planted.mkdir(parents=True)
     (planted / f"{personal_room_digest('@alice:localhost')}.json").write_text(forged.model_dump_json())
 
@@ -2319,7 +2859,7 @@ def test_junk_in_a_worker_mounted_state_root_cannot_break_room_retention(tmp_pat
     """A malformed file a sandbox runner plants under any agent no longer aborts the router's room setup."""
     paths = test_runtime_paths(tmp_path)
     for agent_name in ("helper", "other"):
-        planted = agent_state_root_path(paths.storage_root, agent_name) / "personal_rooms"
+        planted = agent_scope_root_path(paths.storage_root, agent_name) / "personal_rooms"
         planted.mkdir(parents=True)
         (planted / "junk.json").write_text("{}")
     write_personal_room(

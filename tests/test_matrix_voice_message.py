@@ -25,17 +25,19 @@ from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
-    delivered_matrix_side_effect,
     make_conversation_reader_mock,
-    make_latest_thread_event_id_mock,
     make_relation_lookup,
-    make_thread_reply_lookup,
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.matrix_state_helpers import save_matrix_state
+from tests.support.delivery import (
+    delivered_matrix_side_effect,
+    make_latest_thread_event_id_mock,
+    make_thread_reply_lookup,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

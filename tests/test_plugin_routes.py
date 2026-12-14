@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import sys
 import threading
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 from urllib.parse import quote
 
 import aiohttp
@@ -17,6 +20,7 @@ from starlette.testclient import WebSocketDenialResponse
 
 from mindroom.api import config_lifecycle, main
 from mindroom.api.app_state import ensure_app_state
+from mindroom.api.client_api import create_client_api_app
 from mindroom.api.client_sessions import ClientSessionStore, client_session_store
 from mindroom.api.listener import serve_listener
 from mindroom.api.plugin_routes import FramedWebsocketDenials, mount_plugin_routes
@@ -24,13 +28,31 @@ from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.http_validation import validation_error_response
+from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.plugin_check import check_plugin
+from mindroom.plugin_testing import load_plugin
+from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.plugin_imports import PLUGIN_API_VERSION, PluginValidationError
-from mindroom.tool_system.plugins import dispose_plugins, prepare_plugins, publish_plugins, refresh_plugins
-from tests.conftest import bind_runtime_paths, publish_test_plugins
+from mindroom.tool_system.plugins import (
+    config_plugins,
+    dispose_plugins,
+    prepare_plugins,
+    publish_plugins,
+    refresh_plugins,
+)
+from mindroom.tool_system.registry import ToolMetadataValidationError
+from tests.matrix.http_receiver_support import EPOCH, make_bot
+from tests.matrix.http_wire_fixtures import GET_REQUEST
+from tests.memory_plugin_support import PROVIDER_SOURCE
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.support.matrix_http import matrix_http_client, matrix_identity
+from tests.support.plugins import publish_test_plugins
+from tests.test_plugins import _bump_mtime
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.tool_system.plugins import ConfigPlugins
 
 ROOM = "!room:example.org"
 ALICE = "@alice:example.org"
@@ -129,6 +151,146 @@ async def stream(websocket: WebSocket) -> None:
 """
 
 
+MATRIX_ROUTES = """
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Form, Header, HTTPException, Request, WebSocket
+from fastapi.routing import APIRoute
+from starlette.datastructures import Headers
+from starlette.routing import Match
+
+from mindroom.api.auth import verify_user
+from mindroom.plugin_http import (
+    ClientUser, RoomMessenger, RoomReader, plugin_context, require_client_user,
+    require_platform_administrator, require_room_member, require_room_messenger, require_room_reader,
+)
+from mindroom.tool_system.plugins import PluginInactiveError
+
+router = APIRouter()
+room = APIRouter(prefix="/rooms/{room_id}", dependencies=[Depends(require_room_member)])
+
+
+class MarkedRoute(APIRoute):
+    def matches(self, scope):
+        if Headers(scope=scope).get("x-omit-plugin-route") == "yes":
+            return Match.NONE, {}
+        match, child_scope = super().matches(scope)
+        if match == Match.FULL:
+            child_scope["plugin_matched"] = True
+        return match, child_scope
+
+    async def handle(self, scope, receive, send):
+        scope["plugin_handled"] = True
+        await super().handle(scope, receive, send)
+
+
+sub_router = APIRouter(
+    prefix="/sub", dependencies=[Depends(require_client_user)], form_limits={"max_fields": 1}, route_class=MarkedRoute,
+)
+
+
+@sub_router.get("/marked/{number}")
+async def marked(request: Request, number: int) -> dict:
+    return {"matched": request.scope.get("plugin_matched"), "handled": request.scope.get("plugin_handled"), "number": number}
+
+
+@sub_router.get("/jobs/admin", dependencies=[Depends(require_platform_administrator)])
+async def admin_job() -> str:
+    return "admin"
+
+
+@sub_router.get("/jobs/{job_id}")
+async def sub_job(job_id: str) -> str:
+    return job_id
+
+
+@sub_router.post("/form")
+async def sub_form(text: Annotated[str, Form()]) -> str:
+    return text
+
+
+router.include_router(sub_router, prefix="/nested", max_body_size=512)
+
+
+@router.get("/client/{number}")
+async def client(request: Request, number: int, user: Annotated[ClientUser, Depends(require_client_user)]) -> dict:
+    context = plugin_context(request)
+    return {"app": request.app.title, "plugin": context.plugin_name, "user": user.user_id, "number": number}
+
+
+async def wrapped(user: Annotated[ClientUser, Depends(require_client_user)]) -> ClientUser:
+    return user
+
+
+@router.get("/wrapped")
+async def client_wrapper(user: Annotated[ClientUser, Depends(wrapped)]) -> str:
+    return user.user_id
+
+
+@room.get("/joined")
+async def joined(room_id: str) -> str:
+    return room_id
+
+
+router.include_router(room)
+
+
+@router.get("/rooms/{room_id}/reader")
+async def read(reader: Annotated[RoomReader, Depends(require_room_reader)]) -> dict:
+    return dict(reader.members)
+
+
+@router.get("/rooms/{room_id}/messenger")
+async def messenger(messenger: Annotated[RoomMessenger, Depends(require_room_messenger)]) -> str:
+    return messenger.user.user_id
+
+
+@router.get("/inactive", dependencies=[Depends(require_client_user)])
+async def inactive(request: Request) -> None:
+    raise PluginInactiveError(plugin_context(request).plugin_name)
+
+
+async def custom_auth(x_identity: Annotated[str | None, Header()] = None) -> None:
+    if x_identity is None:
+        raise HTTPException(401)
+
+
+async def dashboard(_: Annotated[object, Depends(verify_user)]) -> None:
+    pass
+
+
+@router.get("/public")
+@router.get("/custom", dependencies=[Depends(custom_auth)])
+@router.get("/admin-only", dependencies=[Depends(require_platform_administrator)])
+@router.get("/admin", dependencies=[Depends(require_platform_administrator), Depends(require_client_user)])
+@router.get("/dashboard", dependencies=[Depends(require_client_user), Depends(dashboard)])
+@router.get("/jobs/latest", dependencies=[Depends(require_platform_administrator)])
+@router.post("/preferences", dependencies=[Depends(require_platform_administrator)])
+async def excluded() -> str:
+    return "direct only"
+
+
+@router.get("/jobs/{job_id}", dependencies=[Depends(require_client_user)])
+async def job(job_id: str) -> str:
+    return job_id
+
+
+@router.get("/preferences", dependencies=[Depends(require_client_user)])
+async def preferences() -> dict:
+    return {}
+
+
+@router.get("/stream-link", dependencies=[Depends(require_client_user)])
+async def stream_link(request: Request) -> str:
+    return str(request.url_for("stream"))
+
+
+@router.websocket("/stream", dependencies=[Depends(require_client_user)])
+async def stream(websocket: WebSocket) -> None:
+    await websocket.accept()
+"""
+
+
 TOOLS = """
 from mindroom.plugin_api import Toolkit
 
@@ -180,7 +342,7 @@ def _config(tmp_path: Path, *names: str) -> tuple[Config, RuntimePaths]:
     runtime_paths = resolve_runtime_paths(
         config_path=config_path,
         storage_path=tmp_path / "mindroom_data",
-        process_env={"MATRIX_HOMESERVER": "http://localhost:8008", "MINDROOM_NAMESPACE": ""},
+        process_env={"MATRIX_HOMESERVER": "https://example.org", "MINDROOM_NAMESPACE": ""},
     )
     config = bind_runtime_paths(Config(plugins=[f"./plugins/{name}" for name in names or ("demo",)]), runtime_paths)
     return config, runtime_paths
@@ -409,6 +571,167 @@ def test_reload_serves_new_router(tmp_path: Path) -> None:
     assert client.get("/api/plugins/demo/ping").json() == {"pong": 2}
 
 
+@pytest.fixture
+def plugin_api_app(tmp_path: Path) -> FastAPI:
+    """Publish one mixed-auth router, a WebSocket-only plugin and an origin-only plugin."""
+    _write_plugin(tmp_path, MATRIX_ROUTES)
+    _write_plugin(tmp_path, STREAM_ROUTES, name="websocket")
+    origin = _write_plugin(tmp_path, None, name="origin", origin_module="origin.py")
+    (origin / "origin.py").write_text(MATRIX_ROUTES, encoding="utf-8")
+    config, paths = _config(tmp_path, "demo", "websocket", "origin")
+    publish_test_plugins(config, paths)
+    api_app = _app(config, paths)
+
+    async def room_members(room_id: str) -> dict[str, str]:
+        return {ALICE: "Alice"} if room_id == ROOM else {}
+
+    state = ensure_app_state(api_app)
+    state.room_members = room_members
+    # Binding a reader requires these callbacks, but creating it must not read more than membership.
+    state.room_power_state = state.room_direct = state.room_history = AsyncMock(side_effect=AssertionError)
+    return api_app
+
+
+@pytest.fixture
+def matrix_plugin_app(plugin_api_app: FastAPI) -> FastAPI:
+    """Serve the same plugin publication on the Matrix client surface."""
+    return create_client_api_app(plugin_api_app)
+
+
+def test_nested_custom_route_dispatch_matches_direct_http(plugin_api_app: FastAPI, matrix_plugin_app: FastAPI) -> None:
+    """Matrix invokes both custom dispatch hooks with the resolved prefix, params, and auth dependencies."""
+    path = "/api/plugins/demo/nested/sub/marked/7"
+    for app in (plugin_api_app, matrix_plugin_app):
+        alice = matrix_http_client(app, matrix_identity(ALICE))
+        assert alice.get(path).json() == {"matched": True, "handled": True, "number": 7}
+        assert alice.get(path, headers={"x-omit-plugin-route": "yes"}).status_code == 404
+        assert TestClient(app).get(path).status_code == 401
+
+
+def test_matrix_http_admits_client_dependencies(matrix_plugin_app: FastAPI) -> None:
+    """Resolved router and wrapper dependencies work on the Matrix app and enforce normal user and room checks."""
+    alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
+    absent = matrix_http_client(matrix_plugin_app, matrix_identity("@absent:example.org"))
+    anonymous = TestClient(matrix_plugin_app)
+    base = "/api/plugins/demo"
+    room = quote(ROOM, safe="")
+    for path, expected in {
+        "client/3": {"app": matrix_plugin_app.title, "plugin": "demo", "user": ALICE, "number": 3},
+        "wrapped": ALICE,
+        "nested/sub/jobs/42": "42",
+        f"rooms/{room}/joined": ROOM,
+        f"rooms/{room}/reader": {ALICE: "Alice"},
+        f"rooms/{room}/messenger": ALICE,
+    }.items():
+        url = f"{base}/{path}"
+        response = alice.get(url)
+        assert response.status_code == 200, (path, response.text)
+        assert response.json() == expected
+        assert response.headers["cache-control"] == "no-store"
+        assert anonymous.get(url).status_code == 401
+        if path.startswith("rooms/"):
+            assert absent.get(url).status_code == 403
+
+    invalid = alice.get(f"{base}/client/not-an-int")
+    assert invalid.status_code == 422
+    assert "input" not in invalid.json()["detail"][0]
+    inactive = alice.get(f"{base}/inactive")
+    assert inactive.status_code == 503
+    assert "'demo' is not active" in inactive.json()["detail"]
+
+
+def test_matrix_http_hides_excluded_plugin_routes(matrix_plugin_app: FastAPI) -> None:
+    """Only admitted HTTP routes are dispatched, even in a plugin with working client routes."""
+    alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
+    for path in (
+        "demo/public",
+        "demo/custom",
+        "demo/admin-only",
+        "demo/admin",
+        "demo/dashboard",
+        "demo/stream",
+        "websocket/stream",
+        "origin/client/3",
+        "missing/wrapped",
+    ):
+        response = alice.get(f"/api/plugins/{path}", follow_redirects=False)
+        assert response.status_code == 404, (path, response.text)
+        assert response.json() == {"detail": "Not Found"}
+        assert response.headers["cache-control"] == "no-store"
+    with pytest.raises(WebSocketDenialResponse) as denied, alice.websocket_connect("/api/plugins/demo/stream"):
+        pytest.fail("The Matrix HTTP plugin mount accepted a websocket")
+    assert denied.value.status_code == 404
+    assert denied.value.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("GET", "jobs/latest"), ("POST", "preferences"), ("GET", "nested/sub/jobs/admin")],
+)
+def test_matrix_http_rejects_excluded_full_matches(matrix_plugin_app: FastAPI, method: str, path: str) -> None:
+    """The first full match determines whether to deny, even if another route matches the path."""
+    alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
+    response = alice.request(method, f"/api/plugins/demo/{path}")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not Found"}
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_matrix_http_enforces_nested_plugin_body_and_form_limits(matrix_plugin_app: FastAPI) -> None:
+    """Resolved nested routes keep both the inclusion body cap and the sub-router's form parsing defaults."""
+    alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
+    path = "/api/plugins/demo/nested/sub/form"
+    assert alice.post(path, files={"text": (None, "hello")}).json() == "hello"
+    too_many_fields = alice.post(path, files={"text": (None, "hello"), "extra": (None, "field")})
+    assert too_many_fields.status_code == 400
+    assert "Too many fields" in too_many_fields.json()["detail"]
+    assert alice.post(path, data={"text": "x" * 512}).status_code == 413
+
+
+def test_matrix_http_keeps_admitted_matches_and_url_lookup(matrix_plugin_app: FastAPI) -> None:
+    """An excluded route cannot hide an admitted method or break URL lookup for direct-only companions."""
+    alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
+    base = "/api/plugins/demo"
+    assert alice.get(f"{base}/jobs/123").json() == "123"
+    assert alice.get(f"{base}/preferences").json() == {}
+    wrong_method = alice.patch(f"{base}/preferences")
+    assert wrong_method.status_code == 405
+    assert wrong_method.headers["allow"] == "GET"
+    assert alice.get(f"{base}/stream-link").json() == "ws://testserver/api/plugins/demo/stream"
+    assert alice.get(f"{base}/admin-only/", follow_redirects=False).status_code == 404
+    assert alice.get(f"{base}/preferences/", follow_redirects=False).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_matrix_carrier_dispatches_plugin_route(matrix_plugin_app: FastAPI) -> None:
+    """A real receiver passes the authenticated Matrix user to a dynamically published route."""
+    paths = config_lifecycle.require_api_state(matrix_plugin_app).snapshot.runtime_paths
+    bot = make_bot(MatrixHttpTarget(matrix_plugin_app, EPOCH), paths, user=ALICE)
+    await bot.receive({**GET_REQUEST, "path": "/api/plugins/demo/wrapped"})
+    reply = bot.reply()
+    assert reply["status"] == 200
+    assert json.loads(base64.b64decode(reply["body_b64"])) == ALICE
+
+
+def test_matrix_http_plugin_routes_follow_reload(matrix_plugin_app: FastAPI, tmp_path: Path) -> None:
+    """A cached subset from the previous publication neither serves old routes nor hides new ones."""
+    alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
+    base = "/api/plugins/demo"
+    assert alice.get(f"{base}/wrapped").json() == ALICE
+    assert alice.get(f"{base}/reloaded").status_code == 404
+
+    _write_plugin(tmp_path, MATRIX_ROUTES.replace('"/wrapped"', '"/reloaded"'))
+    snapshot = config_lifecycle.require_api_state(matrix_plugin_app).snapshot
+    assert snapshot.runtime_config is not None
+    publish_test_plugins(snapshot.runtime_config, snapshot.runtime_paths)
+
+    removed = alice.get(f"{base}/wrapped")
+    assert removed.status_code == 404
+    assert removed.json() == {"detail": "Not Found"}
+    assert removed.headers["cache-control"] == "no-store"
+    assert alice.get(f"{base}/reloaded").json() == ALICE
+
+
 def test_plugin_route_generates_urls_to_its_own_routes(tmp_path: Path) -> None:
     """``request.url_for`` in a plugin route finds the plugin's own routes under its mount path, after a reload too.
 
@@ -441,6 +764,149 @@ def test_worker_load_skips_routes_module(tmp_path: Path) -> None:
     dispose_plugins(generation)
     [plugin] = generation.plugins.values()
     assert "routes module imported" in str(plugin.routes_error)
+
+
+def test_worker_refresh_preserves_primary_routes(tmp_path: Path) -> None:
+    """A worker refresh in the primary process must not replace its published router."""
+    _write_plugin(tmp_path, ROUTES)
+    config, paths = _config(tmp_path)
+    before = publish_test_plugins(config, paths)
+    [primary] = before.loaded_plugins
+    client = TestClient(_app(config, paths))
+    assert before.generation.primary_owned
+    assert client.get("/api/plugins/demo/ping").status_code == 200
+
+    refreshed = refresh_plugins(config, paths)
+
+    assert client.get("/api/plugins/demo/ping").status_code == 200
+    assert refreshed.loaded_plugins[0].routes_app is primary.routes_app
+    assert plugins_module._PUBLISHED.primary_owned
+
+
+def _write_routes_with_memory(tmp_path: Path) -> Path:
+    root = _write_plugin(tmp_path, ROUTES, tools_source=TOOLS, memory_module="memory.py")
+    (root / "memory.py").write_text(PROVIDER_SOURCE, encoding="utf-8")
+    return root
+
+
+def _assert_primary_routes_and_memory_preserved(
+    before: ConfigPlugins,
+    refreshed: ConfigPlugins,
+    client: TestClient,
+) -> None:
+    [primary] = before.loaded_plugins
+    assert refreshed.generation is plugins_module._PUBLISHED
+    assert refreshed.generation.primary_owned
+    assert refreshed.generation.memory is before.generation.memory
+    assert refreshed.generation.plugins[primary.root].routes_app is primary.routes_app
+    assert refreshed.memory_factories() == before.memory_factories()
+    assert all(sys.modules.get(name) is module for name, module in before.generation.modules.items())
+    assert client.get("/api/plugins/demo/ping").status_code == 200
+
+
+@pytest.mark.parametrize("edit", ["unchanged", "tools", "manifest"])
+def test_worker_refresh_preserves_primary_routes_and_memory(tmp_path: Path, edit: str) -> None:
+    """Only a primary reload may replace primary plugins, even when worker refresh sees changed or broken files."""
+    root = _write_routes_with_memory(tmp_path)
+    with load_plugin(root, tmp_path / "runtime", config={"memory": {"backend": "plugin:demo"}}) as loaded:
+        config, paths = loaded.config, loaded.runtime_paths
+        client = loaded.client()
+        before = config_plugins(config, paths)
+        assert before.generation.primary_owned
+        assert before.generation.memory is not None
+        assert before.memory_factories().keys() == {"demo"}
+        assert client.get("/api/plugins/demo/ping").status_code == 200
+
+        if edit != "unchanged":
+            changed_file = root / ("tools.py" if edit == "tools" else "mindroom.plugin.json")
+            changed_file.write_text(f"{TOOLS}\n# edited\n" if edit == "tools" else "{", encoding="utf-8")
+            _bump_mtime(changed_file)
+
+        _assert_primary_routes_and_memory_preserved(before, refresh_plugins(config, paths), client)
+
+
+def test_worker_refresh_adds_and_reloads_worker_plugin_alongside_primary(tmp_path: Path) -> None:
+    """Adding, reloading and dropping a worker-only plugin does not affect the primary's routes or memory."""
+    root = _write_routes_with_memory(tmp_path)
+    with load_plugin(root, tmp_path / "runtime", config={"memory": {"backend": "plugin:demo"}}) as loaded:
+        paths = loaded.runtime_paths
+        before = config_plugins(loaded.config, paths)
+        assert before.generation.memory is not None
+        client = loaded.client()
+        assert client.get("/api/plugins/demo/ping").status_code == 200
+        fail_if_imported = "raise AssertionError('imported a primary-only module')\n"
+        worker_root = _write_plugin(
+            tmp_path,
+            fail_if_imported,
+            name="worker",
+            tools_source=TOOLS.replace("demo_routes_tool", "worker_tool"),
+            memory_module="memory.py",
+        )
+        (worker_root / "memory.py").write_text(fail_if_imported, encoding="utf-8")
+        worker_config = Config(plugins=[str(root), str(worker_root)])
+
+        refreshed = refresh_plugins(worker_config, paths)
+        _, worker = refreshed.loaded_plugins
+        assert (worker.name, set(worker.tools)) == ("worker", {"worker_tool"})
+        assert worker.routes_app is None
+        assert worker.routes_error is None
+        assert worker.memory_factory is None
+        _assert_primary_routes_and_memory_preserved(before, refreshed, client)
+
+        tools_path = worker_root / "tools.py"
+        tools_path.write_text(TOOLS.replace("demo_routes_tool", "worker_tool_v2"), encoding="utf-8")
+        _bump_mtime(tools_path)
+        refreshed = refresh_plugins(worker_config, paths)
+        assert set(refreshed.loaded_plugins[1].tools) == {"worker_tool_v2"}
+        _assert_primary_routes_and_memory_preserved(before, refreshed, client)
+
+        tools_path.write_text(fail_if_imported, encoding="utf-8")
+        _bump_mtime(tools_path)
+        refreshed = refresh_plugins(worker_config, paths)
+        assert [plugin.name for plugin in refreshed.loaded_plugins] == ["demo"]
+        _assert_primary_routes_and_memory_preserved(before, refreshed, client)
+
+
+@pytest.mark.parametrize("edit", ["renamed", "broken"])
+@pytest.mark.parametrize("worker_name", ["demo", "worker"])
+def test_worker_refresh_rejects_collisions_with_the_live_primary(tmp_path: Path, edit: str, worker_name: str) -> None:
+    """The primary's published name and tools participate in worker validation even if its manifest changed."""
+    root = _write_plugin(tmp_path, ROUTES, tools_source=TOOLS)
+    config, paths = _config(tmp_path, "demo")
+    before = publish_test_plugins(config, paths)
+    manifest = root / "mindroom.plugin.json"
+    edited_manifest = manifest.read_text().replace('"demo"', '"renamed"') if edit == "renamed" else "{"
+    manifest.write_text(edited_manifest, encoding="utf-8")
+    _bump_mtime(manifest)
+
+    worker_root = _write_plugin(tmp_path / "other", None, name=worker_name, tools_source=TOOLS)
+    requested = Config(plugins=[str(root), str(worker_root)])
+    if worker_name == "demo":
+        with pytest.raises(PluginValidationError, match="Duplicate plugin manifest names configured: demo:"):
+            refresh_plugins(requested, paths)
+    else:
+        with pytest.raises(ToolMetadataValidationError, match="conflicts between plugins 'demo' and 'worker'"):
+            refresh_plugins(requested, paths)
+
+    assert config_plugins(config, paths).generation is before.generation
+    assert all(sys.modules.get(name) is module for name, module in before.generation.modules.items())
+    assert TestClient(_app(config, paths)).get("/api/plugins/demo/ping").status_code == 200
+
+
+def test_worker_refresh_ignores_a_live_primarys_new_manifest_name(tmp_path: Path) -> None:
+    """A name written to disk is not reserved by the primary until it is reloaded."""
+    root = _write_plugin(tmp_path, ROUTES)
+    config, paths = _config(tmp_path, "demo")
+    before = publish_test_plugins(config, paths)
+    manifest = root / "mindroom.plugin.json"
+    manifest.write_text(manifest.read_text().replace('"demo"', '"renamed"'), encoding="utf-8")
+    _bump_mtime(manifest)
+
+    worker_root = _write_plugin(tmp_path, None, name="renamed", tools_source=TOOLS)
+    refreshed = refresh_plugins(Config(plugins=[str(root), str(worker_root)]), paths)
+
+    assert [plugin.name for plugin in refreshed.loaded_plugins] == ["demo", "renamed"]
+    assert refreshed.loaded_plugins[0] is before.loaded_plugins[0]
 
 
 def test_worker_refresh_reads_a_changed_plugin_api_need(tmp_path: Path) -> None:

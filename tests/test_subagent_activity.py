@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -17,10 +18,11 @@ import pytest_asyncio
 import mindroom.live_frames.subagents as subagents_module
 from mindroom.ai import TurnResult, ai_response, run_delegated_child_response
 from mindroom.approval import manager as approval_manager
-from mindroom.budgets.pricing import model_prices, run_cost_usd
+from mindroom.budgets.pricing import model_prices
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation import activity as activity_module
@@ -33,29 +35,25 @@ from mindroom.delegation.activity import (
     _SubagentActivity,
     _SubagentItem,
 )
+from mindroom.delegation.audit import record_child_event
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, SubagentPersona
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import BackgroundApprovalDecision
-from mindroom.llm.events import (
-    ReportedCall,
-    RunFinished,
-    TextDelta,
-    ToolCallOrigin,
-    ToolCompleted,
-    ToolProgress,
-    ToolStarted,
-)
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
+from mindroom.llm.events import ReportedCall, RunFinished, ToolCallOrigin, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.providers.identity import model_identity
-from mindroom.redaction import redact_sensitive_text
+from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, serialize_tool_execution_identity
-from tests.conftest import make_turn_context
+from mindroom.usage.settlement import price_run_usage
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
@@ -66,6 +64,7 @@ from tests.delegation_helpers import (
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
 from tests.subagent_activity_helpers import FrameRoom, make_snapshot
+from tests.support.turn_mocks import make_turn_context
 from tests.test_background_delegation import _identity as _background_identity
 from tests.test_background_delegation import _registered_reports
 from tests.test_delegation_direct_audit import _identity
@@ -194,19 +193,67 @@ def test_a_secret_split_across_deltas_is_redacted() -> None:
     assert "***redacted***" in text
 
 
-def test_a_secret_stays_redacted_while_the_text_cap_cuts_through_it() -> None:
-    """The cap cuts the redacted text, so a secret whose head the cut passes never shows in any snapshot."""
+_PASSWORD_DELTAS = ("pass", "word=" + "x" * 5_000, "y" * 5_000 + "\nready\n")
+
+
+def test_oversized_text_stays_withheld_until_a_new_tool_row_starts() -> None:
+    """No uninspectable suffix of the same text run shows, but the next run can display text normally."""
     a = _activity()
-    link = "see https://x.sharepoint.com/a/download.aspx?UniqueId=1&tempauth=v1.secret done\n"
-    a.add_text(link)
-    a.add_text("x" * (6_000 - len(link) - 100))
-    snapshots = []
-    for _ in range((4_200 + len(link)) // 7 + 1):
-        a.add_text("x" * 7)
-        snapshots.append(a.snapshot())
-    assert not [snapshot for snapshot in snapshots if "v1.secret" in _text(snapshot)]
-    assert set(_text(snapshots[-1])) == {"x"}
-    assert 5_000 <= len(_text(snapshots[-1])) <= 6_000
+    a.add_text("x" * REDACTION_MAX_TEXT_INPUT_CHARS)
+    assert _text(a.snapshot()) == "x" * 5_000
+    a.add_text("x")
+    assert _text(a.snapshot()) == REDACTION_FAILED
+    a.add_text("uninspectable suffix")
+    assert _text(a.snapshot()) == REDACTION_FAILED
+
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    a.add_text("ready")
+    assert [(item.kind, item.text) for item in a.snapshot().items] == [
+        ("text", REDACTION_FAILED),
+        ("tool", ""),
+        ("text", "ready"),
+    ]
+
+
+def test_updating_an_earlier_tool_row_does_not_finalize_trailing_text() -> None:
+    """A completion that updates a running row leaves the current text run open for credential detection."""
+    a = _activity()
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    for delta in _PASSWORD_DELTAS[:-1]:
+        a.add_text(delta)
+    a.tool_completed(ToolCompleted(call=_call("c1", result="done")), now=2.0)
+    a.add_text(_PASSWORD_DELTAS[-1])
+    snapshot = a.snapshot()
+    assert snapshot.items[0].state == "done"
+    assert _text(snapshot) == f"password={REDACTED}\nready\n"
+
+
+def test_a_secret_stays_redacted_while_the_text_cap_cuts_through_it() -> None:
+    """A long split password is masked before the cap can detach the value from its label."""
+    a = _activity()
+    for delta in _PASSWORD_DELTAS:
+        a.add_text(delta)
+    assert _text(a.snapshot()) == f"password={REDACTED}\nready\n"
+    a.add_text("z" * 5_990)
+    assert _text(a.snapshot()) == "z" * 5_000
+
+
+@pytest.mark.parametrize(
+    ("old_size", "new_size"),
+    [(8_000, 6_100), (REDACTION_MAX_TEXT_INPUT_CHARS, 1_000)],
+    ids=["display-window", "scan-budget"],
+)
+def test_large_transcript_evicts_a_closed_text_run_whole(old_size: int, new_size: int) -> None:
+    """Raw retention never slices a secret away from its label, even to fit a new run under the scan budget."""
+    a = _activity()
+    a.add_text("password=" + "s" * (old_size - len("password=")))
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    a.add_text("a" * new_size)
+
+    snapshot = a.snapshot()
+    assert a.items_dropped == snapshot.items_dropped == 1
+    assert [item.kind for item in snapshot.items] == ["tool", "text"]
+    assert _text(snapshot) == "a" * (5_000 if new_size > 6_000 else new_size)
 
 
 def _checked_entry(item: _SubagentItem) -> ToolTraceEntry:
@@ -299,6 +346,44 @@ def test_failed_tool_call_is_an_error_row() -> None:
     assert (item.state, item.tool.type, item.tool.is_error) == ("error", "tool_call_completed", True)
 
 
+def test_retired_tool_activity_keeps_the_outcome_without_previews() -> None:
+    """The child feed does not publish previews retained for the child's own continuation."""
+    a = _activity()
+    call = ReportedCall("c1", "sharing_read", {"action": "get_item"}, result="fixture-error", is_error=True)
+    a.tool_completed(ToolCompleted(call=call), now=2.0)
+    (item,) = a.snapshot().items
+    assert item.tool is not None
+    assert item.tool.is_error
+    assert (item.tool.args_preview, item.tool.result_preview) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_subagent_frame_keeps_a_named_deferred_failure_diagnostic() -> None:
+    """The wire keeps the activity's public snapshot fields without restoring the call or rechecking its target."""
+    activity = _activity()
+    diagnostic = "Pass a JSON object"
+    for target in ("shared_directories_read", "sharing_read"):
+        call = ReportedCall(target, "call_tool", {"name": target, "arguments": 42}, result=diagnostic, is_error=True)
+        activity.tool_completed(ToolCompleted(call), now=2.0)
+    room = FrameRoom()
+    stream = subagents_module._Stream(sid="test", snapshot=activity.snapshot(), previews=True)
+
+    await stream.send_next(room.client, room.room_id, 3.0)
+
+    [frame] = room.sent
+    [ordinary, retired] = frame["snapshot"]["tools"]
+    assert ordinary["args_preview"] == "name=shared_directories_read, arguments=42"
+    assert ordinary["result_preview"] == diagnostic
+    assert ordinary["is_error"] is True
+    assert retired == {
+        "type": "tool_call_completed",
+        "tool_name": "call_tool",
+        "is_error": True,
+        "started_at": None,
+        "ended_at": 2.0,
+    }
+
+
 def test_text_past_6000_characters_is_cut_to_the_newest_5000() -> None:
     """The oldest text loses its head first; the order of items stays."""
     a = _activity()
@@ -318,6 +403,8 @@ def test_text_after_a_cut_keeps_its_start_until_the_next_cut() -> None:
     after_cut = _text(a.snapshot())
     a.add_text("b" * 900)
     grown = _text(a.snapshot())
+    a.tool_started(ToolStarted(call=_call("c1")), now=1.0)
+    assert _text(a.snapshot()) == grown
     a.add_text("c" * 200)
     next_cut = _text(a.snapshot())
     assert (len(after_cut), len(grown), len(next_cut)) == (5_000, 5_900, 5_000)
@@ -326,8 +413,8 @@ def test_text_after_a_cut_keeps_its_start_until_the_next_cut() -> None:
     assert next_cut == "a" * 3_900 + "b" * 900 + "c" * 200
 
 
-def test_raw_text_past_the_cap_and_its_margin_is_cut_and_shows_its_newest_5000() -> None:
-    """Text arriving faster than snapshots stays bounded, and the next snapshot cuts afresh."""
+def test_the_first_snapshot_after_a_large_burst_displays_only_the_newest_5000() -> None:
+    """If no intermediate frame was sent, the display cuts the whole burst to 5,000 at once."""
     a = _activity()
     a.add_text("a" * 6_000)
     a.add_text("b" * 5_000)
@@ -769,7 +856,28 @@ async def test_a_delegated_child_reports_running_text_tools_then_completed(
     seen: _Sink,
 ) -> None:
     """A child's run reaches the sink as it starts, with its tool and words, and finally with its result."""
-    child_turns = [calls(tool_call("calculate", "add", action="add", a=1, b=2)), answer("Three")]
+    raw = "".join(_PASSWORD_DELTAS)
+    masked = f"password={REDACTED}\nready\n"
+    large_scans: list[tuple[str, int]] = []
+
+    def scan(text: str) -> str:
+        if len(text) >= len(raw):
+            large_scans.append((text, threading.get_ident()))
+        return redact_sensitive_text(text)
+
+    async def wait_for_live_text() -> None:
+        count = 1
+        while not _text(live := await seen.wait_for(count)).endswith("\nready\n"):
+            count += 1
+        assert live.status == "running"
+        assert _text(live) == masked
+
+    monkeypatch.setattr(activity_module, "redact_sensitive_text", scan)
+    calculation = calls(tool_call("calculate", "add", action="add", a=1, b=2), content=raw)
+    child_turns = [
+        [*(TextDelta(delta) for delta in _PASSWORD_DELTAS), Await(wait_for_live_text), *calculation[1:]],
+        answer("Three"),
+    ]
     turn, runtime, paths, config = _delegating_turn(tmp_path, monkeypatch, child_turns)
 
     with tool_runtime_context(runtime):
@@ -780,10 +888,12 @@ async def test_a_delegated_child_reports_running_text_tools_then_completed(
     assert seen.snapshots[0].status == "running"
     assert last is seen.snapshots[-1]
     assert last.result_preview == "Three"
-    assert [item.kind for item in last.items] == ["tool", "text"]
-    assert last.items[0].tool is not None
-    assert (last.items[0].tool.tool_name, last.items[0].state) == ("calculate", "done")
-    assert _text(last) == "Three"
+    assert [item.kind for item in last.items] == ["text", "tool", "text"]
+    assert last.items[1].tool is not None
+    assert (last.items[1].tool.tool_name, last.items[1].state) == ("calculate", "done")
+    assert _text(last) == masked + "Three"
+    assert large_scans
+    assert all(scanned == raw and thread != threading.get_ident() for scanned, thread in large_scans)
     assert (last.caller_agent_name, last.agent_name) == ("leader", "child")
     assert (last.task, last.title) == ("Add one and two", "Add numbers")
     assert last.parent_delegation_id is None
@@ -1048,8 +1158,9 @@ async def test_subagent_usage_prices_the_run_model(
     spent = RunMetrics()
     for request in requests:
         spent.add(request, model_id=answered_by.id, provider=answered_by.provider)
-    cost = run_cost_usd(
+    cost, unknown, _ = price_run_usage(
         spent,
+        (),
         model_provider=answered_by.provider,
         model_id=answered_by.id,
         prices=model_prices(config),
@@ -1059,7 +1170,7 @@ async def test_subagent_usage_prices_the_run_model(
         await ai_response(turn, paths, config)
 
     last = await seen.wait_for_status("completed")
-    assert cost == pytest.approx(150 * 1e-6 + 15 * 2e-6)
+    assert (cost, unknown) == (pytest.approx(150 * 1e-6 + 15 * 2e-6), False)
     assert last.usage == {"input_tokens": 150, "output_tokens": 15, "tool_calls": 1, "cost_usd": cost}
 
 
@@ -1199,18 +1310,18 @@ async def test_a_run_the_child_does_not_own_reports_no_usage(seen: _Sink) -> Non
     before_request = lifecycle.child_usage_hook(config)
     used = RunMetrics(tokens=TokenCounts(input_tokens=7, output_tokens=3))
 
-    def record(run_id: str) -> SimpleNamespace:
-        return SimpleNamespace(record=RunRecord(run_id=run_id, session_id=child.session_id, metrics=used))
+    def state(run_id: str) -> SimpleNamespace:
+        return SimpleNamespace(record=RunRecord(run_id=run_id, session_id=child.session_id, metrics=used), messages=[])
 
     # The hook reads no audit.
     token = lifecycle._CHILD_RUN.set(lifecycle.ChildRunObservation(child, None))  # type: ignore[arg-type]
     try:
-        await before_request(record("another-run"))  # type: ignore[arg-type]
+        await before_request(state("another-run"))  # type: ignore[arg-type]
         # Longer than the window a change goes out in.
         await asyncio.sleep(2 * activity_module._FLUSH_INTERVAL_SECONDS)
         shown = len(seen.snapshots)
         assert seen.snapshots[-1].usage == {"input_tokens": 0, "output_tokens": 0, "tool_calls": 0}
-        await before_request(record(child.run_id))  # type: ignore[arg-type]
+        await before_request(state(child.run_id))  # type: ignore[arg-type]
     finally:
         lifecycle._CHILD_RUN.reset(token)
     assert (await seen.wait_for(shown + 1)).usage == {"input_tokens": 7, "output_tokens": 3, "tool_calls": 0}
@@ -1333,7 +1444,7 @@ async def test_a_silent_scheduled_check_streams_no_sub_agent_frames(
     )
     context, _bot = _in_room(runtime, room)
 
-    with tool_runtime_context(replace(context, source_kind=SILENT_SCHEDULE_SOURCE_KIND)):
+    with tool_runtime_context(replace(context, source_kind=SILENT_SCHEDULE_SOURCE_KIND, silent=True)):
         result = await ai_response(turn, paths, config)
 
     assert result.text.endswith("Done")
@@ -1640,7 +1751,7 @@ async def test_observe_child_event_forwards_tool_progress_without_auditing(
 ) -> None:
     """`ToolProgress` updates the child's activity feed without writing transient events to the child audit."""
     audit_events: list[object] = []
-    orig_record = lifecycle.record_child_event
+    orig_record = record_child_event
 
     async def spy_record(audit: Any, event: Any) -> None:  # noqa: ANN401
         audit_events.append(event)
@@ -1666,6 +1777,7 @@ async def test_observe_child_event_forwards_tool_progress_without_auditing(
             session_id=ctx.session_id,
             status=RunStatus.completed,
             content="done",
+            messages=[Message(role="assistant", content="done", meta=MessageMeta(model=ModelProvenance("m", "p")))],
         )
         await lifecycle.observe_child_event(RunFinished(done_record))
         return TurnResult("done")

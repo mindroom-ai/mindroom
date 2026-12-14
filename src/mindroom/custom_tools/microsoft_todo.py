@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["MicrosoftTodoTools"]
+
 _ReadAction = Literal["list_lists", "list_tasks"]
 _WriteAction = Literal["create_task", "update_task", "delete_task"]
 _WRITE_ALLOWED_ARGS: dict[str, frozenset[str]] = {

@@ -7,6 +7,8 @@ own graph, which it resolves from agent context in ``build_agent_toolkit()``, so
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolMetadata
 from mindroom.tool_system.registration import register_builtin_tool_metadata
 
+__all__ = []
+
 register_builtin_tool_metadata(
     ToolMetadata(
         name="knowledge_graph",
@@ -21,7 +23,7 @@ register_builtin_tool_metadata(
         icon="Network",
         icon_color="text-teal-500",
         config_fields=[],
-        dependencies=["graphiti-core"],
+        dependencies=["graphiti-core", "relate-db"],
         function_names=("knowledge_graph",),
         action_scoped_grants=("knowledge_graph",),
     ),

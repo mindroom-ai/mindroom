@@ -176,6 +176,93 @@ describe("MemoryConfig", () => {
     });
   });
 
+  it("preserves a plugin on save and edits only its selector", async () => {
+    const { useConfigStore: store } = await vi.importActual<
+      typeof import("@/store/configStore")
+    >("@/store/configStore");
+    const plugins = [{ path: "./notes", settings: { collection: "work" } }];
+    const config = {
+      agents: {},
+      models: {},
+      router: { model: "default" },
+      plugins,
+      memory: { ...mockConfig.memory!, backend: "plugin:notes" as const },
+    };
+    store.setState({
+      ...store.getInitialState(),
+      config,
+      committedGeneration: 1,
+    });
+    (useConfigStore as any).mockImplementation(() => store());
+    render(<MemoryConfig />);
+
+    const input = screen.getByLabelText("Memory plugin name");
+    expect(input).toHaveValue("notes");
+    expect(screen.queryByLabelText("Auto Flush")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/Embedding Model/), {
+      target: { value: "custom" },
+    });
+    const save = async () => {
+      vi.mocked(fetch).mockResolvedValueOnce(new Response());
+      fireEvent.click(screen.getByRole("button", { name: /Save/i }));
+      await waitFor(() => expect(store.getState().isDirty).toBe(false));
+      return store.getState().loadedConfig!;
+    };
+    expect((await save()).memory.backend).toBe("plugin:notes");
+
+    const saveButton = screen.getByRole("button", { name: /Save/i });
+    fireEvent.change(input, { target: { value: "other" } });
+    expect(saveButton).toBeEnabled();
+    fireEvent.change(input, { target: { value: "other!" } });
+    expect(store.getState().config?.memory.backend).toBe("plugin:other");
+    expect(saveButton).toBeDisabled();
+    fireEvent.change(input, { target: { value: "other-notes_2" } });
+    expect(saveButton).toBeEnabled();
+    expect(await save()).toMatchObject({
+      plugins,
+      memory: {
+        backend: "plugin:other-notes_2",
+        embedder: { config: { model: "custom" } },
+      },
+    });
+    fireEvent.click(screen.getByLabelText(/Memory Backend/));
+    fireEvent.click(screen.getByRole("option", { name: "File (markdown)" }));
+    expect(input).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Auto Flush")).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText(/Memory Backend/));
+    fireEvent.click(screen.getByRole("option", { name: "Plugin" }));
+    const draft = screen.getByLabelText("Memory plugin name");
+    expect(draft).toHaveValue("");
+    expect(store.getState().config?.memory.backend).toBe("file");
+    fireEvent.change(draft, { target: { value: "notes" } });
+    expect(store.getState().config?.memory.backend).toBe("plugin:notes");
+    expect(screen.queryByLabelText("Auto Flush")).not.toBeInTheDocument();
+  });
+
+  it("keeps incomplete and invalid names local until corrected or replaced", () => {
+    mockStore({ memory: { ...mockConfig.memory!, backend: "none" } });
+    const { rerender } = render(<MemoryConfig />);
+    fireEvent.click(screen.getByLabelText(/Memory Backend/));
+    fireEvent.click(screen.getByRole("option", { name: "Plugin" }));
+    const input = screen.getByLabelText("Memory plugin name");
+    for (const value of ["", "Notes", " notes", "notes.py", "__headless__"]) {
+      fireEvent.change(input, { target: { value } });
+      fireEvent.blur(input);
+      expect(input).toHaveValue(value);
+      expect(input).toBeInvalid();
+      expect(input).toHaveAccessibleDescription(/Name not applied/);
+    }
+    expect(mockUpdateMemoryConfig).not.toHaveBeenCalled();
+    mockStore({ memory: { ...mockConfig.memory!, backend: "plugin:other" } });
+    rerender(<MemoryConfig />);
+    expect(input).toHaveValue("other");
+    fireEvent.change(input, { target: { value: "local-hooks" } });
+    expect(mockUpdateMemoryConfig).toHaveBeenCalledExactlyOnceWith({
+      ...mockConfig.memory,
+      backend: "plugin:local-hooks",
+    });
+  });
+
   it("updates backend to disabled memory when none is selected", async () => {
     render(<MemoryConfig />);
 

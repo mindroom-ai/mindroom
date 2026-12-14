@@ -18,10 +18,12 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_sources import EventSourceEmitter
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.reactive_triggers.service import ReactiveTriggerService
     from mindroom.slack.delivery import SlackRuntime
     from mindroom.slack.event_source import SlackEventSource
+
+__all__ = ["bind_slack", "bound_slack_runtime", "mirror_slack_reply", "unbind_slack"]
 
 _NAME = "slack"
 logger = get_logger(__name__)

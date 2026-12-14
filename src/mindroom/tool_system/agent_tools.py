@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import agent_ai_policy_scope, check_tool_allowed
@@ -20,14 +21,17 @@ from mindroom.tool_system.settings import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from mindroom.config.main import Config
     from mindroom.config.resolution import AgentToolFacts
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.placement import ToolPlacement
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
+
+__all__ = ["AgentTools", "offered_without_room", "resolve_agent_tools", "room_turn_offers", "turn_keeps_room_tools"]
 
 # The functions of a toolkit that needs a room which work without one, all a turn without a room offers of it.
 _ROOMLESS_FUNCTIONS = {"attachments": frozenset({"view_file"})}
@@ -70,13 +74,22 @@ class AgentTools:
         """The agent these toolkits belong to."""
         return self.facts.agent_name
 
+    @property
+    def local_toolkits(self) -> Mapping[str, Toolkit]:
+        """Return the borrowed instances granted to this agent, not to other agents sharing their names."""
+        return self.tools.local_toolkits.get(self.agent_name, {})
+
+    @cached_property
+    def _implicit_local_names(self) -> tuple[str, ...]:
+        return tuple(name for name in self.local_toolkits if name not in self.facts.tool_names)
+
     def runs_in_worker(self, tool_name: str, placement: ToolPlacement) -> bool:
         """Return whether this agent's calls of ``tool_name`` run in a worker under ``placement``.
 
         Toolkits MindRoom builds in this process without a registry factory, such as memory or delegation, never do.
         """
         metadata = self.tools.get(tool_name)
-        if metadata is not None and metadata.factory is None:
+        if metadata is not None and metadata.factory is None and tool_name not in self.local_toolkits:
             return False
         return placement.runs_in_worker(tool_name, self.facts.worker_tools)
 
@@ -95,10 +108,12 @@ class AgentTools:
 
         Unavailable or AI-policy-blocked toolkits stay authored but are not offered.
         """
-        return tuple(name for name in self.facts.tool_names if self._available(name))
+        return tuple(name for name in (*self.facts.tool_names, *self._implicit_local_names) if self._available(name))
 
     def _available(self, name: str) -> bool:
         if not self.tools.available(name):
+            return False
+        if self.tools.local_toolkits and name in self.tools.local_tool_names and name not in self.local_toolkits:
             return False
         if not is_ai_service_tool(name, self.tools.get(name)):
             return True
@@ -121,10 +136,13 @@ class AgentTools:
 
     def _available_authored(self) -> tuple[EffectiveToolConfig, ...]:
         """Return the authored entries that name a preset or a tool available here."""
-        return tuple(
-            entry
-            for entry in self.facts.authored
-            if self.config.is_tool_preset(entry.name) or self._available(entry.name)
+        return (
+            *(
+                entry
+                for entry in self.facts.authored
+                if self.config.is_tool_preset(entry.name) or self._available(entry.name)
+            ),
+            *(EffectiveToolConfig(name, {}) for name in self._implicit_local_names if self._available(name)),
         )
 
     def _visible_authored(self, attached: set[str]) -> list[EffectiveToolConfig]:
@@ -160,6 +178,7 @@ class AgentTools:
         *,
         depth: int = 0,
         room_tools: bool = True,
+        headless_workflow: bool = False,
         deferred: Iterable[str] | None = None,
         portable_search: bool = False,
     ) -> tuple[EffectiveToolConfig, ...]:
@@ -167,7 +186,8 @@ class AgentTools:
 
         ``deferred`` limits which authored deferred toolkits attach, and None attaches all of them; deferred toolkits
         marked ``initial`` always attach. ``room_tools`` keeps the toolkits that need a room, and ``portable_search``
-        adds the deferred-tool search when a toolkit defers to tool search.
+        adds the deferred-tool search when a toolkit defers to tool search. ``headless_workflow`` admits a granted
+        workflow toolkit when an invocation can host it inline.
         Which candidates a build actually offers also depends on filters and construction, which the build owns.
         """
         deferred_entries = [entry for entry in self._available_authored() if entry.defer]
@@ -209,19 +229,46 @@ class AgentTools:
             entry
             for entry in entries
             if (entry.name != "delegate" or depth < MAX_DELEGATION_DEPTH)
-            and (room_tools or not self._needs_room(entry.name))
+            and (room_tools or not self._needs_room(entry.name) or (headless_workflow and entry.name == "workflow"))
         )
+
+    def deferred_shell_uses_private_scratch(
+        self,
+        entry: EffectiveToolConfig,
+        paths: RuntimePaths,
+        target: ResolvedWorkerTarget | None,
+    ) -> bool:
+        """Resolve the local sandbox mode of a shell not yet built for the agent CLI."""
+        if paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]):
+            return False
+        allowed = self.config.get_worker_grantable_credentials() if target and target.worker_scope else None
+        try:
+            settings = resolve_tool_settings(
+                entry.name,
+                paths,
+                tools=self.tools,
+                worker_target=target,
+                allowed_shared_services=allowed,
+                tool_config_overrides=entry.tool_config_overrides,
+            )
+        except ValueError:
+            return False
+        return settings.values.get("local_sandbox", "off") == "off"
 
     def functions_for(
         self,
         entry: EffectiveToolConfig,
         paths: RuntimePaths,
-        target: ResolvedWorkerTarget,
+        target: ResolvedWorkerTarget | None,
         *,
         validate_filters: bool = False,
     ) -> tuple[frozenset[str] | None, bool]:
         """Return a candidate's configured functions and write access without building the toolkit."""
-        allowed = self.config.get_worker_grantable_credentials() if target.worker_scope is not None else None
+        allowed = (
+            self.config.get_worker_grantable_credentials()
+            if target is not None and target.worker_scope is not None
+            else None
+        )
         settings = resolve_tool_settings(
             entry.name,
             paths,
@@ -234,9 +281,16 @@ class AgentTools:
             paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             or self.runs_in_worker(entry.name, tool_placement(paths, self.tools))
         )
+        available_functions = None
+        if (toolkit := self.local_toolkits.get(entry.name)) is not None:
+            # Keep schema adaptation off the config-validation import path.
+            from mindroom.tool_system.toolkits import toolkit_function_names  # noqa: PLC0415
+
+            available_functions = toolkit_function_names(toolkit)
         return offered_functions(
             self.tools.entries[entry.name],
             settings.values,
+            available_functions=available_functions,
             validate_filters=validate_filters,
             runs_in_worker=runs_in_worker,
         )

@@ -27,6 +27,8 @@ from mindroom.tools.native_helpers import (
     resolve_bool_toggle,
 )
 
+__all__ = ["duckdb_tools"]
+
 logger = get_logger(__name__)
 
 _DuckDbInspectAction = Literal["show_tables", "describe_table", "summarize_table", "inspect_query", "full_text_search"]

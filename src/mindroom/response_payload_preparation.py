@@ -59,9 +59,10 @@ if TYPE_CHECKING:
         ) -> Awaitable[Mapping[str, Any] | None]: ...
 
 
+__all__ = ["DispatchPayloadInputs", "ResponsePayloadPreparation", "ResponsePayloadPreparer"]
+
 _STEER_CONTINUATION_LINE = (
-    "Your previous reply was cut short by this message after its last tool calls; carry on with the task, taking "
-    "this message into account."
+    "Your previous reply was cut short by this message; carry on with the task, taking this message into account."
 )
 
 
@@ -197,6 +198,7 @@ class ResponsePayloadPreparer:
             replace(
                 request,
                 prompt=source.body,
+                mention_names=facts.mention_names,
                 disposition=disposition,
                 response_envelope=replace(request.response_envelope, body=source.body),
                 current_prompt_is_structured=False,
@@ -280,6 +282,28 @@ class ResponsePayloadPreparer:
             ),
             requires_model_history_refresh=False,
             payload_preparation=None,
+        )
+
+    async def prepare_selection(self, request: ResponseRequest) -> ResponseRequest:
+        """Build a selection's attachment context from the refreshed thread that asked the question."""
+        target = request.response_envelope.target
+        payload = await self.normalizer.build_dispatch_payload_with_attachments(
+            DispatchPayloadWithAttachmentsRequest(
+                room_id=target.room_id,
+                prompt=request.prompt,
+                current_attachment_ids=[],
+                thread_id=request.selection_thread_id,
+                media_thread_id=target.resolved_thread_id,
+                thread_history=request.thread_history,
+            ),
+        )
+        attachment_ids = tuple(payload.attachment_ids or ())
+        return replace(
+            request,
+            prompt=payload.prompt,
+            model_prompt=payload.model_prompt,
+            attachment_ids=attachment_ids or None,
+            response_envelope=replace(request.response_envelope, attachment_ids=attachment_ids),
         )
 
     async def with_system_enrichment(

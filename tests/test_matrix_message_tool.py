@@ -26,9 +26,6 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    STREAM_VISIBLE_BODY_KEY,
-    SUPPRESS_PUSH_KEY,
-    THREAD_SUMMARY_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.custom_tools.attachments import AttachmentTools
@@ -42,10 +39,12 @@ from mindroom.interactive import parse_and_format_interactive
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_visible_messages import trusted_visible_sender_ids
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
+from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
+from mindroom.matrix_content_keys import STREAM_VISIBLE_BODY_KEY, SUPPRESS_PUSH_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.session_ids import create_session_id
 from mindroom.teams.members import _as_member
@@ -66,24 +65,26 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
-from tests.conftest import (
+from tests.identity_helpers import entity_ids
+from tests.matrix_state_helpers import make_room_get_state_mock, save_matrix_state
+from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
+    make_conversation_reader_mock,
+    make_matrix_client_mock,
+    make_relation_lookup,
+    runtime_paths_for,
+    test_runtime_paths,
+)
+from tests.support.delivery import (
     delivered_matrix_event,
     delivered_matrix_side_effect,
     event_serving_client,
-    make_conversation_reader_mock,
     make_latest_thread_event_id_mock,
-    make_matrix_client_mock,
-    make_relation_lookup,
     make_thread_reply_lookup,
-    make_visible_message,
     patch_send_file_outcome,
-    runtime_paths_for,
     serve_conversation_reader,
-    test_runtime_paths,
 )
-from tests.identity_helpers import entity_ids
-from tests.matrix_state_helpers import save_matrix_state
+from tests.support.turn_mocks import make_visible_message
 from tests.test_background_delegation import _prepared_child
 from tests.tool_position_helpers import _case, _sent, _wire
 
@@ -91,7 +92,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from mindroom.config.models import FileAccess
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.matrix.client_delivery import DeliveredMatrixEvent
     from mindroom.thread_summary.schedule import _ThreadSummaryBaselines
 
@@ -201,6 +202,38 @@ async def test_matrix_message_requires_runtime_context() -> None:
     assert payload["status"] == "error"
     assert payload["tool"] == "matrix_message"
     assert "context" in payload["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("current_thread", "requested_thread"),
+    [
+        pytest.param("$thread", None, id="inherited-thread"),
+        pytest.param("$thread", "$thread", id="explicit-thread"),
+        pytest.param("$thread", "$reply", id="resolved-thread"),
+        pytest.param(None, None, id="inherited-timeline"),
+        pytest.param(None, "room", id="explicit-timeline"),
+    ],
+)
+async def test_plain_send_to_current_conversation_belongs_in_normal_reply(
+    current_thread: str | None,
+    requested_thread: str | None,
+) -> None:
+    """Use the resolved conversation, not only the caller's literal arguments."""
+    ctx = replace(
+        _make_context(thread_id=current_thread, agent_thread_mode="thread" if current_thread else "room"),
+        _matrix_reply_available=True,
+    )
+    if requested_thread == "$reply":
+        ctx = replace(ctx, relations=make_thread_reply_lookup("$reply", "$thread"))
+    with tool_runtime_context(ctx):
+        payload = json.loads(
+            await MatrixMessageTools().matrix_message(action="send", message="hello", thread_id=requested_thread),
+        )
+
+    assert payload["status"] == "error"
+    assert "write the message directly in your normal response" in payload["message"].lower()
+    ctx.client.room_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -509,7 +542,7 @@ async def test_matrix_message_strips_targets_and_drops_blank_attachments() -> No
 async def test_matrix_message_send_room_sentinel_stays_room_level() -> None:
     """thread_id='room' should disable thread metadata for sends."""
     tool = MatrixMessageTools()
-    ctx = _make_context(thread_id="$ctx-thread:localhost")
+    ctx = replace(_make_context(thread_id="$ctx-thread:localhost"), _matrix_reply_available=True)
     ctx.conversation_reader.latest_thread_event_id = AsyncMock(return_value=None)
 
     with (
@@ -781,7 +814,7 @@ async def test_matrix_message_send_with_attachments_keeps_existing_thread(tmp_pa
         attachment_id="att_reply",
     )
     assert attachment is not None
-    ctx = _make_context(storage_path=tmp_path, attachment_ids=("att_reply",))
+    ctx = replace(_make_context(storage_path=tmp_path, attachment_ids=("att_reply",)), _matrix_reply_available=True)
 
     with (
         patch(
@@ -890,7 +923,7 @@ async def test_matrix_message_send_allows_attachment_only(tmp_path: Path) -> Non
         attachment_id="att_only",
     )
     assert attachment is not None
-    ctx = _make_context(storage_path=tmp_path, attachment_ids=("att_only",))
+    ctx = replace(_make_context(storage_path=tmp_path, attachment_ids=("att_only",)), _matrix_reply_available=True)
 
     with (
         patch(
@@ -1340,7 +1373,7 @@ async def test_matrix_message_accepts_register_attachment_ids_across_task_bounda
 async def test_matrix_message_react_happy_path(message: str | None, reaction: str) -> None:
     """React action should send a stripped Matrix annotation, defaulting to a thumbs-up."""
     tool = MatrixMessageTools()
-    ctx = _make_context()
+    ctx = replace(_make_context(), _matrix_reply_available=True)
     response = MagicMock(spec=nio.RoomSendResponse)
     response.event_id = "$react"
     ctx.client.room_send.return_value = response
@@ -1456,7 +1489,7 @@ def test_resolved_visible_message_to_dict_includes_msgtype() -> None:
 async def test_matrix_message_read_thread_enforces_max_limit() -> None:
     """Thread reads should be bounded by the configured max limit."""
     tool = MatrixMessageTools()
-    ctx = _make_context()
+    ctx = replace(_make_context(), _matrix_reply_available=True)
     thread_messages = [
         make_visible_message(event_id=f"${index}", timestamp=index, body=f"m{index}") for index in range(100)
     ]
@@ -1584,31 +1617,7 @@ async def test_matrix_message_read_cross_room_fork_auth_room_id_and_edit_options
     source_room.add_member(ctx.client.user_id, "General Agent", None)
     source_room.add_member("@user:localhost", "User", None)
     ctx.client.rooms[source_room_id] = source_room
-    ctx.client.room_get_state_event = AsyncMock(
-        side_effect=lambda room_id, event_type, state_key="": (
-            nio.RoomGetStateEventResponse(
-                {"history_visibility": ctx.client.rooms[room_id].history_visibility},
-                event_type,
-                state_key,
-                room_id,
-            )
-            if event_type == "m.room.history_visibility" and room_id in ctx.client.rooms
-            else nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND")
-        ),
-    )
-    ctx.client.room_get_state = AsyncMock(
-        side_effect=lambda room_id: (
-            nio.RoomGetStateResponse(
-                room_id=room_id,
-                events=[
-                    {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
-                    for user_id in ctx.client.rooms[room_id].users
-                ],
-            )
-            if room_id in ctx.client.rooms
-            else nio.RoomGetStateError("forbidden")
-        ),
-    )
+    ctx.client.room_get_state = make_room_get_state_mock(ctx.client)
 
     reference = {FORK_CONTENT_KEY: {"room_id": source_room_id, "thread_id": "$parent", "event_id": "$kept"}}
     threads = {
@@ -1655,15 +1664,16 @@ async def test_matrix_message_read_cross_room_fork_auth_room_id_and_edit_options
     [
         ("output_unencrypted", False),
         ("output_has_outsider", False),
+        ("output_world_readable", False),
         ("output_authorized", True),
     ],
 )
-async def test_matrix_message_read_from_room_c_checks_output_room_encryption_and_audience(
+async def test_matrix_message_read_from_room_c_checks_output_room_policy(
     *,
     case: str,
     expect_prefix: bool,
 ) -> None:
-    """Reading Room B's fork of Room A from Room C enforces encryption and audience against Room C."""
+    """Reading Room B's fork of Room A from Room C enforces Room C's encryption, audience, and visibility."""
     tool = MatrixMessageTools()
     room_a_id = "!room-a:localhost"
     room_b_id = "!room-b:localhost"
@@ -1675,6 +1685,8 @@ async def test_matrix_message_read_from_room_c_checks_output_room_encryption_and
     room_c.add_member("@user:localhost", "User", None)
     if case == "output_has_outsider":
         room_c.add_member("@outsider:localhost", "Outsider", None)
+    if case == "output_world_readable":
+        room_c.history_visibility = "world_readable"
 
     room_a = nio.MatrixRoom(room_a_id, ctx.client.user_id)
     room_a.members_synced = True
@@ -1690,31 +1702,7 @@ async def test_matrix_message_read_from_room_c_checks_output_room_encryption_and
 
     ctx.client.rooms[room_a_id] = room_a
     ctx.client.rooms[room_b_id] = room_b
-    ctx.client.room_get_state_event = AsyncMock(
-        side_effect=lambda room_id, event_type, state_key="": (
-            nio.RoomGetStateEventResponse(
-                {"history_visibility": ctx.client.rooms[room_id].history_visibility},
-                event_type,
-                state_key,
-                room_id,
-            )
-            if event_type == "m.room.history_visibility" and room_id in ctx.client.rooms
-            else nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND")
-        ),
-    )
-    ctx.client.room_get_state = AsyncMock(
-        side_effect=lambda room_id: (
-            nio.RoomGetStateResponse(
-                room_id=room_id,
-                events=[
-                    {"type": "m.room.member", "state_key": user_id, "content": {"membership": "join"}}
-                    for user_id in ctx.client.rooms[room_id].users
-                ],
-            )
-            if room_id in ctx.client.rooms
-            else nio.RoomGetStateError("forbidden")
-        ),
-    )
+    ctx.client.room_get_state = make_room_get_state_mock(ctx.client)
 
     reference = {FORK_CONTENT_KEY: {"room_id": room_a_id, "thread_id": "$parent-a", "event_id": "$kept-a"}}
     threads = {
@@ -1816,7 +1804,7 @@ async def test_matrix_message_read_room_happy_path() -> None:
         ctx.room_id,
         limit=5,
         direction=nio.MessageDirection.back,
-        message_filter={"types": ["m.room.message", "m.room.encrypted"]},
+        message_filter={"types": [*VISIBLE_MESSAGE_EVENT_TYPES, "m.room.encrypted"]},
     )
 
 
@@ -2155,7 +2143,7 @@ async def test_matrix_message_read_room_sentinel_uses_room_timeline() -> None:
         ctx.room_id,
         limit=5,
         direction=nio.MessageDirection.back,
-        message_filter={"types": ["m.room.message", "m.room.encrypted"]},
+        message_filter={"types": [*VISIBLE_MESSAGE_EVENT_TYPES, "m.room.encrypted"]},
     )
     ctx.conversation_reader.read_strict.assert_not_awaited()
 
@@ -2193,7 +2181,8 @@ async def test_matrix_message_send_to_a_thread_reply_posts_in_its_thread() -> No
     """A reply event ID as thread_id sends into that reply's thread, since Matrix rejects a reply as a thread root."""
     tool = MatrixMessageTools()
     ctx = replace(
-        _make_context(thread_id=None),
+        _make_context(),
+        _matrix_reply_available=True,
         relations=make_thread_reply_lookup("$reply-in-thread:localhost", "$root:localhost"),
     )
 
@@ -2272,7 +2261,7 @@ async def test_matrix_message_read_of_a_thread_reply_reads_its_thread() -> None:
 async def test_matrix_message_edit_happy_path() -> None:
     """Edit should update an existing message by target event ID."""
     tool = MatrixMessageTools()
-    ctx = _make_context(thread_id="$ctx-thread:localhost")
+    ctx = replace(_make_context(thread_id="$ctx-thread:localhost"), _matrix_reply_available=True)
     ctx.conversation_reader.latest_thread_event_id = AsyncMock(return_value="$latest")
     sent_content: dict[str, object] = {}
 
@@ -2492,10 +2481,11 @@ async def test_matrix_message_rate_limit_counts_attachments_weight(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_matrix_message_cross_room_send_does_not_inherit_context_thread() -> None:
+@pytest.mark.parametrize("thread_id", [None, "$origin-thread:localhost"])
+async def test_matrix_message_cross_room_send_does_not_inherit_context_thread(thread_id: str | None) -> None:
     """Authorized cross-room send should not inherit the origin room's thread."""
     tool = MatrixMessageTools()
-    ctx = _make_context(thread_id="$origin-thread:localhost")
+    ctx = replace(_make_context(thread_id=thread_id), _matrix_reply_available=True)
 
     with (
         patch("mindroom.custom_tools.matrix_message.room_access_allowed", return_value=True),
@@ -2930,6 +2920,7 @@ async def test_subagent_cannot_send_into_its_parent_conversation(
     """Guard the canonical thread before rate limiting or delivering any text or attachment."""
     ctx = replace(
         _make_context(storage_path=tmp_path),
+        _matrix_reply_available=True,
         relations=make_thread_reply_lookup("$nested", "$thread:localhost"),
     )
     config, owner, child = _prepared_child(ctx.runtime_paths)
@@ -2999,6 +2990,6 @@ async def test_subagent_cannot_send_into_its_parent_conversation(
                 for destination in ({"new_thread": True}, {"thread_id": "$other"}, {"room_id": "!other:localhost"}):
                     allowed = json.loads(await tool.matrix_message(action="send", message="allowed", **destination))
                     assert allowed["status"] == "ok", (destination, allowed)
-        allowed = json.loads(await tool.matrix_message(action="send", message="depth zero"))
-        assert allowed["status"] == "ok"
-        assert send.await_count == 6
+        refused = json.loads(await tool.matrix_message(action="send", message="depth zero"))
+        assert "normal response" in refused["message"]
+        assert send.await_count == 5

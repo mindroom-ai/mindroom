@@ -15,6 +15,8 @@ from mindroom.server_fetch_url import ServerFetchUrlError
 if TYPE_CHECKING:
     from asyncio import StreamReader, StreamWriter
 
+__all__ = ["BrowserURLVerifier"]
+
 _MAX_BODY = 16 * 1024
 _MAX_URL = 8 * 1024
 _DEADLINE = 10.0
@@ -24,7 +26,7 @@ _MAX_CONNECTIONS = 128
 class BrowserURLVerifier:
     """Keep immutable network policy outside model arguments and browser JavaScript."""
 
-    def __init__(self, *, allow_private_networks: bool = False, allow_loopback: bool = False) -> None:
+    def __init__(self, *, allow_private_networks: bool = False, allow_loopback: bool | None = None) -> None:
         self.token = secrets.token_urlsafe(32)
         self.endpoint = ""
         self._allow_private_networks = allow_private_networks
