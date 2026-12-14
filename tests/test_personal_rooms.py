@@ -1573,18 +1573,17 @@ async def _finish_root_space_setup(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("departed", "unavailable"),
-    [(False, None), (True, "space"), (True, "power")],
+    "unavailable",
+    [None, "space", "limited", "queued"],
 )
-async def test_root_space_links_eligible_existing_and_new_personal_rooms(
+async def test_root_space_links_eligible_existing_and_new_personal_rooms(  # noqa: PLR0915 - one shared stateful flow
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    departed: bool,
     unavailable: str | None,
 ) -> None:
     """Only the owner account links eligible rooms; onboarding still succeeds when linking is unavailable."""
     server = MatrixServer()
-    service_owner = service(tmp_path, server, monkeypatch, welcome="Hello {user}")
+    service_owner = service(tmp_path, server, monkeypatch, welcome="Hello {user}", confirmation="Ready {user}")
     router = _lifecycle(service_owner, stewards_lobby=True)
     lobby, space = "!lobby:localhost", "!space:localhost"
     alice, bob = "@alice:localhost", "@bob:localhost"
@@ -1596,6 +1595,7 @@ async def test_root_space_links_eligible_existing_and_new_personal_rooms(
 
     await router._onboard_live(alice, lobby)
     assert server.state[space] == [power]  # Default off, even with the root Space present.
+    departed = unavailable is not None
     if departed:
         server.set_member("!personal1:localhost", alice, "leave")
 
@@ -1609,27 +1609,40 @@ async def test_root_space_links_eligible_existing_and_new_personal_rooms(
 
     if unavailable == "space":
         update_matrix_state(router.runtime_paths, lambda state: state.set_space_room_id(None))
-    elif unavailable == "power":
-        power["content"]["users"][admin.user_id] = 0
+    elif unavailable:
+        put_child = admin.room_put_state
+        limited_write = AsyncMock(return_value=nio.RoomPutStateError("retry", "M_LIMIT_EXCEEDED"))
+        monkeypatch.setattr(admin, "room_put_state", limited_write)
     if departed:
+        server.fail_invite = unavailable == "queued"
         await router._onboard_live(alice, lobby, reinvite_departed_owner=True)
+        if server.fail_invite:
+            server.fail_invite = False
+            await router._reconcile()  # A real queued re-invite succeeds, but its link still fails.
         assert server.membership("!personal1:localhost", alice) == "invite"
         server.set_member("!personal1:localhost", alice, "leave")
     await router._onboard_live(bob, lobby)
     assert server.membership("!personal2:localhost", bob) == "invite"
     assert any(message["content"]["body"] == "Hello @bob:localhost" for message in server.messages.values())
+    assert any(message["content"]["body"] == "Ready @bob:localhost" for message in server.messages.values())
     linked = [*expected, {**child, "state_key": "!personal2:localhost"}]
     assert server.state[space] == (expected if unavailable else linked)
     assert server.membership("!personal2:localhost", admin.user_id) is None
 
-    power["content"]["users"][admin.user_id] = 100
-    router.config_changed()
-    await router._reconcile()
+    notices = server.messages.copy()
+    invite = AsyncMock(wraps=server.room_invite)
+    monkeypatch.setattr(server, "room_invite", invite)
     if unavailable == "space":
         await _finish_root_space_setup(router, lobby, space, monkeypatch)
+    elif unavailable:
+        monkeypatch.setattr(admin, "room_put_state", put_child)
+        monkeypatch.setattr("mindroom.personal_room_lifecycle.monotonic", lambda: 1_000_000_000.0)
+        await router._reconcile()  # Normal retry, with no config reload or new trigger.
     if departed:
         assert server.membership("!personal1:localhost", alice) == "leave"
     assert server.state[space] == linked
+    assert server.messages == notices
+    invite.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1671,6 +1684,7 @@ async def test_owner_recovery_reconciles_personal_rooms_for_the_same_root_space(
     await steward._onboard_live("@bob:localhost", lobby)
     assert not owner.runtime.config.matrix_space.include_personal_rooms
     assert server.state[space] == previously_linked
+    assert steward._settled()
 
 
 @pytest.mark.asyncio

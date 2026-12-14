@@ -21,6 +21,7 @@ from mindroom.matrix.personal_room_store import (
     retained_personal_rooms,
 )
 from mindroom.matrix.personal_rooms import (
+    PersonalRoomLinkError,
     PersonalRoomRosterMismatchError,
     PersonalRoomValidationError,
     is_onboarding_room_member,
@@ -324,14 +325,21 @@ class PersonalRoomLifecycle:
         elif target is None or self.runtime.client is None:
             msg = "Personal-room target is not ready"
             raise _TargetNotReadyError(msg)
-        await target.service.ensure(
-            user_id,
-            source_room_id,
-            self.runtime.client,
-            reinvite_departed_owner=reinvite_departed_owner,
-            poster=partial(self.poster_client, source_room_id),
-            admin=self.owner_client(),
-        )
+        try:
+            await target.service.ensure(
+                user_id,
+                source_room_id,
+                self.runtime.client,
+                reinvite_departed_owner=reinvite_departed_owner,
+                poster=partial(self.poster_client, source_room_id),
+                admin=self.owner_client(),
+            )
+        except PersonalRoomLinkError:
+            # A link failure must not retry an invitation that already succeeded.
+            candidate = (user_id, source_room_id)
+            self._settle_retry(candidate, reinvite_departed_owner=reinvite_departed_owner)
+            self._queue_retry(candidate, reinvite_departed_owner=False)
+            raise
 
     async def _provision_personal_agent(
         self,
@@ -401,6 +409,8 @@ class PersonalRoomLifecycle:
         except _TargetPendingError:
             logger.info("Personal agent is starting", user_id=user_id, room_id=source_room_id)
             self._queue_retry(candidate, reinvite_departed_owner=reinvite_departed_owner)
+        except PersonalRoomLinkError:
+            return
         except PersonalRoomValidationError as error:
             logger.warning(
                 "Personal-room validation failed for an onboarding trigger",

@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     from mindroom.runtime_protocols import SupportsClientConfigMemberships
 
 __all__ = [
+    "PersonalRoomLinkError",
     "PersonalRoomRosterMismatchError",
     "PersonalRoomService",
     "PersonalRoomValidationError",
@@ -116,6 +117,10 @@ async def is_onboarding_room_member(source_client: nio.AsyncClient, user_id: str
 
 class _PolicyChangedError(Exception):
     """Current policy no longer authorizes this provisioning attempt."""
+
+
+class PersonalRoomLinkError(RuntimeError):
+    """The room needs another Space linking attempt, but onboarding is complete."""
 
 
 class PersonalRoomValidationError(RuntimeError):
@@ -290,11 +295,14 @@ class PersonalRoomService:
                 if human_joined is None:
                     return record.room_id
                 # Publishing the validated room does not depend on welcome or confirmation delivery.
-                await self._link_root_space(record, source_room_id, admin)
+                space_link_settled = await self._link_root_space(record, source_room_id, admin)
                 await self._finish(record, path, source_room_id, human_joined=human_joined)
                 settings = self._require_current_settings(user_id, source_room_id)
                 if source_room_id == record.source_room_id:
                     await self._confirm(record, path, settings, poster or (lambda _sender: source_client))
+                if not space_link_settled:
+                    msg = "Personal-room root Space link failed"
+                    raise PersonalRoomLinkError(msg)
                 return record.room_id
         except _PolicyChangedError:
             return None
@@ -304,7 +312,7 @@ class PersonalRoomService:
         record: PersonalRoomRecord,
         source_room_id: str,
         admin: nio.AsyncClient | None,
-    ) -> None:
+    ) -> bool:
         def write_allowed() -> bool:
             config = self.runtime.config
             space = config.matrix_space
@@ -316,22 +324,25 @@ class PersonalRoomService:
             )
 
         if admin is None:
-            return
+            return True
         assert record.room_id is not None
+        space_id = None
         try:
             if not write_allowed() or not (space_id := matrix_state_for_runtime(self.runtime_paths).space_room_id):
-                return
+                return True
             with single_attempt_transport():
-                await add_room_to_space(
+                if await add_room_to_space(
                     admin,
                     space_id,
                     record.room_id,
                     runtime_matrix_domain(self.runtime_paths),
                     suggested=False,
                     write_allowed=write_allowed,
-                )
+                ):
+                    return True
         except Exception:
             logger.warning("Failed to link personal room under root Space", room_id=record.room_id, exc_info=True)
+        return space_id is None or not write_allowed()
 
     async def _reconcile_membership(
         self,
