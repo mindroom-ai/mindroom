@@ -104,7 +104,7 @@ Leave Connections open until it shows **Connected**; future replies use your Cod
 **Reconnect** keeps your existing sign-in until a new one succeeds, and **Disconnect** removes it from MindRoom.
 If your operator configured [named Codex connections](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins), sign in to each row with the intended ChatGPT account, then choose one of that row's listed models when you want to use it.
 **Cancel**, **Reconnect**, and **Disconnect** affect only that row; if a model is removed, you can still disconnect its saved sign-in.
-Each row shows reported tokens for that connection over the last seven days, from currently configured agents and other visible sessions.
+Each configured row shows reported tokens for that connection over the last seven days, from currently configured agents and other visible sessions.
 Removing an agent can lower this total even if its sessions are still on disk.
 This is not an estimate of your subscription allowance; older untracked requests and API fallbacks are not included.
 The row also shows the last reported allowance usage for the current sign-in, but only for windows whose Codex-reported reset time is still in the future.

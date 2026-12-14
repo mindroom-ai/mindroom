@@ -252,13 +252,27 @@ def _single_owner(owners_by_key: Mapping[tuple[str, str], set[str]], ukey: tuple
     return next(iter(owners)) if owners and len(owners) == 1 else None
 
 
-def _account_lookups(accounts: list[AccountSpec]) -> tuple[dict[tuple[str, str], set[str]], dict[tuple[str, str], str]]:
+def _account_lookups(
+    accounts: list[AccountSpec],
+    config: Config,
+    daily_breakdown: _DailyBreakdown,
+    valid_days: set[str],
+) -> tuple[dict[tuple[str, str], set[str]], dict[tuple[str, str], str]]:
     owners_by_key: dict[tuple[str, str], set[str]] = defaultdict(set)
     configured_providers: dict[tuple[str, str], str] = {}
     for account in accounts:
         for usage_key in account.usage_keys:
             owners_by_key[usage_key].add(account.id)
             configured_providers.setdefault(usage_key, account.provider)
+    # An upstream model key can be shared by current aliases or retained personal attempts.
+    for model in config.models.values():
+        if is_user_scoped_codex_model(model):
+            identity = model_identity(model)
+            owners_by_key.pop((identity.provider, identity.id), None)
+    for day in daily_breakdown:
+        if day.date in valid_days:
+            for key in day.personal_codex_keys:
+                owners_by_key.pop(key, None)
     return owners_by_key, configured_providers
 
 
@@ -328,12 +342,7 @@ def attribute_7d_usage(
     """Attribute 7-day UTC daily usage across accounts, daily costs, token mix, net cache savings, and top rollups."""
     daily_breakdown, daily_by_entity = usage_scan
     valid_days = {(now.astimezone(UTC).date() - timedelta(days=offset)).isoformat() for offset in range(7)}
-    owners_by_key, configured_providers = _account_lookups(accounts)
-    # A journal usage row names the upstream model, not which scope's credential it used.
-    for model in config.models.values():
-        if is_user_scoped_codex_model(model):
-            identity = model_identity(model)
-            owners_by_key.pop((identity.provider, identity.id), None)
+    owners_by_key, configured_providers = _account_lookups(accounts, config, daily_breakdown, valid_days)
     prices = model_prices(config)
     tokens_by_account: dict[str, int] = defaultdict(int)
     cost_by_account: dict[str, float | None] = dict.fromkeys((a.id for a in accounts), None)

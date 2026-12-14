@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle, main
 from mindroom.config.main import Config
@@ -48,6 +49,7 @@ from tests.test_codex_login import device_auth as device_auth  # noqa: PLC0414
 from tests.test_codex_login import mock_auth as mock_auth  # noqa: PLC0414
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from os import stat_result
 
     from mindroom.constants import RuntimePaths
@@ -775,6 +777,48 @@ async def test_named_rows_and_removed_slots_are_isolated(
         assert (await rows("alice"))["personal"]["challenge"]["status"] == "pending"
         assert (await rows("bob"))["personal"]["connected"]
         assert (await client.post(f"{_PATH}/codex/personal/cancel", headers=headers["alice"])).status_code == 204
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("device_auth")
+async def test_connection_listing_failure_keeps_default_configured_and_pending_rows(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, headers = portal
+    models = {"default": _CODEX, "personal": _named("personal")}
+    publish_api_payload(main.app, {"models": models | {"work": _named("work")}})
+    default_home = user_codex_home(paths.storage_root, _ALICE)
+    write_codex_auth(
+        default_home,
+        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+        credentials_manager=get_runtime_credentials_manager(paths),
+    )
+    iterdir = Path.iterdir
+
+    def blocked(path: Path) -> Iterator[Path]:
+        if path == default_home / "connections":
+            raise PermissionError(errno.EACCES, "cannot list directory", str(path))
+        return iterdir(path)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+        started = await client.post(f"{_PATH}/codex/work/connect", headers=headers["alice"])
+        assert started.status_code == 200
+        try:
+            monkeypatch.setattr(Path, "iterdir", blocked)
+            with capture_logs() as logs:
+                response = await client.get(_PATH, headers=headers["alice"])
+            [warning] = [event for event in logs if event["event"] == "codex_connection_discovery_failed"]
+            assert warning["error_type"] == "PermissionError"
+            assert str(default_home) not in repr(warning)
+            assert response.status_code == 200
+            rows = {row.get("connection"): row for row in response.json()["accounts"]}
+            assert rows[None]["connected"]
+            assert rows["personal"]["models"] == ["personal"]
+            assert rows["work"]["models"] == ["work"]
+            assert rows["work"]["challenge"]["status"] == "pending"
+        finally:
+            await CODEX_LOGINS.close_all()
 
 
 @pytest.mark.asyncio

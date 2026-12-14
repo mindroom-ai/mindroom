@@ -13,6 +13,7 @@ import httpx
 from mindroom import __version__
 from mindroom.config.models import valid_codex_connection
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.logging_config import get_logger
 from mindroom.providers.login_notices import reset_disconnected_notice
 from mindroom.providers.openai.codex_auth import (
     CODEX_AUTH_ISSUER,
@@ -41,6 +42,8 @@ if TYPE_CHECKING:
     from mindroom.providers.openai.codex_auth import CodexLoginStatus
 
 __all__ = ["CODEX_LOGINS", "CodexLoginChallenge", "CodexLoginUnavailableError"]
+
+logger = get_logger(__name__)
 
 _START_TIMEOUT = 30
 _LOGIN_TTL = 15 * 60
@@ -76,6 +79,9 @@ def _stored_connections(default_home: Path) -> set[str]:
     try:
         return {path.name for path in (default_home / "connections").iterdir() if valid_codex_connection(path.name)}
     except FileNotFoundError:
+        return set()
+    except OSError as error:
+        logger.warning("codex_connection_discovery_failed", error_type=type(error).__name__)
         return set()
 
 
