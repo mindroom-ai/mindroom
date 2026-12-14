@@ -37,6 +37,7 @@ The `logo-mark-movable-cube.svg` export is the static framed mark with an openin
 | `app-glass-material.svg` | Editable refraction filter, glowing panes, and glass tile lighting for the dark app icon. |
 | `social-preview.png` | AI-rendered ivory social card with a centered glass M and lowercase wordmark. |
 | `social-preview.prompt.md` | Sunburst model and prompts used for the social artwork. |
+| [docs/assets/logo-quarter-turn.avif](../../docs/assets/logo-quarter-turn.avif) | Separately rendered, play-once docs homepage hero; see [Quarter turn maintenance](#docs-homepage-quarter-turn). |
 | [`blender/`](blender/README.md) | 3D Blender model rebuilt from the same vertices, rendered as crystal around a glowing tesseract, with a still and animated effects. |
 | `preview.html` | Browser preview with a pause/play control. |
 | `reference.png` | Cleaned raster design used as the lighting reference. |
@@ -117,7 +118,7 @@ This is a static approximation baked into the exported PNG, with no browser back
 The native macOS app bundles the mark SVG and its matching PNG; AppKit uses the PNG to preserve the SVG's masked shading.
 Its menu bar icon uses dedicated 20- and 40-pixel renders of the full-color mark, preserving the original blue-and-gold shading without AppKit template tinting.
 The portal's public logo aliases resolve within its own public directory so container builds retain them.
-Application assets use the static version except for the connections page, which imports the existing `assets/logo/logo-mark-animated.svgz` directly.
+The connections page imports `assets/logo/logo-mark-animated.svgz` directly.
 The frontend build bundles that compressed asset, and the backend and Vite servers send it with SVG and gzip response headers.
 The generated root-space avatar is a default asset; existing uploaded or custom Matrix avatars follow the existing avatar management behavior.
 
@@ -156,6 +157,20 @@ uv run --no-project python -m http.server 8768 --directory assets/logo
 
 Then open [the motion preview](http://localhost:8768/preview.html).
 The animated SVGs can also be embedded as ordinary SVG images.
+
+## Docs homepage Quarter turn
+
+The docs homepage alone uses `docs/assets/logo-quarter-turn.avif` for the cube's lift, 90° turn, seating and roof glint, with `docs/assets/logo.svg` as its reduced-motion and format fallback.
+Its frames came from an authored 3D motion study; that renderer and frame sequence are not included here, and encoding the static SVG cannot recreate the motion.
+`generate.py` neither updates nor checks this separately maintained AVIF.
+The export contains 148 transparent 384×384 frames at 30 fps (4.933 seconds); recorded encoding settings are `avifenc -q 55 --qalpha 75 -s 4 --fps 30 --repetition-count 0`.
+
+Treat changes to `logo-mark.svg`, its published `docs/assets/logo.svg`, or the AVIF as a paired artifact review before merging:
+
+- Compare the animation's first and resting frames with the docs SVG at 128 CSS px, DPR 1/2/3, in both themes; check sharpness, transparent edges and the existing glow.
+  If artwork differs, obtain or update the motion source and re-render the sequence before re-exporting the AVIF.
+- After re-exporting or re-encoding, watch the actual docs homepage in Chromium, Firefox and Safari through several full sequence durations to confirm the approved motion plays once and rests, including after navigation away and back.
+  Verify the static SVG with reduced motion, and record unavailable browsers explicitly; headless WebKit coverage does not establish Safari behavior.
 
 ## Checks
 
