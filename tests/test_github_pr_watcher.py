@@ -805,6 +805,7 @@ async def test_poller_etag_304_timeline_pagination_and_grouped_review_comments(
     poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
     t0 = time.time() + 1_000
     assert await poller.poll_due_once(now=t0) == 1
+    assert "checks_etag" not in _cp(store, "pr-10").state
     items = store.list_firings(trigger_id="pr-10")[0].event.data["items"]
     assert [it["type"] for it in items] == ["review", "labeled", "comment", "review_comment", "review_comments"]
     grouped = next(it for it in items if it["type"] == "review_comments")

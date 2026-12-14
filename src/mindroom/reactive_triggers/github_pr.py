@@ -547,13 +547,13 @@ class GitHubPRPoller:
         rule: rm.ReactiveTriggerRecord,
         checkpoint: rm.GitHubPRCheckpoint | None,
         now: float,
-        **updates: object,
+        *,
+        next_poll_at: float | None,
     ) -> None:
         base = checkpoint or rm.GitHubPRCheckpoint(updated_at=now)
         # An override is not a healthy CI follow-up, even if the deadlines match.
-        if "next_poll_at" in updates and "ci_suite_gate_poll_at" in base.state:
-            updates["state"] = {key: value for key, value in base.state.items() if key != "ci_suite_gate_poll_at"}
-        updated = base.model_copy(update={"updated_at": now, **updates})
+        state = {key: value for key, value in base.state.items() if key != "ci_suite_gate_poll_at"}
+        updated = base.model_copy(update={"updated_at": now, "next_poll_at": next_poll_at, "state": state})
         await asyncio.to_thread(
             self._store.upsert_github_pr_checkpoint,
             rule.trigger_id,
@@ -611,8 +611,8 @@ def _normalize_legacy_checkpoint(state: _JsonDict, *, watch_ci: bool) -> None:
     # Last legacy release at this base: v2026.12.260; the replacement records observed suites.
     # Handling: Bypass the cached ETag until a poll has recorded suite history, even if it is empty.
     # Coverage: tests/test_github_pr_watcher.py::test_poller_learns_check_suites_before_rerun_from_legacy_checkpoint.
-    if "seen_check_suite_ids" not in state:
-        state["checks_etag"] = None
+    if watch_ci and "seen_check_suite_ids" not in state:
+        state.pop("checks_etag", None)
 
 
 async def _sync_pr(
