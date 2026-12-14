@@ -1731,11 +1731,19 @@ async def test_visible_automation_runs_before_response_for_a_withheld_prefix(
 
 
 @pytest.mark.usefixtures("echo_tool")
-@pytest.mark.parametrize("early_marker", [None, "no_REPLY"], ids=["after-approval", "before-approval"])
+@pytest.mark.parametrize(
+    ("early_marker", "resumed_answer"),
+    [
+        pytest.param(None, "NO_REPLY", id="after-approval"),
+        pytest.param("no_REPLY", "", id="before-approval"),
+        pytest.param("no_", "NO_REPLY", id="before-and-after-approval"),
+    ],
+)
 async def test_visible_automation_no_reply_completes_its_approval_in_place(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     early_marker: str | None,
+    resumed_answer: str,
 ) -> None:
     """The approval is completed in place without showing a marker or leaving a second audit."""
     proposal = calls(tool_call("echo", "approve", text="sample"), content=early_marker)
@@ -1745,7 +1753,7 @@ async def test_visible_automation_no_reply_completes_its_approval_in_place(
         streaming=True,
         seed_source=False,
         tools=[_ECHO_TOOL],
-        scripts={"default": [proposal, answer("" if early_marker else "NO_REPLY")]},
+        scripts={"default": [proposal, answer(resumed_answer)]},
     )
     _require_echo_approval(turn)
     sender = turn.bot.matrix_id.full_id
@@ -2745,9 +2753,11 @@ async def test_a_silent_schedule_s_resumed_finding_that_streamed_no_text_is_show
 
 
 @pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("report", ["Disk full.", "NO_REPLY is not appropriate here: disk full."])
 async def test_visible_automation_approval_preserves_a_withheld_prefix_in_a_report(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    report: str,
 ) -> None:
     """A prefix hidden at a pause is still part of the answer if approval leads to a report."""
     turn = await _turn(
@@ -2756,14 +2766,14 @@ async def test_visible_automation_approval_preserves_a_withheld_prefix_in_a_repo
         streaming=False,
         show_tool_calls=False,
         tools=[_ECHO_TOOL],
-        scripts={"default": [calls(tool_call("echo", "first", text="sample"), content="No"), answer("Disk full.")]},
+        scripts={"default": [calls(tool_call("echo", "first", text="sample"), content="No"), answer(report)]},
     )
 
     await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target()), visible=True))
 
     assert "No" not in turn.homeserver.bodies[:-1]
     assert turn.homeserver.bodies[-1].startswith("No")
-    assert turn.homeserver.bodies[-1].endswith("Disk full.")
+    assert turn.homeserver.bodies[-1].endswith(report)
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
     assert not await turn.pending()
 

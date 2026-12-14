@@ -13201,6 +13201,7 @@ from = ["mindroom.tool_system.events"]
 expose = ["strip_matching_visible_tool_markers"]
 from = ["mindroom.tool_system.events"]
 visibility = [
+    "mindroom.approval.continuation_runner",
     "mindroom.delivery_gateway",
     "mindroom.reply_scope",
     "mindroom.response_lifecycle",
@@ -13210,7 +13211,13 @@ visibility = [
 [[interfaces]]
 expose = ["without_no_reply_prefix"]
 from = ["mindroom.tool_system.events"]
-visibility = ["mindroom.delivery_gateway", "mindroom.reply_presentation", "mindroom.streaming", "mindroom.teams.presentation"]
+visibility = [
+    "mindroom.approval.continuation_runner",
+    "mindroom.delivery_gateway",
+    "mindroom.reply_presentation",
+    "mindroom.streaming",
+    "mindroom.teams.presentation",
+]
 
 [[interfaces]]
 expose = ["StreamInputChunk"]

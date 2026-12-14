@@ -106,6 +106,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
+    is_standalone_no_reply,
 )
 from mindroom.memory.contracts import MemoryExposure
 from mindroom.post_response_effects import ResponseOutcome
@@ -143,13 +144,18 @@ from mindroom.run_telemetry import TurnTelemetry, project_run_telemetry
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.teams.resume import continue_paused_team_run, hydrate_team_member_runs
 from mindroom.teams.spec import TeamMode
-from mindroom.tool_system.events import body_without_tool_markers
+from mindroom.tool_system.events import (
+    body_without_tool_markers,
+    is_visible_tool_marker_line,
+    strip_matching_visible_tool_markers,
+    without_no_reply_prefix,
+)
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.usage.turn_storage import prior_approval_provider_calls
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
     from contextlib import AbstractAsyncContextManager
 
     from mindroom.active_runs import ActiveRunPublisher
@@ -166,7 +172,7 @@ if TYPE_CHECKING:
     from mindroom.run_telemetry import RunTelemetry
     from mindroom.session_storage.store import ConversationStore
     from mindroom.streaming import ProgressPublisher, ProgressStream
-    from mindroom.tool_system.events import ToolTraceEntry
+    from mindroom.tool_system.events import StructuredStreamChunk, ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -238,6 +244,44 @@ def _paused_answer() -> PausedAnswer:
     return PausedAnswer(text=segment.text, tool_trace=deepcopy(segment.tool_trace), team_state=segment.team_state)
 
 
+def _held_marker_prefix(text: str, trace: Sequence[ToolTraceEntry]) -> str:
+    """Return the speculative text before an approval, excluding its genuine tool markers."""
+    answer = strip_matching_visible_tool_markers(text, trace).strip()
+    return "" if without_no_reply_prefix(answer, ()) else answer
+
+
+def _project_restarted_marker(
+    text: str,
+    trace: Sequence[ToolTraceEntry],
+    prior_prefix: str,
+    *,
+    final: bool = False,
+) -> str:
+    """Treat a fresh marker after the pause as a restart, not as a report containing two fragments."""
+    if not prior_prefix:
+        return text
+    answer = strip_matching_visible_tool_markers(text, trace).strip()
+    resumed = answer.removeprefix(prior_prefix).strip()
+    if not resumed or resumed == answer or without_no_reply_prefix(resumed, ()):
+        return text
+    if final and not is_standalone_no_reply(resumed):
+        return text
+    # If there are markers, the trace above has verified them.
+    return "\n\n".join([*(line.strip() for line in text.splitlines() if is_visible_tool_marker_line(line)), resumed])
+
+
+def _marker_resume_progress(progress: ProgressPublisher | None, prior_prefix: str) -> ProgressPublisher | None:
+    """Publish a restarted marker through the normal progress projection, without modifying the collector."""
+    if progress is None or not prior_prefix:
+        return progress
+
+    async def publish(chunk: StructuredStreamChunk) -> None:
+        body = _project_restarted_marker(chunk.content, chunk.tool_trace or (), prior_prefix)
+        await progress(chunk if body == chunk.content else replace(chunk, content=body))
+
+    return publish
+
+
 @dataclass(frozen=True)
 class _PauseDisplay:
     """The resumable answer and the safe body and trace its pause actually shows."""
@@ -263,7 +307,16 @@ def _pause_display(
         team_state=paused.response_presentation_state or None,
         trailing_note=None if waiting_text is None else note_segment(NoteKind.APPROVAL_WAIT, waiting_text),
     )
-    shown = without_no_reply_prefix_in_answer(canonical, handle.span_id) if hold_no_reply else canonical
+    shown = canonical
+    if hold_no_reply:
+        prior = current_answer(handle.base, handle.span_id)
+        answer = current_answer(canonical, handle.span_id)
+        if prior is not None and answer is not None and answer.team_state is None:
+            prefix = _held_marker_prefix(prior.text, prior.tool_trace)
+            text = _project_restarted_marker(answer.text, answer.tool_trace, prefix)
+            if text != answer.text:
+                shown = replace(canonical, segments=(*canonical.segments[:-1], replace(answer, text=text)))
+        shown = without_no_reply_prefix_in_answer(shown, handle.span_id)
     raw_body, trace = render_body(shown)
     body = paused.acknowledged_response_text
     if body is None:
@@ -1607,13 +1660,18 @@ class ApprovalContinuationRunner:
                             ),
                         )
                 else:
+                    prior_prefix = (
+                        _held_marker_prefix(paused_answer.text, paused_answer.tool_trace)
+                        if request.silent_schedule is not None and not request.quiet
+                        else ""
+                    )
                     result = await self._approval_execution.continue_run(
                         continuation,
                         paused_answer=paused_answer,
                         tool_context=tool_context,
                         tool_trace_collector=tool_trace_collector,
                         turn_recorder=recorder,
-                        progress=progress,
+                        progress=_marker_resume_progress(progress, prior_prefix),
                         system_enrichment_items=system_enrichment_items,
                         quiet=request.quiet,
                         cli_approval_scope=self._cli_approval_handler_scope(
@@ -1628,6 +1686,16 @@ class ApprovalContinuationRunner:
                             routing_metadata=continuation.routing_metadata,
                         ),
                     )
+                    if prior_prefix and isinstance(result, CompletedApprovalRun):
+                        result = replace(
+                            result,
+                            response_text=_project_restarted_marker(
+                                result.response_text,
+                                tool_trace_collector,
+                                prior_prefix,
+                                final=True,
+                            ),
+                        )
         if (
             isinstance(result, CompletedApprovalRun)
             and target.resolved_thread_id is not None
