@@ -868,6 +868,7 @@ class TurnDispatcher:
         target = prepared.dispatch.target
         event = prepared.turn.event
         route = prepared.turn.facts.routed_event_id
+        revisions = record.source_event_revisions or {}
         if not await has_newer_answered_thread_turn(
             agent_name=self.deps.agent_name,
             room_id=target.room_id,
@@ -875,15 +876,17 @@ class TurnDispatcher:
             event_id=event.event_id,
             source_timestamp_ms=newest_source_timestamp(record, event.server_timestamp),
             run_identity=prepared.turn.facts.run_identity,
-            exclude_event_ids=record.indexed_event_ids,
+            source_event_ids=(
+                *record.source_event_ids,
+                *(revision_id for source_id, (_, revision_id) in revisions.items() if revision_id != source_id),
+            ),
+            discovery_event_ids=record.discovery_event_ids,
             pending_turns=self.deps.pending_turns,
             classify=partial(self.deps.ingress.classify_source, room_id=target.room_id),
             has_command_claim=partial(self.deps.turn_policy.has_command_claim, target.room_id),
             logger=self.deps.logger,
             routed_event_id=route,
-            routed_revision=(record.source_event_revisions or {}).get(record.prompt_source_event_id(route))
-            if route is not None
-            else None,
+            routed_revision=revisions.get(record.prompt_source_event_id(route)) if route is not None else None,
         ):
             return False
         if not await self.deps.visible_responses.settle_superseded_turn(record):

@@ -212,7 +212,7 @@ from tests.support.turn_mocks import install_model_providers, make_visible_messa
 from tests.turn_dispatch_helpers import make_test_turn, mentioned_voice_event, nothing_else_queued
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterable, Mapping
     from pathlib import Path
 
     from mindroom.coalescing.gate import CoalescingDrainResult
@@ -1547,24 +1547,24 @@ async def _serve_newer_requester_message(
     return newer
 
 
-async def _admit_answered_prompt(
+async def _admit_prompt(
     harness: _Harness,
     room: nio.MatrixRoom,
-    events: Sequence[nio.RoomMessageText],
+    event: nio.Event,
     *,
-    answered: nio.RoomMessageText,
-    thread_id: str,
+    kind: EventKind = EventKind.MESSAGE,
 ) -> None:
-    """Admit the conversation in receipt order, then acknowledge the answer to one prompt."""
-    for event in events:
-        await harness.journal_principal.admit(
-            _inbound_event(_ROOM_ID, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(_ROOM_ID, event, EventKind.MESSAGE, self_sender=room.own_user_id),
-        )
+    await harness.journal_principal.admit(
+        _inbound_event(_ROOM_ID, event, kind, EventClass.ACTIONABLE),
+        _projected_event(_ROOM_ID, event, kind, self_sender=room.own_user_id),
+    )
+
+
+async def _answer_prompt(harness: _Harness, event: nio.RoomMessageText, *, thread_id: str) -> None:
     await answer_journal_source(
         harness.journal_principal,
         harness.journal_store.turn_records("general"),
-        event_id=answered.event_id,
+        event_id=event.event_id,
         room_id=_ROOM_ID,
         thread_id=thread_id,
         requester_id=_SENDER,
@@ -1601,7 +1601,6 @@ async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
     older = _text_event("/goal resume" if case == "goal" else "older question", thread_id=source_thread)
     thread = source_thread or older.event_id
     newer = _text_event("newer question", event_id="$answered:localhost", thread_id=thread, origin_server_ts=2_000_000)
-    await _admit_answered_prompt(harness, room, [newer], answered=newer, thread_id=thread)
     incoming: list[nio.RoomMessageText | nio.RoomMessageImage] = [older]
     if case in {"upload-caption", "promoted"}:
         # Promotion moves the entire room burst, not just the upload the caption made into its root.
@@ -1611,6 +1610,10 @@ async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
             assert isinstance(image, nio.RoomMessageImage)
             del image.source["content"]["m.relates_to"]
             incoming.insert(order, image)
+    for event in incoming:
+        await _admit_prompt(harness, room, event, kind=EventKind.MEDIA if event is not older else EventKind.MESSAGE)
+    await _admit_prompt(harness, room, newer)
+    await _answer_prompt(harness, newer, thread_id=thread)
     events = [
         make_pending_event(
             event,
@@ -1679,7 +1682,9 @@ async def test_answered_turn_does_not_supersede_a_promoted_upload(config: Config
         thread_id=_THREAD_ROOT,
         origin_server_ts=2_000_000,
     )
-    await _admit_answered_prompt(harness, room, [newer], answered=newer, thread_id=_THREAD_ROOT)
+    await _admit_prompt(harness, room, upload, kind=EventKind.MEDIA)
+    await _admit_prompt(harness, room, newer)
+    await _answer_prompt(harness, newer, thread_id=_THREAD_ROOT)
 
     assert await harness.dispatcher.dispatch_turn(turn)
     await harness.runner.settle_inbox_responses()
@@ -1693,14 +1698,16 @@ async def test_answered_turn_does_not_supersede_a_promoted_upload(config: Config
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answer_before_plan", [True, False], ids=["before-plan", "before-claim"])
 @pytest.mark.parametrize(
-    ("answer_ts", "first_ts_known", "edited", "superseded"),
+    ("answer_ts", "first_ts_known", "edited", "late", "superseded"),
     [
-        pytest.param(2_000, True, False, False, id="between-sources"),
-        pytest.param(3_000, True, False, False, id="same-time-as-newest"),
-        pytest.param(3_001, True, False, True, id="after-both"),
-        pytest.param(3_001, False, False, False, id="unknown-source-time"),
-        pytest.param(2_000, True, True, False, id="before-selected-edit"),
-        pytest.param(3_001, True, True, True, id="after-selected-edit"),
+        pytest.param(2_000, True, False, None, False, id="between-sources"),
+        pytest.param(3_000, True, False, None, False, id="same-time-as-newest"),
+        pytest.param(3_001, True, False, None, True, id="after-both"),
+        pytest.param(3_001, False, False, None, False, id="unknown-source-time"),
+        pytest.param(2_000, True, True, None, False, id="before-selected-edit"),
+        pytest.param(3_001, True, True, None, True, id="after-selected-edit"),
+        pytest.param(3_001, True, False, "$last:localhost", False, id="late-batch-source"),
+        pytest.param(3_001, True, True, "$edit:localhost", False, id="late-selected-edit"),
     ],
 )
 async def test_answered_turn_must_be_newer_than_every_coalesced_source(
@@ -1711,6 +1718,7 @@ async def test_answered_turn_must_be_newer_than_every_coalesced_source(
     answer_ts: int,
     first_ts_known: bool,
     edited: bool,
+    late: str | None,
     superseded: bool,
 ) -> None:
     """Receipt order need not match authored order; both replay checks must protect the whole batch."""
@@ -1723,9 +1731,14 @@ async def test_answered_turn_must_be_newer_than_every_coalesced_source(
         thread_id=_THREAD_ROOT,
         origin_server_ts=1_000 if edited else 3_000,
     )
-    if edited:
-        first.source["content"][content_keys.ROUTE_REVISION_KEY] = [3_000, "$edit:localhost"]
     last = _text_event("older prompt", event_id="$last:localhost", thread_id=_THREAD_ROOT, origin_server_ts=1_000)
+    incoming = [first, last]
+    if edited:
+        edit = _text_event("* corrected prompt", event_id="$edit:localhost", origin_server_ts=3_000)
+        edit.source["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": first.event_id}
+        edit.source["content"]["m.new_content"] = {"body": "corrected prompt", "msgtype": "m.text"}
+        first.source["content"][content_keys.ROUTE_REVISION_KEY] = [edit.server_timestamp, edit.event_id]
+        incoming.append(edit)
     pending = [
         make_pending_event(
             event,
@@ -1751,15 +1764,21 @@ async def test_answered_turn_must_be_newer_than_every_coalesced_source(
         origin_server_ts=answer_ts,
     )
 
+    for event in incoming:
+        if event.event_id != late:
+            await _admit_prompt(harness, room, event)
+    await _admit_prompt(harness, room, answered)
     if answer_before_plan:
-        await _admit_answered_prompt(harness, room, [answered], answered=answered, thread_id=_THREAD_ROOT)
+        await _answer_prompt(harness, answered, thread_id=_THREAD_ROOT)
+    if late is not None:
+        await _admit_prompt(harness, room, next(event for event in incoming if event.event_id == late))
     assert await harness.dispatcher.dispatch_turn(turn)
     await harness.runner.settle_inbox_responses()
 
     if not answer_before_plan:
         [request] = harness.runner.requests
         assert request.try_supersede_before_claim is not None
-        await _admit_answered_prompt(harness, room, [answered], answered=answered, thread_id=_THREAD_ROOT)
+        await _answer_prompt(harness, answered, thread_id=_THREAD_ROOT)
         assert await request.try_supersede_before_claim() is superseded
     assert harness.ignored_dispatch_sources == ([(first.event_id, last.event_id)] if superseded else [])
 
@@ -9985,7 +10004,10 @@ async def test_a_route_is_answered_with_the_text_it_carries_whatever_the_person_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["unchanged", "missing", "selected edit", "/goal write a plan", "/goal resume"])
+@pytest.mark.parametrize(
+    "change",
+    ["unchanged", "missing", "late discovery", "selected edit", "/goal write a plan", "/goal resume"],
+)
 async def test_answered_turn_supersession_requires_the_current_authored_route_revision(
     tmp_path: Path,
     change: str,
@@ -9996,14 +10018,18 @@ async def test_answered_turn_supersession_requires_the_current_authored_route_re
     room = _room_with_members(config, "general", "research")
     original = _text_event("earlier question", event_id="$question:localhost", thread_id=_THREAD_ROOT)
     route = _route_message(config, steward="research", thread_id=_THREAD_ROOT, body=original.body)
-    # Even a later-authored question can be sent before the steward's route reaches the responder.
+    # The authored comparison uses the human prompt, not the steward's route timestamp.
     newer = _text_event(
         "later question",
         event_id="$answered:localhost",
         thread_id=_THREAD_ROOT,
         origin_server_ts=route.server_timestamp if change == "unchanged" else 2_000_000,
     )
-    incoming = [newer] if change == "missing" else [original, newer]
+    incoming = [original, route, newer]
+    if change == "missing":
+        incoming.remove(original)
+    elif change == "late discovery":
+        incoming = [route, newer, original]
     if change.startswith("/goal") or change == "selected edit":
         edit = _text_event(f"* {change}", event_id="$edit:localhost", origin_server_ts=2_000_001)
         edit.source["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": original.event_id}
@@ -10013,7 +10039,10 @@ async def test_answered_turn_supersession_requires_the_current_authored_route_re
             route.server_timestamp = route.source["origin_server_ts"] = edit.server_timestamp + 1
             route.source["content"]["body"] = change
             route.source["content"][content_keys.ROUTE_REVISION_KEY] = [edit.server_timestamp, edit.event_id]
-    await _admit_answered_prompt(harness, room, incoming, answered=newer, thread_id=_THREAD_ROOT)
+    for event in incoming:
+        await _admit_prompt(harness, room, event, kind=EventKind.ROUTE if event is route else EventKind.MESSAGE)
+        if event is newer:
+            await _answer_prompt(harness, newer, thread_id=_THREAD_ROOT)
 
     await harness.deliver(room, route)
 

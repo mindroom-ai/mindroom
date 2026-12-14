@@ -91,6 +91,7 @@ from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_hi
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.message_target import MessageTarget
+from mindroom.reply_lifecycle import ReplyState
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_payload_preparation import ResponsePayloadPreparer
 from mindroom.response_sources import Owned, SourceFate
@@ -100,8 +101,8 @@ from mindroom.turn_record import SourceEventMetadata, TurnRecord
 from mindroom.turns.dispatch import TurnDispatcher, _attachment_parts
 from mindroom.turns.facts import command_for
 from tests.access_schema_support import with_current_room_member_access
-from tests.bot_helpers import make_test_agent_bot
-from tests.journal_helpers import admit_dispatch_event
+from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
+from tests.journal_helpers import admit_dispatch_event, answer_journal_source
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
 from tests.runtime_fixture_helpers import (
@@ -118,7 +119,12 @@ from tests.support.turn_deps import (
     wrap_extracted_collaborators,
 )
 from tests.support.turn_inputs import drain_coalescing, make_ingress_facts, make_pending_event, message_origin
-from tests.support.turn_mocks import install_generate_response_mock, install_send_response_mock, make_visible_message
+from tests.support.turn_mocks import (
+    install_generate_response_mock,
+    install_send_response_mock,
+    make_visible_message,
+    patch_response_runner_module,
+)
 from tests.threading_helpers import seed_hydrated_conversation, seed_unhydrated_room_event
 from tests.turn_dispatch_helpers import dispatch_test_turn, nothing_else_queued, prepared_turn_recorder
 
@@ -2087,6 +2093,52 @@ async def test_follow_up_run_is_superseded_only_when_no_other_requester_waits(
             lifecycle_lock.release()
 
     assert runs == [(sender, body) for _event_id, body, sender, _timestamp in messages[:answered_count]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [False, True], ids=["prior-admitted", "late-first-seen"])
+async def test_answered_follow_up_supersedes_only_a_prior_admitted_prompt(tmp_path: Path, *, late: bool) -> None:
+    """The same authored timestamps can describe either a replay or a prompt first decrypted after the answer."""
+    bot = _make_bot(tmp_path, debounce_ms=0)
+    unique_room_send_responses(bot.client)
+    room = _make_room(joined_user_id=bot.matrix_id.full_id)
+    principal = bot.journal_principal()
+    older = _text_event(event_id="$older", body="Earlier question", thread_id="$thread", server_timestamp=1_000)
+    newer = _text_event(event_id="$newer", body="Later question", thread_id="$thread", server_timestamp=2_000)
+    if not late:
+        await admit_dispatch_event(bot._journal_dispatcher, room, older, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    await admit_dispatch_event(bot._journal_dispatcher, room, newer, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    await answer_journal_source(
+        principal,
+        bot._journal_store.turn_records(bot.agent_name),
+        event_id=newer.event_id,
+        room_id=room.room_id,
+        thread_id="$thread",
+        requester_id=newer.sender,
+        generation=runner.deps.replies.generation,
+    )
+    if late:
+        await admit_dispatch_event(bot._journal_dispatcher, room, older, EventKind.MESSAGE, EventClass.ACTIONABLE)
+
+    answer = AsyncMock(return_value="Answer to the earlier question")
+    with patch_response_runner_module(
+        stream_agent_response=streamed_answer(answer),
+        should_use_streaming=AsyncMock(return_value=False),
+    ):
+        await bot._turn_ingress.handle_text_event(room, older)
+        await drain_coalescing(bot)
+
+    assert not await principal.is_pending(older.event_id)
+    reply = await principal.replies.for_sources((older.event_id,))
+    if late:
+        answer.assert_awaited_once()
+        assert reply is not None
+        assert reply.state is ReplyState.COMPLETED
+        assert reply.event_id is not None
+    else:
+        answer.assert_not_awaited()
+        assert reply is None
 
 
 @pytest.mark.parametrize("research_acts_for_alice", [False, True])

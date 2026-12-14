@@ -79,18 +79,37 @@ def answered_thread_turn_sources_after(
     requester_id: str,
     speaker: str | None,
     after_origin_server_ts: int,
-    exclude_event_ids: tuple[str, ...],
+    source_event_ids: tuple[str, ...],
+    discovery_event_ids: tuple[str, ...] = (),
     before: AnsweredTurnCursor | None = None,
     limit: int = DEFAULT_ANSWERED_TURN_LIMIT,
 ) -> AnsweredThreadTurnPage:
-    """Read a page of newer sources with a successful final answer and their thread evidence."""
+    """Read a page of answered sources authored and admitted after the candidate's sources.
+
+    Every logical source and selected edit needs a receipt. Discovery aliases may be hydrated
+    without a journal row, but any receipts they have also constrain the proof.
+    """
     if limit < 1:
         msg = "Answered turn page limit must be positive"
         raise ValueError(msg)
+    if not source_event_ids:
+        return AnsweredThreadTurnPage((), None)
     epoch = current_active_membership_epoch(transaction, principal_id, room_id)
     if epoch is None:
         return AnsweredThreadTurnPage((), None)
-    excluded = f"AND event.event_id NOT IN ({', '.join('?' for _ in exclude_event_ids)})" if exclude_event_ids else ""
+    # Authored time alone cannot distinguish replay from a prompt first seen after the answer.
+    required_ids = tuple(dict.fromkeys(source_event_ids))
+    receipt_ids = (*required_ids, *discovery_event_ids)
+    watermark = transaction.fetchone(
+        f"""
+        SELECT MAX(receipt_order) AS receipt_order FROM journal_events
+        WHERE principal_id = ? AND room_id = ? AND event_id IN ({", ".join("?" for _ in receipt_ids)})
+        HAVING COUNT(*) FILTER (WHERE event_id IN ({", ".join("?" for _ in required_ids)})) = ?
+        """,  # noqa: S608 - only fixed SQL and generated placeholders
+        (principal_id, room_id, *receipt_ids, *required_ids, len(required_ids)),
+    )
+    if watermark is None:
+        return AnsweredThreadTurnPage((), None)
     before_clause = ""
     before_values = ()
     if before is not None:
@@ -129,7 +148,8 @@ def answered_thread_turn_sources_after(
           AND delivery.payload_json IS NOT NULL
           AND logical.principal_id = span.principal_id AND logical.span_id = span.span_id AND logical.role = 'logical'
           AND event.principal_id = logical.principal_id AND event.event_id = logical.event_id
-          AND event.room_id = reply.room_id AND event.kind IN ({TURN_BACKED_KIND_PLACEHOLDERS}) {excluded}
+          AND event.room_id = reply.room_id AND event.kind IN ({TURN_BACKED_KIND_PLACEHOLDERS})
+          AND event.receipt_order > ?
           -- turn_sources.sender stores the attributed requester, not the Matrix transport sender.
           AND source.agent_name = reply.entity_name AND source.event_id = event.event_id
           AND source.disposition IS NULL AND source.sender = ? AND source.speaker IS NOT DISTINCT FROM ?
@@ -167,7 +187,7 @@ def answered_thread_turn_sources_after(
             room_id,
             thread_id,
             *TURN_BACKED_KIND_VALUES,
-            *exclude_event_ids,
+            watermark["receipt_order"],
             requester_id,
             speaker,
             requester_id,

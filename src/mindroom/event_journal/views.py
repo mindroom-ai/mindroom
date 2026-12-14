@@ -240,7 +240,8 @@ class PendingTurnView(PrincipalRows):
         requester_id: str,
         speaker: str | None,
         after_origin_server_ts: int,
-        exclude_event_ids: tuple[str, ...],
+        source_event_ids: tuple[str, ...],
+        discovery_event_ids: tuple[str, ...] = (),
         before: AnsweredTurnCursor | None = None,
         limit: int = answered_turns.DEFAULT_ANSWERED_TURN_LIMIT,
     ) -> AnsweredThreadTurnPage:
@@ -253,7 +254,8 @@ class PendingTurnView(PrincipalRows):
             requester_id=requester_id,
             speaker=speaker,
             after_origin_server_ts=after_origin_server_ts,
-            exclude_event_ids=exclude_event_ids,
+            source_event_ids=source_event_ids,
+            discovery_event_ids=discovery_event_ids,
             before=before,
             limit=limit,
         )

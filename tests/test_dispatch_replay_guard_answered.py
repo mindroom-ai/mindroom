@@ -194,6 +194,14 @@ async def test_answered_thread_turn_supersession(journal_store: EventJournalStor
     event_id = THREAD if case == "thread-root" else NEWER
     discovery_id = THREAD if case == "routed-thread-root" else "$original"
     parent = THREAD if case == "plain-reply-to-root" else "$parent"
+    await _admit_answer_candidate(
+        principal,
+        event_id=OLDER,
+        sender=ALICE,
+        body="older prompt",
+        kind=EventKind.MESSAGE,
+        timestamp=1_000,
+    )
     if plain_reply and case != "plain-reply-missing-parent":
         await _admit_answer_candidate(
             principal,
@@ -278,7 +286,7 @@ async def test_answered_thread_turn_supersession(journal_store: EventJournalStor
         event_id=OLDER,
         source_timestamp_ms=1_000,
         run_identity=(ALICE, None),
-        exclude_event_ids=(NEWER,) if case == "own-source" else (),
+        source_event_ids=(OLDER, NEWER) if case == "own-source" else (OLDER,),
         pending_turns=AsyncMock(
             answered_thread_turn_sources_after=AsyncMock(side_effect=RuntimeError("journal unavailable")),
         )
@@ -303,10 +311,77 @@ async def test_answered_thread_turn_supersession(journal_store: EventJournalStor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("receipt_order", "sources", "discovery", "superseded"),
+    [
+        pytest.param((OLDER, NEWER), (OLDER,), (), True, id="prior-admitted"),
+        pytest.param((NEWER, OLDER), (OLDER,), (), False, id="late-first-seen"),
+        pytest.param((OLDER, NEWER, "$second"), (OLDER, "$second"), (), False, id="late-batch-source"),
+        pytest.param((OLDER, NEWER, "$edit"), (OLDER, "$edit"), (), False, id="late-edit"),
+        pytest.param((OLDER, "$edit", NEWER), (OLDER, "$edit"), (), True, id="prior-edit"),
+        pytest.param((OLDER, NEWER), (OLDER, "$missing"), (), False, id="missing-required-source"),
+        pytest.param((NEWER,), (OLDER,), (), False, id="unadmitted"),
+        pytest.param((NEWER,), (), (), False, id="no-required-sources"),
+        pytest.param((OLDER, NEWER), (OLDER,), ("$original",), True, id="hydrated-discovery"),
+        pytest.param((OLDER, NEWER, "$original"), (OLDER,), ("$original",), False, id="late-discovery"),
+    ],
+)
+async def test_answered_turn_requires_later_receipt_than_the_whole_prompt(
+    journal_store: EventJournalStore,
+    receipt_order: tuple[str, ...],
+    sources: tuple[str, ...],
+    discovery: tuple[str, ...],
+    *,
+    superseded: bool,
+) -> None:
+    """Authored time is the same in both orders; only journal admission proves the answer came later."""
+    principal = journal_store.principal("general@alice")
+    for event_id in receipt_order:
+        await _admit_answer_candidate(
+            principal,
+            event_id=event_id,
+            sender=ALICE,
+            body="prompt",
+            kind=EventKind.MESSAGE,
+            timestamp=2_000 if event_id == NEWER else 1_000 if event_id == OLDER else 1_500,
+        )
+        if event_id == NEWER:
+            await answer_journal_source(
+                principal,
+                journal_store.turn_records("general"),
+                event_id=NEWER,
+                room_id=ROOM,
+                thread_id=THREAD,
+                requester_id=ALICE,
+            )
+
+    page = await principal.answered_thread_turn_sources_after(
+        agent_name="general",
+        room_id=ROOM,
+        thread_id=THREAD,
+        requester_id=ALICE,
+        speaker=None,
+        after_origin_server_ts=1_500,
+        source_event_ids=sources,
+        discovery_event_ids=discovery,
+    )
+    assert tuple(source.event_id for source in page.sources) == ((NEWER,) if superseded else ())
+    assert page.next_cursor is None
+
+
+@pytest.mark.asyncio
 async def test_answered_turn_guard_advances_past_pages_with_no_answer_proof(journal_store: EventJournalStore) -> None:
     """A full page of fixed notices cannot supersede the replay or hide an actual answer on a later page."""
     principal = journal_store.principal("general@alice")
     turns = journal_store.turn_records("general")
+    await _admit_answer_candidate(
+        principal,
+        event_id=OLDER,
+        sender=ALICE,
+        body="older prompt",
+        kind=EventKind.MESSAGE,
+        timestamp=1_000,
+    )
     # The fixed notices tie on authored time, so continuing past them also requires the receipt-order cursor.
     for event_id, timestamp, answer in (
         (NEWER, 2_000, "answered"),
@@ -339,7 +414,7 @@ async def test_answered_turn_guard_advances_past_pages_with_no_answer_proof(jour
         event_id=OLDER,
         source_timestamp_ms=1_000,
         run_identity=(ALICE, None),
-        exclude_event_ids=(),
+        source_event_ids=(OLDER,),
         pending_turns=view,
         classify=_classify_answer,
         has_command_claim=has_command_claim,
@@ -356,8 +431,11 @@ def test_answered_turn_query_starts_at_completed_replies_in_the_thread(
 ) -> None:
     """Do not scan the principal's source history to find replies in one conversation."""
     with sqlite_plan_database(tmp_path / "plan.db") as database:
-        recorder = PlanRecorder(database)
-        _epoch_plan, answer_plan = recorder.record(
+        recorder = PlanRecorder(
+            database,
+            fetchone_result={"membership_epoch": 0, "departure_fenced": 0, "receipt_order": 1},
+        )
+        _epoch_plan, receipt_plan, answer_plan = recorder.record(
             lambda tx: answered_turns.answered_thread_turn_sources_after(
                 tx,
                 "general@alice",
@@ -367,8 +445,9 @@ def test_answered_turn_query_starts_at_completed_replies_in_the_thread(
                 requester_id=ALICE,
                 speaker=None,
                 after_origin_server_ts=1_000,
-                exclude_event_ids=(OLDER,),
+                source_event_ids=(OLDER,),
                 before=before,
             ),
         )
+    assert "(principal_id=? AND event_id=?)" in receipt_plan, receipt_plan
     assert answer_plan.startswith("SEARCH reply USING INDEX reply_messages_completed_thread"), answer_plan

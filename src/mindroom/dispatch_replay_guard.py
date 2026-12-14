@@ -226,18 +226,19 @@ async def has_newer_answered_thread_turn(
     event_id: str,
     source_timestamp_ms: float | None,
     run_identity: RunIdentity,
-    exclude_event_ids: tuple[str, ...],
+    source_event_ids: tuple[str, ...],
     pending_turns: PendingTurnView,
     classify: _Classify,
     has_command_claim: _CommandClaimLookup,
     logger: structlog.stdlib.BoundLogger,
+    discovery_event_ids: tuple[str, ...] = (),
     routed_event_id: str | None = None,
     routed_revision: SourceEventRevision | None = None,
 ) -> bool:
     """Find a durably answered requester prompt newer than the sources it would supersede."""
     if thread_id is None:
         return False
-    excluded = tuple(dict.fromkeys((event_id, *exclude_event_ids)))
+    excluded = (event_id, *source_event_ids, *discovery_event_ids)
     try:
         event_ts = source_timestamp_ms
         if routed_event_id is not None:
@@ -261,7 +262,8 @@ async def has_newer_answered_thread_turn(
                 requester_id=run_identity[0],
                 speaker=run_identity[1],
                 after_origin_server_ts=int(event_ts),
-                exclude_event_ids=excluded,
+                source_event_ids=source_event_ids,
+                discovery_event_ids=discovery_event_ids,
                 before=before,
             )
             for candidate in page.sources:

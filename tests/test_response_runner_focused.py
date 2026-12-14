@@ -1496,7 +1496,6 @@ async def test_delivered_policy_rejection_is_not_answered_turn_proof(
     unique_room_send_responses(runner.locked.client())
     store = runner.deps.replies.store
     request = _plain_request(_target(thread_id="$thread", reply_to_event_id="$rejected"), source_event_id="$rejected")
-    await _admit_approval_source(store, event_id="$rejected")
     await store.admit(
         InboundEvent(
             "$older",
@@ -1509,6 +1508,7 @@ async def test_delivered_policy_rejection_is_not_answered_turn_proof(
             {"content": {"body": "older prompt", "msgtype": "m.text"}},
         ),
     )
+    await _admit_approval_source(store, event_id="$rejected")
     record = TurnRecord.create(
         ["$rejected"],
         completed=False,
@@ -1549,7 +1549,7 @@ async def test_delivered_policy_rejection_is_not_answered_turn_proof(
         requester_id=request.response_envelope.requester_id,
         speaker=None,
         after_origin_server_ts=0,
-        exclude_event_ids=("$older",),
+        source_event_ids=("$older",),
     )
     assert page.sources == ()
     assert page.next_cursor is None
