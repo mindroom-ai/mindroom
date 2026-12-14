@@ -18471,6 +18471,7 @@ depends_on = [
 path = "mindroom.tools.shell"
 depends_on = [
     "mindroom.agent_cli_launchers",
+    "mindroom.background_tasks",
     "mindroom.shell.local_sandbox",
     "mindroom.shared_directories.tool_roots",
     "mindroom.tool_jobs.control",
