@@ -11692,6 +11692,8 @@ visibility = [
 [[modules]]
 path = "mindroom.dispatch_replay_guard"
 depends_on = [
+    "mindroom.matrix.event_info",
+    "mindroom.matrix.thread_membership",
     "mindroom.tool_system.events",
     "mindroom.turn_record",
     "mindroom.turns.facts",

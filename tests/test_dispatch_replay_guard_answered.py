@@ -52,8 +52,11 @@ async def _admit_answer_candidate(
     kind: EventKind,
     timestamp: int = 2_000,
     thread_id: str | None = THREAD,
+    reply_to: str | None = None,
 ) -> None:
-    content = {"body": body, "msgtype": "m.image" if kind is EventKind.MEDIA else "m.text"}
+    content: dict[str, object] = {"body": body, "msgtype": "m.image" if kind is EventKind.MEDIA else "m.text"}
+    if reply_to is not None:
+        content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
     await principal.admit(
         InboundEvent(event_id, ROOM, thread_id, kind, EventClass.ACTIONABLE, sender, timestamp, {"content": content}),
         ProjectedEvent(
@@ -122,6 +125,15 @@ def _answer_payload(case: str) -> dict[str, object] | None:
         ("error-status", ""),
         ("unreadable-payload", "UPDATE matrix_delivery_outbox SET payload_json = '{'"),
         ("thread-root", ""),
+        ("plain-reply", ""),
+        ("plain-reply-to-root", ""),
+        ("plain-reply-chain", ""),
+        ("plain-reply-other-thread", ""),
+        ("plain-reply-missing-parent", ""),
+        (
+            "plain-reply-edited",
+            "UPDATE visible_messages SET revision_event_id = '$edit' WHERE logical_event_id = '$newer'",
+        ),
         ("mixed-scope-batch", ""),
         ("routed", ""),
         ("routed-thread-root", ""),
@@ -175,15 +187,38 @@ async def test_answered_thread_turn_supersession(journal_store: EventJournalStor
     managed = routed or automated or relay
     body = {"goal-text": "/goal resume", "command-text": "!help"}.get(case, "newer prompt")
     mixed = case == "mixed-scope-batch"
+    plain_reply = case.startswith("plain-reply")
     event_id = THREAD if case == "thread-root" else NEWER
     discovery_id = THREAD if case == "routed-thread-root" else "$original"
+    parent = THREAD if case == "plain-reply-to-root" else "$parent"
+    if plain_reply and case != "plain-reply-missing-parent":
+        await _admit_answer_candidate(
+            principal,
+            event_id=parent,
+            sender=ALICE,
+            body="threaded parent",
+            kind=EventKind.MESSAGE,
+            thread_id={"plain-reply-to-root": None, "plain-reply-other-thread": "$elsewhere"}.get(case, THREAD),
+        )
+    if case == "plain-reply-chain":
+        await _admit_answer_candidate(
+            principal,
+            event_id="$middle",
+            sender=ALICE,
+            body="plain parent",
+            kind=EventKind.MESSAGE,
+            thread_id=None,
+            reply_to=parent,
+        )
+        parent = "$middle"
     await _admit_answer_candidate(
         principal,
         event_id=event_id,
         sender=MANAGED if managed else ALICE,
         body=body,
         kind=EventKind.MEDIA if mixed else EventKind.ROUTE if routed else EventKind.MESSAGE,
-        thread_id=None if mixed or case == "thread-root" else THREAD,
+        thread_id=None if mixed or plain_reply or case == "thread-root" else THREAD,
+        reply_to=parent if plain_reply else None,
     )
     if mixed:
         # The reply was posted in the thread of the older caption, not of this separate top-level upload.
@@ -249,7 +284,19 @@ async def test_answered_thread_turn_supersession(journal_store: EventJournalStor
         classify=_classify_answer,
         has_command_claim=AsyncMock(return_value=case == "claimed-command"),
         logger=structlog.get_logger("test"),
-    ) is (case in {"answered", "answered-edit", "routed", "thread-root", "routed-thread-root"})
+    ) is (
+        case
+        in {
+            "answered",
+            "answered-edit",
+            "routed",
+            "thread-root",
+            "routed-thread-root",
+            "plain-reply",
+            "plain-reply-to-root",
+            "plain-reply-chain",
+        }
+    )
 
 
 def test_answered_turn_query_starts_at_completed_replies_in_the_thread(tmp_path: Path) -> None:

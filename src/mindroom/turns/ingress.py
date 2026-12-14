@@ -601,6 +601,7 @@ class TurnIngress:
             event=dispatch_event,
             room=room,
             facts=facts,
+            admitted_thread_id=coalescing_thread_id,
         )
         key = requester_coalescing_key(room.room_id, coalescing_thread_id, facts.lane_requester_id)
         turn = build_prepared_turn(

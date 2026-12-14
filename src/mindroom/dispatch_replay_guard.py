@@ -10,10 +10,18 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
+from mindroom.matrix.event_info import EventInfo, event_type_supports_thread_relations
+from mindroom.matrix.thread_membership import (
+    ThreadMembershipAccess,
+    ThreadResolution,
+    ThreadResolutionState,
+    resolve_event_thread_membership,
+)
 from mindroom.tool_system.events import body_without_tool_markers
-from mindroom.turn_record import PreparedVoiceSource, SourceDisposition
+from mindroom.turn_record import SourceDisposition
 from mindroom.turns.facts import command_for, is_voice_echo, source_disposition_for
 
 if TYPE_CHECKING:
@@ -76,25 +84,26 @@ def may_be_superseded_by_answered_turn(turn: PreparedTurn, dispatch: PreparedDis
 
 
 def newest_source_timestamp(record: TurnRecord, event_timestamp: float | None) -> float | None:
-    """The answer must postdate every coalesced source, not just the last one received."""
-    if not record.is_coalesced:
-        return event_timestamp
+    """The answer must postdate every source and its selected edit, not just the last event received."""
     metadata = record.source_event_metadata or {}
+    revisions = record.source_event_revisions or {}
     timestamps = []
     for source_id in record.source_event_ids:
-        source = metadata.get(source_id)
-        if source is None or source.timestamp_ms is None:
+        timestamp = event_timestamp
+        if record.is_coalesced:
+            source = metadata.get(source_id)
+            timestamp = source.timestamp_ms if source is not None else None
+        if timestamp is None:
             return None
-        timestamps.append(source.timestamp_ms)
-    return max(timestamps)
+        revision = revisions.get(source_id)
+        timestamps.append(max(timestamp, revision[0]) if revision is not None else timestamp)
+    return max(timestamps, default=None)
 
 
 def _is_requester_prompt(
     facts: IngressFacts,
     content: Mapping[str, object],
     run_identity: RunIdentity,
-    *,
-    prepared_voice_json: str | None = None,
 ) -> bool:
     """Read the human-authored prompt, not a relay's own visible message."""
     if (
@@ -107,32 +116,64 @@ def _is_requester_prompt(
     ):
         return False
 
-    if prepared_voice_json is not None:
-        voice = PreparedVoiceSource._from_raw(json.loads(prepared_voice_json))
-        if voice is None:
-            return False
-        body, content = voice.body, voice.to_content()
     text = body_without_tool_markers(body, content)
     return command_for(facts, text) is None and source_disposition_for(facts, text) is None
 
 
-def _is_answered_requester_prompt(
+async def _has_retained_thread_relation(
+    pending_turns: PendingTurnView,
+    room_id: str,
+    thread_id: str,
+    source: dict[str, object],
+) -> bool:
+    """Follow ingress's relation rules using only the active journal projection."""
+    if not event_type_supports_thread_relations(source.get("type")):
+        return False
+
+    async def fetch_event_info(room_id: str, event_id: str) -> EventInfo | None:
+        message = await pending_turns.read_retained_message(room_id=room_id, event_id=event_id)
+        if message is None or not event_type_supports_thread_relations(message.event_type):
+            return None
+        info = EventInfo.from_event({"content": message.content, "type": message.event_type})
+        if message.thread_id is not None:
+            # The projection keeps the original native thread across edits.
+            return replace(info, thread_id=message.thread_id)
+        # An edit's m.new_content cannot establish the original's relations.
+        return info if message.revision_event_id == message.logical_event_id else None
+
+    async def lookup_thread_id(_room_id: str, _event_id: str) -> None:
+        # One retained-message read supplies both the native thread and the relation.
+        return None
+
+    async def prove_thread_root(_room_id: str, root_id: str) -> ThreadResolution:
+        # The completed threaded reply already proves this root; a relation walk must still reach it.
+        if root_id == thread_id:
+            return ThreadResolution(ThreadResolutionState.THREADED, root_id)
+        return ThreadResolution(ThreadResolutionState.ROOM_LEVEL)
+
+    resolution = await resolve_event_thread_membership(
+        room_id,
+        EventInfo.from_event(source),
+        access=ThreadMembershipAccess(lookup_thread_id, fetch_event_info, prove_thread_root),
+    )
+    return resolution.thread_id == thread_id
+
+
+async def _is_answered_requester_prompt(
     candidate: AnsweredThreadTurnSource,
     run_identity: RunIdentity,
     classify: _Classify,
+    *,
+    pending_turns: PendingTurnView,
+    room_id: str,
+    thread_id: str,
 ) -> bool:
-    if (
-        candidate.visible_content_json is None
-        or candidate.visible_sender is None
-        or candidate.visible_event_type is None
-    ):
-        return False
     content = json.loads(candidate.visible_content_json)
-    return isinstance(content, dict) and _is_requester_prompt(
-        classify(candidate.visible_sender, {"content": content, "type": candidate.visible_event_type}),
-        content,
-        run_identity,
-        prepared_voice_json=candidate.prepared_voice_json,
+    if not isinstance(content, dict):
+        return False
+    source: dict[str, object] = {"content": content, "type": candidate.visible_event_type}
+    return _is_requester_prompt(classify(candidate.visible_sender, source), content, run_identity) and (
+        candidate.in_thread or await _has_retained_thread_relation(pending_turns, room_id, thread_id, source)
     )
 
 
@@ -154,7 +195,11 @@ async def _routed_prompt_timestamp(
     if selected != (original.revision_ts, original.revision_event_id):
         return None
     facts = classify(original.sender, {"content": original.content, "type": original.event_type})
-    return original.created_ts if _is_requester_prompt(facts, original.content, run_identity) else None
+    return (
+        max(original.created_ts, original.revision_ts)
+        if _is_requester_prompt(facts, original.content, run_identity)
+        else None
+    )
 
 
 async def has_newer_answered_thread_turn(
@@ -204,7 +249,14 @@ async def has_newer_answered_thread_turn(
             if candidate.discovery_event_id in excluded:
                 continue
             try:
-                if not _is_answered_requester_prompt(candidate, run_identity, classify):
+                if not await _is_answered_requester_prompt(
+                    candidate,
+                    run_identity,
+                    classify,
+                    pending_turns=pending_turns,
+                    room_id=room_id,
+                    thread_id=thread_id,
+                ):
                     logger.debug("No requester prompt proof for answered turn", candidate_event_id=candidate.event_id)
                     continue
             except (TypeError, ValueError):

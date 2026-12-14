@@ -1566,24 +1566,16 @@ async def test_room_message_and_plain_reply_to_known_thread_do_not_coalesce_toge
         body="thread seed",
         thread_id="$thread-root",
     )
-    calls: list[list[str]] = []
+    calls: list[PreparedTurn] = []
 
-    async def record_dispatch(
-        _room: nio.MatrixRoom,
-        _dispatched_event: nio.RoomMessageText,
-        _requester_user_id: str,
-        *,
-        media_events: list[object] | None = None,
-        handled_turn: TurnRecord | None = None,
-        **_metadata: object,
-    ) -> None:
-        _ = media_events, handled_turn
-        calls.append(_handled_turn_source_event_ids(handled_turn))
+    async def record_dispatch(turn: PreparedTurn) -> bool:
+        calls.append(turn)
+        return True
 
     with patch.object(
         TurnDispatcher,
         "dispatch_turn",
-        new=AsyncMock(side_effect=prepared_turn_recorder(record_dispatch)),
+        new=AsyncMock(side_effect=record_dispatch),
     ):
         await _enqueue_for_dispatch(
             bot,
@@ -1599,9 +1591,19 @@ async def test_room_message_and_plain_reply_to_known_thread_do_not_coalesce_toge
             source_kind="message",
             requester_user_id="@user:localhost",
         )
+        await _enqueue_for_dispatch(
+            bot,
+            _reply_event(event_id="$reply2", body="another follow-up", reply_to_event_id="$thread-seed"),
+            room,
+            source_kind="message",
+            requester_user_id="@user:localhost",
+        )
         await _wait_for(lambda: len(calls) == 2)
 
-    assert sorted(calls) == [["$reply"], ["$roommsg"]]
+    threaded, room_level = sorted(calls, key=lambda turn: turn.handled_turn.source_event_ids)
+    assert threaded.handled_turn.source_event_ids == ("$reply", "$reply2")
+    assert threaded.all_sources_in_coalescing_thread
+    assert room_level.handled_turn.source_event_ids == ("$roommsg",)
 
 
 @pytest.mark.asyncio

@@ -1628,9 +1628,15 @@ async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answer_before_plan", [True, False], ids=["before-plan", "before-claim"])
 @pytest.mark.parametrize(
-    ("answer_ts", "first_ts_known", "superseded"),
-    [(2_000, True, False), (3_000, True, False), (3_001, True, True), (3_001, False, False)],
-    ids=["between-sources", "same-time-as-newest", "after-both", "unknown-source-time"],
+    ("answer_ts", "first_ts_known", "edited", "superseded"),
+    [
+        pytest.param(2_000, True, False, False, id="between-sources"),
+        pytest.param(3_000, True, False, False, id="same-time-as-newest"),
+        pytest.param(3_001, True, False, True, id="after-both"),
+        pytest.param(3_001, False, False, False, id="unknown-source-time"),
+        pytest.param(2_000, True, True, False, id="before-selected-edit"),
+        pytest.param(3_001, True, True, True, id="after-selected-edit"),
+    ],
 )
 async def test_answered_turn_must_be_newer_than_every_coalesced_source(
     config: Config,
@@ -1639,13 +1645,21 @@ async def test_answered_turn_must_be_newer_than_every_coalesced_source(
     answer_before_plan: bool,
     answer_ts: int,
     first_ts_known: bool,
+    edited: bool,
     superseded: bool,
 ) -> None:
     """Receipt order need not match authored order; both replay checks must protect the whole batch."""
     harness = _build_harness(config, tmp_path)
     harness.runner.answers = False
     room = _room_with_members(config, "general")
-    first = _text_event("newer prompt", event_id="$first:localhost", thread_id=_THREAD_ROOT, origin_server_ts=3_000)
+    first = _text_event(
+        "newer prompt",
+        event_id="$first:localhost",
+        thread_id=_THREAD_ROOT,
+        origin_server_ts=1_000 if edited else 3_000,
+    )
+    if edited:
+        first.source["content"][content_keys.ROUTE_REVISION_KEY] = [3_000, "$edit:localhost"]
     last = _text_event("older prompt", event_id="$last:localhost", thread_id=_THREAD_ROOT, origin_server_ts=1_000)
     pending = [
         make_pending_event(
@@ -1656,6 +1670,8 @@ async def test_answered_turn_must_be_newer_than_every_coalesced_source(
         )
         for event in (first, last)
     ]
+    for source in pending:
+        source.admitted_thread_id = _THREAD_ROOT
     if not first_ts_known:
         pending[0].event = replace(pending[0].event, server_timestamp=None)
     turn = build_prepared_turn(
@@ -9918,7 +9934,7 @@ async def test_a_route_is_answered_with_the_text_it_carries_whatever_the_person_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["unchanged", "missing", "/goal write a plan", "/goal resume"])
+@pytest.mark.parametrize("change", ["unchanged", "missing", "selected edit", "/goal write a plan", "/goal resume"])
 async def test_answered_turn_supersession_requires_the_current_authored_route_revision(
     tmp_path: Path,
     change: str,
@@ -9937,11 +9953,15 @@ async def test_answered_turn_supersession_requires_the_current_authored_route_re
         origin_server_ts=route.server_timestamp if change == "unchanged" else 2_000_000,
     )
     incoming = [newer] if change == "missing" else [original, newer]
-    if change.startswith("/goal"):
+    if change.startswith("/goal") or change == "selected edit":
         edit = _text_event(f"* {change}", event_id="$edit:localhost", origin_server_ts=2_000_001)
         edit.source["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": original.event_id}
         edit.source["content"]["m.new_content"] = {"body": change, "msgtype": "m.text"}
         incoming.append(edit)
+        if change == "selected edit":
+            route.server_timestamp = route.source["origin_server_ts"] = edit.server_timestamp + 1
+            route.source["content"]["body"] = change
+            route.source["content"][content_keys.ROUTE_REVISION_KEY] = [edit.server_timestamp, edit.event_id]
     for event in incoming:
         await harness.journal_principal.admit(
             _inbound_event(_ROOM_ID, event, EventKind.MESSAGE, EventClass.ACTIONABLE),

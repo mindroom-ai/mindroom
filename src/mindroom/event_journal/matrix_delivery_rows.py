@@ -18,7 +18,7 @@ from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 
 from . import journal, outbox, replies, reply_messages, reply_spans, turn_rows
-from .identity import agent_of_principal
+from .identity import agent_of_principal, encode_thread_id
 from .membership_state import (
     claim_active_membership_epoch,
     claim_membership_epoch,
@@ -422,14 +422,14 @@ def _is_completed_ai_run_payload(payload_json: str) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class AnsweredThreadTurnSource:
-    """A successfully answered logical source, with the projection of its original message if retained."""
+    """A successfully answered source whose retained message can prove its thread."""
 
     event_id: str
     discovery_event_id: str | None
-    prepared_voice_json: str | None
-    visible_content_json: str | None
-    visible_sender: str | None
-    visible_event_type: str | None
+    visible_content_json: str
+    visible_sender: str
+    visible_event_type: str
+    in_thread: bool
 
 
 def answered_thread_turn_sources_after(
@@ -444,7 +444,7 @@ def answered_thread_turn_sources_after(
     after_origin_server_ts: int,
     exclude_event_ids: tuple[str, ...],
 ) -> tuple[AnsweredThreadTurnSource, ...]:
-    """Read newer sources whose reply completed and acknowledged a successful final answer in this thread."""
+    """Read newer sources with a successful final answer in this thread, plus their membership evidence."""
     epoch = current_active_membership_epoch(transaction, principal_id, room_id)
     if epoch is None:
         return ()
@@ -457,8 +457,9 @@ def answered_thread_turn_sources_after(
         SELECT event.event_id,
                CASE WHEN source.discovery_event_id IS NULL THEN event.origin_server_ts ELSE visible.created_ts END
                  AS authored_ts,
-               source.discovery_event_id, source.prepared_voice_json, visible.content_json AS visible_content_json,
+               source.discovery_event_id, visible.content_json AS visible_content_json,
                visible.sender AS visible_sender, visible.event_type AS visible_event_type,
+               (visible.thread_id = reply.thread_id OR visible.logical_event_id = reply.thread_id) AS in_thread,
                delivery.membership_epoch, delivery.result_json, delivery.payload_json
         FROM reply_messages AS reply
         CROSS JOIN reply_spans AS span
@@ -488,7 +489,10 @@ def answered_thread_turn_sources_after(
           AND turn.room_id = reply.room_id AND turn.completed AND NOT turn.command_execution_started
           AND turn.requester_id = ?
           -- A batch can answer in a thread while carrying prompts authored outside it.
-          AND (visible.thread_id = reply.thread_id OR visible.logical_event_id = reply.thread_id)
+          -- A message with no native thread can still inherit one through its original relations.
+          AND visible.content_json IS NOT NULL
+          AND (visible.thread_id = reply.thread_id OR visible.logical_event_id = reply.thread_id
+            OR (visible.thread_id = ? AND visible.revision_event_id = visible.logical_event_id))
           -- A steward can route an old message after a later one was written. Compare authored timestamps.
           AND (CASE WHEN source.discovery_event_id IS NULL THEN event.origin_server_ts ELSE visible.created_ts END) > ?
           AND NOT EXISTS (
@@ -517,6 +521,7 @@ def answered_thread_turn_sources_after(
             requester_id,
             speaker,
             requester_id,
+            encode_thread_id(None),
             after_origin_server_ts,
         ),
     )
@@ -524,10 +529,10 @@ def answered_thread_turn_sources_after(
         AnsweredThreadTurnSource(
             event_id=row["event_id"],
             discovery_event_id=row["discovery_event_id"],
-            prepared_voice_json=row["prepared_voice_json"],
             visible_content_json=row["visible_content_json"],
             visible_sender=row["visible_sender"],
             visible_event_type=row["visible_event_type"],
+            in_thread=bool(row["in_thread"]),
         )
         for row in rows
         if _active_run_outcome(row, epoch) is True and _is_completed_ai_run_payload(row["payload_json"])

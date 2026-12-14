@@ -129,6 +129,8 @@ class PendingEvent:
     claim: TurnClaim | None = None
     notice: QueuedHumanNoticeReservation | None = None
     selection: InteractiveSelectionDispatch | None = None
+    # The source's canonical ingress scope, before any room burst is promoted to a thread.
+    admitted_thread_id: str | None = None
 
     def close(self) -> None:
         """Release this event's claim and queued notice when it will not dispatch; idempotent."""
@@ -564,9 +566,7 @@ def build_prepared_turn(
         coalescing_key=key,
         all_sources_in_coalescing_thread=key.thread_id is not None
         and all(
-            pending.event.event_id == key.thread_id
-            or EventInfo.from_event(pending.event.source).thread_id == key.thread_id
-            for pending in ordered_pending_events
+            key.thread_id in {pending.event.event_id, pending.admitted_thread_id} for pending in ordered_pending_events
         ),
         active_follow_up=active_follow_up,
         stopped_reply=any(event.notice.stopped_reply for event in ordered_pending_events if event.notice is not None),

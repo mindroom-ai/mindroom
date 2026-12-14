@@ -966,6 +966,7 @@ class CoalescingGate:
         event loop, so an admission can never race a response start or finish.
         """
         enqueue_start = time.monotonic()
+        ready_result.pending_event.admitted_thread_id = key.thread_id
         key = self._busy_conversation_key(key, ready_result)
         gate = self._gate_for_admission(key)
         admission = _QueuedEvent(

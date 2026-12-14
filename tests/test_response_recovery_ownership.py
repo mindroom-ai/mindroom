@@ -506,7 +506,10 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
     target = MessageTarget.resolve(room_id, "$thread", source_ids[-1])
     turn = build_prepared_turn(
         CoalescingKey(room_id, "$thread", RequesterCoalescingOwner(requester)),
-        [make_pending_event(event, room, source_kind=MESSAGE_SOURCE_KIND) for event in events],
+        [
+            replace(make_pending_event(event, room, source_kind=MESSAGE_SOURCE_KIND), admitted_thread_id="$thread")
+            for event in events
+        ],
         queues_other_run=nothing_else_queued,
     )
     envelope = dispatch.deps.resolver.build_envelope(event=turn.event, facts=turn.facts, target=target)
@@ -546,7 +549,7 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
         )
         await asyncio.wait_for(waiting.wait(), timeout=5)
         newer = _message(event_id="$newer", body="Newer question")
-        newer.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$thread"}
+        newer.source["content"]["m.relates_to"] = {"m.in_reply_to": {"event_id": source_ids[-1]}}
         newer.server_timestamp = newer.source["origin_server_ts"] = 2000
         await admit_dispatch_event(dispatcher, room, newer, EventKind.MESSAGE, EventClass.ACTIONABLE)
         await answer_journal_source(
