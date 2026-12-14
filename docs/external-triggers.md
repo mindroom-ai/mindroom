@@ -312,7 +312,10 @@ Users normally describe what they want in plain language in chat and let the age
   - `agent(...)` is blocked and raises `RuntimeError`; return a `dict` from `check()` to wake the target agent (or attach optional cheap triage).
 - **Return values:**
   - `None` — quiet tick (**0 LLM tokens**); commits any updated `state`.
-  - `dict` — emits one event with fixed `kind="script_check.match"` (strict finite JSON, `<= 64 KiB` serialized) and commits updated `state`. Optional envelope keys are `title` (`<= 500` chars), `summary` (`<= 2,000` chars), `text` (`<= 8,000` chars), `actor` (`<= 256` chars), `dedupe_key` (`<= 256` chars; hashed into a stable deduplication ID across ticks), and `data` (`dict`). Plain dicts become `event.data`; combining an explicit `data` key with extra non-envelope keys is rejected.
+  - `dict` — emits one event with fixed `kind="script_check.match"` (strict finite JSON, `<= 64 KiB` serialized) and commits updated `state`.
+    Five optional envelope keys are reserved in every returned dict and must be strings or `None`: `title` (`<= 500` chars), `summary` (`<= 2,000` chars), `text` (`<= 8,000` chars), `actor` (`<= 256` chars), and `dedupe_key` (`<= 256` chars).
+    If `dedupe_key` is a string, it must be non-blank and is hashed into a stable deduplication ID across ticks.
+    Without extra keys, optional `data` supplies `event.data` and must be a dict (or `None` for empty data); with extra keys, `event.data` keeps those keys and `data` (if present) as-is.
   - Any other return type (`bool`, `int`, `str`, `list`) or uncaught exception fails the tick without committing `state` and applies exponential backoff (capped at 1 hour).
 
 #### Guardrails and security

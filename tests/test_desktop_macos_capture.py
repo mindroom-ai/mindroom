@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import platform
 import sys
+import weakref
 from contextlib import nullcontext
 from functools import partial
 from types import SimpleNamespace
@@ -85,6 +86,7 @@ def framework(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             CGImageGetHeight=lambda _image: 1200,
         ),
     )
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(platform, "mac_ver", lambda: ("14.0", ("", "", ""), ""))
     return SimpleNamespace(
         api=api,
@@ -97,6 +99,48 @@ def framework(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         window=window,
         display=display,
     )
+
+
+@pytest.mark.asyncio
+async def test_direct_capture_check_discards_content_without_accessing_metadata_or_capturing(
+    framework: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even a retained completion block must not keep the window list alive."""
+
+    class OpaqueContent:
+        __slots__ = ("__weakref__",)
+
+    payloads: list[weakref.ReferenceType[OpaqueContent]] = []
+
+    def enumerate_content(_exclude: bool, _on_screen: bool, complete: Callable[[object, None], None]) -> None:
+        content = OpaqueContent()
+        payloads.append(weakref.ref(content))
+        complete(content, None)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ScreenCaptureKit",
+        SimpleNamespace(SCShareableContent=framework.api.SCShareableContent),
+    )
+    framework.shared.side_effect = enumerate_content
+    assert await macos_capture.check_direct_capture(lambda: True) is None
+    assert framework.shared.call_args[0][:2] == (True, True)
+    framework.shared.assert_called_once()
+    assert [payload() for payload in payloads] == [None]
+
+
+@pytest.mark.asyncio
+async def test_direct_capture_check_times_out_with_no_callback(
+    framework: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lost OS reply gives the caller a deadline and doesn't cause a retry."""
+    monkeypatch.setattr(macos_capture, "_CAPTURE_TIMEOUT_SECONDS", 0.2)
+    framework.shared.side_effect = lambda *_args: None
+    with pytest.raises(TimeoutError):
+        await macos_capture.check_direct_capture(lambda: True)
+    framework.shared.assert_called_once()
 
 
 def test_window_capture_uses_exact_content_and_retina_size(framework: SimpleNamespace) -> None:
@@ -241,12 +285,14 @@ def test_primary_display_is_selected_by_id(framework: SimpleNamespace) -> None:
         macos_capture.capture_display(8)
 
 
-def test_old_macos_is_rejected_before_framework_calls(
+@pytest.mark.parametrize("version", ["13.6", "unknown"])
+def test_unsupported_macos_is_rejected_before_framework_calls(
     framework: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
+    version: str,
 ) -> None:
-    """Missing screenshot selectors on older macOS have an actionable error."""
-    monkeypatch.setattr(platform, "mac_ver", lambda: ("13.6", ("", "", ""), ""))
+    """An old or unknown version fails before the framework is used."""
+    monkeypatch.setattr(platform, "mac_ver", lambda: (version, ("", "", ""), ""))
     with pytest.raises(macos_capture.MacOSCaptureError, match="macOS 14"):
         macos_capture.capture_window(3, 42, REGION)
     framework.shared.assert_not_called()

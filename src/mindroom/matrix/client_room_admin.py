@@ -794,17 +794,31 @@ async def add_room_to_space(
     via_server_name: str,
     *,
     snapshot: RoomStateSnapshot | None = None,
+    personal_room: bool = False,
+    write_allowed: Callable[[], bool] | None = None,
 ) -> bool:
-    """Ensure a room is linked as a child of a root Space."""
+    """Reconcile a managed Space link or create a non-suggested personal link without replacing valid state."""
     desired_content = {
         "via": [via_server_name],
-        "suggested": True,
+        "suggested": not personal_room,
     }
 
     current_response = await read_state_event(client, space_id, "m.space.child", room_id, snapshot=snapshot)
-    if isinstance(current_response, nio.RoomGetStateEventResponse) and current_response.content == desired_content:
-        logger.debug("Room already linked under root space", space_id=space_id, room_id=room_id)
-        return True
+    if isinstance(current_response, nio.RoomGetStateEventResponse):
+        via = current_response.content.get("via")
+        if current_response.content == desired_content or (
+            personal_room
+            and isinstance(via, list)
+            and via
+            and all(isinstance(server, str) and server for server in via)
+        ):
+            logger.debug("Room already linked under root space", space_id=space_id, room_id=room_id)
+            return True
+    elif personal_room and state_failure(current_response) is not StateFailure.MISSING:
+        return False
+
+    if write_allowed is not None and not write_allowed():
+        return False
 
     response = await client.room_put_state(
         room_id=space_id,

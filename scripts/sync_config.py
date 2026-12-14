@@ -25,6 +25,9 @@ def saas_config() -> dict:
     template = _full_template("openrouter", matrix_selection=unconfigured_self_hosted_matrix_selection())
     config = yaml.safe_load(template)
 
+    # A shared Space must not expose personal room IDs by default.
+    config["matrix_space"].pop("include_personal_rooms", None)
+
     # Hosted tenants choose from the central OpenRouter presets in the dashboard.
     config["models"] = {name: preset.to_config_dict() for name, preset in model_defaults._SAAS_MODEL_PRESETS.items()}
     config["router"]["model"] = "luna"

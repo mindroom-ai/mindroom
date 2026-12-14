@@ -16,12 +16,12 @@ import ssl
 import stat
 import sys
 import time
-from contextlib import asynccontextmanager, closing, contextmanager, suppress
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import count
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread, current_thread
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
@@ -34,7 +34,7 @@ import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
 from mindroom.constants import RuntimePaths
-from mindroom.desktop import native_host
+from mindroom.desktop import macos_capture, native_host
 from mindroom.desktop.account_key import desktop_account_key
 from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps
@@ -282,7 +282,7 @@ def _device_paths(root: Path) -> RuntimePaths:
 
 
 def _request(action: str, **parameters: object) -> NativeRequest:
-    if action not in {"login", "status", "request_permission", "dashboard_configuration"}:
+    if action not in {"login", "status", "request_permission", "dashboard_configuration", "check_direct_capture"}:
         parameters.setdefault("account_key", _ACCOUNT_KEY)
     return NativeRequest(str(uuid4()), action, parameters)
 
@@ -844,6 +844,7 @@ async def test_native_status_matches_v2_golden(
 ) -> None:
     monkeypatch.setattr("mindroom.desktop.native_protocol.socket.gethostname", lambda: "fixture-computer.local")
     monkeypatch.setattr("mindroom.desktop.native_protocol.sys.platform", "darwin")
+    monkeypatch.setattr("platform.mac_ver", lambda: ("13.6", ("", "", ""), ""))
     monkeypatch.setattr("mindroom.desktop.browser_extension_hub.bundled_browser_extension_version", lambda: "1.2.3")
     monkeypatch.setattr("mindroom.desktop.native_host._browser_runtime_available", lambda _: True)
     perms = _mock_macos_permissions(monkeypatch)
@@ -3256,6 +3257,184 @@ def _mock_macos_permissions(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool]:
         ),
     )
     return perms
+
+
+@pytest.fixture
+def direct_capture_framework(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, bool], Mock]:
+    perms = _mock_macos_permissions(monkeypatch)
+    perms["ax"] = perms["sr"] = True
+    monkeypatch.setattr("platform.mac_ver", lambda: ("14.0", ("", "", ""), ""))
+    shared = Mock(side_effect=lambda _exclude, _on_screen, complete: complete(object(), None))
+    shareable = SimpleNamespace(
+        getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_=shared,
+    )
+    monkeypatch.setitem(sys.modules, "ScreenCaptureKit", SimpleNamespace(SCShareableContent=shareable))
+    monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(autorelease_pool=nullcontext))
+    return perms, shared
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("os_name", "version", "supported"),
+    [("darwin", "14.0", True), ("darwin", "13.6", False), ("linux", "14.0", False)],
+)
+async def test_direct_capture_capability_is_inert_on_launch_and_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    direct_capture_framework: tuple[dict[str, bool], Mock],
+    os_name: str,
+    version: str,
+    *,
+    supported: bool,
+) -> None:
+    _, shared = direct_capture_framework
+    frameworks = Mock(side_effect=AssertionError("Status must not load ScreenCaptureKit"))
+    monkeypatch.setattr(macos_capture, "_frameworks", frameworks)
+    monkeypatch.setattr(sys, "platform", os_name)
+    monkeypatch.setattr("platform.mac_ver", lambda: (version, ("", "", ""), ""))
+    host = _host(tmp_path)
+    if not supported:
+        with pytest.raises(NativeProtocolError) as caught:
+            await _native(host, "check_direct_capture")
+        assert caught.value.code == "direct_capture_check_unavailable"
+
+    output = io.BytesIO()
+    await _serve_native_stream(host, input_stream=io.BytesIO(_wire_record("status") * 2), output_stream=output)
+    hello, initial, *polls = map(json.loads, output.getvalue().splitlines())
+    assert hello["type"] == "hello"
+    for status in [initial["status"], *(poll["result"]["status"] for poll in polls)]:
+        permissions = status["device"]["permissions"]
+        if supported:
+            assert permissions["direct_capture_check_supported"] is True
+        else:
+            assert "direct_capture_check_supported" not in permissions
+    assert len(polls) == 2
+    shared.assert_not_called()
+    frameworks.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_direct_capture_rejects_nonempty_parameters_at_dispatch(tmp_path: Path) -> None:
+    request = parse_native_request(_wire_record("check_direct_capture", {"window_id": 123}))
+    with pytest.raises(NativeProtocolError, match="Action parameters are missing or unsupported") as caught:
+        await _host(tmp_path).handle(request)
+    assert caught.value.code == "invalid_request"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["ax", "sr"])
+async def test_direct_capture_requires_both_preflights_without_requesting_permission(
+    tmp_path: Path,
+    direct_capture_framework: tuple[dict[str, bool], Mock],
+    missing: str,
+) -> None:
+    perms, shared = direct_capture_framework
+    perms[missing] = False
+    with pytest.raises(NativeProtocolError) as caught:
+        await _native(_host(tmp_path), "check_direct_capture")
+    assert caught.value.code == "permission_missing"
+    shared.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        ("denial", "direct_capture_check_failed"),
+        ("exception", "direct_capture_check_failed"),
+        ("timeout", "direct_capture_check_timeout"),
+    ],
+)
+async def test_direct_capture_errors_are_fixed_on_the_wire(
+    tmp_path: Path,
+    direct_capture_framework: tuple[dict[str, bool], Mock],
+    failure: str,
+    code: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, shared = direct_capture_framework
+    detail = "synthetic private window title"
+    if failure == "denial":
+        shared.side_effect = lambda _exclude, _on_screen, complete: complete(None, detail)
+    elif failure == "exception":
+        shared.side_effect = RuntimeError(detail)
+    else:
+        shared.side_effect = TimeoutError(detail)
+    with pytest.raises(NativeProtocolError) as caught:
+        await _native(_host(tmp_path), "check_direct_capture")
+    error = caught.value.to_payload()
+    assert error["code"] == code
+    assert detail not in json.dumps(error)
+    assert detail not in caplog.text
+    assert caught.value.__cause__ is None
+    shared.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_direct_capture_has_empty_result_and_no_readiness_change(
+    tmp_path: Path,
+    direct_capture_framework: tuple[dict[str, bool], Mock],
+) -> None:
+    _, shared = direct_capture_framework
+    host = _host(tmp_path)
+    before = host.status()
+    assert await _native(host, "check_direct_capture") == {}
+    assert host.status() == before
+    shared.assert_called_once()
+    await host.shutdown()
+    with pytest.raises(NativeProtocolError) as caught:
+        await _native(host, "check_direct_capture")
+    assert caught.value.code == "not_running"
+    shared.assert_called_once()
+
+
+def test_direct_capture_does_not_block_setup_status_revoke_or_shutdown(
+    tmp_path: Path,
+    direct_capture_framework: tuple[dict[str, bool], Mock],
+) -> None:
+    _, shared = direct_capture_framework
+    release = Event()
+    workers: list[Thread] = []
+
+    async def scenario() -> None:
+        runtime = FakeRuntime()
+        host = _host(tmp_path, runtime)
+        _seed_config(tmp_path)
+        await host.handle(_request("start"))
+        loop, entered = asyncio.get_running_loop(), asyncio.Event()
+
+        def stalled_selector(_exclude: bool, _on_screen: bool, complete: Callable[[object, None], None]) -> None:
+            workers.append(current_thread())
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(3)
+            complete(object(), None)
+
+        shared.side_effect = stalled_selector
+        check = asyncio.create_task(_native(host, "check_direct_capture"))
+        try:
+            async with asyncio.timeout(2):
+                async with host._setup_lock:
+                    await entered.wait()  # The explicit check must start even during setup.
+                    assert "status" in await _native(host, "status")
+                    await _native(host, "revoke_control")
+                    assert runtime.revoked == 1
+                    with pytest.raises(NativeProtocolError) as busy:
+                        await _native(host, "check_direct_capture")
+                    assert busy.value.code == "direct_capture_check_failed"
+                    shared.assert_called_once()
+                await host.shutdown()
+                assert not check.done()
+        finally:
+            check.cancel()
+            await asyncio.gather(check, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+        assert workers[0].is_alive()  # The event loop must not join the stalled OS worker on exit.
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(timeout=3)
 
 
 def _status_event(controller: PinnedMatrixDevice, requester_id: str, agent_name: str) -> AuthenticatedToDeviceEvent:

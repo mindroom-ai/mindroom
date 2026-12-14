@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import platform
+import sys
 import threading
 import time
+from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any
 
 from mindroom.desktop import macos_skylight
@@ -18,6 +21,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _CAPTURE_TIMEOUT_SECONDS = 5.0
+_DIRECT_CAPTURE_CHECK_LOCK = threading.Lock()
 XPC_PANEL_SERVICE_BUNDLE_ID = "com.apple.appkit.xpc.openAndSavePanelService"
 
 
@@ -25,9 +29,16 @@ class MacOSCaptureError(RuntimeError):
     """A screenshot could not preserve its authorized content binding."""
 
 
+def is_supported_platform() -> bool:
+    """Check the OS and version without loading any capture frameworks."""
+    if sys.platform != "darwin":
+        return False
+    major = platform.mac_ver()[0].partition(".")[0]
+    return major.isdecimal() and int(major) >= 14
+
+
 def _frameworks() -> tuple[Any, Any]:
-    version = platform.mac_ver()[0]
-    if not version or int(version.split(".")[0]) < 14:
+    if not is_supported_platform():
         msg = "Desktop screenshots require macOS 14 or later."
         raise MacOSCaptureError(msg)
     try:
@@ -39,16 +50,26 @@ def _frameworks() -> tuple[Any, Any]:
     return ScreenCaptureKit, objc
 
 
-def _await_result(start: Callable[[Callable[..., None]], None], deadline: float) -> Any:
+def _await_result(
+    start: Callable[[Callable[..., None]], None],
+    deadline: float,
+    *,
+    discard_result: bool = False,
+) -> Any:
     done = threading.Event()
     result: list[tuple[Any, Any]] = []
 
     def complete(value: Any, error: Any) -> None:
+        if discard_result:
+            # The OS may retain this callback or invoke it after the deadline.
+            value, error = (True if value is not None and error is None else None), None
         result.append((value, error))
         done.set()
 
     start(complete)
     if not done.wait(max(0.0, deadline - time.monotonic())):
+        if discard_result:
+            raise TimeoutError
         msg = "macOS screenshot timed out; check Screen Recording permission and retry."
         raise MacOSCaptureError(msg)
     value, error = result[0]
@@ -58,7 +79,7 @@ def _await_result(start: Callable[[Callable[..., None]], None], deadline: float)
     return value
 
 
-def _content(framework: Any, deadline: float, *, on_screen_only: bool = True) -> Any:
+def _content(framework: Any, deadline: float, *, on_screen_only: bool = True, discard_result: bool = False) -> Any:
     return _await_result(
         lambda complete: (
             framework.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_(
@@ -68,7 +89,49 @@ def _content(framework: Any, deadline: float, *, on_screen_only: bool = True) ->
             )
         ),
         deadline,
+        discard_result=discard_result,
     )
+
+
+async def check_direct_capture(permissions_ready: Callable[[], bool]) -> None:
+    """Query shareable content once without retaining or returning it."""
+    deadline = time.monotonic() + _CAPTURE_TIMEOUT_SECONDS
+    result: Future[None] = Future()
+    finished = threading.Event()
+
+    def run() -> None:
+        if not result.set_running_or_notify_cancel():
+            return
+        if not _DIRECT_CAPTURE_CHECK_LOCK.acquire(blocking=False):
+            result.set_exception(MacOSCaptureError("A direct capture check is already running."))
+            return
+        try:
+            try:
+                if not permissions_ready():
+                    raise PermissionError
+                framework, objc = _frameworks()
+                with objc.autorelease_pool():
+                    if finished.is_set() or time.monotonic() >= deadline:
+                        raise TimeoutError
+                    _content(framework, deadline, discard_result=True)
+            finally:
+                _DIRECT_CAPTURE_CHECK_LOCK.release()
+        except PermissionError:
+            result.set_exception(PermissionError())
+        except TimeoutError:
+            result.set_exception(TimeoutError())
+        except BaseException:
+            result.set_exception(MacOSCaptureError("The macOS direct capture check failed."))
+        else:
+            result.set_result(None)
+
+    # A stalled native call must not be joined on helper exit or accumulate across checks.
+    try:
+        async with asyncio.timeout(_CAPTURE_TIMEOUT_SECONDS):
+            threading.Thread(target=run, name="direct_capture_check", daemon=True).start()
+            await asyncio.wrap_future(result)
+    finally:
+        finished.set()
 
 
 def _rect(frame: Any) -> DesktopRect:
@@ -341,4 +404,6 @@ __all__ = [
     "MacOSCaptureError",
     "capture_display",
     "capture_window",
+    "check_direct_capture",
+    "is_supported_platform",
 ]

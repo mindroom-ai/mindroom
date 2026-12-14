@@ -108,6 +108,12 @@ class MatrixSpaceConfig(BaseModel):
         default="MindRoom",
         description="Display name for the root Matrix Space when enabled",
     )
+    include_personal_rooms: bool = Field(
+        default=False,
+        description=(
+            "Show eligible personal rooms in the root Space. Space members can see room IDs but gain no access to messages."
+        ),
+    )
 
     @field_validator("name")
     @classmethod

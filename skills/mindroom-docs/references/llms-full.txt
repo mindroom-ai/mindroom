@@ -8621,7 +8621,7 @@ Direct-message rooms are left untouched, and no manual cleanup is needed.
 
 ## Matrix Space
 
-MindRoom creates and maintains a root Matrix Space that contains every managed room, so users can find all MindRoom rooms in one place in their Matrix client.
+MindRoom creates a root Matrix Space when at least one configured managed room exists, so users can find those rooms in one place in their Matrix client.
 
 
 
@@ -8635,8 +8635,12 @@ matrix_space:
 | --- | --- | --- | --- |
 | `enabled` | bool | `true` | Create and maintain the root Space |
 | `name` | string | `"MindRoom"` | Space display name; cannot be empty |
+| `include_personal_rooms` | bool | `false` | Link eligible rooms from [`personal_rooms`](https://docs.mindroom.chat/personal-rooms/), including adopted rooms, when the root Space is enabled |
 
-Rooms added later are linked into the Space automatically, and the name follows the configured value on every startup.
+Configured rooms added later are linked into the Space automatically, and the name follows the configured value on every startup.
+Single-user starter configs set `include_personal_rooms: true`; this does not turn on `personal_rooms` or change how a configured room named `personal` is linked.
+Space members can see the IDs of linked personal rooms, but linking does not grant access to their messages.
+Setting `include_personal_rooms: false` stops adding personal-room links but does not remove existing links or change how configured managed rooms are linked.
 Every user in any managed room's effective `invite_users` is invited to the Space; an invitation alone does not grant Space admin power.
 MindRoom grants every user in `room_defaults.admins` Matrix admin power (level 100) in the Space on startup and config reload.
 Neither `rooms.<key>.admins` nor `administrators` grants Space admin power.
@@ -8647,7 +8651,8 @@ The Space avatar is described in [Managed Avatars](https://docs.mindroom.chat/ma
 
 # Personal Rooms
 
-The optional `personal_rooms` section gives each eligible human a private, unlisted room with one selected agent, created when they join an onboarding room such as a lobby or send a configured command there.
+The optional `personal_rooms` section gives each eligible human a private room with one selected agent, created when they join an onboarding room such as a lobby or send a configured command there.
+The room is not listed in the homeserver's room directory, but its ID can be visible to [root Matrix Space](https://docs.mindroom.chat/rooms/#root-space) members if personal room linking is enabled.
 
 ## Setup
 
@@ -25027,7 +25032,10 @@ Users normally describe what they want in plain language in chat and let the age
   - `agent(...)` is blocked and raises `RuntimeError`; return a `dict` from `check()` to wake the target agent (or attach optional cheap triage).
 - **Return values:**
   - `None` — quiet tick (**0 LLM tokens**); commits any updated `state`.
-  - `dict` — emits one event with fixed `kind="script_check.match"` (strict finite JSON, `<= 64 KiB` serialized) and commits updated `state`. Optional envelope keys are `title` (`<= 500` chars), `summary` (`<= 2,000` chars), `text` (`<= 8,000` chars), `actor` (`<= 256` chars), `dedupe_key` (`<= 256` chars; hashed into a stable deduplication ID across ticks), and `data` (`dict`). Plain dicts become `event.data`; combining an explicit `data` key with extra non-envelope keys is rejected.
+  - `dict` — emits one event with fixed `kind="script_check.match"` (strict finite JSON, `<= 64 KiB` serialized) and commits updated `state`.
+    Five optional envelope keys are reserved in every returned dict and must be strings or `None`: `title` (`<= 500` chars), `summary` (`<= 2,000` chars), `text` (`<= 8,000` chars), `actor` (`<= 256` chars), and `dedupe_key` (`<= 256` chars).
+    If `dedupe_key` is a string, it must be non-blank and is hashed into a stable deduplication ID across ticks.
+    Without extra keys, optional `data` supplies `event.data` and must be a dict (or `None` for empty data); with extra keys, `event.data` keeps those keys and `data` (if present) as-is.
   - Any other return type (`bool`, `int`, `str`, `list`) or uncaught exception fails the tick without committing `state` and applies exponential backoff (capped at 1 hour).
 
 #### Guardrails and security

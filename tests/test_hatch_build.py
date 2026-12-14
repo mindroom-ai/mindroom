@@ -307,7 +307,7 @@ def test_wheel_bundles_skills_without_duplicate_docs_or_avatar_assets() -> None:
 
 
 def test_runtime_dependency_requires_released_durable_nio() -> None:
-    """The wheel pins the released nio with off-loop SQLite commits and async store close."""
+    """The wheel pins the NIO release that skips unchanged key-query saves but persists deletions."""
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     dependencies = tomllib.loads(pyproject.read_text())["project"]["dependencies"]
     requirement = Requirement(
@@ -323,8 +323,8 @@ def test_runtime_dependency_requires_released_durable_nio() -> None:
         "1.1.0", "1.1.1", "1.1.2", "1.1.3", "1.1.4", "1.1.5", "1.1.6",
         "1.2.0", "1.2.1",
         "1.3.0",
-        "1.4.0", "1.4.1", "1.4.2", "1.4.3", "1.4.4", "1.4.5", "1.4.6", "1.4.7", "1.4.8", "1.4.9", "1.4.10",
+        "1.4.0", "1.4.1", "1.4.2", "1.4.3", "1.4.4", "1.4.5", "1.4.6", "1.4.7", "1.4.8", "1.4.9", "1.4.10", "1.4.11",
     ):  # fmt: skip
         assert Version(older) not in requirement.specifier
-    assert str(requirement.specifier) == "==1.4.11"
+    assert str(requirement.specifier) == "==1.4.12"
     assert Version("2.0.0") not in requirement.specifier
