@@ -562,9 +562,8 @@ class _TaskRunner:
             async with self._operation() as (_bot, client):
                 try:
                     async with scheduled_task_state_lock(client, self.room_id, self.task_id):
-                        if task != (
-                            stored := await _get_pending_task_record(client, task.room_id, task.task_id, paths)
-                        ):
+                        stored = await _get_pending_task_record(client, task.room_id, task.task_id, paths)
+                        if stored != task:
                             self.runtime._runner_finished(self.task_id)
                             if stored is not None:
                                 self.runtime._start_runner(self.owner, self.task_id, stored.workflow)

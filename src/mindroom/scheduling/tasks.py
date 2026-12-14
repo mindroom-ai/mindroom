@@ -786,9 +786,9 @@ async def _claim_schedule_slot(context: ToolRuntimeContext) -> AsyncIterator[str
         # A full-state fallback may contain legacy tasks and unrelated state.
         if not isinstance(event, dict) or event.get("type") != SCHEDULED_SLOT_EVENT_TYPE:
             continue
-        if not _reusable_slot((candidate := _decode_task_event(room_id, event, runtime_account_ids)), client.user_id):
+        candidate = _decode_task_event(room_id, event, runtime_account_ids)
+        if candidate is None or not _reusable_slot(candidate, client.user_id):
             continue
-        assert candidate is not None
         async with scheduled_task_state_lock(client, room_id, candidate.task_id):
             try:
                 current = await _read_scheduled_task_state(client, room_id, candidate.task_id, paths)

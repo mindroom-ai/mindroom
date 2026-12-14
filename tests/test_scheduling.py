@@ -1932,7 +1932,6 @@ async def test_schedule_task_persists_through_the_room_steward(tmp_path: Path) -
         ),
         patch("mindroom.scheduling.tasks._extract_mentioned_agents_from_text", return_value=[]),
         patch.object(ScheduledTaskRuntime, "start_new_task") as start,
-        patch("mindroom.scheduling.tasks.new_slot_task_id", return_value=_NEW_TASK_ID),
     ):
         message = await schedule_task(
             _scheduling_context(
@@ -1949,13 +1948,11 @@ async def test_schedule_task_persists_through_the_room_steward(tmp_path: Path) -
             new_thread=False,
         )
 
-    assert f"**Task ID:** `{_NEW_TASK_ID}`" in message
     assert "✅ Scheduled" in message
     assert "**Delivery:** Current room/thread scope" in message
     router.room_put_state.assert_awaited_once()
-    tasks = await get_scheduled_tasks_for_room(client=client, room_id="!test:server", runtime_paths=runtime_paths)
-    assert [task.task_id for task in tasks] == [_NEW_TASK_ID]
-    persisted = tasks[0]
+    [persisted] = await get_scheduled_tasks_for_room(client=client, room_id="!test:server", runtime_paths=runtime_paths)
+    assert f"**Task ID:** `{persisted.task_id}`" in message
     assert persisted.workflow.created_by == "@alice:server"
     assert persisted.workflow.room_id == "!test:server"
     assert persisted.workflow.thread_id == "$thread"
@@ -1970,7 +1967,7 @@ async def test_schedule_task_persists_through_the_room_steward(tmp_path: Path) -
         thread_id="$thread",
         config=config,
     )
-    assert f"`{_NEW_TASK_ID}`" in listed
+    assert f"`{persisted.task_id}`" in listed
 
 
 @pytest.mark.asyncio
@@ -1994,7 +1991,6 @@ async def test_schedule_task_persists_zero_history_limit(tmp_path: Path) -> None
         ),
         patch("mindroom.scheduling.tasks._extract_mentioned_agents_from_text", return_value=[]),
         patch.object(ScheduledTaskRuntime, "start_new_task"),
-        patch("mindroom.scheduling.tasks.new_slot_task_id", return_value=_NEW_TASK_ID),
     ):
         message = await schedule_task(
             _scheduling_context(
@@ -2012,9 +2008,11 @@ async def test_schedule_task_persists_zero_history_limit(tmp_path: Path) -> None
             new_thread=False,
         )
 
-    assert f"**Task ID:** `{_NEW_TASK_ID}`" in message
+    content = client.room_put_state.await_args.kwargs["content"]
+    task_id = content["task_id"]
+    assert f"**Task ID:** `{task_id}`" in message
     assert "**History:** none" in message
-    persisted = json.loads(client.room_put_state.await_args.kwargs["content"]["workflow"])
+    persisted = json.loads(content["workflow"])
     assert persisted["history_limit"] == 0
     assert persisted["cron_timezone"] == "UTC"
 
@@ -2054,7 +2052,6 @@ async def test_schedule_task_where_the_runtime_names_no_steward_fails_without_wr
         ),
         patch("mindroom.scheduling.tasks._extract_mentioned_agents_from_text", return_value=[]),
         patch.object(ScheduledTaskRuntime, "start_new_task") as start_task,
-        patch("mindroom.scheduling.tasks.new_slot_task_id", return_value=_NEW_TASK_ID),
         pytest.raises(SchedulingError) as exc_info,
     ):
         await schedule_task(
@@ -2123,7 +2120,6 @@ async def test_schedule_task_fails_when_active_write_returns_unexpected_response
         ),
         patch("mindroom.scheduling.tasks._extract_mentioned_agents_from_text", return_value=[]),
         patch.object(ScheduledTaskRuntime, "start_new_task") as start_task,
-        patch("mindroom.scheduling.tasks.new_slot_task_id", return_value=_NEW_TASK_ID),
         pytest.raises(SchedulingError) as exc_info,
     ):
         await schedule_task(
@@ -2193,8 +2189,7 @@ async def test_schedule_task_uses_configured_room_boundary_without_membership_re
 
     with (
         patch("mindroom.scheduling.tasks._extract_mentioned_agents_from_text", return_value=[]),
-        patch("mindroom.scheduling.tasks.persist_scheduled_task_state", new=AsyncMock(return_value=None)),
-        patch("mindroom.scheduling.tasks.new_slot_task_id", return_value=_NEW_TASK_ID),
+        patch("mindroom.scheduling.tasks.persist_scheduled_task_state", new=AsyncMock(return_value=None)) as persist,
     ):
         message = await schedule_task(
             context,
@@ -2203,7 +2198,7 @@ async def test_schedule_task_uses_configured_room_boundary_without_membership_re
             new_thread=False,
         )
 
-    assert f"**Task ID:** `{_NEW_TASK_ID}`" in message
+    assert f"**Task ID:** `{persist.await_args.args[2]}`" in message
     assert "Scheduled" in message
     client.joined_members.assert_not_awaited()
 
@@ -2296,7 +2291,6 @@ async def test_schedule_persists_model_and_history_limit_and_edits_model(
         ),
         patch("mindroom.scheduling.tasks._extract_mentioned_agents_from_text", return_value=[]),
         patch.object(ScheduledTaskRuntime, "start_new_task"),
-        patch("mindroom.scheduling.tasks.new_slot_task_id", return_value=_NEW_TASK_ID),
     ):
         message = await schedule_task(
             _scheduling_context(
@@ -2317,14 +2311,13 @@ async def test_schedule_persists_model_and_history_limit_and_edits_model(
             new_thread=False,
         )
 
-    assert f"**Task ID:** `{_NEW_TASK_ID}`" in message
     assert ("**History:** last 5 messages" in message) is (history_limit is not None)
     assert "**Mode:** Silent" in message
-    tasks = await get_scheduled_tasks_for_room(client=client, room_id="!test:server", runtime_paths=runtime_paths)
-    assert [task.task_id for task in tasks] == [_NEW_TASK_ID]
-    assert tasks[0].workflow.model == model_override
-    assert tasks[0].workflow.history_limit == history_limit
-    assert tasks[0].workflow.silent is True
+    [task] = await get_scheduled_tasks_for_room(client=client, room_id="!test:server", runtime_paths=runtime_paths)
+    assert f"**Task ID:** `{task.task_id}`" in message
+    assert task.workflow.model == model_override
+    assert task.workflow.history_limit == history_limit
+    assert task.workflow.silent is True
     listed = await list_scheduled_tasks(
         client=client,
         room_id="!test:server",
@@ -2339,9 +2332,7 @@ async def test_schedule_persists_model_and_history_limit_and_edits_model(
 
     assert f"**Model:** {model_override}" in message
     assert f"Model: {model_override}" in listed
-    assert (
-        build_edited_scheduled_workflow(tasks[0].workflow, "!test:server", message="new task").model == model_override
-    )
+    assert build_edited_scheduled_workflow(task.workflow, "!test:server", message="new task").model == model_override
 
     with (
         patch(
@@ -2360,7 +2351,7 @@ async def test_schedule_persists_model_and_history_limit_and_edits_model(
                     scheduled_by="@alice:server",
                     task_runtime=state_writers,
                 ),
-                task_id=_NEW_TASK_ID,
+                task_id=task.task_id,
                 message=f"poll the queue {idx}",
                 model=model,
             )
@@ -2432,7 +2423,6 @@ async def test_a_task_an_agent_schedules_is_parsed_stored_and_shown_in_its_timez
         ),
         patch("mindroom.scheduling.tasks._extract_mentioned_agents_from_text", return_value=[]),
         patch.object(ScheduledTaskRuntime, "start_new_task"),
-        patch("mindroom.scheduling.tasks.new_slot_task_id", return_value=_NEW_TASK_ID),
     ):
         message = await schedule_task(
             _scheduling_context(
@@ -2451,9 +2441,9 @@ async def test_a_task_an_agent_schedules_is_parsed_stored_and_shown_in_its_timez
             new_thread=False,
         )
 
-    assert f"**Task ID:** `{_NEW_TASK_ID}`" in message
     assert "Scheduled for 2027-01-15 09:00 CET" in message
     [task] = await get_scheduled_tasks_for_room(client=client, room_id="!test:server", runtime_paths=runtime_paths)
+    assert f"**Task ID:** `{task.task_id}`" in message
     assert task.workflow.execute_at == datetime(2027, 1, 15, 8, 0, tzinfo=UTC)
     assert task.workflow.timezone == "Europe/Amsterdam"
     assert scheduled_task_timezone(task.workflow, config) == "Europe/Amsterdam"
@@ -2631,7 +2621,6 @@ async def test_a_task_keeps_the_message_its_scheduling_reply_answered(
         ),
         patch("mindroom.scheduling.tasks._extract_mentioned_agents_from_text", return_value=[]),
         patch.object(ScheduledTaskRuntime, "start_new_task"),
-        patch("mindroom.scheduling.tasks.new_slot_task_id", return_value=_NEW_TASK_ID),
     ):
         await schedule_task(
             make_context(thread_id="$thread", source_event_id="$answered"),
@@ -2644,7 +2633,7 @@ async def test_a_task_keeps_the_message_its_scheduling_reply_answered(
         assert task.workflow.source_event_id == "$answered"
         await edit_scheduled_task(
             make_context(),
-            task_id=_NEW_TASK_ID,
+            task_id=task.task_id,
             description="Deploy check at 10",
         )
 

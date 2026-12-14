@@ -16,6 +16,7 @@ from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPES
 from mindroom.orchestration.entity_fleet import _FleetShutdown
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.scheduling import runtime as scheduling_runtime
@@ -512,14 +513,15 @@ async def test_restore_fails_a_task_whose_owner_was_removed_while_mindroom_was_d
     task_type, key = schedule_address(task_id)
     room = _SharedRoom({ids["general"]: 60})
     # The two state types have opposite permissions, so looking up the legacy type for a slot is wrong.
+    own_level, other_level = (50, 100) if agent_may_write else (100, 50)
     room._put(
         "m.room.power_levels",
         "",
         {
             "users": room.members,
             "events": {
-                "com.mindroom.scheduled.task": 100 if agent_may_write == (task_id == _SLOT_ID) else 50,
-                "com.mindroom.scheduled.slot": 50 if agent_may_write == (task_id == _SLOT_ID) else 100,
+                event_type: own_level if event_type == task_type else other_level
+                for event_type in SCHEDULED_TASK_EVENT_TYPES
             },
         },
         ids["general"],

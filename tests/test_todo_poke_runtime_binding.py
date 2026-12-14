@@ -716,15 +716,19 @@ async def test_one_room_snapshot_suppresses_schedules_and_lifecycle_tags(tmp_pat
 
     full_state = joined_client.room_get_state.return_value
 
-    async def select(client: nio.AsyncClient, room_id: str, event_types: tuple[str, ...]) -> nio.RoomGetStateResponse:
-        assert client is joined_client
-        assert {"com.mindroom.scheduled.task", "com.mindroom.scheduled.slot"} <= set(event_types)
+    async def select(_client: nio.AsyncClient, room_id: str, event_types: tuple[str, ...]) -> nio.RoomGetStateResponse:
         return nio.RoomGetStateResponse([event for event in full_state.events if event["type"] in event_types], room_id)
 
-    with patch.object(type(joined_client), "room_get_filtered_state", AsyncMock(side_effect=select), create=True):
+    filtered_state = AsyncMock(side_effect=select)
+    with patch.object(type(joined_client), "room_get_filtered_state", filtered_state, create=True):
         assert await coordinator._suppressed_threads_query(room_id, ("code", "reviewer")) == frozenset(
             {"$scheduled", "$active", "$resolved", "$pinned"},
         )
+    filtered_state.assert_awaited_once_with(
+        joined_client,
+        room_id,
+        ("com.mindroom.scheduled.task", "com.mindroom.scheduled.slot", THREAD_TAGS_EVENT_TYPE),
+    )
     joined_client.room_get_state.assert_not_awaited()
     unjoined_client.room_get_state.assert_not_awaited()
 
