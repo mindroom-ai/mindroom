@@ -90,6 +90,7 @@ def coordination(tmp_path: Path) -> Coordination:
         lambda _room_id: True,
         lambda _room_id, _device_id: runtime.client,
         lambda: runtime.client,
+        lambda _room_id: lifecycle,
     )
     return Coordination(lifecycle, owner, local, lookup)
 
@@ -147,6 +148,7 @@ def template_coordination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Te
         lambda _room_id: True,
         lambda _room_id, _device_id: runtime.client,
         lambda: runtime.client,
+        lambda _room_id: lifecycle,
     )
     return TemplateCoordination(lifecycle, target, lookup, provision, config_reload)
 

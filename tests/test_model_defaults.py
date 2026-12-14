@@ -111,6 +111,7 @@ def test_saas_default_config_is_generated_from_config_init(tmp_path: Path) -> No
     generated = sync_config.saas_config()
 
     assert yaml.safe_load(config_path.read_text(encoding="utf-8")) == generated
+    assert "include_personal_rooms" not in generated["matrix_space"]
     assert generated["agents"] == {}
     assert "matrix_username" not in generated["personal_agents"]["mind"]
     agent = generated["personal_agents"]["mind"]["agent"]

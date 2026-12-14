@@ -547,7 +547,10 @@ def build_config_update_plan(
         mindroom_user_changed=current_config.mindroom_user != new_config.mindroom_user,
         room_access_changed=current_config.room_defaults != new_config.room_defaults
         or current_config.rooms != new_config.rooms,
-        matrix_space_changed=current_config.matrix_space != new_config.matrix_space,
+        matrix_space_changed=(
+            current_config.matrix_space.enabled != new_config.matrix_space.enabled
+            or current_config.matrix_space.name != new_config.matrix_space.name
+        ),
         server_emoji_changed=current_config.server_emoji != new_config.server_emoji,
         authorization_changed=current_config.authorization != new_config.authorization,
         reply_authorization_changed=_reply_authorization_inputs_changed(current_config, new_config),

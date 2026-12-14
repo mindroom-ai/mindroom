@@ -4547,6 +4547,12 @@
           "description": "Display name for the root Matrix Space when enabled",
           "title": "Name",
           "type": "string"
+        },
+        "include_personal_rooms": {
+          "default": false,
+          "description": "Show eligible personal rooms in the root Space. Space members can see room IDs but gain no access to messages.",
+          "title": "Include Personal Rooms",
+          "type": "boolean"
         }
       },
       "title": "MatrixSpaceConfig",
@@ -8152,7 +8158,8 @@
       "$ref": "#/$defs/MatrixSpaceConfig",
       "default": {
         "enabled": true,
-        "name": "MindRoom"
+        "name": "MindRoom",
+        "include_personal_rooms": false
       },
       "description": "Optional root Matrix Space for grouping managed rooms"
     },

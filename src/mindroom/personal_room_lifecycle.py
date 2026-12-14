@@ -21,6 +21,7 @@ from mindroom.matrix.personal_room_store import (
     retained_personal_rooms,
 )
 from mindroom.matrix.personal_rooms import (
+    PersonalRoomLinkError,
     PersonalRoomRosterMismatchError,
     PersonalRoomValidationError,
     is_onboarding_room_member,
@@ -111,8 +112,9 @@ class PersonalRoomLifecycle:
     is_steward: Callable[[str], bool]
     # The client that posts in a room for no agent; a retry names its first sender and gets that account or none.
     poster_client: Callable[[str, tuple[str | None, str] | None], nio.AsyncClient | None]
-    # The owner account's client while it runs, which backs the optional admin join.
+    # The owner account's client while it runs, for the optional admin join and root Space link.
     owner_client: Callable[[], nio.AsyncClient | None]
+    lookup_steward: Callable[[str], PersonalRoomLifecycle | None]
     # A live join and a reconciliation pass can both reach one user; only one may register the account.
     _provisioning: set[tuple[str, str]] = field(default_factory=set, init=False)
     _reconciled: bool = field(default=False, init=False)
@@ -167,6 +169,11 @@ class PersonalRoomLifecycle:
 
     def target_ready(self) -> None:
         """Reconcile at once because a user's own agent has just finished its first sync."""
+        self._reconcile_now()
+
+    def root_space_ready(self) -> None:
+        """Revisit records that may have reconciled before room setup made the root Space available."""
+        self.config_changed()
         self._reconcile_now()
 
     def membership_changed(self, room_id: str, event_id: str) -> None:
@@ -319,14 +326,19 @@ class PersonalRoomLifecycle:
         elif target is None or self.runtime.client is None:
             msg = "Personal-room target is not ready"
             raise _TargetNotReadyError(msg)
-        await target.service.ensure(
-            user_id,
-            source_room_id,
-            self.runtime.client,
-            reinvite_departed_owner=reinvite_departed_owner,
-            poster=partial(self.poster_client, source_room_id),
-            admin=self.owner_client(),
-        )
+        try:
+            await target.service.ensure(
+                user_id,
+                source_room_id,
+                self.runtime.client,
+                reinvite_departed_owner=reinvite_departed_owner,
+                poster=partial(self.poster_client, source_room_id),
+                admin=self.owner_client(),
+            )
+        except PersonalRoomLinkError:
+            # A link failure must not retry an invitation that already succeeded.
+            self._settle_retry((user_id, source_room_id), reinvite_departed_owner=reinvite_departed_owner)
+            raise
 
     async def _provision_personal_agent(
         self,
@@ -396,6 +408,11 @@ class PersonalRoomLifecycle:
         except _TargetPendingError:
             logger.info("Personal agent is starting", user_id=user_id, room_id=source_room_id)
             self._queue_retry(candidate, reinvite_departed_owner=reinvite_departed_owner)
+        except PersonalRoomLinkError:
+            # A baseline claim holder need not be the steward that reads recorded intent.
+            if (steward := self.lookup_steward(source_room_id)) is not None:
+                steward._revisit_recorded_link(candidate)
+            return
         except PersonalRoomValidationError as error:
             logger.warning(
                 "Personal-room validation failed for an onboarding trigger",
@@ -417,6 +434,12 @@ class PersonalRoomLifecycle:
             # A trigger without re-invite authority leaves a failing re-invite pending, so it ends no failures.
             if self._settle_retry(candidate, reinvite_departed_owner=reinvite_departed_owner):
                 self._end_failure_streak(candidate)
+
+    def _revisit_recorded_link(self, candidate: tuple[str, str]) -> None:
+        """Read the current target's records again without granting a new onboarding trigger."""
+        self._completed_candidates.discard(candidate)
+        self._reconciled = False
+        self._rerun_after_pass |= self._reconciliation_task is not None
 
     def _queue_retry(self, candidate: tuple[str, str], *, reinvite_departed_owner: bool) -> None:
         """Hand a live trigger that did not finish to the next reconciliation pass."""
