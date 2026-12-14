@@ -31,6 +31,7 @@ from mindroom.session_storage.schema import (
     OWNER_VERSION,
     SESSION_COLUMNS,
     TableNames,
+    folded_messages_index_sql,
     index_name,
     meta_version,
     quote_identifier,
@@ -105,6 +106,7 @@ def upgrade_layout(
                 (owner.kind, owner.scope_id),
             )
         finish_layout(connection, names, version)
+        connection.execute(folded_messages_index_sql(names))
         connection.execute(f"UPDATE {meta} SET version = ? WHERE id = 1", (LOG_VERSION,))  # noqa: S608
         runs, messages = stored_counts(connection, names)
     # The dropped columns and rewritten rows free too little of the file to be worth compacting.

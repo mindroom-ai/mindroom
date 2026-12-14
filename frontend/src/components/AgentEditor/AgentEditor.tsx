@@ -220,6 +220,7 @@ export function AgentEditor() {
   const {
     tools: backendTools,
     loading: toolsLoading,
+    error: toolsError,
     statusAuthoritative,
   } = useTools(
     policyPreviewAvailable ? selectedAgentId : null,
@@ -888,6 +889,13 @@ export function AgentEditor() {
             <div className="text-sm text-muted-foreground text-center py-4">
               Loading available tools...
             </div>
+          ) : toolsError != null ? (
+            <Alert>
+              <AlertDescription>
+                Could not load the tool catalog. Your tool selections are
+                unchanged.
+              </AlertDescription>
+            </Alert>
           ) : configuredTools.length === 0 &&
             defaultTools.length === 0 &&
             setupRequiredTools.length === 0 &&

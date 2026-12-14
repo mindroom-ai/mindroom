@@ -159,6 +159,7 @@ def _log_schema_sql(names: TableNames) -> tuple[str, ...]:
         "ord INTEGER NOT NULL, folded_by INTEGER, data TEXT NOT NULL, PRIMARY KEY (run_id, message_id))",
         # Serves reading a run's messages in order without a sort, which spills a large run to a temp file.
         index_sql(names.log_messages, "run_id", "ord"),
+        folded_messages_index_sql(names),
         # Rows of their own, so a save that adds a tool call writes that call alone rather than the run's whole list.
         f"CREATE TABLE IF NOT EXISTS {quote_identifier(names.log_tools)} ("
         f"run_id TEXT NOT NULL REFERENCES {runs}(run_id) ON DELETE CASCADE, ord INTEGER NOT NULL, "
@@ -257,6 +258,11 @@ def index_sql(table: str, *columns: str) -> str:
     return f"CREATE INDEX IF NOT EXISTS {name} ON {quote_identifier(table)} ({', '.join(columns)})"
 
 
+def folded_messages_index_sql(names: TableNames) -> str:
+    """Cover the checkpoint's folded-ID lookup without visiting a run's unfolded message rows."""
+    return index_sql(names.log_messages, "run_id", "message_id") + " WHERE folded_by IS NOT NULL"
+
+
 __all__ = [
     "LEDGER_TOTALS_VERSION",
     "LOG_VERSION",
@@ -266,6 +272,7 @@ __all__ = [
     "SESSION_COLUMNS",
     "TableNames",
     "create_log_schema",
+    "folded_messages_index_sql",
     "index_name",
     "index_sql",
     "is_current_layout",
