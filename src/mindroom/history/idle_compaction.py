@@ -63,8 +63,6 @@ __all__ = [
     "IDLE_PROVIDER_MAX_TIMEOUT_SECONDS",
     "compact_idle_scope",
     "fast_below_idle_threshold",
-    "idle_compaction_window",
-    "idle_policy_eligible",
     "idle_session_blocked",
     "latest_idle_anchor",
     "load_framed_idle_session",
@@ -141,7 +139,7 @@ def load_framed_idle_session(
 async def reload_anchored_idle_session(
     context: ScopeSessionContext,
     anchor_ids: tuple[str, str],
-) -> tuple[ScopeSessionContext, list[AnyRunRecord]] | None:
+) -> tuple[ScopeSessionContext, list[AnyRunRecord], AnyRunRecord] | None:
     """Reload under the conversation lock; a different anchor must never spend for the old requester."""
     session = await run_blocking_until_complete(context.storage.load_session, context.session_id)
     if session is None or idle_session_blocked(session):
@@ -150,7 +148,7 @@ async def reload_anchored_idle_session(
     latest = latest_idle_anchor(runs)
     if latest is None or (latest[0].run_id, latest[1].id) != anchor_ids:
         return None
-    return replace(context, session=session), runs
+    return replace(context, session=session), runs, latest[0]
 
 
 def _idle_timing(
@@ -158,49 +156,15 @@ def _idle_timing(
     visible_runs: Sequence[AnyRunRecord],
     now: float,
     key: WarmFrameKey,
+    model: ModelProvider,
 ) -> tuple[float | None, float | None]:
     if (anchor := latest_idle_anchor(visible_runs)) is None or (activity := prompt_activity_window(anchor[1])) is None:
         return None, None
-    cache_start, _ = warm_activity_window(key, anchor[1]) or activity
+    cache_start, _ = warm_activity_window(
+        key, anchor[1], credential_version=model.capabilities.prompt_cache_credential_version,
+    ) or activity
     idle_since = max(updated_at, activity[1])
     return round(max(0.0, now - idle_since), 1), round(max(0.0, now - cache_start), 1)
-
-
-def idle_policy_eligible(policy: PromptCachePolicy | None, idle_seconds_override: int | None) -> bool:
-    """Allow automatic idle timing only for fixed TTLs, or an explicit opt-in for elastic caches."""
-    return policy is not None and (policy.fixed_ttl or idle_seconds_override is not None)
-
-
-def idle_compaction_window(
-    updated_at: float,
-    visible_runs: Sequence[AnyRunRecord],
-    *,
-    policy: PromptCachePolicy | None,
-    idle_seconds_override: int | None,
-    now: float,
-    touch: tuple[float, float] | None = None,
-) -> tuple[float, float] | None:
-    """Return the planned fire time and conservative cache expiry, if there is room for a warm attempt."""
-    if not idle_policy_eligible(policy, idle_seconds_override):
-        return None
-    assert policy is not None
-    if (anchor := latest_idle_anchor(visible_runs)) is None or (activity := prompt_activity_window(anchor[1])) is None:
-        return None
-    earliest, latest = touch or activity
-    ttl = policy.warm_ttl_seconds
-    quiet_since = max(float(updated_at), latest)
-    expires = earliest + ttl
-    lead = min(300, ttl * 0.15)
-    min_quiet = min(30, ttl * 0.2)
-    headroom = min(15, ttl * 0.1)
-    fire_at = (
-        max(updated_at, activity[1]) + idle_seconds_override
-        if idle_seconds_override is not None
-        else max(quiet_since + min_quiet, expires - lead)
-    )
-    if fire_at >= expires - headroom or now >= expires:
-        return None
-    return fire_at, expires
 
 
 def _latest_usage_anchor(
@@ -362,7 +326,7 @@ async def compact_idle_scope(  # noqa: C901 - share completion for native checkp
         return None
     started_wall, started_mono = clock(), time.monotonic()
     key = warm_frame_key(storage.identity_key, context.scope, context.session_id)
-    timing = _idle_timing(session.updated_at, runs, started_wall, key)
+    timing = _idle_timing(session.updated_at, runs, started_wall, key, model)
     idle_elapsed_s, cache_age_s = timing
     fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs, fork_only=True)
     if fork is None:

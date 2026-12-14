@@ -1013,6 +1013,30 @@ async def test_a_blank_openai_compatible_key_never_falls_back_to_the_shared_one(
     assert wire.requests == []
 
 
+@pytest.mark.parametrize("source", ["MODEL_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"])
+def test_file_backed_api_key_cannot_authorize_paid_warmth(tmp_path: Path, source: str) -> None:
+    """Exclude rotating file sources without fingerprinting their contents."""
+    key_file = tmp_path / "model-key"
+    key_file.write_text("test-account-a")
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={f"{source}_FILE": str(key_file)},
+    )
+    route = "openrouter" if source == "OPENROUTER_API_KEY" else "anthropic"
+    model = ModelConfig(
+        provider=route,
+        id="anthropic/claude-sonnet-5.5" if route == "openrouter" else "claude-sonnet-5-5",
+        api_key="${MODEL_KEY}" if source == "MODEL_KEY" else None,
+        extra_kwargs={"request_params": {"extra_body": {"provider": {"only": ["anthropic"]}}}}
+        if route == "openrouter"
+        else {"extended_cache_time": True},
+    )
+    caps = build_model_provider(Config(models={"default": model}), paths).capabilities
+    assert caps.prompt_cache_prewarm
+    assert caps.prompt_cache_credential_version is None
+
+
 @pytest.mark.parametrize("service", ["model:target", "openrouter", "OPENROUTER_API_KEY"])
 def test_paid_cache_credential_version_tracks_openrouter_dashboard_sources(
     runtime_paths: RuntimePaths,

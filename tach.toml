@@ -1637,9 +1637,11 @@ visibility = [
     "mindroom.api.provider_setup",
     "mindroom.cli.config",
     "mindroom.cli.doctor",
+    "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.providers.anthropic.messages",
     "mindroom.providers.gemini",
     "mindroom.providers.github_copilot.builder",
+    "mindroom.providers.identity",
     "mindroom.providers.openai",
     "mindroom.providers.registry",
     "mindroom.usage.provider_accounts",
@@ -1679,7 +1681,7 @@ depends_on = ["mindroom.providers.cache_ladder", "mindroom.providers.names"]
 
 [[modules]]
 path = "mindroom.providers.identity"
-depends_on = ["mindroom.credentials.environment", "mindroom.llm", "mindroom.providers.names", "mindroom.model_defaults"]
+depends_on = ["mindroom.credentials.environment", "mindroom.providers.credentials", "mindroom.llm", "mindroom.providers.names", "mindroom.model_defaults"]
 
 # Provider key probes and how configured endpoints relate to them.
 [[modules]]
@@ -5581,7 +5583,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.history.idle_policy"
-depends_on = ["mindroom.llm", "mindroom.model_usage", "mindroom.history.idle_compaction"]
+depends_on = ["mindroom.llm", "mindroom.model_usage"]
 visibility = ["mindroom.history.idle_keep_warm", "mindroom.orchestration.idle_compaction_runtime"]
 
 [[modules]]
@@ -5648,7 +5650,6 @@ depends_on = [
 visibility = [
     "mindroom.history.idle_keep_warm",
     "mindroom.orchestration.idle_compaction_runtime",
-    "mindroom.history.idle_policy",
 ]
 
 [[modules]]
@@ -6247,6 +6248,7 @@ depends_on = [
     "mindroom.history.types",
     "mindroom.llm",
     "mindroom.logging_config",
+    "mindroom.providers.credentials",
     "mindroom.providers.registry",
     "mindroom.thread_tags",
     "mindroom.tool_system.runtime_context",

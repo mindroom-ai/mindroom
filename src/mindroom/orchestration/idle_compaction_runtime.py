@@ -19,7 +19,6 @@ from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import (
     compact_idle_scope,
     fast_below_idle_threshold,
-    idle_policy_eligible,
     idle_session_blocked,
     latest_idle_anchor,
     load_framed_idle_session,
@@ -28,7 +27,7 @@ from mindroom.history.idle_compaction import (
     resolve_idle_prompt_cache_policy,
 )
 from mindroom.history.idle_keep_warm import keep_warm_idle_scope
-from mindroom.history.idle_policy import plan_idle_action, refresh_budget, supports_refresh
+from mindroom.history.idle_policy import idle_policy_eligible, plan_idle_action, refresh_budget, supports_refresh
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.storage import redacted_scope_history_events, remove_history_of_redacted_events
@@ -38,6 +37,7 @@ from mindroom.history.warm_frames import invalidate_warm_leases, lookup_warm_lea
 from mindroom.llm.request_context import new_llm_request_log_context
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.credentials import prompt_cache_credential_version
 from mindroom.providers.identity import model_identity, session_warm_key
 from mindroom.session_ids import create_session_id
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tag_content, parse_thread_tag_record
@@ -334,6 +334,10 @@ class IdleCompactionService:
         model_config = config.models[model_name]
         policy = resolve_idle_prompt_cache_policy(config, model_name)
         lease = lookup_warm_lease(warm_frame_key(context.storage.identity_key, scope, key.session_id), answer)
+        if lease is not None and lease.credential_version != await asyncio.to_thread(
+            prompt_cache_credential_version, model_name, model_config, paths,
+        ):
+            lease = None
         budget = None
         if lease is not None and keep is not None and keep.enabled and supports_refresh(policy):
             identity_for_price = model_identity(model_config)
@@ -342,7 +346,6 @@ class IdleCompactionService:
         plan = partial(
             plan_idle_action,
             updated_at=session.updated_at,
-            runs=runs,
             answer=answer,
             lease=lease,
             policy=policy,
@@ -421,7 +424,7 @@ class IdleCompactionService:
                         model_name=model_name,
                     )
                 return False
-            current, current_runs = anchored
+            current, current_runs, anchor_run = anchored
             assert current.session is not None
             inputs = resolve_history_preparation_inputs(
                 config=config,
@@ -478,8 +481,7 @@ class IdleCompactionService:
                 model = await build_model()
             assert lease is not None
             assert budget is not None
-            owner = latest_idle_anchor(current_runs)
-            if owner is None or owner[0].user_id != payer or lease.payer != payer:
+            if anchor_run.user_id != payer or lease.payer != payer:
                 return False
             hint = await asyncio.to_thread(
                 session_warm_key,
@@ -487,6 +489,7 @@ class IdleCompactionService:
                 entity,
                 key.session_id,
                 model_config,
+                model_name=model_name,
                 runtime_paths=paths,
                 built_endpoint=model.identity.endpoint,
             )

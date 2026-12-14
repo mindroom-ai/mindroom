@@ -215,10 +215,17 @@ def lookup_warm_lease(key: WarmFrameKey, answer: Message) -> WarmCacheLease | No
     return None
 
 
-def warm_activity_window(key: WarmFrameKey | None, answer: Message) -> tuple[float, float] | None:
+def warm_activity_window(
+    key: WarmFrameKey | None,
+    answer: Message,
+    *,
+    credential_version: CacheCredentialVersion | None,
+) -> tuple[float, float] | None:
     """Use a refresh only in the same store, for an answer whose prefix the caller has verified."""
     lease = lookup_warm_lease(key, answer) if key is not None else None
-    return lease.touch if lease is not None and lease.touch is not None else prompt_activity_window(answer)
+    if lease is not None and lease.credential_version == credential_version and lease.touch is not None:
+        return lease.touch
+    return prompt_activity_window(answer)
 
 
 def session_warm_touch(key: SessionWarmKey) -> float | None:
@@ -231,6 +238,7 @@ def session_warm_touch(key: SessionWarmKey) -> float | None:
                 if (lease := frame.lease) is not None
                 and lease.touch is not None
                 and lease.session_hint == key
+                and lease.credential_version == key[-1]
                 and lease._owner_active()
             ),
             None,
@@ -242,7 +250,7 @@ def invalidate_warm_leases() -> None:
     with _WARM_FRAMES_LOCK:
         for key, frame in _WARM_FRAMES.items():
             if frame.lease is not None:
-                _WARM_FRAMES[key] = _WarmFrame(frame.template, frame.system, None)
+                _WARM_FRAMES[key] = frame._replace(lease=None)
 
 
 def _clear_fork_frames() -> None:

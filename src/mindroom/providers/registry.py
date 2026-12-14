@@ -545,9 +545,9 @@ def _build_single_provider(
     with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
         if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
             raise denial
-    route = provider_route(_model_config(config, model_name).provider)
+    authored = _model_config(config, model_name)
     credential_version = (
-        prompt_cache_credential_version(model_name, route, runtime_paths) if purpose == "chat" else None
+        prompt_cache_credential_version(model_name, authored, runtime_paths) if purpose == "chat" else None
     )
     model_config = configured_model(config, runtime_paths, model_name)
     adapter = _build_adapter(model_config, config, runtime_paths, execution_identity=execution_identity)
@@ -555,7 +555,7 @@ def _build_single_provider(
     if (
         credential_version is not None
         and adapter.capabilities.prompt_cache_prewarm
-        and credential_version == prompt_cache_credential_version(model_name, route, runtime_paths)
+        and credential_version == prompt_cache_credential_version(model_name, authored, runtime_paths)
     ):
         caps_override = replace(adapter.capabilities, prompt_cache_credential_version=credential_version)
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.

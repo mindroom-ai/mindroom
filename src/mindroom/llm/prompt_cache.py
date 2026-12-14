@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelRequest
+    from mindroom.llm.provider import CacheCredentialVersion, ModelIdentity, ModelProvider, ModelRequest
 
 __all__ = [
     "ELASTIC_PROMPT_CACHE",
@@ -134,7 +134,7 @@ def prompt_activity_window(message: Message) -> tuple[float, float] | None:
     )
 
 
-type SessionWarmKey = tuple[Path, str, str, ModelIdentity, str | None]
+type SessionWarmKey = tuple[Path, str, str, ModelIdentity, str | None, CacheCredentialVersion]
 
 
 def assess_idle_prompt_cache(

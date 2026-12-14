@@ -2956,6 +2956,7 @@ class ResponseRunner:
                 self.deps.agent_name,
                 request.response_envelope.target.session_id,
                 config.models[resolved_model],
+                model_name=resolved_model,
                 runtime_paths=paths,
             )
 

@@ -112,7 +112,11 @@ class RequestSizer:
             now=time.time() if now is None else now,
             prefixes=prefixes,
             boundary=boundary,
-            activity=partial(warm_activity_window, self.frame_key),
+            activity=partial(
+                warm_activity_window,
+                self.frame_key,
+                credential_version=self.model.capabilities.prompt_cache_credential_version,
+            ),
         )
         if anchor is None:
             index, context = None, None

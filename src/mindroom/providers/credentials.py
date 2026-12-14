@@ -65,16 +65,22 @@ _OPENAI_SDK_ROUTES = frozenset(
 
 def prompt_cache_credential_version(
     model_name: str,
-    route: str,
+    model_config: ModelConfig,
     runtime_paths: RuntimePaths,
 ) -> CacheCredentialVersion | None:
     """Bind eligible refresh to a configured model alias and the versions of its dashboard files."""
+    route = provider_route(model_config.provider)
     if route not in {"anthropic", "openrouter"}:
+        return None
+    provider_variable = PROVIDER_ENV_KEYS[route]
+    candidates = (api_key_env_reference(model_config), provider_variable, *_SDK_NATIVE_CREDENTIAL_ENV.get(route, ()))
+    # A configured file source can rotate outside the dashboard. Never open it for a warmth proof.
+    if any(name and runtime_paths.env_value(f"{name}_FILE") is not None for name in candidates):
         return None
     alias = split_model_reference(model_name)[0]
     manager = get_runtime_shared_credentials_manager(runtime_paths)
     versions: list[tuple[int, ...]] = []
-    for service in (f"model:{alias}", route, PROVIDER_ENV_KEYS[route]):
+    for service in (f"model:{alias}", route, provider_variable):
         try:
             info = manager.get_credentials_path(service).lstat()
         except FileNotFoundError:

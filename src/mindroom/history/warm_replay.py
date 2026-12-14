@@ -99,7 +99,9 @@ def resolve_warm_replay(
         full,
         now=now,
         boundary=boundary,
-        activity=lambda msg: warm_activity_window(lease.key, msg),
+        activity=lambda msg: warm_activity_window(
+            lease.key, msg, credential_version=model.capabilities.prompt_cache_credential_version,
+        ),
     ).is_warm:
         return None
     sent_at = next((at for at, msg in enumerate(resolved.messages) if msg is answer), 0)
@@ -169,7 +171,9 @@ def pin_warm_answer_dispatch(
     if context is not None and not (context.cache_read_tokens or context.cache_write_tokens):
         return None, "cache_not_populated"
     policy = model.capabilities.prompt_cache
-    activity = warm_activity_window(frame_key, answer)
+    activity = warm_activity_window(
+        frame_key, answer, credential_version=model.capabilities.prompt_cache_credential_version,
+    )
     # A warm assessment proved both.
     assert policy is not None
     assert activity is not None

@@ -49,7 +49,8 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.file_locks import advisory_file_lock, touch_file_version
 from mindroom.history import compaction as history_compaction
 from mindroom.history import idle_compaction, idle_keep_warm, native_checkpoint
-from mindroom.history.idle_compaction import idle_compaction_window, resolve_idle_prompt_cache_policy
+from mindroom.history.idle_compaction import resolve_idle_prompt_cache_policy
+from mindroom.history.idle_policy import idle_compaction_window
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.session_context import create_scope_session_storage, load_scope_session
@@ -173,6 +174,7 @@ _SESSION = f"{_ROOM}:{_THREAD}"
 _REQUESTER = "@example:example.org"
 _TARGET = MessageTarget.resolve(_ROOM, _THREAD, None)
 _T0 = 1_760_000_000
+_CREDENTIAL_VERSION = ("default", ((), (), ()))
 _LARGE = "Details about a fictional project. " * 290
 _SIGNED_CHECKPOINT = {"type": "compaction", "content": "Fictional project recap.", "signature": "signed"}
 
@@ -331,7 +333,7 @@ class _Environment:
             key = warm_frame_key(store.identity_key, scope, _SESSION)
             remember_fork_frame(key, request)
             if completed:
-                remember_answer_frame(key, run.run_id, request, reply, self.warm_owner, ("default", ()))
+                remember_answer_frame(key, run.run_id, request, reply, self.warm_owner, _CREDENTIAL_VERSION)
                 complete_warm_answer(key, run)
         return store
 
@@ -561,11 +563,13 @@ def test_default_window_tracks_warm_not_cold_ttl(
     policy = resolve_idle_prompt_cache_policy(config, "default")
     assert policy is not None
     run = _run("fresh", at=_T0)
-    assert idle_compaction_window(_T0, [run], policy=policy, idle_seconds_override=None, now=_T0) == (
+    assert idle_compaction_window(_T0, run.messages[-1], policy=policy, idle_seconds_override=None, now=_T0) == (
         _T0 + offset,
         _T0 + ttl,
     )
-    assert idle_compaction_window(_T0, [run], policy=policy, idle_seconds_override=None, now=_T0 + ttl) is None
+    assert idle_compaction_window(
+        _T0, run.messages[-1], policy=policy, idle_seconds_override=None, now=_T0 + ttl,
+    ) is None
 
 
 @pytest.mark.parametrize(
@@ -1854,7 +1858,7 @@ def _enable_keep_warm(
     case.model.capabilities = Capabilities(
         prompt_cache=EXTENDED_PROMPT_CACHE,
         prompt_cache_prewarm=True,
-        prompt_cache_credential_version=("default", ()),
+        prompt_cache_credential_version=_CREDENTIAL_VERSION,
     )
     model = pipeline_provider(case.model)
     install_model_providers(case.monkeypatch, {"default": model})
@@ -1884,6 +1888,7 @@ def _keep_warm_touch(case: _Environment, store: ConversationStore) -> float | No
         "agent",
         _SESSION,
         case.config.models["default"],
+        model_name="default",
         runtime_paths=case.paths,
     )
     return session_warm_touch(key) if key is not None else None
@@ -2099,7 +2104,7 @@ async def test_keep_warm_resolves_held_updates_before_slicing_the_answer(
     run.messages[-1].meta = completed.message.meta
     assert store.save_interrupted_record(session, run) == "written"
     key = warm_frame_key(store.identity_key, HistoryScope("agent", "agent"), _SESSION)
-    remember_answer_frame(key, run.run_id, changed, run.messages[-1], case.warm_owner, ("default", ()))
+    remember_answer_frame(key, run.run_id, changed, run.messages[-1], case.warm_owner, _CREDENTIAL_VERSION)
     complete_warm_answer(key, run)
     sent_prefix = case.model.requests[-1].messages
     assert len(sent_prefix) == 3  # held system, ordinary user message, appended system update
@@ -2343,7 +2348,8 @@ async def test_keep_warm_presend_skip_has_no_usage(
     """Expiry between validation and SDK dispatch has no provider call, usage row, or budget notification."""
     case = idle_compaction_env
     store = _enable_keep_warm(case)
-    case.model.turns[:] = [answer("", usage(0, 0, cache_read_tokens=4100))]
+    dispatched = AsyncMock()
+    case.model.turns[:] = [[Await(dispatched), *answer("", usage(0, 0, cache_read_tokens=4100))]]
     monitor = Mock(spec=BudgetMonitor)
     case.service.budget_monitor = monitor
     pin = Mock(wraps=pin_warm_answer_dispatch)
@@ -2358,6 +2364,7 @@ async def test_keep_warm_presend_skip_has_no_usage(
     case.now += 3180
     await case.due()
     pin.assert_called_once()
+    dispatched.assert_not_awaited()
     assert not _keep_warm_usage(store)
     monitor.response_finished.assert_not_called()
     assert _keep_warm_touch(case, store) is None
@@ -2504,7 +2511,7 @@ async def test_replaced_bot_cannot_spend_or_project_warmth(idle_compaction_env: 
     case.model.capabilities = Capabilities(
         prompt_cache=EXTENDED_PROMPT_CACHE,
         prompt_cache_prewarm=True,
-        prompt_cache_credential_version=("default", ()),
+        prompt_cache_credential_version=_CREDENTIAL_VERSION,
     )
     orchestrator = _MultiAgentOrchestrator(case.paths, config=case.config)
     bot = _managed_bot(orchestrator, case)
@@ -2544,6 +2551,7 @@ async def test_replaced_bot_cannot_spend_or_project_warmth(idle_compaction_env: 
             "agent",
             _SESSION,
             case.config.models["default"],
+            model_name="default",
             runtime_paths=case.paths,
         )
         assert hint is not None
@@ -2567,7 +2575,7 @@ async def test_plugin_only_reload_fences_warm_answers(idle_compaction_env: _Envi
     case.model.capabilities = Capabilities(
         prompt_cache=EXTENDED_PROMPT_CACHE,
         prompt_cache_prewarm=True,
-        prompt_cache_credential_version=("default", ()),
+        prompt_cache_credential_version=_CREDENTIAL_VERSION,
     )
     orchestrator = _MultiAgentOrchestrator(case.paths, config=case.config)
     orchestrator.running = True
@@ -2631,6 +2639,26 @@ def test_config_publication_preserves_only_idle_tuning(
         )
     case.service.on_config_published(case.config, new, plugins_changed=False)
     assert (lookup_warm_lease(key, saved) is not None) is (change == "idle-only")
+
+
+def _change_real_turn_route(case: _Environment, change: str | None) -> None:
+    if change == "tools":
+        previous = case.config
+        defaults = previous.defaults.model_copy(update={"tools": []})
+        case.config = previous.model_copy(update={"defaults": defaults})
+        case.service.on_config_published(previous, case.config, plugins_changed=False)
+    elif change == "opt-out":
+        case.config.defaults.prompt_cache_keep_warm = PromptCacheKeepWarmConfig(enabled=False)
+    elif change == "restart":
+        _clear_fork_frames()
+    elif change == "alias":
+        set_thread_model_override(
+            case.paths,
+            thread_id=_THREAD,
+            model_name="other",
+            entity_names=["agent"],
+            config=case.config,
+        )
 
 
 @pytest.mark.asyncio
@@ -2698,23 +2726,7 @@ async def test_real_turn_keeps_its_claude_wire_prefix_for_the_next_turn(  # noqa
     saved = _stored(store)
     case.now = int(saved.updated_at)
     case.note()
-    if change == "tools":
-        previous = case.config
-        defaults = previous.defaults.model_copy(update={"tools": []})
-        case.config = previous.model_copy(update={"defaults": defaults})
-        case.service.on_config_published(previous, case.config, plugins_changed=False)
-    elif change == "opt-out":
-        case.config.defaults.prompt_cache_keep_warm = PromptCacheKeepWarmConfig(enabled=False)
-    elif change == "restart":
-        _clear_fork_frames()
-    elif change == "alias":
-        set_thread_model_override(
-            case.paths,
-            thread_id=_THREAD,
-            model_name="other",
-            entity_names=["agent"],
-            config=case.config,
-        )
+    _change_real_turn_route(case, change)
     if change is not None:
         await case.service.sync(case.config)
     case.now += 3180

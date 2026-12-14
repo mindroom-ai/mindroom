@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.llm.provider import ModelIdentity
 from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, CODEX_GPT_ALIAS, CODEX_GPT_ENDPOINT
+from mindroom.providers.credentials import prompt_cache_credential_version
 from mindroom.providers.names import ENDPOINT_VARIABLES, ROUTE_PROVIDERS, provider_route
 
 if TYPE_CHECKING:
@@ -67,6 +68,7 @@ def session_warm_key(
     session: str,
     model: ModelConfig,
     *,
+    model_name: str,
     runtime_paths: RuntimePaths,
     built_endpoint: str | None = None,
 ) -> SessionWarmKey | None:
@@ -81,6 +83,9 @@ def session_warm_key(
         or set(client_params) - {"base_url"}
     ):
         return None
+    version = prompt_cache_credential_version(model_name, model, runtime_paths)
+    if version is None:
+        return None
     endpoint = (built_endpoint if route == "anthropic" else None) or resolve_base_url(
         route,
         runtime_paths,
@@ -89,7 +94,7 @@ def session_warm_key(
     )
     if route == "anthropic":
         endpoint = (endpoint or ANTHROPIC_BASE_URL_DEFAULT).rstrip("/")
-    return state_root, entity, session, model_identity(model), endpoint
+    return state_root, entity, session, model_identity(model), endpoint, version
 
 
 __all__ = ["model_identity", "resolve_base_url", "session_warm_key"]

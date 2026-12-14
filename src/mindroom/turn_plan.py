@@ -53,7 +53,14 @@ def _context(
         source_event_ids=request.sources.logical_source_event_ids,
         now=now,
         session_key=(
-            session_warm_key(storage.session_state_root, agent, session_id, configured, runtime_paths=paths)
+            session_warm_key(
+                storage.session_state_root,
+                agent,
+                session_id,
+                configured,
+                model_name=model.model_name,
+                runtime_paths=paths,
+            )
             if configured is not None
             else None
         ),

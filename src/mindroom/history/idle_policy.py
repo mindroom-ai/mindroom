@@ -6,21 +6,25 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.history.idle_compaction import idle_compaction_window
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.model_usage import message_context_tokens
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from mindroom.budgets.pricing import PricedModel
     from mindroom.config.models import IdleCompactionConfig, ModelConfig, PromptCacheKeepWarmConfig
     from mindroom.history.warm_frames import WarmCacheLease
     from mindroom.llm.messages import Message
     from mindroom.llm.prompt_cache import PromptCachePolicy
-    from mindroom.llm.runs import AnyRunRecord
 
-__all__ = ["IdleAction", "RefreshBudget", "plan_idle_action", "refresh_budget", "supports_refresh"]
+__all__ = [
+    "IdleAction",
+    "RefreshBudget",
+    "idle_compaction_window",
+    "idle_policy_eligible",
+    "plan_idle_action",
+    "refresh_budget",
+    "supports_refresh",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,10 +69,46 @@ def refresh_budget(answer: Message, model: ModelConfig, priced: PricedModel | No
     return RefreshBudget(cached, allowance, expected)
 
 
+def idle_policy_eligible(policy: PromptCachePolicy | None, idle_seconds_override: int | None) -> bool:
+    """Allow automatic idle timing only for fixed TTLs, or an explicit opt-in for elastic caches."""
+    return policy is not None and (policy.fixed_ttl or idle_seconds_override is not None)
+
+
+def idle_compaction_window(
+    updated_at: float,
+    answer: Message,
+    *,
+    policy: PromptCachePolicy | None,
+    idle_seconds_override: int | None,
+    now: float,
+    touch: tuple[float, float] | None = None,
+) -> tuple[float, float] | None:
+    """Return the planned fire time and conservative cache expiry, if there is room for a warm attempt."""
+    if not idle_policy_eligible(policy, idle_seconds_override):
+        return None
+    assert policy is not None
+    if (activity := prompt_activity_window(answer)) is None:
+        return None
+    earliest, latest = touch or activity
+    ttl = policy.warm_ttl_seconds
+    quiet_since = max(float(updated_at), latest)
+    expires = earliest + ttl
+    lead = min(300, ttl * 0.15)
+    min_quiet = min(30, ttl * 0.2)
+    headroom = min(15, ttl * 0.1)
+    fire_at = (
+        max(updated_at, activity[1]) + idle_seconds_override
+        if idle_seconds_override is not None
+        else max(quiet_since + min_quiet, expires - lead)
+    )
+    if fire_at >= expires - headroom or now >= expires:
+        return None
+    return fire_at, expires
+
+
 def plan_idle_action(
     *,
     updated_at: float,
-    runs: Sequence[AnyRunRecord],
     answer: Message,
     lease: WarmCacheLease | None,
     policy: PromptCachePolicy | None,
@@ -86,7 +126,7 @@ def plan_idle_action(
         and (
             window := idle_compaction_window(
                 updated_at,
-                runs,
+                answer,
                 policy=policy,
                 idle_seconds_override=idle.idle_seconds,
                 now=now,

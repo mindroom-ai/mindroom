@@ -17,6 +17,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, PromptCacheKeepWarmConfig, resolve_prompt_cache_keep_warm
 from mindroom.file_locks import touch_file_version
 from mindroom.history.idle_policy import refresh_budget, supports_refresh
+from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.history.types import HistoryScope
 from mindroom.history.warm_frames import (
     _clear_fork_frames,
@@ -36,7 +37,7 @@ from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,
 )
-from mindroom.llm.provider import ModelRequest, RequestOverrides, ToolSpec, TurnCompleted, UsageReported
+from mindroom.llm.provider import ModelRequest, RequestOverrides, StreamTracker, ToolSpec, TurnCompleted, complete
 from mindroom.llm.request_identity import v2_digest
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -123,7 +124,7 @@ def test_keep_warm_requires_explicit_write_savings(read: int | None, write: int 
 
 def _session_key(paths: RuntimePaths, session: str = "thread") -> SessionWarmKey:
     model = ModelConfig(provider="anthropic", id="claude-sonnet-5-5")
-    key = session_warm_key(paths.storage_root, "agent", session, model, runtime_paths=paths)
+    key = session_warm_key(paths.storage_root, "agent", session, model, model_name="default", runtime_paths=paths)
     assert key is not None
     return key
 
@@ -143,7 +144,7 @@ def _confirm_test_refresh(
 ) -> WarmFrameKey:
     frame = warm_frame_key(key[0], HistoryScope("agent", key[1]), key[2])
     run = RunRecord(run_id="run", status=RunStatus.completed, messages=[answer])
-    remember_answer_frame(frame, run.run_id, ModelRequest(messages=()), answer, owner, ("default", ()))
+    remember_answer_frame(frame, run.run_id, ModelRequest(messages=()), answer, owner, key[-1])
     complete_warm_answer(frame, run)
     lease = lookup_warm_lease(frame, answer)
     assert lease is not None
@@ -164,11 +165,18 @@ def test_refresh_window_is_scoped_to_the_completed_answer(tmp_path: Path, warm_o
     """Matching prefix text alone does not transfer a confirmed refresh."""
     paths = test_runtime_paths(tmp_path)
     answer = _answer()
-    key = _confirm_test_refresh(warm_owner, answer, _session_key(paths), 3280, 3282)
-    assert warm_activity_window(key, answer) == (3280, 3282)
-    assert warm_activity_window(key, _answer()) == (100, 100)  # Exact prefix, different answer.
-    assert warm_activity_window((tmp_path / "other", *key[1:]), answer) == (100, 100)
-    assert warm_activity_window(key, replace(answer, meta=replace(answer.meta, cache_routing="other"))) == (100, 100)
+    hint = _session_key(paths)
+    key = _confirm_test_refresh(warm_owner, answer, hint, 3280, 3282)
+    assert warm_activity_window(key, answer, credential_version=hint[-1]) == (3280, 3282)
+    get_runtime_shared_credentials_manager(paths).save_credentials("anthropic", {"api_key": "test-rotated"})
+    assert warm_activity_window(key, answer, credential_version=_session_key(paths)[-1]) == (100, 100)
+    assert warm_activity_window(key, _answer(), credential_version=hint[-1]) == (100, 100)
+    assert warm_activity_window((tmp_path / "other", *key[1:]), answer, credential_version=hint[-1]) == (100, 100)
+    assert warm_activity_window(
+        key,
+        replace(answer, meta=replace(answer.meta, cache_routing="other")),
+        credential_version=hint[-1],
+    ) == (100, 100)
     assert answer.created_at == 100
 
 
@@ -179,7 +187,7 @@ def test_eviction_discards_both_exact_and_early_warmth(tmp_path: Path, warm_owne
     key = _confirm_test_refresh(warm_owner, answer, _session_key(paths, "0"), 3280, 3282)
     for i in range(1, 257):
         _confirm_test_refresh(warm_owner, _answer(i), _session_key(paths, str(i)), 3280, 3282)
-    assert warm_activity_window(key, answer) == (100, 100)
+    assert warm_activity_window(key, answer, credential_version=_session_key(paths)[-1]) == (100, 100)
     assert session_warm_touch(_session_key(paths, "0")) is None
     assert session_warm_touch(_session_key(paths, "256")) == 3282
 
@@ -234,10 +242,10 @@ def test_guarded_sidecar_touch_never_marks_replacement(tmp_path: Path) -> None:
     assert path.stat().st_mtime == 200
     successor = tmp_path / "successor"
     successor.write_text("next")
-    os.utime(successor, (220, 220))
+    os.utime(successor, ns=(version.st_atime_ns, version.st_mtime_ns))
     successor.replace(path)
     touch_file_version(path, version, now=230)
-    assert path.stat().st_mtime == 220
+    assert path.stat().st_mtime_ns == version.st_mtime_ns
     assert path.read_text() == "next"
 
 
@@ -398,13 +406,12 @@ async def test_openrouter_prewarm_parses_nonstreaming_completion(
     )
     with capture_logs() as logs:
         if finish_reason != "length":
-            reports = []
+            tracker = StreamTracker(provider.identity)
             with pytest.raises(ProviderError, match="finish_reason=error"):
-                async for event in provider.stream(prewarm):
-                    reports.append(event)
-            (report,) = reports
-            assert isinstance(report, UsageReported)
-            assert report.usage.tokens.cache_read_tokens == 60_000
+                await complete(provider, prewarm, tracker=tracker)
+            usage = tracker.reported.received
+            assert usage is not None
+            assert usage.tokens.cache_read_tokens == 60_000
         else:
             events = [event async for event in provider.stream(prewarm)]
             assert isinstance(completed := events[-1], TurnCompleted)
@@ -491,7 +498,9 @@ def test_session_warmth_cannot_cross_model_or_private_requester(
             session_id="thread",
         )
         storage = resolve_agent_storage("agent", config, paths, identity)
-        return session_warm_key(storage.session_state_root, "agent", "thread", models[model], runtime_paths=paths)
+        return session_warm_key(
+            storage.session_state_root, "agent", "thread", models[model], model_name=model, runtime_paths=paths,
+        )
 
     alice = key("@alice:example.org", "default")
     hint = alice
@@ -514,6 +523,10 @@ def test_session_warmth_cannot_cross_model_or_private_requester(
     assert idle(key("@alice:example.org", "gateway")) == 99
     assert model_identity(models["default"]) == model_identity(models["messages_gateway"])
     assert idle(key("@alice:example.org", "messages_gateway")) == 99
+    models["other"] = models["default"].model_copy()
+    assert idle(key("@alice:example.org", "other")) == 99
+    get_runtime_shared_credentials_manager(paths).save_credentials("ANTHROPIC_API_KEY", {"api_key": "test-rotated"})
+    assert idle(key("@alice:example.org", "default")) == 99
     models["default"].api_key = "test-account-b"
     assert key("@alice:example.org", "default") is None
     models["default"].api_key = None
@@ -527,7 +540,7 @@ def test_session_warmth_survives_nondestination_model_reload(tmp_path: Path, war
     model = ModelConfig(provider="anthropic", id="claude-sonnet-5-5")
 
     def key(config: ModelConfig) -> SessionWarmKey | None:
-        return session_warm_key(paths.storage_root, "agent", "thread", config, runtime_paths=paths)
+        return session_warm_key(paths.storage_root, "agent", "thread", config, model_name="default", runtime_paths=paths)
 
     hint = key(model)
     assert hint is not None
@@ -622,15 +635,16 @@ def test_session_warmth_tracks_the_endpoint_file(
     model = ModelConfig(provider="anthropic", id="claude-sonnet-5-5", extra_kwargs=extra if override else None)
 
     endpoint_file.write_text(ANTHROPIC_BASE_URL_DEFAULT + "\n", encoding="utf-8")
-    original = session_warm_key(paths.storage_root, "agent", "thread", model, runtime_paths=paths)
+    original = session_warm_key(paths.storage_root, "agent", "thread", model, model_name="default", runtime_paths=paths)
     endpoint_file.write_text(ANTHROPIC_OPENROUTER_BASE_URL + "\n", encoding="utf-8")
-    current = session_warm_key(paths.storage_root, "agent", "thread", model, runtime_paths=paths)
+    current = session_warm_key(paths.storage_root, "agent", "thread", model, model_name="default", runtime_paths=paths)
     # A ping using the previously built adapter must still record against the old endpoint.
     built = session_warm_key(
         paths.storage_root,
         "agent",
         "thread",
         model,
+        model_name="default",
         runtime_paths=paths,
         built_endpoint=ANTHROPIC_BASE_URL_DEFAULT,
     )
