@@ -60,6 +60,7 @@ from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
+from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import (
     DispatchHandle,
     NodeRequest,
@@ -491,6 +492,8 @@ async def test_unavailable_bare_tool_is_a_failed_receipt_not_a_gateway_error(sta
         assert receipt["state"] == "failed"
         assert receipt["error"] == {"kind": "failed", "message": "Tool is unavailable"}
         assert (await client.get(f"nodes/{receipt['id']}")).json() == receipt
+        [row] = graph_rows(stack.store.nodes(stack.run_id), {}, (), ()).nodes
+        assert row["label"] == "stamp_parcel"
         malformed = body | {"key": "@1", "args": {"function": "stamp_parcel", "arguments": []}}
         assert (await client.post("nodes", json=malformed)).status_code == 422
         stack.access = "pending"

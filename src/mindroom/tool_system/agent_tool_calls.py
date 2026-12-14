@@ -411,11 +411,10 @@ class PreparedAgentToolCatalog:
         self._check_open()
         return tuple(key for key in self._bindings if key.toolkit == toolkit)
 
-    def deferred_function_names(self, toolkit: str) -> frozenset[str] | None:
-        """Return published deferred names (possibly empty), or None if the toolkit is not deferred."""
+    def has_deferred_toolkit(self, toolkit: str) -> bool:
+        """Check whether this namespace can still be materialized."""
         self._check_open()
-        item = self._deferred.get(toolkit)
-        return None if item is None else item.functions
+        return toolkit in self._deferred
 
     def _lookup_binding(self, key: ToolKey | str) -> PreparedAgentToolBinding:
         if isinstance(key, str):

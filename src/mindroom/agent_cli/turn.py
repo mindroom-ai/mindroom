@@ -1118,17 +1118,20 @@ class LiveTurnTools(TurnToolBridge):
     async def _describe_unqualified(self, operation: ToolDescribeOperation, toolkit: str) -> dict[str, object]:
         self._check_dispatch()
         keys = self.catalog.prepared_keys(toolkit)
-        deferred_names = self.catalog.deferred_function_names(toolkit)
-        if (operation.require_single or (not keys and deferred_names is None)) and (
+        deferred = self.catalog.has_deferred_toolkit(toolkit)
+        if (operation.require_single or not (keys or deferred)) and (
             key := self.catalog.exact_key(operation.toolkit)
         ) is not None:
-            # Preserve the old singleton shorthand, but never let it select a different call.
-            if (len(keys) == 1 and key != keys[0]) or (
-                deferred_names is not None and len(deferred_names) <= 1 and key.toolkit != toolkit
-            ):
-                msg = "Tool is unavailable"
-                raise CliOperationError(msg)
             try:
+                if (keys and key not in keys) or (deferred and key.toolkit != toolkit):
+                    # Only the named toolkit can compete with the exact name as a singleton shorthand.
+                    try:
+                        await self._describe_toolkit(toolkit, require_single=True)
+                    except AmbiguousToolkitError as exc:
+                        if any(local.function == key.function for local in exc.keys):
+                            raise PermissionError from exc
+                    else:
+                        raise PermissionError
                 return await self._describe_function(key)
             except (CliOperationError, _StaleAttemptError):
                 raise

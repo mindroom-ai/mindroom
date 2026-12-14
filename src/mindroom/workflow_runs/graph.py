@@ -160,7 +160,8 @@ def node_label(kind: str, args: Mapping[str, object], name: object = None) -> st
         text = name or args.get("prompt") or (args.get("message") if kind == "turn" else None) or args.get("question")
     if not text:
         if kind == "tool":
-            text = f"{args.get('toolkit')}.{args.get('function')}"
+            toolkit, function = args.get("toolkit"), args.get("function")
+            text = f"{toolkit}.{function}" if toolkit else function
         elif kind == "send" and args.get("to"):
             text = f"send -> {args.get('to')}"
         elif kind == "state" and args.get("op"):

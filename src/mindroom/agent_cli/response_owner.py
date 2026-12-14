@@ -110,7 +110,7 @@ def _build_cli_authorizer(
 
         def check_authority(target: ToolKey | str) -> None:
             # An unknown bare toolkit cannot build anything; only deferred materialization needs the broad check.
-            if isinstance(target, str) and current.deferred_function_names(target) is None:
+            if isinstance(target, str) and not current.has_deferred_toolkit(target):
                 return
             try:
                 check_prepared_catalog_authority(current, key=target)
@@ -123,10 +123,14 @@ def _build_cli_authorizer(
         check_authority(key)
         binding = None if isinstance(key, str) else bindings.get((id(current), key))
         if binding is None:
+            deferred_shorthand = isinstance(key, str) and current.has_deferred_toolkit(key)
             try:
                 binding = await current.bind(key, check_current=lambda: check_authority(key))
             except UnknownToolkitError as exc:
-                if suggestion := await _toolkit_suggestion(current, exc.toolkit, expected_target):
+                # An empty materialization isn't a typo; don't look at other owners to resolve it.
+                if not deferred_shorthand and (
+                    suggestion := await _toolkit_suggestion(current, exc.toolkit, expected_target)
+                ):
                     raise UnknownToolkitError(exc.toolkit, suggestion=suggestion) from None
                 raise
             bindings[(id(current), binding.key)] = binding
