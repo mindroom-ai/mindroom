@@ -60,6 +60,7 @@ from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.context_bound_streams import closing_async_stream
+from mindroom.tool_system.events import strip_visible_tool_markers
 from mindroom.tool_system.runtime_context import current_plugins
 from mindroom.turn_model import ModelScope, resolve_team_turn_models
 from mindroom.usage.turn_storage import prior_approval_provider_calls
@@ -250,7 +251,8 @@ def continued_team_pause(
     presentation: TeamStreamPresentation,
     paused: PausedAttempt,
     *,
-    hide_no_report_lines: bool,
+    quiet: bool,
+    allow_standalone_no_report: bool = False,
 ) -> PausedAttempt:
     """Render the pending calls into their slots and freeze the document the pause shows.
 
@@ -268,9 +270,9 @@ def continued_team_pause(
             member_id = presentation.resolve_member_id(member_id, requirement.member_display_name)
         presentation.start_tool(requirement.tool_execution.call, member_id=member_id)
     shown = presentation
-    if hide_no_report_lines:
+    if quiet or allow_standalone_no_report:
         shown = replace(presentation)
-        _strip_no_report_lines(shown)
+        _strip_no_report_lines(shown, quiet=quiet)
     return replace(
         paused,
         response_text=shown.render_body(finished=False),
@@ -302,16 +304,21 @@ def settle_team_no_report(
         for run in member_runs
     ):
         return answer
-    _strip_no_report_lines(presentation)
+    _strip_no_report_lines(presentation, quiet=quiet)
     return None
 
 
-def _strip_no_report_lines(presentation: TeamStreamPresentation) -> None:
-    """Remove the no-report lines from each slot of ``presentation``, replacing its slot texts rather than editing them."""
-    presentation.consensus = without_no_report_lines(presentation.consensus)
-    presentation.per_member = {
-        member_id: without_no_report_lines(text) for member_id, text in presentation.per_member.items()
-    }
+def _strip_no_report_lines(presentation: TeamStreamPresentation, *, quiet: bool) -> None:
+    """Replace slot texts, preserving substantive visible slots verbatim."""
+
+    def filter_slot(text: str) -> str:
+        if quiet:
+            return without_no_report_lines(text)
+        answer = strip_visible_tool_markers(text) if presentation.show_tool_calls else text
+        return without_no_report_lines(text) if is_standalone_no_reply(answer) else text
+
+    presentation.consensus = filter_slot(presentation.consensus)
+    presentation.per_member = {member_id: filter_slot(text) for member_id, text in presentation.per_member.items()}
 
 
 async def _build_paused_members(team: TeamSpec, paused: TeamRunRecord) -> None:
@@ -585,7 +592,12 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         attempt.reconcile_handovers(continued, skip_run_ids=pre_pause_finished_ids)
         paused = paused_attempt_from_response(continued, toolkit_owners=built.spec.tool_owners())
         if paused is not None:
-            return continued_team_pause(presentation, paused, hide_no_report_lines=quiet or allow_standalone_no_report)
+            return continued_team_pause(
+                presentation,
+                paused,
+                quiet=quiet,
+                allow_standalone_no_report=allow_standalone_no_report,
+            )
         if continued.status is not RunStatus.completed:
             # Paused on a call no approval asks about and no delegation answers, as the agent resume fails on it.
             raise pause_without_approval_error(continued, entity_label="team")

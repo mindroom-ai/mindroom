@@ -1624,14 +1624,17 @@ async def test_visible_automation_no_reply_completes_its_approval_in_place(
     assert {reply.event_id, _SOURCE}.isdisjoint(call.args[1] for call in turn.bot.client.room_redact.await_args_list)
 
 
+_CHECKER_OUTPUT = "```text\nCheck output:\nNO_REPLY\n```"
+
+
 @pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("approval", [False, True], ids=["whole", "approved"])
 @pytest.mark.parametrize(
     ("leader_answer", "writer_answer", "checker_answer", "report"),
     [
         pytest.param("  no_REpLy  ", "NO_REPLY", "NO_REPLY", None, id="no-report"),
-        pytest.param("NO_REPLY", "Disk full.\n\nNO_REPLY", "NO_REPLY", "Disk full.", id="writer-report"),
-        pytest.param("NO_REPLY", "NO_REPLY", "Disk full.", "Disk full.", id="checker-report"),
+        pytest.param("NO_REPLY", "Disk full.\n\nNO_REPLY", "NO_REPLY", "Disk full.\n\nNO_REPLY", id="writer-report"),
+        pytest.param("NO_REPLY", "NO_REPLY", _CHECKER_OUTPUT, _CHECKER_OUTPUT, id="checker-report"),
         pytest.param("NO_REPLY", None, "NO_REPLY", "No team response generated.", id="failed-member"),
         pytest.param("All clear.\n\nNO_REPLY", "NO_REPLY", "NO_REPLY", "All clear.", id="leader-report"),
     ],
@@ -1660,7 +1663,7 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
         monkeypatch,
         streaming=True,
         seed_source=False,
-        show_tool_calls=False,
+        show_tool_calls=checker_answer == _CHECKER_OUTPUT,
         team=True,
         scripts={
             "default": [
@@ -1700,11 +1703,13 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
     if approval:
         assert turn.homeserver.statuses == ["pending", "completed"]
         waiting, final = turn.homeserver.bodies
+        if checker_answer == _CHECKER_OUTPUT:
+            assert _CHECKER_OUTPUT in waiting
+        assert "NO_REPLY" not in waiting.replace(_CHECKER_OUTPUT, "")
         if report is None:
             assert final == "Done."
         else:
             assert final.count(report) == 1
-        assert "NO_REPLY" not in waiting
         reply = await turn.reply()
         assert turn.homeserver.writes[-1]["m.relates_to"]["event_id"] == reply.event_id
         assert reply.state is rl.ReplyState.COMPLETED
@@ -1719,7 +1724,7 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
         assert report in final
         assert not turn.homeserver.audits
     if leader_answer.strip().upper() == "NO_REPLY":
-        assert all("NO_REPLY" not in body.upper() for body in turn.homeserver.bodies)
+        assert all("NO_REPLY" not in body.replace(report or "", "").upper() for body in turn.homeserver.bodies)
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "lost-ack", "shutdown", "replaced-device"])

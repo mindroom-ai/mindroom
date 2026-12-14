@@ -945,7 +945,8 @@ class _TeamTurn:
             continued_team_pause(
                 attempt.presentation,
                 paused,
-                hide_no_report_lines=self.ctx.allow_no_report_response or self.spec.allow_standalone_no_report,
+                quiet=self.ctx.allow_no_report_response,
+                allow_standalone_no_report=self.spec.allow_standalone_no_report,
             ),
             runtime_model_name=attempt.runtime_model_name,
             team_member_model_names=tuple(sorted(attempt.members.model_names.items())),

@@ -406,7 +406,7 @@ def test_a_pause_on_a_call_of_a_member_the_document_has_no_slot_for_is_refused()
     presentation = TeamStreamPresentation.new(["first"], ["First"], show_tool_calls=True)
 
     with pytest.raises(RuntimeError, match="no frozen member slot for 'Stranger'"):
-        continued_team_pause(presentation, _paused_on_inspect("stranger", "Stranger"), hide_no_report_lines=False)
+        continued_team_pause(presentation, _paused_on_inspect("stranger", "Stranger"), quiet=False)
 
 
 @pytest.mark.parametrize(
@@ -431,7 +431,7 @@ def test_only_a_quiet_turn_s_waiting_document_drops_the_no_report_line_its_froze
     presentation = TeamStreamPresentation.new(["checker"], ["Checker"], show_tool_calls=show_tool_calls)
     presentation.append_member("checker", "NO_REPLY")
 
-    shown = continued_team_pause(presentation, _paused_on_inspect("checker", "Checker"), hide_no_report_lines=quiet)
+    shown = continued_team_pause(presentation, _paused_on_inspect("checker", "Checker"), quiet=quiet)
 
     assert shown.response_text == ("" if waiting is None else f"{format_team_header(['Checker'])}{waiting}")
     assert presentation.per_member["checker"].startswith("NO_REPLY")
