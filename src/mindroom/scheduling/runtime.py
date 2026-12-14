@@ -23,7 +23,7 @@ from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.mentions import parse_mentions_in_text
-from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPES
 from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import equivalent_requester_ids
@@ -37,6 +37,7 @@ from mindroom.scheduling.recurring_schedule import (
     complete_recurring_occurrence,
     plan_recurring_occurrence,
 )
+from mindroom.scheduling.slots import schedule_address
 from mindroom.scheduling.tasks import (
     SCHEDULE_CANCELLED_REASON,
     get_scheduled_task,
@@ -161,7 +162,7 @@ class ScheduledTaskRuntime:
         response = await read_filtered_room_state(
             client,
             room_id,
-            ("m.room.create", "m.room.member", "m.room.power_levels", "m.room.encryption", SCHEDULED_TASK_EVENT_TYPE),
+            ("m.room.create", "m.room.member", "m.room.power_levels", "m.room.encryption", *SCHEDULED_TASK_EVENT_TYPES),
         )
         if not isinstance(response, nio.RoomGetStateResponse):
             logger.warning("scheduled_task_room_state_unread", room_id=room_id, error=str(response))
@@ -178,7 +179,8 @@ class ScheduledTaskRuntime:
         for task in tasks:
             # Every task read from a room has an owner; one whose stored owner is no Matrix ID fails as ownerless.
             owner_id: str | None = task.owner_id or ""
-            legacy = owner_id == router_id
+            event_type, _ = schedule_address(task.task_id)
+            legacy = event_type == SCHEDULED_TASK_EVENT_TYPE and owner_id == router_id
             if legacy:
                 # LEGACY_COMPAT: Scheduled tasks the router owned.
                 # Legacy format: Scheduled-task state whose "owner" is the router's Matrix ID, or that has no owner
@@ -204,7 +206,7 @@ class ScheduledTaskRuntime:
                     continue
             owner = registry.current_entity_name_for_user_id(owner_id)
             if owner is None:
-                if not room.power_levels.can_user_send_state(client.user_id, SCHEDULED_TASK_EVENT_TYPE):
+                if not room.power_levels.can_user_send_state(client.user_id, event_type):
                     logger.warning(
                         "scheduled_task_of_removed_owner_skipped",
                         room_id=room_id,
@@ -550,20 +552,17 @@ class _TaskRunner:
         """Persist a one-time task's final status; a write that fails is retried for a few minutes.
 
         The write fails while the task's owner, or the room's steward it goes through, restarts.
-        Its slot is absent until the replacement finished its first sync, so only time bounds the retry.
-        The write holds the task's state lock, so an edit still writing cannot land after it and revive the task.
-        An edit or cancellation saved between two attempts wins: the retry writes nothing, and an edited task gets
-        this runner's slot for a new runner.
+        Every attempt checks the pending generation and revision under the state lock. A cancellation or reuse wins;
+        an edit wins too and gets a new runner for the same logical task.
         """
         paths = self.runtime.runtime_paths
         loop = asyncio.get_running_loop()
         give_up_at = loop.time() + _STATUS_WRITE_RETRY_SECONDS
-        retrying = False
         while True:
             async with self._operation() as (_bot, client):
                 try:
                     async with scheduled_task_state_lock(client, self.room_id, self.task_id):
-                        if retrying and task != (
+                        if task != (
                             stored := await _get_pending_task_record(client, task.room_id, task.task_id, paths)
                         ):
                             self.runtime._runner_finished(self.task_id)
@@ -587,7 +586,6 @@ class _TaskRunner:
                     )
                 else:
                     return
-            retrying = True
             await asyncio.sleep(_OWNER_POLL_INTERVAL_SECONDS)
 
     async def run_cron(self, workflow: ScheduledWorkflow) -> None:

@@ -8698,6 +8698,7 @@ depends_on = [
     "mindroom.tool_system.events",
 ]
 visibility = [
+    "mindroom.scheduling.tasks",
     "mindroom.custom_tools.poll_snapshot",
     "mindroom.response_payload_preparation",
     "mindroom.api.openai_request_parsing",
@@ -10028,8 +10029,14 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.scheduling.slots"
+depends_on = ["mindroom.matrix_content_keys"]
+
+[[modules]]
 path = "mindroom.scheduling.tasks"
 depends_on = [
+    "mindroom.scheduling.slots",
+    "mindroom.matrix.client_visible_messages",
     "mindroom.config.models",
     "mindroom.matrix_content_keys",
     "mindroom.entity_resolution",
@@ -10052,6 +10059,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.scheduling.runtime"
 depends_on = [
+    "mindroom.scheduling.slots",
     "mindroom.approval.manager",
     "mindroom.matrix_content_keys",
     "mindroom.entity_resolution",
