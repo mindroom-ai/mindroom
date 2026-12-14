@@ -57,6 +57,7 @@ from .policy import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 
+    from mindroom.message_target import ResponseLifecycleKey
     from mindroom.turn_store import TurnClaim
     from mindroom.turns.facts import RunIdentity
 
@@ -245,6 +246,7 @@ class CoalescingGate:
         wait_for_thread_response_idle: Callable[[str, str | None], Awaitable[None]] | None = None,
         room_scope_is_single_conversation: Callable[[str], bool] | None = None,
         active_thread_ids_for_room: Callable[[str], Collection[str | None]] | None = None,
+        is_preparing_replay: Callable[[ResponseLifecycleKey], bool] | None = None,
         timestamp_formatter: TimestampFormatter | None = None,
         on_dispatch_failure: Callable[[str, tuple[str, ...]], None] | None = None,
         on_undelivered_source: Callable[[str, str], None] | None = None,
@@ -263,6 +265,7 @@ class CoalescingGate:
         self._wait_for_thread_response_idle = wait_for_thread_response_idle
         self._room_scope_is_single_conversation = room_scope_is_single_conversation
         self._active_thread_ids_for_room = active_thread_ids_for_room
+        self._is_preparing_replay = is_preparing_replay
         self._timestamp_formatter = timestamp_formatter
         self._on_dispatch_failure = on_dispatch_failure
         self._on_undelivered_source = on_undelivered_source
@@ -948,9 +951,23 @@ class CoalescingGate:
         marker = submission_marker(pending_event)
         if marker is not None and self._has_queued_submission(key, event.sender, marker.submission_id):
             return key
+        target = pending_event.replay_target
+        if target is not None and pending_event.claim is not None and pending_event.claim.prepares_replay(target):
+            return key
+        active_response = self._conversation_is_busy(key)
+        # Leave the owner's existing batch intact while it is still collecting a prompt or caption.
+        preparing = (
+            target is not None
+            and self._is_preparing_replay is not None
+            and self._is_preparing_replay(target)
+            and not any(
+                queued.claim is not None and queued.claim.prepares_replay(target)
+                for queued in self._queued_pending_events(key)
+            )
+        )
         follow_up_key = active_follow_up_coalescing_key(key.room_id, key.thread_id)
         # An idle notification wakes the follow-up drain, but it may not have claimed its queue yet.
-        if not self._conversation_is_busy(key) and (
+        if not (active_response or preparing) and (
             marker is None or not self._has_queued_submission(follow_up_key, event.sender, marker.submission_id)
         ):
             return key
@@ -964,7 +981,7 @@ class CoalescingGate:
             # wait for the response. An upload still waits, since a caption that mentions this agent may follow, and so
             # does a message from a sender already waiting here, such as the next segment of a split reply.
             return key
-        if not source_kind_bypasses_coalescing(pending_event.facts.source_kind):
+        if active_response and not source_kind_bypasses_coalescing(pending_event.facts.source_kind):
             pending_event.event = replace(pending_event.event, active_follow_up=True)
         return follow_up_key
 

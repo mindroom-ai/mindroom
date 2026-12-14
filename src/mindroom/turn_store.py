@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.models import ResponseRecoveryState
     from mindroom.history.types import HistoryScope
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-    from mindroom.message_target import MessageTarget
+    from mindroom.message_target import MessageTarget, ResponseLifecycleKey
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeSupport
     from mindroom.turn_policy import ResponseAction
@@ -89,9 +89,21 @@ class TurnClaim:
     source_event_ids: frozenset[str]
     discovery_event_ids: frozenset[str]
     _registry: _ClaimRegistry = field(repr=False)
+    replay_preparations: list[tuple[ResponseLifecycleKey, Callable[[], None]]] = field(default_factory=list, repr=False)
+
+    def prepares_replay(self, key: ResponseLifecycleKey) -> bool:
+        """Return whether waiting on this conversation's preparation would put the claim behind itself."""
+        return any(target == key for target, _ in self.replay_preparations)
+
+    def finish_replay_preparation(self) -> None:
+        """Give up any hold, at lifecycle handoff or release of the claim."""
+        preparations, self.replay_preparations = self.replay_preparations, []
+        for _, finish in preparations:
+            finish()
 
     def release(self) -> None:
         """Give the claimed events up; a released or replaced handle does nothing."""
+        self.finish_replay_preparation()
         self._registry.release(self)
 
 
@@ -163,6 +175,9 @@ class _ClaimRegistry:
         """Publish one new live claim, retiring the claims it replaces and moving their deferred sources onto it."""
         claim = TurnClaim(source_event_ids, discovery_event_ids, self)
         self._live[claim] = [deferred for replaced in replacing for deferred in self._live.pop(replaced, ())]
+        for replaced in replacing:
+            claim.replay_preparations.extend(replaced.replay_preparations)
+            replaced.replay_preparations.clear()
         return claim
 
     def release(self, claim: TurnClaim) -> None:

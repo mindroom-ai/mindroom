@@ -840,6 +840,7 @@ class AgentBot:
             wait_for_thread_response_idle=lifecycle.wait_for_thread_idle,
             room_scope_is_single_conversation=self._conversation_resolver.room_is_one_conversation,
             active_thread_ids_for_room=lifecycle.active_thread_ids_for_room,
+            is_preparing_replay=lifecycle.is_preparing_replay,
             timestamp_formatter=format_local_timestamp,
             on_dispatch_failure=self._journal_dispatcher.retry_turn_sources,
             on_undelivered_source=self._journal_dispatcher.retry_turn_source,
@@ -1946,7 +1947,9 @@ class AgentBot:
         """
         conversations = self._response_runner.lifecycle_coordinator
         # The sources of the replies an older instance left to continue: their replays are no news.
-        conversations.continued_sources = await self._reply_runtime.start()
+        continued = await self._reply_runtime.start()
+        conversations.continued_sources = continued.sources
+        conversations.interrupted_targets = continued.interrupted_targets
         conversations.follow_approval_holds(
             self._journal_store.approval_signals,
             self._journal_principal_id,

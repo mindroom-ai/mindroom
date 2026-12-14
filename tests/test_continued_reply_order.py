@@ -1,0 +1,315 @@
+"""Restart replay through the journal worker, gate and real reply lifecycle."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
+
+import nio
+import pytest
+
+from mindroom import reply_lifecycle as rl
+from mindroom.config.agent import RoomConfig
+from mindroom.constants import MID_TURN_MODE_KEY
+from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.hooks.context import ResponseDraft
+from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.media import is_matrix_media_dispatch_event
+from mindroom.message_target import MessageTarget
+from mindroom.response_lifecycle import ResponseHookService
+from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE
+from mindroom.response_runner import ResponseRunner
+from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
+from mindroom.session_ids import create_session_id
+from mindroom.tool_jobs.control import current_pending_human_messages
+from tests.bot_helpers import _matrix_room, unique_room_send_responses
+from tests.response_runner_helpers import _noop_typing
+from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.turn_mocks import patch_response_runner_module
+from tests.test_live_message_coalescing import _image_event, _make_bot, _text_event, _wait_for
+from tests.test_reply_records_turns import _sent_bodies
+from tests.threading_helpers import seed_hydrated_conversation
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+    from pathlib import Path
+    from typing import Literal
+
+    from mindroom.bot import AgentBot
+    from mindroom.coalescing.batch import PreparedTurn
+    from mindroom.delivery_gateway import ResponseIdentity
+    from mindroom.response_turn import ResponseTurnContext
+    from mindroom.turn_policy import PreparedDispatch
+
+_ROOM = "!room:localhost"
+_USER = "@user:localhost"
+_BOT = "@mindroom_test_agent:localhost"
+_ROOT = "$root"
+_NEXT = "$next"
+_OTHER = "$other"
+_AT = 1_700_000_000_000
+_PARTIAL = "Here is the first finding."
+
+
+@asynccontextmanager
+async def _bot(path: Path, prefix: str, *, mode: Literal["thread", "room"] = "thread") -> AsyncIterator[AgentBot]:
+    bot = _make_bot(path, debounce_ms=0 if mode == "thread" else 500)
+    bot.config.agents[bot.agent_name].thread_mode = mode
+    bot.client.rooms = {_ROOM: _matrix_room(_ROOM, _BOT, user_ids=(_USER, _BOT))}
+    unique_room_send_responses(bot.client, prefix=prefix)
+    bot.client.download = AsyncMock(
+        return_value=nio.DownloadResponse(b"\xff\xd8\xff" + b"\0" * 32, "image/jpeg", "photo.jpg"),
+    )
+    streaming = bot.config.defaults.streaming
+    streaming.update_interval = streaming.min_update_interval = streaming.max_idle = 0.0
+    journal = bot.orchestrator._open_journal
+    assert journal is not None
+    try:
+        await bot._take_over_replies()
+        yield bot
+    finally:
+        try:
+            await bot.stop(shutdown_intent=SYNC_RESTART_SHUTDOWN)
+        finally:
+            await journal.close()
+
+
+def _start_replay(bot: AgentBot) -> None:
+    bot._journal_dispatcher.start()
+    bot._journal_dispatcher.release_turn_replay()
+
+
+async def _admit(bot: AgentBot, *events: nio.Event, actionable: bool = True) -> None:
+    event_class = EventClass.ACTIONABLE if actionable else EventClass.CONTEXT_ONLY
+    for event in events:
+        kind = EventKind.MEDIA if is_matrix_media_dispatch_event(event) else EventKind.MESSAGE
+        await bot.journal_principal().admit(
+            _inbound_event(_ROOM, event, kind, event_class),
+            _projected_event(_ROOM, event, kind, self_sender=_BOT),
+        )
+    bot._journal_dispatcher.wake()
+
+
+async def _settled(bot: AgentBot, *source_ids: str) -> None:
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        for source_id in source_ids:
+            while await bot.journal_principal().is_pending(source_id):  # noqa: ASYNC110 - Poll durable settlement.
+                await asyncio.sleep(0.01)
+
+
+async def _interrupt(path: Path, event: nio.Event, *, visible: bool = True) -> rl.Reply:
+    async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
+        assert ctx.reply_to_event_id == event.event_id
+        yield _PARTIAL
+        await asyncio.Event().wait()
+
+    with patch_response_runner_module(
+        stream_agent_response=stream,
+        should_use_streaming=AsyncMock(return_value=visible),
+        typing_indicator=_noop_typing,
+    ):
+        async with _bot(path, "$before-") as bot:
+            if event.event_id != _ROOT:
+                await _admit(bot, _text_event(event_id=_ROOT, body="Inventory", server_timestamp=_AT), actionable=False)
+            await seed_hydrated_conversation(bot, room_id=_ROOM, thread_id=_ROOT)
+            _start_replay(bot)
+            await _admit(bot, event)
+            store = bot.journal_principal()
+            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                while True:
+                    reply = await store.replies.for_sources((event.event_id,))
+                    if (
+                        reply is not None
+                        and reply.current_span_id is not None
+                        and (not visible or (reply.event_id is not None and _PARTIAL in _sent_bodies(bot)))
+                    ):
+                        break
+                    await asyncio.sleep(0.01)
+            assert await store.is_pending(event.event_id)
+    return reply
+
+
+@asynccontextmanager
+async def _pause_preparation(bot: AgentBot, monkeypatch: pytest.MonkeyPatch, source_id: str) -> AsyncIterator[None]:
+    preparing, resume = asyncio.Event(), asyncio.Event()
+    prepare = bot._turn_dispatcher._prepare_dispatch
+
+    async def delay(turn: PreparedTurn) -> PreparedDispatch | None:
+        if turn.event.event_id == source_id:
+            preparing.set()
+            await resume.wait()
+        return await prepare(turn)
+
+    monkeypatch.setattr(bot._turn_dispatcher, "_prepare_dispatch", delay)
+    _start_replay(bot)
+    try:
+        await asyncio.wait_for(preparing.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        yield
+    finally:
+        resume.set()
+
+
+def _follow_up(mode: str) -> nio.RoomMessageText:
+    event = _text_event(
+        event_id=_NEXT,
+        body="Where is the loading dock?",
+        server_timestamp=_AT + 60_000,
+        thread_id=_ROOT,
+    )
+    event.source["content"][MID_TURN_MODE_KEY] = mode
+    return event
+
+
+async def _assert_idle(bot: AgentBot, thread_id: str | None, *source_ids: str) -> None:
+    assert (await bot._coalescing_gate.drain_all()).completed
+    assert await bot._response_runner.inbox.drain_inbox_responses()
+    assert not bot.is_conversation_busy(_ROOM, thread_id)
+    assert not any(bot._turn_store.has_live_turn_claim(source_id) for source_id in source_ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("older", [_ROOT, "$interrupted"], ids=["root-overtake", "pending-thread-prompt"])
+async def test_interrupted_reply_completes_in_place_before_queued_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    older: str,
+) -> None:
+    """An unrelated root can answer while interrupted work prepares in the same room."""
+    source = _text_event(
+        event_id=older,
+        body="Count the crates",
+        server_timestamp=_AT + 1,
+        thread_id=None if older == _ROOT else _ROOT,
+    )
+    shown = await _interrupt(tmp_path, source)
+    order: list[str | None] = []
+
+    async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
+        if ctx.thread_id == _ROOT:
+            order.append(ctx.reply_to_event_id)
+        yield "An answer."
+
+    with patch_response_runner_module(stream_agent_response=stream, typing_indicator=_noop_typing):
+        async with _bot(tmp_path, "$after-") as bot:
+            store = bot.journal_principal()
+            async with _pause_preparation(bot, monkeypatch, older):
+                await _admit(
+                    bot,
+                    _follow_up("queue"),
+                    _text_event(event_id=_OTHER, body="When is lunch?", server_timestamp=_AT + 120_000),
+                )
+                await _settled(bot, _OTHER)
+                other = await store.replies.for_sources((_OTHER,))
+                assert other is not None
+                assert other.state is rl.ReplyState.COMPLETED
+                if older == _ROOT:
+                    lifecycle = bot._response_runner.lifecycle_coordinator
+                    target = MessageTarget.resolve(_ROOM, _ROOT, _NEXT)
+                    await _wait_for(lambda: _NEXT in order or lifecycle.has_waiting_messages_from(target, _USER))
+            await _settled(bot, older, _NEXT)
+            recovered = await store.replies.load(shown.reply_id)
+            assert recovered is not None
+            assert recovered.state is rl.ReplyState.COMPLETED
+            assert recovered.event_id == shown.event_id
+            assert order == [older, _NEXT]
+            assert await bot._turn_store.is_handled(_ROOM, _NEXT)
+            await _assert_idle(bot, _ROOT, older, _NEXT, _OTHER)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("addressed", "mode"),
+    [(False, "queue"), (True, "queue"), (True, "steer")],
+    ids=["refused-queue", "accepted-queue", "accepted-steer"],
+)
+async def test_only_a_real_replay_grants_mentions_follow_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    *,
+    addressed: bool,
+) -> None:
+    """A preparation hold is not a mention; a started reply counts even without visible output."""
+    monkeypatch.setattr(ResponseRunner, "_send_placeholder", AsyncMock(return_value=None))
+    source = _text_event(event_id=_ROOT, body="Count the crates", server_timestamp=_AT)
+    if addressed:
+        source.source["content"]["m.mentions"] = {"user_ids": [_BOT]}
+    shown = await _interrupt(tmp_path, source, visible=False)
+    order: list[str | None] = []
+
+    async def before_response(
+        _hooks: ResponseHookService,
+        *,
+        identity: ResponseIdentity,
+        response_text: str,
+        **_kwargs: object,
+    ) -> ResponseDraft:
+        return ResponseDraft(
+            response_text,
+            identity.response_kind,
+            None,
+            None,
+            identity.response_envelope,
+            suppress=identity.response_envelope.source_event_id == _ROOT,
+        )
+
+    async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
+        order.append(ctx.reply_to_event_id)
+        if mode == "steer":
+            if ctx.reply_to_event_id == _ROOT:
+                waiting = current_pending_human_messages()
+                assert waiting is not None
+                await asyncio.wait_for(waiting.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+                return
+            assert _STEER_CONTINUATION_LINE in str(ctx.model_prompt)
+        yield "An answer."
+
+    monkeypatch.setattr(ResponseHookService, "apply_before_response", before_response)
+    with patch_response_runner_module(
+        stream_agent_response=stream,
+        should_use_streaming=AsyncMock(return_value=False),
+        typing_indicator=_noop_typing,
+    ):
+        async with _bot(tmp_path, "$after-") as bot:
+            bot.config.rooms[_ROOM] = RoomConfig(reply_mode="mentions")
+            async with _pause_preparation(bot, monkeypatch, _ROOT):
+                await _admit(bot, _follow_up(mode))
+                await _wait_for(lambda: _NEXT in order or bot._coalescing_gate.has_pending_source_event(_NEXT))
+            await _settled(bot, _ROOT, _NEXT)
+            recovered = await bot.journal_principal().replies.load(shown.reply_id)
+            assert recovered is not None
+            assert recovered.event_id is None
+            if not addressed:
+                assert recovered.state is rl.ReplyState.GONE
+            assert order == ([_ROOT, _NEXT] if addressed else [])
+            assert await bot._turn_store.is_handled(_ROOM, _NEXT) is addressed
+            await _assert_idle(bot, _ROOT, _ROOT, _NEXT)
+
+
+@pytest.mark.asyncio
+async def test_mode_switch_does_not_retarget_a_fresh_prompt_batched_with_replayed_media(tmp_path: Path) -> None:
+    """The ordinary room-mode media batch owns the model target and session, not the old upload's reply."""
+    upload = _image_event(event_id="$photo", thread_id=_ROOT, server_timestamp=_AT + 1)
+    shown = await _interrupt(tmp_path, upload)
+    assert shown.thread_id == _ROOT
+    targets: list[tuple[str | None, str | None]] = []
+
+    async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
+        targets.append((ctx.thread_id, ctx.session_id))
+        yield "An answer."
+
+    with patch_response_runner_module(stream_agent_response=stream, typing_indicator=_noop_typing):
+        async with _bot(tmp_path, "$after-", mode="room") as bot:
+            await _admit(
+                bot,
+                _text_event(event_id=_NEXT, body="Count the boxes in the photo", server_timestamp=_AT + 2),
+            )
+            _start_replay(bot)
+            await _settled(bot, upload.event_id, _NEXT)
+            assert targets == [(None, create_session_id(_ROOM, None))]
+            record = await bot._turn_store.get_turn_record(_NEXT)
+            assert record is not None
+            assert record.source_event_ids == (upload.event_id, _NEXT)
+            await _assert_idle(bot, None, upload.event_id, _NEXT)

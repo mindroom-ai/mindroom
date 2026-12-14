@@ -866,6 +866,11 @@ class TurnDispatcher:
         may_be_superseded = (
             prepared.dispatch.envelope.origin.may_be_superseded_by_newer_requester_turn
             and prepared.handled_turn.sources_all_from_requester(requester_user_id)
+            # A pending later prompt is not a replacement for an interrupted reply.
+            and not self.deps.response_runner.lifecycle_coordinator.continues_interrupted_reply(
+                prepared.dispatch.target.lifecycle_key,
+                prepared.handled_turn.source_event_ids,
+            )
             # A later prompt cannot stand in for an authored goal change before admission applies it.
             and prepared.dispatch.source_disposition not in {SourceDisposition.GOAL, SourceDisposition.GOAL_RESUME}
             # A later turn's history shows a voice message only as a file: its transcript is posted,
@@ -1035,6 +1040,14 @@ class TurnDispatcher:
         )
         own_notices = turn.notices
         handed_off = asyncio.Event()
+        matrix_run_metadata = self.deps.turn_store.build_run_metadata(handled_turn)
+        claim = take_claim()
+
+        def lifecycle_reserved() -> None:
+            claim.finish_replay_preparation()
+            if handoff_on_reservation:
+                handed_off.set()
+
         response_task = self.deps.response_runner.inbox.track_inbox_response(
             self._execute_response_action(
                 turn.room,
@@ -1044,8 +1057,10 @@ class TurnDispatcher:
                 payload_inputs,
                 dispatch_started_at=prepared.dispatch_started_at,
                 handled_turn=handled_turn,
-                matrix_run_metadata=self.deps.turn_store.build_run_metadata(handled_turn),
-                on_lifecycle_reserved=handed_off.set if handoff_on_reservation else None,
+                matrix_run_metadata=matrix_run_metadata,
+                on_lifecycle_reserved=lifecycle_reserved
+                if handoff_on_reservation or claim.replay_preparations
+                else None,
                 on_lifecycle_lock_acquired=None if handoff_on_reservation else handed_off.set,
                 on_participation_approved=publish_voice if response_action.participation is not None else None,
                 human_route=turn.facts.human_route,
@@ -1060,7 +1075,7 @@ class TurnDispatcher:
             recovery_proof_ready=lambda: self.deps.turn_store.response_recovery_ready(handled_turn),
             # The claim moves to the response task, which releases it when it ends. If this dispatch is
             # cancelled while waiting for the lifecycle lock, it must not reopen the source meanwhile.
-            claim=take_claim(),
+            claim=claim,
             source_event_ids=handled_turn.source_event_ids,
         )
         # Synchronously transfer notice ownership to response_task (no intervening await):

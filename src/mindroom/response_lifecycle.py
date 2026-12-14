@@ -247,6 +247,7 @@ async def _first_of(task: asyncio.Task[bool], event: asyncio.Event) -> None:
 class _WaitingEntry:
     message: QueuedMessage
     signaling: bool = True
+    followed_response: bool = False  # Waiting for preparation alone does not count.
     stopped_reply: bool = False  # Judge verdict on this text, not the composer's Steer.
     retained_stop: bool = False  # Earlier signaling cycles affect the follow-up, not the live steering badge.
     admitted_for_active_requester: bool = False
@@ -270,6 +271,7 @@ class _Conversation:
     _waiting_entries: dict[str, _WaitingEntry] = field(default_factory=dict)
     mid_turn_gate: MidTurnGate | None = None
     _active_response_turns: int = 0
+    preparing_replays: int = 0
     # Replaced on every change to signaling messages, so each waiter wakes once per change.
     _changed: asyncio.Event = field(default_factory=asyncio.Event)
     _idle_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -357,17 +359,35 @@ class _Conversation:
         """Return the number of distinct queued human events."""
         return sum(entry.signaling for entry in self._waiting_entries.values())
 
+    def has_response_work(self) -> bool:
+        return bool(self._active_response_turns or self.preparing_replays)
+
+    def hold_replay_preparation(self) -> Callable[[], None]:
+        self.preparing_replays += 1
+        self._idle_event.clear()
+
+        def release() -> None:
+            self.preparing_replays -= 1
+            if not self.has_response_work():
+                self._idle_event.set()
+
+        return release
+
     def begin_response_turn(self) -> bool:
         existing_turn = self._active_response_turns > 0
         self._active_response_turns += 1
         self._idle_event.clear()
+        if self.preparing_replays:
+            for entry in self._waiting_entries.values():
+                if entry.signaling:
+                    entry.followed_response = True
         return existing_turn
 
     def finish_response_turn(self) -> None:
         if self._active_response_turns == 0:
             return
         self._active_response_turns -= 1
-        if self._active_response_turns == 0:
+        if not self.has_response_work():
             self._idle_event.set()
 
     def add_waiting_human_message(
@@ -394,8 +414,11 @@ class _Conversation:
             visible_event_ids=visible_event_ids,
         )
         # Re-arming keeps the admission slot and any earlier stop, but starts a fresh live judgment.
-        retained_stop = entry is not None and entry.has_stopped_reply
-        entry = self._waiting_entries[source_event_id] = _WaitingEntry(message, retained_stop=retained_stop)
+        entry = self._waiting_entries[source_event_id] = _WaitingEntry(
+            message,
+            followed_response=entry is not None and entry.followed_response,
+            retained_stop=entry is not None and entry.has_stopped_reply,
+        )
         self._remember_requester_message(entry)
         self._notify_changed()
         return True
@@ -518,6 +541,11 @@ class QueuedHumanNoticeReservation:
         return (entry := self._entry) is not None and entry.signaling
 
     @property
+    def followed_response(self) -> bool:
+        """Return whether a response began while this entry waited through preparation."""
+        return (entry := self._entry) is not None and entry.followed_response
+
+    @property
     def stopped_reply(self) -> bool:
         """Return whether this message steered or was judged unable to wait, even after lock acquisition."""
         if self._closed_stop is not None:
@@ -565,6 +593,7 @@ class ResponseLifecycleCoordinator:
     # The sources of the replies a restart cut short. Their replay resumes an answer that began before any turn of
     # this instance, so it never tells the turn it waits behind, such as a job follow-up, that a newer message arrived.
     continued_sources: frozenset[str] = frozenset()
+    interrupted_targets: dict[str, ResponseLifecycleKey] = field(default_factory=dict)
     on_response_finished: Callable[[MessageTarget, str | None], None] | None = field(default=None, repr=False)
 
     def follow_approval_holds(self, signals: ApprovalSignals, principal_id: str, freed: Callable[[str], None]) -> None:
@@ -607,13 +636,28 @@ class ResponseLifecycleCoordinator:
         lifecycle_key = ResponseLifecycleKey(room_id=room_id, thread_id=thread_id)
         return tuple(approval_id for approval_id, key in self._approval_holds.items() if key == lifecycle_key)
 
+    def hold_interrupted_replay(self, key: ResponseLifecycleKey, source: str) -> Callable[[], None] | None:
+        """Reserve a place only when ingress still targets the source's interrupted conversation."""
+        if self.interrupted_targets.get(source) == key and key not in self._approval_holds.values():
+            return self._conversation_for_key(key).hold_replay_preparation()
+        return None
+
+    def continues_interrupted_reply(self, key: ResponseLifecycleKey, sources: tuple[str, ...]) -> bool:
+        """Return whether a physical source still replays its takeover target, rather than a new or edited turn."""
+        return any(self.interrupted_targets.get(source) == key for source in sources)
+
+    def is_preparing_replay(self, key: ResponseLifecycleKey) -> bool:
+        """Return whether a live claim is preparing a replay here, without implying a reply has begun."""
+        conversation = self._conversations.get(key)
+        return conversation is not None and conversation.preparing_replays > 0
+
     def is_conversation_busy(self, room_id: str, thread_id: str | None) -> bool:
         """Return whether a turn, approval, queued message or locked op owns the conversation."""
         conversation = self._conversations.get(ResponseLifecycleKey(room_id, thread_id))
         return bool(self.approval_holds(room_id, thread_id)) or (
             conversation is not None
             and (
-                conversation.has_active_response_turn()
+                conversation.has_response_work()
                 or conversation.has_pending_human_messages()
                 or conversation.lock.locked()
                 or conversation.pins > 0
@@ -623,6 +667,7 @@ class ResponseLifecycleCoordinator:
     def note_edited_source(self, source_event_id: str) -> None:
         """Count a continued reply's source as news again once its sender edits it."""
         self.continued_sources -= {source_event_id}
+        self.interrupted_targets.pop(source_event_id, None)
 
     def _has_active_response_for_thread_key(self, lifecycle_key: ResponseLifecycleKey) -> bool:
         conversation = self._conversations.get(lifecycle_key)
@@ -648,11 +693,11 @@ class ResponseLifecycleCoordinator:
         )
 
     async def wait_for_thread_idle(self, room_id: str, thread_id: str | None) -> None:
-        """Wait until no response turn is active for one room/thread key."""
+        """Wait until no turn is preparing or responding for one room/thread key."""
         lifecycle_key = ResponseLifecycleKey(room_id=room_id, thread_id=thread_id)
         # Rechecked by key: before this waiter resumes, another turn may begin or the entry may be evicted.
-        while self._has_active_response_for_thread_key(lifecycle_key):
-            await self._conversations[lifecycle_key].wait_until_idle()
+        while (conversation := self._conversations.get(lifecycle_key)) is not None and conversation.has_response_work():
+            await conversation.wait_until_idle()
 
     async def reserve_response_lifecycle(self, response_envelope: MessageEnvelope) -> _ResponseLifecycleReservation:
         """Reserve FIFO admission on one canonical lifecycle before response preparation."""
@@ -711,7 +756,7 @@ class ResponseLifecycleCoordinator:
     def _conversation_in_use(conversation: _Conversation) -> bool:
         return bool(
             conversation._waiting_entries
-            or conversation.has_active_response_turn()
+            or conversation.has_response_work()
             or conversation.lock.locked()
             or conversation.pins,
         )
@@ -774,9 +819,9 @@ class ResponseLifecycleCoordinator:
         self._assert_target_matches_envelope(target, response_envelope)
         if not self._is_news(response_envelope):
             return None
-        if not self._has_active_response_for_thread_key(target.lifecycle_key):
+        conversation = self._conversations.get(target.lifecycle_key)
+        if conversation is None or not conversation.has_response_work():
             return None
-        conversation = self._conversation_for(target)
         if not conversation.add_waiting_human_message(
             response_envelope.source_event_id,
             text=transcript if transcript is not None else message_text_for_judgment(response_envelope),

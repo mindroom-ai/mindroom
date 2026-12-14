@@ -72,7 +72,7 @@ if TYPE_CHECKING:
     from mindroom.constants import ToolTracePreviewLimits
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.event_journal.matrix_delivery import ReplyRowEnqueuer
-    from mindroom.event_journal.replies import PostCommitEffect
+    from mindroom.event_journal.replies import ContinuedReplies, PostCommitEffect
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.final_delivery import TurnEnding
     from mindroom.turn_restrictions import TurnRestrictions
@@ -570,20 +570,20 @@ class ReplyRuntime:
         """Record that a config reload replaces this instance, for the one taking over its replies."""
         _REPLACED_FOR_CONFIG_CHANGE.add(self.generation)
 
-    async def start(self) -> frozenset[str]:
+    async def start(self) -> ContinuedReplies:
         """Make this bot instance the owner of its principal's replies, then end what older instances left running.
 
         Runs before journal replay: replay claims continue the replies whose
         sources are still pending, and the notes this owes are delivered by the
-        outbox recovery after each room syncs. Returns the sources of the
-        replies left to continue, whose answer began before this instance did.
+        outbox recovery after each room syncs. Returns the sources left to
+        continue, along with the targets of replies interrupted by replacement.
         """
         await self.take_ownership()
         # No span a deletion ended before this start survived it; recovery delivers what their replies owe.
         await self.store.replies.take_deletion_endings()
         for applied in await self.store.replies.owner_lost(self.generation, now_ns=time.time_ns()):
             await self.run_effects(applied.post_commit)
-        return await self.store.replies.continued_sources()
+        return await self.store.replies.continued_replies()
 
     @asynccontextmanager
     async def span_scope(self) -> AsyncIterator[SpanSlot]:
