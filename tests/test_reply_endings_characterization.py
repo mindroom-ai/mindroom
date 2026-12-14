@@ -1736,7 +1736,6 @@ async def test_visible_automation_runs_before_response_for_a_withheld_prefix(
     [
         pytest.param(None, "NO_REPLY", id="after-approval"),
         pytest.param("no_REPLY", "", id="before-approval"),
-        pytest.param("no_", "NO_REPLY", id="before-and-after-approval"),
     ],
 )
 async def test_visible_automation_no_reply_completes_its_approval_in_place(
@@ -2753,7 +2752,7 @@ async def test_a_silent_schedule_s_resumed_finding_that_streamed_no_text_is_show
 
 
 @pytest.mark.usefixtures("echo_tool")
-@pytest.mark.parametrize("report", ["Disk full.", "NO_REPLY is not appropriate here: disk full."])
+@pytest.mark.parametrize("report", ["Disk full.", "NO_REPLY is not appropriate here: disk full.", "NO_REPLY"])
 async def test_visible_automation_approval_preserves_a_withheld_prefix_in_a_report(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2771,6 +2770,7 @@ async def test_visible_automation_approval_preserves_a_withheld_prefix_in_a_repo
 
     await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target()), visible=True))
 
+    assert turn.hooks.payload("before")["text"].split() == ["No", *report.split()]
     assert "No" not in turn.homeserver.bodies[:-1]
     assert turn.homeserver.bodies[-1].startswith("No")
     assert turn.homeserver.bodies[-1].endswith(report)
