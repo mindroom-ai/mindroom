@@ -52,7 +52,7 @@ from mindroom.coalescing.ingress_lanes import _IngressAdmissionClosedError
 from mindroom.command_turn_executor import CommandTurnExecutor, CommandTurnExecutorDeps
 from mindroom.commands.parsing import CommandType, command_parser
 from mindroom.config.access import ResponderAccessConfig
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, RoomConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig
@@ -217,6 +217,7 @@ if TYPE_CHECKING:
 
     from mindroom.coalescing.gate import CoalescingDrainResult
     from mindroom.coalescing.ingress_ticket import IngressTicket
+    from mindroom.config.agent import RoomReplyMode
     from mindroom.delivery_gateway import DeliveryGateway, EditTextRequest, SendTextRequest
     from mindroom.hooks.context import MessageEnvelope
     from mindroom.judgment.state import JudgmentRequest
@@ -1223,25 +1224,41 @@ async def _hold_thread_response(lifecycle: ResponseLifecycleCoordinator, *, send
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reply_started", [False, True], ids=["root-first", "reply-first"])
-async def test_replayed_media_root_is_superseded_before_planning(
+@pytest.mark.parametrize(
+    ("reply_mode", "reply_mentions_agent", "superseded"),
+    [
+        pytest.param("auto", False, True, id="auto-unmentioned"),
+        pytest.param("mentions", True, True, id="mentions-addressed"),
+        pytest.param("mentions", False, False, id="mentions-unmentioned"),
+    ],
+)
+async def test_replayed_media_root_needs_a_newer_reply_that_can_answer_independently(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    reply_mode: RoomReplyMode,
     *,
+    reply_mentions_agent: bool,
+    superseded: bool,
     reply_started: bool,
 ) -> None:
-    """A root has no dispatch history, but the journal already knows about its newer thread reply."""
+    """Without thread history, an unmentioned follow-up cannot replace the mention that opens the thread."""
     config = _single_agent_config(tmp_path, "thread")
+    config.rooms[_ROOM_ID] = RoomConfig(reply_mode=reply_mode)
     harness = _build_harness(config, tmp_path)
     lifecycle = ResponseLifecycleCoordinator()
     monkeypatch.setattr(harness.runner, "lifecycle_coordinator", lifecycle)
     room = _room_with_members(config, "general")
     root = _image_event(event_id=_THREAD_ROOT)
+    agent_mention = {"user_ids": [_entity_user_id(config, "general")]}
+    root.source["content"]["m.mentions"] = agent_mention
     reply = _text_event(
-        "@general describe the picture",
+        "Describe the picture",
         event_id="$reply",
         thread_id=_THREAD_ROOT,
         origin_server_ts=2_000_000,
     )
+    if reply_mentions_agent:
+        reply.source["content"]["m.mentions"] = agent_mention
     for event, kind in ((root, EventKind.MEDIA), (reply, EventKind.MESSAGE)):
         await harness.journal_principal.admit(_inbound_event(room.room_id, event, kind, EventClass.ACTIONABLE))
 
@@ -1249,10 +1266,13 @@ async def test_replayed_media_root_is_superseded_before_planning(
         with turn_dispatch_recovery_scope(active=True), capture_logs() as logs:
             assert await harness.ingress.handle_media_event(room, root) is TurnDispatchOutcome.DEFERRED
             assert (await asyncio.wait_for(harness.gate.drain_all(), timeout=1)).completed
-        assert harness.policy.plan_turn_calls == 0
-        assert harness.runner.inbox_tasks == []
-        assert harness.ignored_dispatch_sources == [(root.event_id,)]
-        assert _skip_logs(logs) == [(root.event_id, _THREAD_ROOT)]
+        await harness.runner.settle_inbox_responses()
+        assert harness.policy.plan_turn_calls == (0 if superseded else 1)
+        assert [request.response_envelope.source_event_id for request in harness.runner.requests] == (
+            [] if superseded else [root.event_id]
+        )
+        assert harness.ignored_dispatch_sources == ([(root.event_id,)] if superseded else [])
+        assert _skip_logs(logs) == ([(root.event_id, _THREAD_ROOT)] if superseded else [])
         assert await harness.journal_principal.is_pending(reply.event_id)
     await harness.journal_store.close()
 

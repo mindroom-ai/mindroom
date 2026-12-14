@@ -76,7 +76,7 @@ from mindroom.thread_summary.schedule import (
     should_queue_thread_summary,
     thread_summary_message_count_hint,
 )
-from mindroom.thread_utils import get_agents_in_thread, mentions_another_participant
+from mindroom.thread_utils import analyze_message_mentions, get_agents_in_thread, mentions_another_participant
 from mindroom.timestamp_formatting import normalize_timestamp_ms
 from mindroom.timing import (
     DispatchPipelineTiming,
@@ -761,9 +761,10 @@ class TurnDispatcher:
         target = prepared.dispatch.target
         thread_id = target.resolved_thread_id
         history_degraded = is_thread_history_degraded(thread_history)
+        room_scope_root = target.source_thread_id is None and thread_id is not None
         # Dispatch intentionally doesn't read history for a room-scope root. On replay, its
         # thread can already have a newer pending turn; the local journal can prove that.
-        if history_degraded or (may_be_superseded and target.source_thread_id is None and thread_id is not None):
+        if history_degraded or (may_be_superseded and room_scope_root):
             newer_turn_found = await has_newer_unresponded_journal_thread_event(
                 room_id=room.room_id,
                 event=event,
@@ -773,7 +774,11 @@ class TurnDispatcher:
                 pending_turns=self.deps.pending_turns,
                 classify=partial(self.deps.ingress.classify_source, room_id=room.room_id),
                 is_handled=partial(self.deps.turn_store.handled_among, room.room_id),
-                for_another_participant=partial(self._for_another_participant, room),
+                for_another_participant=partial(
+                    self._for_another_participant,
+                    room,
+                    root_without_history=room_scope_root,
+                ),
                 has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
                 logger=self.deps.logger,
             )
@@ -1048,8 +1053,10 @@ class TurnDispatcher:
         event_id: str,
         source: Mapping[str, object],
         facts: IngressFacts,
+        *,
+        root_without_history: bool = False,
     ) -> bool:
-        """Return whether a message may be for other agents or people only, so this agent may never answer it.
+        """Return whether this candidate may be left unanswered by this agent.
 
         A voice message is judged by the transcript ingress stored for this agent;
         one not transcribed yet could be for anyone. An upload that mentions nobody
@@ -1058,11 +1065,28 @@ class TurnDispatcher:
         """
         voice = await self.deps.turn_store.prepared_voice_for_source(event_id)
         content = voice.to_content() if voice is not None else source.get("content")
+        config, paths = self.deps.runtime.config, self.deps.runtime_paths
+        candidate = {**source, "content": content}
+        if (
+            root_without_history
+            and facts.origin.may_answer_interactive_prompt
+            and config.get_room_reply_mode(paths, room.room_id) == "mentions"
+        ):
+            # An unmentioned reply might need the root to open the conversation first.
+            analysis = analyze_message_mentions(
+                candidate,
+                self.deps.matrix_id,
+                config,
+                paths,
+                room=room,
+                trust_skip_mentions=facts.sender_is_managed,
+            )
+            return self.deps.matrix_id not in analysis.mentioned_agents
         mentions = mentions_another_participant(
-            {**source, "content": content},
+            candidate,
             self.deps.matrix_id,
-            self.deps.runtime.config,
-            self.deps.runtime_paths,
+            config,
+            paths,
             room=room,
             requester_user_id=facts.run_requester_id,
             membership_index=self.deps.runtime.agent_reply_memberships,

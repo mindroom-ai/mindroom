@@ -12,7 +12,7 @@ Concurrent preparation was a measured candidate for reducing that delay, not a p
 
 ## Decisions
 
-- Only completed new root batches in a threaded room are independent conversations, so only they prepare concurrently.
+- Completed root batches and bypass events in a threaded room share the bounded preparation pool because an unrelated root should not delay them.
 - Explicit threads, active follow-up queues, and rooms configured as one conversation keep serial dispatch, because their batches are not independent.
 - The bound stays at eight: a sixteen-slot trial did not improve the workload and nearly doubled summed preparation time (see [Durable batch controls](#durable-batch-controls)).
 - The change is kept for independently blocked roots and bounded ownership even though it produced no large application speedup.
@@ -29,13 +29,13 @@ Concurrent preparation was a measured candidate for reducing that delay, not a p
 - A detached preparation owns its claimed source events until dispatch hands them to the response lifecycle, and source-ownership checks must include it so the durable journal worker cannot redispatch a still-owned source.
   For the same reason, no await may separate registering the task from transferring source ownership.
 - A slot is awaited before claiming events, and the eligible front batch is recomputed after that wait, because ingress or media promotion may have changed it.
+- Bypass events remain batching boundaries even when they prepare concurrently: media and captions must not combine across them.
 - A drain is complete only when no owned preparation remains, not only those in its first snapshot, because a queue task can start new root preparations after that snapshot.
 - Cancelling a queue's wait for a slot does not cancel independent preparations; shutdown owns them.
   A bounded drain reports incomplete work instead of certifying a clean checkpoint.
 
 ## Limitations
 
-- Bypass commands handled in the gate wait for older detached preparations with the same coalescing key (same room and requester), but commands routed outside the gate are not ordered against them.
 - Bounded shutdown cancels preparations cooperatively and returns at its budget without waiting for callbacks that resist cancellation.
 - Concurrent preparation alone did not shorten startup for the 200-root workload; its critical serialization point was the handled-turn ledger lock (see [Resolution](#resolution)).
 - None of these controls qualifies 1,000 concurrent replies.
