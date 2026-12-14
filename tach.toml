@@ -1859,6 +1859,7 @@ depends_on = [
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.notices",
+    "mindroom.tool_system.context_scope",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_hooks",
@@ -1868,6 +1869,7 @@ depends_on = [
     "mindroom.memory.entrypoint_snapshots",
     "mindroom.hooks.context",
     "mindroom.hooks.execution",
+    "mindroom.hooks.registry",
     "mindroom.hooks.types", "mindroom.history.warm_frames",
 ]
 visibility = ["mindroom.ai", "mindroom.approval.resume", "mindroom.teams"]
@@ -10189,6 +10191,7 @@ depends_on = [
 path = "mindroom.tool_system.context_scope"
 depends_on = []
 visibility = [
+    "mindroom.loop_hooks",
     "mindroom.memory.functions",
     "mindroom.execution_preparation",
     "mindroom.owner_run_options",

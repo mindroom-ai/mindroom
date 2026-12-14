@@ -6,6 +6,7 @@ import threading
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, NamedTuple
+from weakref import ReferenceType, ref
 
 from mindroom.llm.messages import is_queued_notice_message
 from mindroom.llm.prompt_cache import prompt_activity_window
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.history.types import HistoryScope
+    from mindroom.hooks.registry import HookRegistryLifetime
     from mindroom.llm.messages import Message
     from mindroom.llm.prompt_cache import SessionWarmKey
     from mindroom.llm.runs import AnyRunRecord
@@ -55,6 +57,7 @@ class WarmCacheLease:
     answer_id: str
     request_identity: str
     routing: str
+    owner: ReferenceType[HookRegistryLifetime]
     completed: bool = False
     payer: str | None = None
     stopped: bool = False
@@ -71,11 +74,16 @@ class WarmCacheLease:
             self.routing,
         )
 
+    def _owner_active(self) -> bool:
+        """Refuse work from a retired bot without keeping its runtime alive."""
+        owner = self.owner()
+        return owner is not None and owner.is_active()
+
     def is_current(self) -> bool:
         """Check that this owner still belongs to its bounded frame."""
         with _WARM_FRAMES_LOCK:
             frame = _WARM_FRAMES.get(self.key)
-            return frame is not None and frame.lease is self
+            return frame is not None and frame.lease is self and self._owner_active()
 
 
 class _WarmFrame(NamedTuple):
@@ -139,11 +147,18 @@ def lookup_fork_frame(key: WarmFrameKey) -> tuple[ModelRequest, tuple[Message, .
         return entry.template, entry.system
 
 
-def remember_answer_frame(key: WarmFrameKey, run_id: str, request: ModelRequest, answer: Message) -> None:
+def remember_answer_frame(
+    key: WarmFrameKey,
+    run_id: str,
+    request: ModelRequest,
+    answer: Message,
+    owner: HookRegistryLifetime,
+) -> None:
     """Capture the actual accepted request, without granting spend before the completed row is written."""
     stamp, route = answer.meta.request_identity, answer.meta.cache_routing
     if (
-        request.tool_choice is not None
+        not owner.is_active()
+        or request.tool_choice is not None
         or request.output_schema is not None
         or request.has_ephemeral_messages
         or not request.overrides.prompt_cache
@@ -158,7 +173,7 @@ def remember_answer_frame(key: WarmFrameKey, run_id: str, request: ModelRequest,
         or not (is_v2_stamp(stamp) and is_v2_stamp(route))
     ):
         return
-    remember_fork_frame(key, request, lease=WarmCacheLease(key, run_id, answer.id, stamp, route))
+    remember_fork_frame(key, request, lease=WarmCacheLease(key, run_id, answer.id, stamp, route, ref(owner)))
 
 
 def complete_warm_answer(key: WarmFrameKey, record: AnyRunRecord) -> None:
@@ -173,6 +188,7 @@ def complete_warm_answer(key: WarmFrameKey, record: AnyRunRecord) -> None:
             and (lease := frame.lease) is not None
             and lease.run_id == record.run_id
             and lease.matches(answer)
+            and lease._owner_active()
         ):
             lease.completed = True
             lease.payer = record.user_id
@@ -184,7 +200,13 @@ def lookup_warm_lease(key: WarmFrameKey, answer: Message) -> WarmCacheLease | No
     """Return completed evidence only for the exact current answer of this store and scope."""
     with _WARM_FRAMES_LOCK:
         frame = _WARM_FRAMES.get(key)
-        if frame is not None and (lease := frame.lease) is not None and lease.completed and lease.matches(answer):
+        if (
+            frame is not None
+            and (lease := frame.lease) is not None
+            and lease.completed
+            and lease.matches(answer)
+            and lease._owner_active()
+        ):
             return lease
     return None
 
@@ -202,7 +224,10 @@ def session_warm_touch(key: SessionWarmKey) -> float | None:
             (
                 lease.touch[1]
                 for frame in reversed(_WARM_FRAMES.values())
-                if (lease := frame.lease) is not None and lease.touch is not None and lease.session_hint == key
+                if (lease := frame.lease) is not None
+                and lease.touch is not None
+                and lease.session_hint == key
+                and lease._owner_active()
             ),
             None,
         )

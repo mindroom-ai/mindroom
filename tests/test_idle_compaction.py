@@ -75,7 +75,7 @@ from mindroom.history.warm_frames import (
 from mindroom.history.warm_replay import pin_warm_answer_dispatch
 from mindroom.hooks.context import CompactionHookContext, HookBindings
 from mindroom.hooks.decorators import hook
-from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.interactive_models import InteractiveSelection
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError
@@ -90,6 +90,7 @@ from mindroom.llm.request_context import bind_llm_request_log_context, current_l
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.event_types import ACTIVE_RUNS_EVENT_TYPE
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.memory.entrypoint_snapshots import entrypoint_snapshot_path
 from mindroom.message_target import MessageTarget
 from mindroom.native_compaction import (
@@ -115,7 +116,7 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.runtime import BackgroundOutcome
-from mindroom.tool_system.runtime_context import live_config_context, require_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import require_tool_runtime_context, tool_runtime_context
 from mindroom.turn_origin import SenderKind, TurnIntent
 from mindroom.turns.facts import IngressFacts
 from mindroom.turns.interactive_selection import (
@@ -155,6 +156,7 @@ if TYPE_CHECKING:
     from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
+    from mindroom.hooks.registry import HookRegistryLifetime
     from mindroom.llm.provider import ModelProvider
     from mindroom.response_runner import ResponseRunner
     from mindroom.session_storage.store import ConversationStore
@@ -259,6 +261,7 @@ class _Environment:
     monkeypatch: pytest.MonkeyPatch
     service: IdleCompactionService = field(init=False)
     now: float = _T0
+    warm_owner: HookRegistryLifetime = field(default_factory=lambda: HookRegistryState(HookRegistry.empty()).lifetime())
 
     def __post_init__(self) -> None:
         self.service = IdleCompactionService(
@@ -324,7 +327,7 @@ class _Environment:
             key = warm_frame_key(store.identity_key, scope, _SESSION)
             remember_fork_frame(key, request)
             if completed:
-                remember_answer_frame(key, run.run_id, request, reply)
+                remember_answer_frame(key, run.run_id, request, reply, self.warm_owner)
                 complete_warm_answer(key, run)
         return store
 
@@ -2088,7 +2091,7 @@ async def test_keep_warm_resolves_held_updates_before_slicing_the_answer(
     run.messages[-1].meta = completed.message.meta
     assert store.save_interrupted_record(session, run) == "written"
     key = warm_frame_key(store.identity_key, HistoryScope("agent", "agent"), _SESSION)
-    remember_answer_frame(key, run.run_id, changed, run.messages[-1])
+    remember_answer_frame(key, run.run_id, changed, run.messages[-1], case.warm_owner)
     complete_warm_answer(key, run)
     sent_prefix = case.model.requests[-1].messages
     assert len(sent_prefix) == 3  # held system, ordinary user message, appended system update
@@ -2477,6 +2480,72 @@ async def test_explicit_compaction_clock_survives_a_refresh(idle_compaction_env:
     assert _stored(store).summary is not None
 
 
+def _managed_bot(orchestrator: _MultiAgentOrchestrator, case: _Environment) -> AgentBot:
+    bot = AgentBot(AgentMatrixUser("agent", "@agent:example.org", "Agent", None), rooms=[], orchestrator=orchestrator)
+    orchestrator.fleet.add("agent", bot)
+    bot.client = case.bot.client
+    return bot
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retire_at", ["after-save", "in-flight", "orphan"])
+async def test_replaced_bot_cannot_spend_or_project_warmth(idle_compaction_env: _Environment, retire_at: str) -> None:
+    """Fleet replacement on the same config and empty registry fences both early and exact warmth."""
+    case = idle_compaction_env
+    case.config.defaults.compaction = None
+    case.model.capabilities = Capabilities(prompt_cache=EXTENDED_PROMPT_CACHE, prompt_cache_prewarm=True)
+    orchestrator = _MultiAgentOrchestrator(case.paths, config=case.config)
+    bot = _managed_bot(orchestrator, case)
+    runtime = bot.tool_runtime_support.build_turn_context(
+        _TARGET,
+        user_id=_REQUESTER,
+        active_model_name="default",
+        turn_id="test",
+    )
+    assert runtime is not None
+    serving_registry = bot.hook_registry
+
+    async def replace_bot() -> None:
+        await orchestrator.fleet.stop(["agent"])
+        replacement = _managed_bot(orchestrator, case)
+        assert replacement.config is case.config
+        assert replacement.hook_registry is serving_registry
+        assert bot.hook_registry is not replacement.hook_registry
+
+    steps = answer("Stored reply", usage(0, 4, cache_read_tokens=50_000))
+    case.model.turns[:] = [[Await(replace_bot), *steps] if retire_at == "in-flight" else steps]
+    turn = make_turn_context("agent", session_id=_SESSION, room_id=_ROOM, thread_id=_THREAD, requester_id=_REQUESTER)
+    with nullcontext() if retire_at == "orphan" else tool_runtime_context(runtime):
+        assert (await ai_response(replace(turn, prompt="Hello"), case.paths, case.config)).text == "Stored reply"
+    scope = HistoryScope("agent", "agent")
+    context = load_scope_session(scope, _SESSION, case.paths, case.config, None)
+    assert context is not None
+    store = context.storage
+    saved = _stored(store).runs[-1].messages[-1]
+    key = warm_frame_key(store.identity_key, scope, _SESSION)
+    if retire_at == "after-save":
+        lease = lookup_warm_lease(key, saved)
+        assert lease is not None
+        assert lease.is_current()
+        hint = session_warm_key(
+            store.path.parent.parent,
+            "agent",
+            _SESSION,
+            case.config.models["default"],
+            runtime_paths=case.paths,
+        )
+        assert hint is not None
+        # The real-wire test below independently proves how a confirmed ping sets these two views.
+        lease.session_hint = hint
+        lease.touch = (_T0, _T0 + 1)
+        assert session_warm_touch(hint) == _T0 + 1
+        await replace_bot()
+        assert session_warm_touch(hint) is None
+        assert not lease.is_current()
+    assert lookup_warm_lease(key, saved) is None
+    assert lookup_fork_frame(key) is not None  # Retirement never clears the manual compaction frame.
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reload_at", [None, "in-flight", "after-save"])
 async def test_plugin_only_reload_fences_warm_answers(idle_compaction_env: _Environment, reload_at: str | None) -> None:
@@ -2494,8 +2563,15 @@ async def test_plugin_only_reload_fences_warm_answers(idle_compaction_env: _Envi
     steps = answer("Stored reply", usage(0, 4, cache_read_tokens=50_000))
     case.model.turns[:] = [[Await(reload), *steps] if reload_at == "in-flight" else steps]
     turn = make_turn_context("agent", session_id=_SESSION, room_id=_ROOM, thread_id=_THREAD, requester_id=_REQUESTER)
-    runtime = case.bot.build_turn_context(_TARGET, user_id=_REQUESTER, active_model_name="default", turn_id="test")
-    with tool_runtime_context(replace(runtime, config_provider=lambda: orchestrator.config)):
+    bot = _managed_bot(orchestrator, case)
+    runtime = bot.tool_runtime_support.build_turn_context(
+        _TARGET,
+        user_id=_REQUESTER,
+        active_model_name="default",
+        turn_id="test",
+    )
+    assert runtime is not None
+    with tool_runtime_context(runtime):
         assert (await ai_response(replace(turn, prompt="Hello"), case.paths, case.config)).text == "Stored reply"
     scope = HistoryScope("agent", "agent")
     context = load_scope_session(scope, _SESSION, case.paths, case.config, None)
@@ -2541,7 +2617,15 @@ async def test_real_turn_keeps_its_claude_wire_prefix_for_the_next_turn(  # noqa
     entry.context_window = 100_000
     install_model_providers(monkeypatch, {"default": model})
     turn = make_turn_context("agent", session_id=_SESSION, room_id=_ROOM, thread_id=_THREAD, requester_id=_REQUESTER)
-    with live_config_context(lambda: case.config):
+    bot = _managed_bot(_MultiAgentOrchestrator(case.paths, config=case.config), case)
+    runtime = bot.tool_runtime_support.build_turn_context(
+        _TARGET,
+        user_id=_REQUESTER,
+        active_model_name="default",
+        turn_id="test",
+    )
+    assert runtime is not None
+    with tool_runtime_context(runtime):
         assert (await ai_response(replace(turn, prompt=_LARGE), case.paths, case.config)).text == "First answer"
     store = load_scope_session(HistoryScope("agent", "agent"), _SESSION, case.paths, case.config, None).storage
     saved = _stored(store)
@@ -2566,7 +2650,7 @@ async def test_real_turn_keeps_its_claude_wire_prefix_for_the_next_turn(  # noqa
         return
     assert len(wire.requests) == 2
     assert _stored(store) == saved
-    with live_config_context(lambda: case.config):
+    with tool_runtime_context(runtime):
         assert (await ai_response(replace(turn, prompt="Keep going."), case.paths, case.config)).text == "Next answer"
     first_body, ping, follow = [wire.body(i) for i in range(3)]
     assert first_body["stream"] is True

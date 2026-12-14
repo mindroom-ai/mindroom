@@ -234,24 +234,30 @@ class HookRegistryLifetime:
     view holds no hooks, so hooks it emitted report inactive and a stopped bot generation emits nothing more.
     """
 
-    __slots__ = ("_emitter", "_source")
+    __slots__ = ("__weakref__", "_emitter", "_source")
 
     def __init__(self, runtime: HookRegistryState, emitter: str | None = None) -> None:
-        self._source = runtime
+        self._source: HookRegistryState | HookRegistry = runtime
         self._emitter = emitter
+
+    def is_active(self) -> bool:
+        """Whether this lifetime still reads from the serving runtime, even when it has no hooks."""
+        return isinstance(self._source, HookRegistryState)
 
     @property
     def registry(self) -> HookRegistry:
         """Return the runtime's current snapshot, or this lifetime's own empty registry once it ended."""
-        return self._source.registry
+        source = self._source
+        return source.registry if isinstance(source, HookRegistryState) else source
 
     async def runs_room_hooks(self, room_ids: Iterable[str], event_name: str, event_id: str | None) -> bool:
         """Return whether this lifetime's bot runs an emission's room-scoped hooks; a lifetime of no bot always does."""
-        owner = self._source.room_hook_owner
+        source = self._source
+        owner = source.room_hook_owner if isinstance(source, HookRegistryState) else None
         if self._emitter is None or owner is None:
             return True
         return any([await owner(self._emitter, room_id, event_name, event_id) for room_id in room_ids])
 
     def end(self) -> None:
         """End this lifetime; its view holds no hooks from now on."""
-        self._source = HookRegistryState(HookRegistry.empty())
+        self._source = HookRegistry.empty()

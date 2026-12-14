@@ -49,6 +49,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.history.warm_frames import remember_answer_frame, warm_frame_key
 from mindroom.hooks.context import ToolBatchCall, ToolBeforeBatchContext
 from mindroom.hooks.execution import emit_tool_before_batch
+from mindroom.hooks.registry import HookRegistryLifetime
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
 from mindroom.llm.provider import DeferredTools
 from mindroom.llm.tool_search import resolve_call_tool_calls
@@ -58,6 +59,7 @@ from mindroom.providers import registry as provider_registry
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import current_plugins, live_runtime_config
 from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
@@ -397,8 +399,11 @@ def _loop_hooks(  # noqa: C901 - hook ordering is significant
         """Do not retry a cut-off wrap-up while a newer message waits."""
         return None if ai_runtime.told_to_pause(messages) else output_limit.retry_empty_output(messages)
 
+    runtime = get_tool_runtime_context()
+    owner = runtime.hooks.registry_state if runtime is not None else None
     keep_warm = (
-        model.capabilities.prompt_cache_prewarm
+        isinstance(owner, HookRegistryLifetime)
+        and model.capabilities.prompt_cache_prewarm
         and history_settings.replays_whole_history
         and resolve_prompt_cache_keep_warm(turn.config, scope.scope_id).enabled
         and storage is not None
@@ -413,10 +418,11 @@ def _loop_hooks(  # noqa: C901 - hook ordering is significant
             config_plugins(turn.config, turn.runtime_paths).generation is not plugins
         ):
             return  # An already-running turn can finish under an older prompt and tool configuration.
+        assert isinstance(owner, HookRegistryLifetime)
         assert storage is not None
         assert storage.store is not None
         key = warm_frame_key(storage.store.identity_key, scope, storage.session.session_id)
-        remember_answer_frame(key, state.record.run_id, request, message)
+        remember_answer_frame(key, state.record.run_id, request, message, owner)
 
     return LoopHooks(
         on_run_start=carry_live_compaction_request,

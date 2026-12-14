@@ -27,6 +27,7 @@ from mindroom.history.warm_frames import (
     warm_activity_window,
     warm_frame_key,
 )
+from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime, HookRegistryState
 from mindroom.judgment.cold_cache import idle_seconds_before_turn
 from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
 from mindroom.llm.message_meta import MessageMeta
@@ -127,10 +128,22 @@ def _session_key(paths: RuntimePaths, session: str = "thread") -> SessionWarmKey
     return key
 
 
-def _confirm_test_refresh(answer: Message, key: SessionWarmKey, start: float, end: float) -> WarmFrameKey:
+@pytest.fixture
+def warm_owner() -> HookRegistryLifetime:
+    """A live lifetime for unit tests that seed a confirmed refresh."""
+    return HookRegistryState(HookRegistry.empty()).lifetime()
+
+
+def _confirm_test_refresh(
+    owner: HookRegistryLifetime,
+    answer: Message,
+    key: SessionWarmKey,
+    start: float,
+    end: float,
+) -> WarmFrameKey:
     frame = warm_frame_key(key[0], HistoryScope("agent", key[1]), key[2])
     run = RunRecord(run_id="run", status=RunStatus.completed, messages=[answer])
-    remember_answer_frame(frame, run.run_id, ModelRequest(messages=()), answer)
+    remember_answer_frame(frame, run.run_id, ModelRequest(messages=()), answer, owner)
     complete_warm_answer(frame, run)
     lease = lookup_warm_lease(frame, answer)
     assert lease is not None
@@ -147,11 +160,11 @@ def _answer(n: object = "prefix") -> Message:
     )
 
 
-def test_refresh_window_is_scoped_to_the_completed_answer(tmp_path: Path) -> None:
+def test_refresh_window_is_scoped_to_the_completed_answer(tmp_path: Path, warm_owner: HookRegistryLifetime) -> None:
     """Matching prefix text alone does not transfer a confirmed refresh."""
     paths = test_runtime_paths(tmp_path)
     answer = _answer()
-    key = _confirm_test_refresh(answer, _session_key(paths), 3280, 3282)
+    key = _confirm_test_refresh(warm_owner, answer, _session_key(paths), 3280, 3282)
     assert warm_activity_window(key, answer) == (3280, 3282)
     assert warm_activity_window(key, _answer()) == (100, 100)  # Exact prefix, different answer.
     assert warm_activity_window((tmp_path / "other", *key[1:]), answer) == (100, 100)
@@ -159,25 +172,30 @@ def test_refresh_window_is_scoped_to_the_completed_answer(tmp_path: Path) -> Non
     assert answer.created_at == 100
 
 
-def test_eviction_discards_both_exact_and_early_warmth(tmp_path: Path) -> None:
+def test_eviction_discards_both_exact_and_early_warmth(tmp_path: Path, warm_owner: HookRegistryLifetime) -> None:
     """Both lookup paths are views of the same bounded lease."""
     paths = test_runtime_paths(tmp_path)
     answer = _answer(0)
-    key = _confirm_test_refresh(answer, _session_key(paths, "0"), 3280, 3282)
+    key = _confirm_test_refresh(warm_owner, answer, _session_key(paths, "0"), 3280, 3282)
     for i in range(1, 257):
-        _confirm_test_refresh(_answer(i), _session_key(paths, str(i)), 3280, 3282)
+        _confirm_test_refresh(warm_owner, _answer(i), _session_key(paths, str(i)), 3280, 3282)
     assert warm_activity_window(key, answer) == (100, 100)
     assert session_warm_touch(_session_key(paths, "0")) is None
     assert session_warm_touch(_session_key(paths, "256")) == 3282
 
 
 @pytest.mark.parametrize(("touch", "idle"), [(0, 90), (10, 90), (85, 15), (101, 90)])
-def test_cold_cache_idle_uses_only_a_newer_non_future_touch(tmp_path: Path, touch: int, idle: int) -> None:
+def test_cold_cache_idle_uses_only_a_newer_non_future_touch(
+    tmp_path: Path,
+    touch: int,
+    idle: int,
+    warm_owner: HookRegistryLifetime,
+) -> None:
     """Cheap-model selection and planning see keep-warm before opening the stored session."""
     session_key = _session_key(test_runtime_paths(tmp_path))
     hint = session_key
     assert hint is not None
-    _confirm_test_refresh(_answer(), hint, touch, touch)
+    _confirm_test_refresh(warm_owner, _answer(), hint, touch, touch)
     reply = ResolvedVisibleMessage(
         "@agent:example.org",
         "reply",
@@ -431,7 +449,10 @@ def test_openrouter_prewarm_excludes_unpinned_models_and_responses(tmp_path: Pat
     assert not build_provider(model, provider_runtime(test_runtime_paths(tmp_path))).capabilities.prompt_cache_prewarm
 
 
-def test_session_warmth_cannot_cross_model_or_private_requester(tmp_path: Path) -> None:
+def test_session_warmth_cannot_cross_model_or_private_requester(
+    tmp_path: Path,
+    warm_owner: HookRegistryLifetime,
+) -> None:
     """Pre-SQLite hints use the actual store root and provider/model, even for the same Matrix thread."""
     models = {
         "default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5"),
@@ -465,7 +486,7 @@ def test_session_warmth_cannot_cross_model_or_private_requester(tmp_path: Path) 
     alice = key("@alice:example.org", "default")
     hint = alice
     assert hint is not None
-    _confirm_test_refresh(_answer(), hint, 90, 91)
+    _confirm_test_refresh(warm_owner, _answer(), hint, 90, 91)
     reply = ResolvedVisibleMessage("@agent:example.org", "reply", 1000, "$x", {}, "$thread", "$x")
 
     def idle(session: SessionWarmKey | None) -> float | None:
@@ -487,7 +508,7 @@ def test_session_warmth_cannot_cross_model_or_private_requester(tmp_path: Path) 
     assert idle(key("@alice:example.org", "default")) == 99
 
 
-def test_session_warmth_survives_nondestination_model_reload(tmp_path: Path) -> None:
+def test_session_warmth_survives_nondestination_model_reload(tmp_path: Path, warm_owner: HookRegistryLifetime) -> None:
     """Display and accounting edits keep the route's hint; moving the same model to a gateway drops it."""
     paths = test_runtime_paths(tmp_path)
     model = ModelConfig(provider="anthropic", id="claude-sonnet-5-5")
@@ -497,7 +518,7 @@ def test_session_warmth_survives_nondestination_model_reload(tmp_path: Path) -> 
 
     hint = key(model)
     assert hint is not None
-    _confirm_test_refresh(_answer(), hint, 90, 91)
+    _confirm_test_refresh(warm_owner, _answer(), hint, 90, 91)
     updated = model.model_copy(
         update={
             "display_name": "Renamed Claude",
@@ -574,7 +595,11 @@ async def test_openrouter_messages_does_not_prewarm_non_claude_models(tmp_path: 
 
 
 @pytest.mark.parametrize("override", [None, "base_url", "client_params"])
-def test_session_warmth_tracks_the_endpoint_file(tmp_path: Path, override: str | None) -> None:
+def test_session_warmth_tracks_the_endpoint_file(
+    tmp_path: Path,
+    override: str | None,
+    warm_owner: HookRegistryLifetime,
+) -> None:
     """Rotating an env-backed endpoint invalidates its hint except when an authored URL wins."""
     paths = replace(test_runtime_paths(tmp_path), process_env={"ANTHROPIC_BASE_URL_FILE": "endpoint"})
     endpoint_file = tmp_path / "endpoint"
@@ -598,7 +623,7 @@ def test_session_warmth_tracks_the_endpoint_file(tmp_path: Path, override: str |
     )
     hint = built
     assert hint is not None
-    _confirm_test_refresh(_answer(), hint, 90, 91)
+    _confirm_test_refresh(warm_owner, _answer(), hint, 90, 91)
     assert built == original
     assert (current == original) == bool(override)
     assert session_warm_touch(original) == 91
