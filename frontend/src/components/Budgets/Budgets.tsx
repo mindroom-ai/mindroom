@@ -124,20 +124,29 @@ function dashboardFallbackModels(models: Config["models"]): Config["models"] {
   );
   if (unnamed.length === entries.length) return models;
 
-  const codex = entries.filter(([, model]) =>
-    /^(openai[-_])?codex$/i.test(model.provider.trim()),
+  // Match Codex usage identities as providers/identity.py does, not just the authored price fields.
+  const codex = entries.flatMap(([name, model]) => {
+    if (!/^(openai[-_])?codex$/i.test(model.provider.trim())) return [];
+    const id = model.id.trim().replace(/^openai-codex\//, "");
+    return [{ name, model, id: id === "gpt-5.6" ? "gpt-5.6-sol" : id }];
+  });
+  const pricedIds = new Set(
+    codex.filter(({ model }) => model.pricing != null).map(({ id }) => id),
   );
-  // Prices can apply through aliases. Keep this picker conservative and leave exact validation to Save.
-  if (!codex.some(([, model]) => model.pricing != null))
-    return Object.fromEntries(unnamed);
-  const codexNames = new Set(codex.map(([name]) => name));
+  const pricedNamed = codex.some(
+    ({ model, id }) =>
+      model.extra_kwargs?.connection != null && pricedIds.has(id),
+  );
+  if (!pricedNamed) return Object.fromEntries(unnamed);
+
+  const codexNames = new Set(codex.map(({ name }) => name));
   function reachesCodex(name: string, seen = new Set<string>()): boolean {
+    const model = models[name];
+    // An unnamed fallback chain never enters a named Codex route.
+    if (model?.extra_kwargs?.connection != null || seen.has(name)) return false;
     if (codexNames.has(name)) return true;
-    if (seen.has(name)) return false;
     seen.add(name);
-    return (
-      models[name]?.fallbacks?.some((next) => reachesCodex(next, seen)) ?? false
-    );
+    return model?.fallbacks?.some((next) => reachesCodex(next, seen)) ?? false;
   }
 
   return Object.fromEntries(unnamed.filter(([name]) => !reachesCodex(name)));
@@ -244,10 +253,11 @@ function SettingsCard({
                 >
                   {options.length === 0 && "No alternatives in this picker. "}
                   {limitedOptions &&
-                    "Codex connections are restricted for budget fallback. "}
-                  {retained || limitedOptions
-                    ? "For advanced fallbacks, edit YAML."
-                    : "Pick the cheapest model that is good enough to keep working."}
+                    "Budget fallbacks can't use named Codex models or switch Codex connections. "}
+                  {retained && "To edit an unlisted fallback, use YAML."}
+                  {!retained &&
+                    !limitedOptions &&
+                    "Pick the cheapest model that is good enough to keep working."}
                 </span>
               </div>
             </div>
@@ -563,8 +573,10 @@ function ModelPricesCard({
         <CardTitle>Model prices</CardTitle>
         <CardDescription>
           USD per million tokens. Input and output prices are required for a
-          priced model; cache prices default to the input price. Models without
-          prices are free for budgets and are never swapped for the fallback.
+          priced model; cache prices default to the input price. Aliases of the
+          same model on the same provider share prices. Models without a
+          matching price don't count toward budgets and aren't swapped for the
+          fallback.
         </CardDescription>
       </CardHeader>
       <CardContent>

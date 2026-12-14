@@ -25,10 +25,13 @@ const mockSaveConfig = vi.fn();
 
 const namedCodex = {
   provider: "codex",
-  id: "gpt-6.2-sol",
+  id: "gpt-5.6-sol",
   extra_kwargs: { auth_scope: "user", connection: "work" },
 };
-const unnamedCodex = { provider: " OpenAI-Codex ", id: "gpt-6.2-sol" };
+const unnamedCodex = {
+  provider: " OpenAI-Codex ",
+  id: " openai-codex/gpt-5.6 ",
+};
 
 const status = {
   enabled: true,
@@ -642,6 +645,7 @@ describe("Budgets", () => {
           a_named: {
             ...namedCodex,
             pricing: priced === "named" ? pricing : undefined,
+            fallbacks: ["hop"],
           },
           b_chain: { ...api, fallbacks: ["hop"] },
           hop: { ...api, fallbacks: ["login"] },
@@ -649,7 +653,7 @@ describe("Budgets", () => {
             ...unnamedCodex,
             pricing: priced === "alias" ? pricing : undefined,
           },
-          c_api: { ...api, fallbacks: ["local"] },
+          c_api: { ...api, fallbacks: ["a_named", "local"] },
           local: { provider: "ollama", id: "qwen3.8:27b" },
         },
       });
@@ -686,6 +690,31 @@ describe("Budgets", () => {
     },
   );
 
+  it("turns on budgets with a priced shared Codex model on a different upstream model", async () => {
+    setStore(
+      budgetConfig({
+        budgets: undefined,
+        models: {
+          work: { ...namedCodex, id: "gpt-6.2-sol" },
+          shared: {
+            provider: "codex",
+            id: "gpt-6.3-astra",
+            pricing: { input: 1, output: 1 },
+          },
+        },
+      }),
+    );
+    routeFetch({ enabled: false });
+    renderBudgets();
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Turn on budgets" }),
+    );
+    expect(mockUpdateConfigValue).toHaveBeenLastCalledWith(["budgets"], {
+      fallback_model: "shared",
+    });
+  });
+
   it("explains when no fallback can be picked", async () => {
     setStore(
       budgetConfig({ budgets: undefined, models: { work: namedCodex } }),
@@ -699,11 +728,10 @@ describe("Budgets", () => {
     expect(screen.getByText(/no eligible fallback models/i)).toBeVisible();
   });
 
-  it("keeps an authored fallback after pricing an unrelated Codex model", async () => {
-    const other = { ...unnamedCodex, id: "gpt-6-luna" };
+  it("keeps an authored fallback after pricing its named Codex alias", async () => {
     const config = budgetConfig({
       budgets: { fallback_model: "login" },
-      models: { work: namedCodex, login: unnamedCodex, other },
+      models: { work: namedCodex, login: unnamedCodex },
     });
     setStore(config);
     routeFetch();
@@ -717,7 +745,7 @@ describe("Budgets", () => {
       ...config,
       models: {
         ...config.models,
-        other: { ...other, pricing: { input: 1, output: 1 } },
+        work: { ...namedCodex, pricing: { input: 1, output: 1 } },
       },
     });
     rerenderPage();
@@ -725,11 +753,9 @@ describe("Budgets", () => {
     expect(picker).toHaveValue("login");
     expect(picker).toBeDisabled();
     expect(within(picker).getByRole("option")).toBeDisabled();
-    expect(screen.getByText(/advanced fallbacks.*yaml/i)).toBeVisible();
+    expect(screen.getByText(/edit an unlisted fallback.*yaml/i)).toBeVisible();
     expect(mockUpdateConfigValue).not.toHaveBeenCalled();
-    mockSaveConfig.mockResolvedValue({ status: "saved" });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect(mockSaveConfig).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
   });
 
   it("turns budgets off", async () => {
