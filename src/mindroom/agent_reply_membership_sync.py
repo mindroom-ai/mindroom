@@ -14,7 +14,7 @@ from mindroom.event_journal.models import EventKind, IngestionRecordAdmission, I
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
-    from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+    from mindroom.agent_reply_membership import AgentReplyMembershipIndex, RefreshOutcome
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
@@ -29,6 +29,10 @@ class _ReplyGrantEffects(Protocol):
 
     def schedule_pending_invite_reconciliation(self) -> None:
         """Recheck cached invites in the background."""
+        ...
+
+    def personal_room_reply_memberships_published(self, live_join: tuple[str, str] | None = None) -> None:
+        """Nudge personal-room onboarding waiting for a grant, scoped to the candidate for a live join."""
         ...
 
     async def revoke_reply_authorized_calls(self) -> None:
@@ -257,17 +261,19 @@ class AgentReplyMembershipSync:
             )
             if changed:
                 self._live_effects_pending = True
+                if event.membership == "join":
+                    for bot in self._bots():
+                        bot.personal_room_reply_memberships_published((event.state_key, room_id))
             if not self._live_effects_pending:
                 return
             await self.apply_grant_change()
             self._live_effects_pending = False
 
-    async def apply_grant_change(self, *, published: bool = True) -> None:
+    async def apply_grant_change(self, *, refresh_outcome: RefreshOutcome | None = None) -> None:
         """Recheck every bot's invites and calls after a grant change: denied calls end before any allowed call starts.
 
-        A refresh that was voided changed no grant and passes ``published`` False, which rechecks the invites only.
-        Calls start even while a grant
-        room still awaits a refresh, because each call start rechecks its requester against the current grants.
+        A voided refresh rechecks invites only. A partial publication can already unblock onboarding and calls.
+        Only authoritative refreshes resolve unready rows; live joins separately nudge the matching lobby waiter.
         Invite acceptance does not depend on grants; the invite recheck rides here because the authoritative refresh
         that room setup runs at startup and on reload is what retries invites recorded before a bot started or whose
         join failed.
@@ -275,7 +281,9 @@ class AgentReplyMembershipSync:
         bots = tuple(self._bots())
         for bot in bots:
             bot.schedule_pending_invite_reconciliation()
-        if not published:
+            if refresh_outcome not in (None, "voided"):
+                bot.personal_room_reply_memberships_published()
+        if refresh_outcome == "voided":
             return
         await asyncio.gather(*(bot.revoke_reply_authorized_calls() for bot in bots))
         for bot in bots:

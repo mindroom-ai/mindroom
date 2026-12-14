@@ -3736,7 +3736,7 @@ async def test_bypass_preserves_fifo_order_behind_existing_normal_work() -> None
         debounce_seconds=lambda: 0.02,
         is_shutting_down=lambda: False,
     )
-    key = CoalescingKey("!room:localhost", None, RequesterCoalescingOwner("@user:localhost"))
+    key = CoalescingKey("!room:localhost", "$thread", RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(gate, key, make_pending_event(first, room, source_kind="message"))
     await _admit_ready(gate, key, make_pending_event(hook, room, source_kind="hook"))
@@ -7218,12 +7218,12 @@ async def test_gate_final_envelope_preserves_active_and_normal_media_sources(tmp
         ],
     )
 
-    assert [envelope.source_kind for envelope in envelopes] == ["image", "media"]
-    assert envelopes[0].dispatch_policy_source_kind == ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND
-    assert envelopes[1].dispatch_policy_source_kind is None
-    assert [[event.event_id for event in media_batch] for media_batch in media_batches] == [
-        ["$image-active"],
+    active, normal = sorted(envelopes, key=lambda envelope: envelope.source_kind)
+    assert (active.source_kind, active.dispatch_policy_source_kind) == ("image", ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND)
+    assert (normal.source_kind, normal.dispatch_policy_source_kind) == ("media", None)
+    assert sorted([event.event_id for event in media_batch] for media_batch in media_batches) == [
         ["$file-normal"],
+        ["$image-active"],
     ]
 
 
@@ -7368,12 +7368,13 @@ async def test_automation_and_relay_source_kinds_dispatch_solo_with_human_neighb
                 source_kind,
                 None,
                 {
+                    "coalescing_thread_id": "$thread",
                     "requester_user_id": "@requester:localhost",
                     "hook_source": "message_received" if source_kind.startswith("hook") else None,
                     "message_received_depth": 1 if source_kind.startswith("hook") else 0,
                 },
             ),
-            (human, "message", None, {"requester_user_id": "@requester:localhost"}),
+            (human, "message", None, {"coalescing_thread_id": "$thread", "requester_user_id": "@requester:localhost"}),
         ],
     )
 

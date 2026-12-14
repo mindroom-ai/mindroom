@@ -182,6 +182,20 @@ def _normalize_stream_accumulated_text(text: str) -> str:
     return text if text.strip() else ""
 
 
+def _copy_span(span: Segment) -> Segment:
+    """Isolate a span's mutable trace and nested payloads without deep-copying the dataclasses."""
+    if not span.tool_trace and span.team_state is None:
+        return span
+    memo: dict[int, Any] = {}
+    trace: list[ToolTraceEntry] = []
+    for entry in span.tool_trace:
+        call = entry.call
+        if call is not None:
+            call = replace(call, tool_args=deepcopy(call.tool_args, memo))
+        trace.append(replace(entry, call=call))
+    return replace(span, tool_trace=tuple(trace), team_state=deepcopy(span.team_state, memo))
+
+
 @dataclass(frozen=True, slots=True)
 class _LiveStateKey:
     event_id: str
@@ -933,6 +947,9 @@ class _StreamingResponse:
             and not force_nonterminal_delivery
             and not self._should_send_prepared_nonterminal_edit(prepared_delivery)
         ):
+            if self.live_active:
+                # Frames still carry progress, and the next scheduled checkpoint retries what is owed.
+                self.last_update = time.time()
             _complete_capture_completions(capture_completions)
             return True
         if not await self._direct_transport_allowed():
@@ -1052,7 +1069,7 @@ class _StreamingResponse:
             return None
 
         ai_run_version = self.ai_run_progress.snapshot_version() if self.ai_run_progress is not None else None
-        span = deepcopy(self._span_answer())
+        span = _copy_span(self._span_answer())
         presentation = with_answer(self.base_presentation, span)
         body, trace = self._body_and_trace(presentation, span)
         return _StreamingDeliverySnapshot(
@@ -1149,7 +1166,7 @@ class _StreamingResponse:
         elif self.event_id is not None and self.placeholder_progress_sent:
             state, body = "placeholder_only", PROGRESS_PLACEHOLDER
         return StreamCompletion(
-            span=deepcopy(self._span_answer()),
+            span=_copy_span(self._span_answer()),
             event_id=self.event_id,
             canonical_final_body_candidate=self._presentation.canonical_final_body_candidate,
             acknowledged_body=body,
@@ -1179,7 +1196,7 @@ class _StreamingResponse:
         """Own the last non-terminal progress that actually reached Matrix."""
         committed_state = prepared.committed_state
         # Progress callbacks may retain the capture's mutable trace and team state.
-        self._acknowledged_progress = replace(committed_state, span=deepcopy(committed_state.span))
+        self._acknowledged_progress = replace(committed_state, span=_copy_span(committed_state.span))
         self.placeholder_progress_sent = committed_state.placeholder_progress_sent
         if self.visible_progress_callback is not None:
             self.visible_progress_callback(committed_state.rendered_body, prepared.visible_trace)

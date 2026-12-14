@@ -452,6 +452,7 @@ _.voice_available  # Pydantic API response field (src/mindroom/voice_calls.py)
 _.calls_enabled  # Pydantic API response field (src/mindroom/voice_calls.py)
 
 # Module-local helpers called by tests or repository scripts, not runtime callers.
+clear_strict_filtered_state_cache  # Reset homeserver capability discovery between tests (src/mindroom/matrix/server_features.py).
 _reset_reported_blocks  # Reset the blocked AI policy report cache between tests.
 _handle_dialog  # Exercise the standalone dialog adapter in browser tests.
 _build_chrome_web_store_zip  # Test deterministic Chrome extension packaging.
@@ -460,6 +461,7 @@ _clear_fork_frames  # Reset the compaction fork cache between tests.
 _wait_for_request_log_maintenance  # Wait for request log cleanup in tests.
 _stored_usage  # Read projected session usage in storage tests.
 _clear_cache  # Reset the provider limits cache between tests.
+_._log_path  # BackgroundProcess property used by shell lifecycle tests (src/mindroom/shell/registry.py).
 
 _.tool_search  # Exposed via toolkit schema registration (src/mindroom/custom_tools/dynamic_tools.py)
 _.review_interval  # Deprecated skill learning config input accepted for compatibility (src/mindroom/config/skill_learning.py)

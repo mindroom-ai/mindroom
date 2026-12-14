@@ -2,13 +2,53 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING
+from urllib.parse import quote
+
+import aiohttp
 import nio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from mindroom.matrix.client_session import MindRoomAsyncClient
+from mindroom.matrix.history_visibility import read_authorization_room_state
 from mindroom.matrix.room_reconciliation import read_room_member_joined
+from mindroom.matrix.server_features import STRICT_FILTERED_STATE_FEATURE
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Awaitable, Callable
+
+    type _Route = Callable[[web.Request], Awaitable[web.Response]]
+
+_ROOM = "!room:localhost"
+_TYPES_JSON = '["m.room.create","m.room.encryption","m.room.history_visibility","m.room.tombstone","m.room.member"]'
+
+
+@asynccontextmanager
+async def authorization_state_client(
+    versions: _Route,
+    state: _Route,
+    *,
+    event: _Route | None = None,
+    user_id: str = "@bot:localhost",
+    config: nio.AsyncClientConfig | None = None,
+) -> AsyncIterator[MindRoomAsyncClient]:
+    """Serve authorization-state scenarios over HTTP using the real client."""
+    app = web.Application()
+    app.router.add_get("/_matrix/client/versions", versions)
+    app.router.add_get("/_matrix/client/v3/rooms/{room_id}/state", state)
+    if event is not None:
+        app.router.add_get("/_matrix/client/v3/rooms/{room_id}/event/{event_id}", event)
+    async with TestServer(app) as server:
+        client = MindRoomAsyncClient(str(server.make_url("")), user_id, config=config)
+        client.user_id = user_id
+        client.access_token = "token"  # noqa: S105
+        try:
+            yield client
+        finally:
+            await client.close()
 
 
 def _state_event(state_key: str) -> dict[str, object]:
@@ -26,6 +66,131 @@ def _without(field: str) -> dict[str, object]:
     event = _state_event(field)
     del event[field]
     return event
+
+
+_CREATE = {**_state_event(""), "type": "m.room.create", "content": {}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+@pytest.mark.parametrize(
+    ("features", "strict"),
+    [
+        ({"io.mindroom.strict_filtered_state.v1": True}, True),
+        ({"io.mindroom.types": True}, False),
+        ({"io.mindroom.types": True, "io.mindroom.strict_filtered_state.v1": False}, False),
+        ({"io.mindroom.types": True, "io.mindroom.strict_filtered_state.v1": 1}, False),
+    ],
+)
+async def test_authorization_state_wire_filter_and_fresh_snapshots(
+    features: dict[str, object],
+    *,
+    strict: bool,
+) -> None:
+    """The strict flag switches the wire query, not credentials or state freshness."""
+    queries: list[str] = []
+    versions_requests = 0
+
+    async def versions(request: web.Request) -> web.Response:
+        nonlocal versions_requests
+        versions_requests += 1
+        assert "Authorization" not in request.headers
+        return web.json_response({"unstable_features": features})
+
+    async def state(request: web.Request) -> web.Response:
+        queries.append(request.rel_url.raw_query_string)
+        assert request.match_info["room_id"] == _ROOM
+        assert request.headers["Authorization"] == "Bearer token"
+        assert dict(request.query) == ({"io.mindroom.types": _TYPES_JSON} if strict else {})
+        return web.json_response([{**_CREATE, "origin_server_ts": len(queries)}])
+
+    async with authorization_state_client(versions, state) as client:
+        access_token, client.access_token = client.access_token, ""
+        with pytest.raises(nio.LocalProtocolError):
+            await client.room_get_authorization_state(_ROOM)
+        assert (versions_requests, queries) == (0, [])
+        client.access_token = access_token
+        for timestamp in (1, 2):
+            response = await read_authorization_room_state(client, _ROOM)
+            assert isinstance(response, nio.RoomGetStateResponse)
+            assert response.events == [{**_CREATE, "origin_server_ts": timestamp}]
+
+    assert versions_requests == 1
+    # aiohttp leaves commas unescaped when canonicalizing the percent-encoded query from nio.
+    assert queries == [f"io.mindroom.types={quote(_TYPES_JSON, safe=',')}" if strict else ""] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+@pytest.mark.parametrize(
+    ("status", "body", "with_custom_headers"),
+    [
+        pytest.param(500, {"errcode": "M_UNKNOWN", "error": "Unavailable"}, True, id="server-error"),
+        pytest.param(500, [_CREATE], True, id="array-with-server-error"),
+        pytest.param(403, {"errcode": "M_FORBIDDEN", "error": "Forbidden"}, True, id="forbidden"),
+        pytest.param(400, {"errcode": "M_INVALID_PARAM", "error": "Bad filter"}, True, id="bad-filter"),
+        pytest.param(302, [_CREATE], True, id="redirect-with-custom-headers"),
+        pytest.param(302, [_CREATE], False, id="redirect-without-custom-headers"),
+        pytest.param(200, None, True, id="malformed-json"),
+        pytest.param(200, {"events": [_CREATE]}, True, id="non-array"),
+        pytest.param(200, [{**_CREATE, "room_id": "!other:localhost"}], True, id="wrong-event-room"),
+        pytest.param(200, [_CREATE, _without("type")], True, id="untyped-drop"),
+        pytest.param(200, [_CREATE, _without("event_id")], True, id="typed-drop"),
+        pytest.param(200, [_CREATE, {**_without("event_id"), "type": "m.room.encryption"}], True, id="encryption-drop"),
+        pytest.param(200, [_CREATE, {**_CREATE, "type": "m.room.history_visibility"}], True, id="invalid-visibility"),
+        pytest.param(None, None, True, id="disconnected"),
+    ],
+)
+async def test_strict_state_failure_does_not_retry_full_state_or_downgrade(
+    status: int | None,
+    body: object,
+    *,
+    with_custom_headers: bool,
+) -> None:
+    """A failed strict read denies the caller and the next read still uses strict state."""
+    queries: list[dict[str, str]] = []
+    versions_requests = 0
+    recovered = False
+
+    async def versions(_request: web.Request) -> web.Response:
+        nonlocal versions_requests
+        versions_requests += 1
+        return web.json_response({"unstable_features": {STRICT_FILTERED_STATE_FEATURE: True}})
+
+    async def state(request: web.Request) -> web.Response:
+        queries.append(dict(request.query))
+        assert request.headers.get("X-Client") == ("test" if with_custom_headers else None)
+        if recovered or "io.mindroom.types" not in request.query:
+            return web.json_response([_CREATE])
+        if status is None:
+            assert request.transport is not None
+            request.transport.abort()
+            return web.Response()
+        if body is None:
+            return web.Response(text="[malformed", status=status, content_type="application/json")
+        return web.json_response(body, status=status, headers={"Location": request.path} if status == 302 else None)
+
+    # Exercise redirect rejection whether MindRoom or aiohttp would otherwise follow the redirect.
+    config = nio.AsyncClientConfig(custom_headers={"X-Client": "test"} if with_custom_headers else None, max_timeouts=0)
+    async with authorization_state_client(versions, state, config=config) as client:
+        if status is None:
+            with pytest.raises(aiohttp.ClientConnectionError):
+                await client.room_get_authorization_state(_ROOM)
+        else:
+            failed = await client.room_get_authorization_state(_ROOM)
+            assert isinstance(failed, nio.RoomGetStateError)
+            assert failed.room_id == _ROOM
+            assert failed.http_status == status
+            assert isinstance(failed.transport_response, aiohttp.ClientResponse)
+        recovered = True
+        assert isinstance(await client.room_get_authorization_state(_ROOM), nio.RoomGetStateResponse)
+
+    assert versions_requests == 1
+    if status == 302:
+        assert {} not in queries  # The redirect target is the same state endpoint without a query.
+    # aiohttp may retry a disconnected GET on a stale keepalive connection.
+    assert len(queries) in ({2, 3} if status is None else {2})
+    assert all(query == {"io.mindroom.types": _TYPES_JSON} for query in queries)
 
 
 @pytest.mark.asyncio

@@ -986,10 +986,14 @@ class TurnDispatcher:
             if ungated_voice is not None:
                 await ungated_voice()
 
-        # The inbox handoff is complete once the runner takes the conversation's
-        # response lock; the response itself keeps running on a runner-owned task.
+        # Room-scope roots share a batching lane, not necessarily a conversation.
+        # Once queued on their thread lock, let other roots proceed. A lane for one
+        # conversation still waits for lock acquisition before planning its next turn.
+        handoff_on_reservation = (
+            turn.coalescing_key.thread_id is None and prepared.dispatch.target.resolved_thread_id is not None
+        )
         own_notices = turn.notices
-        response_started = asyncio.Event()
+        handed_off = asyncio.Event()
         response_task = self.deps.response_runner.inbox.track_inbox_response(
             self._execute_response_action(
                 turn.room,
@@ -1000,7 +1004,8 @@ class TurnDispatcher:
                 dispatch_started_at=prepared.dispatch_started_at,
                 handled_turn=handled_turn,
                 matrix_run_metadata=self.deps.turn_store.build_run_metadata(handled_turn),
-                on_lifecycle_lock_acquired=response_started.set,
+                on_lifecycle_reserved=handed_off.set if handoff_on_reservation else None,
+                on_lifecycle_lock_acquired=None if handoff_on_reservation else handed_off.set,
                 on_participation_approved=publish_voice if response_action.participation is not None else None,
                 try_supersede_before_claim=partial(
                     self._try_supersede_before_claim,
@@ -1030,18 +1035,15 @@ class TurnDispatcher:
         if own_notices:
             response_task.add_done_callback(lambda _task, held=own_notices: _release_notices(held))
         detach_notices()
-        started_wait = asyncio.ensure_future(response_started.wait())
+        handoff_wait = asyncio.create_task(handed_off.wait())
         try:
-            await asyncio.wait({started_wait, response_task}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({handoff_wait, response_task}, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            started_wait.cancel()
-        # Surface pre-lock failures to the caller's containment; post-lock
-        # failures (including a fast failure racing the FIRST_COMPLETED wait)
-        # belong to the runner-owned task. Pre-lock CANCELLATION is
-        # deliberately NOT surfaced: this coroutine was not itself cancelled,
-        # and re-raising CancelledError here would corrupt the gate drain's
-        # own cancellation state.
-        if response_task.done() and not response_task.cancelled() and not response_started.is_set():
+            handoff_wait.cancel()
+        # Surface failures before readiness to the gate; later failures belong
+        # to the inbox even if they race FIRST_COMPLETED. Cancellation of the
+        # inbox task is not cancellation of the gate drain.
+        if response_task.done() and not response_task.cancelled() and not handed_off.is_set():
             response_task.result()
 
     async def _publish_voice_transcripts(self, prepared: _PreparedTextDispatch, handled_turn: TurnRecord) -> None:
@@ -1429,6 +1431,7 @@ class TurnDispatcher:
         dispatch_started_at: float,
         handled_turn: TurnRecord,
         matrix_run_metadata: dict[str, Any] | None = None,
+        on_lifecycle_reserved: Callable[[], None] | None = None,
         on_lifecycle_lock_acquired: Callable[[], None] | None = None,
         on_participation_approved: Callable[[], Awaitable[None]] | None = None,
         try_supersede_before_claim: Callable[[], Awaitable[bool]] | None = None,
@@ -1525,6 +1528,7 @@ class TurnDispatcher:
                 current_prompt_is_structured=dispatch.current_prompt_is_structured,
                 mid_turn_mode=dispatch.mid_turn_mode,
                 pipeline_timing=dispatch_timing,
+                on_lifecycle_reserved=on_lifecycle_reserved,
                 on_lifecycle_lock_acquired=on_lifecycle_lock_acquired,
                 notices=notices,
                 prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(

@@ -2750,6 +2750,8 @@ async def test_on_reaction_respects_responder_access(tmp_path: Path) -> None:
         mock_generate_response.assert_not_called()
 
         await dispatch_reaction_durably(bot, room, allowed_reaction)
+        # A room-scope selection can still be preparing on the gate's detached BYPASS task.
+        await bot._coalescing_gate.drain_all()
         await bot._response_runner.inbox.drain_inbox_responses()
 
     claim_interactive.assert_awaited_once()

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
 from functools import partial
 from types import SimpleNamespace
@@ -192,6 +193,8 @@ from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event, answer_journal_source
 from tests.reply_span_helpers import no_reply_jobs
+from tests.reply_turn_helpers import runner_for
+from tests.response_runner_helpers import _bot
 from tests.runtime_fakes import ReadyRuntime, ready_runtime
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
@@ -203,14 +206,16 @@ from tests.runtime_fixture_helpers import (
 )
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.delivery import parsed_route
+from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import make_ingress_facts, make_pending_event, request_envelope
 from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.turn_dispatch_helpers import make_test_turn, mentioned_voice_event, nothing_else_queued
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterable, Mapping
     from pathlib import Path
 
+    from mindroom.coalescing.gate import CoalescingDrainResult
     from mindroom.coalescing.ingress_ticket import IngressTicket
     from mindroom.delivery_gateway import DeliveryGateway, EditTextRequest, SendTextRequest
     from mindroom.hooks.context import MessageEnvelope
@@ -292,7 +297,7 @@ class _RecordingResponseRunner:
     points (``generate_response`` / ``generate_team_response_helper``) and the
     runner-owned inbox-task ownership (``track_inbox_response``), where the
     dispatch handoff completes once the request signals
-    ``on_lifecycle_lock_acquired`` and the response keeps running on a
+    readiness and the response keeps running on a
     runner-owned task.
     """
 
@@ -363,8 +368,7 @@ class _RecordingResponseRunner:
         self.response_started.set()
         if self.pre_lock_error is not None:
             raise self.pre_lock_error
-        if request.on_lifecycle_lock_acquired is not None:
-            request.on_lifecycle_lock_acquired()
+        _signal_handoff(request)
         if (fate := await _suppressed_before_reply(request)) is not None:
             return fate
         preparation = request.payload_preparation
@@ -382,8 +386,7 @@ class _RecordingResponseRunner:
 
     async def deliver_fixed_reply(self, request: ResponseRequest, reply: FixedReply) -> SourceFate:
         self.fixed_replies.append((request, reply))
-        if request.on_lifecycle_lock_acquired is not None:
-            request.on_lifecycle_lock_acquired()
+        _signal_handoff(request)
         return Owned()
 
     async def generate_team_response_helper(
@@ -395,8 +398,7 @@ class _RecordingResponseRunner:
     ) -> SourceFate:
         if self.pre_lock_error is not None:
             raise self.pre_lock_error
-        if request.on_lifecycle_lock_acquired is not None:
-            request.on_lifecycle_lock_acquired()
+        _signal_handoff(request)
         if (fate := await _suppressed_before_reply(request)) is not None:
             return fate
         preparation = request.payload_preparation
@@ -406,6 +408,11 @@ class _RecordingResponseRunner:
         if self.answers and self.answered is not None:
             await self.answered(request.sources.logical_source_event_ids)
         return Owned()
+
+
+def _signal_handoff(request: ResponseRequest) -> None:
+    if (handoff := request.on_lifecycle_reserved or request.on_lifecycle_lock_acquired) is not None:
+        handoff()
 
 
 async def _suppressed_before_reply(request: ResponseRequest) -> SourceFate | None:
@@ -1187,6 +1194,97 @@ def _skip_logs(logs: list[dict[str, Any]]) -> list[tuple[str, str]]:
     return [
         (log["skipped_event_id"], log["thread_id"]) for log in logs if log["event"].startswith("Skipping older message")
     ]
+
+
+@asynccontextmanager
+async def _hold_thread_response(lifecycle: ResponseLifecycleCoordinator, *, sender: str) -> AsyncIterator[None]:
+    """Keep a real lifecycle turn running in the root's thread."""
+    envelope = request_envelope(room_id=_ROOM_ID, thread_id=_THREAD_ROOT, reply_to_event_id="$reply", user_id=sender)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def reply() -> Owned:
+        started.set()
+        await release.wait()
+        return Owned()
+
+    task = asyncio.create_task(
+        lifecycle.run_locked_response(
+            target=envelope.target,
+            response_envelope=envelope,
+            pipeline_timing=None,
+            locked_operation=reply,
+        ),
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        yield
+    finally:
+        release.set()
+        await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True], ids=["fifo", "process-shutdown"])
+async def test_room_root_hands_off_while_its_thread_lock_is_busy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    shutdown: bool,
+) -> None:
+    """The gate finishes while the inbox still owns a response waiting in FIFO order on the thread lock."""
+    config = _single_agent_config(tmp_path, "thread")
+    harness = _build_harness(config, tmp_path)
+    bot = _bot(tmp_path / "runner", journal_store=harness.journal_store)
+    runner = runner_for(replace(unwrap_extracted_collaborator(bot._response_runner).deps, runtime=harness.runtime))
+    _replace_harness_deps(harness, response_runner=runner)
+    room = _room_with_members(config, "general")
+    root = _text_event("@general inspect this", event_id=_THREAD_ROOT)
+    await harness.journal_principal.admit(_inbound_event(room.room_id, root, EventKind.MESSAGE, EventClass.ACTIONABLE))
+    lifecycle = runner.lifecycle_coordinator
+    executed: list[str] = []
+
+    async def respond(request: ResponseRequest, **_kwargs: object) -> Owned:
+        if request.on_lifecycle_lock_acquired is not None:
+            request.on_lifecycle_lock_acquired()
+        executed.append(request.response_envelope.source_event_id)
+        return Owned()
+
+    monkeypatch.setattr(runner, "_run_locked_turn", respond)
+    follower = None
+    drain: asyncio.Task[CoalescingDrainResult] | None = None
+    try:
+        async with _hold_thread_response(lifecycle, sender="@other:localhost"):
+            await harness.ingress.handle_text_event(room, root)
+            drain = asyncio.create_task(harness.gate.drain_all())
+            assert (await asyncio.wait_for(asyncio.shield(drain), timeout=1)).completed
+            assert not harness.gate._root_dispatches
+            assert runner.inbox.has_live_inbox_response(root.event_id)
+            assert harness.turn_store.has_live_turn_claim(root.event_id)
+            assert harness.runtime.response_admission_gate.in_flight_response_count == 1
+            assert executed == []
+            if shutdown:
+                runner.inbox.begin_process_shutdown()
+                assert await runner.inbox.finish_process_shutdown_recovery(timeout_seconds=1)
+                assert not runner.inbox.has_live_inbox_response(root.event_id)
+                assert await harness.journal_principal.is_pending(root.event_id)
+            else:
+                follower = await lifecycle.reserve_response_lifecycle(
+                    request_envelope(room_id=_ROOM_ID, thread_id=_THREAD_ROOT, reply_to_event_id="$later"),
+                )
+        if follower is not None:
+            await asyncio.wait_for(follower.wait_until_acquired(), timeout=1)
+            executed.append("$later")
+    finally:
+        if follower is not None:
+            await follower.release()
+        if drain is not None:
+            await drain
+        await runner.inbox.drain_inbox_responses()
+        await harness.journal_store.close()
+
+    await asyncio.wait_for(lifecycle.wait_for_thread_idle(room.room_id, _THREAD_ROOT), timeout=1)
+    assert executed == ([] if shutdown else [root.event_id, "$later"])
+    assert not harness.turn_store.has_live_turn_claim(root.event_id)
 
 
 @pytest.mark.asyncio
@@ -3519,10 +3617,11 @@ async def test_policy_respond_crosses_seam_as_immutable_values(config: Config, t
     # Payload data crosses the seam as values, not closures: the request has no
     # prepare-after-lock callback and nothing callable rides inside the
     # preparation value. The request does carry the inbox handoff signal, which
-    # the runner fires when it takes the lifecycle lock.
+    # the runner fires once it reserves the room-scope root's thread lock.
     request_field_names = {request_field.name for request_field in fields(ResponseRequest)}
     assert "prepare_after_lock" not in request_field_names
-    assert request.on_lifecycle_lock_acquired is not None
+    assert request.on_lifecycle_reserved is not None
+    assert request.on_lifecycle_lock_acquired is None
     assert not any(callable(getattr(preparation, preparation_field.name)) for preparation_field in fields(preparation))
 
     metadata = request.matrix_run_metadata

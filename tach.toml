@@ -7972,6 +7972,7 @@ depends_on = [
     "mindroom.matrix.encrypted_event_metadata",
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.http_protocol",
+    "mindroom.matrix.server_features",
     "mindroom.tls_trust",
     "mindroom.logging_config",
     "mindroom.startup_errors",
@@ -18349,7 +18350,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.shell.background_log"
-depends_on = ["mindroom.path_confinement"]
+depends_on = ["mindroom.background_tasks", "mindroom.path_confinement"]
 visibility = [
     "mindroom.shell.registry",
     "mindroom.shell.supervisor",
@@ -18421,6 +18422,7 @@ visibility = [
 [[modules]]
 path = "mindroom.shell.registry"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.shell.background_log",
     "mindroom.shell.output",
     "mindroom.shell.runner",
@@ -20778,6 +20780,15 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix.server_features"
 depends_on = ["mindroom.bounded_bytes", "mindroom.logging_config"]
+
+[[interfaces]]
+from = ["mindroom.matrix.server_features"]
+expose = [
+    "STRICT_FILTERED_STATE_FEATURE",
+    "clear_strict_filtered_state_cache",
+    "homeserver_supports_strict_filtered_state",
+    "homeserver_unstable_features",
+]
 
 [[modules]]
 path = "mindroom.matrix.sync_diagnostics"

@@ -925,12 +925,21 @@ def pytest_runtest_protocol(item: pytest.Item) -> Generator[None, "Result[bool]"
                 subagents._RELAY_OFF_UNTIL.clear()
             if (connectivity := _loaded_module_for_isolation("mindroom.providers.pipeline.connectivity")) is not None:
                 connectivity._homeserver_probes.clear()
+            if (server_features := _loaded_module_for_isolation("mindroom.matrix.server_features")) is not None:
+                server_features.clear_strict_filtered_state_cache()
         finally:
             if interrupted:
                 # pytest can defer fixture teardown to sessionfinish. Undo only after its monkeypatch fixture.
                 item.config.add_cleanup(patcher.undo)
             else:
                 patcher.undo()
+
+
+def _build_no_strict_state(_original: object) -> Callable[..., Awaitable[bool]]:
+    async def no_strict_state(*_args: object, **_kwargs: object) -> bool:
+        return False
+
+    return no_strict_state
 
 
 def _watch_test_defaults(
@@ -980,6 +989,14 @@ def _watch_test_defaults(
             use_real="real_connectivity_probe" in fixturenames,
         )
 
+    patch_strict_state_discovery = partial(
+        _patch_test_default,
+        patcher,
+        attribute="homeserver_supports_strict_filtered_state",
+        build_default=_build_no_strict_state,
+        use_real="real_strict_filtered_state_discovery" in fixturenames,
+    )
+
     patch_when_loaded(
         "mindroom.streaming",
         lambda module: patcher.setattr(module, "homeserver_relays_live_frames", no_live_frames),
@@ -990,6 +1007,8 @@ def _watch_test_defaults(
         lambda module: patcher.setattr(module, "_download_stock_avatar", _offline_stock_avatar),
     )
     patch_when_loaded("mindroom.providers.pipeline.connectivity", patch_connectivity)
+    patch_when_loaded("mindroom.matrix.server_features", patch_strict_state_discovery)
+    patch_when_loaded("mindroom.matrix.client_session", patch_strict_state_discovery)
     patch_when_loaded("mindroom.tools.shell", patch_shell)
     patch_when_loaded(
         "mindroom.embeddings.openai_embedder",
@@ -1103,6 +1122,11 @@ def _isolate_tool_job_registrations(monkeypatch: pytest.MonkeyPatch) -> Generato
 @pytest.fixture
 def real_connectivity_probe() -> None:
     """Keep provider connectivity probes on their real httpx client for tests that stub httpx directly."""
+
+
+@pytest.fixture
+def real_strict_filtered_state_discovery() -> None:
+    """Use real strict filtered-state capability discovery instead of the default-off stub."""
 
 
 @pytest.fixture(autouse=True)

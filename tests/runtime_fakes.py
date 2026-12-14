@@ -80,6 +80,9 @@ class RecordingRouter:
         """Record an invite recheck."""
         self.follow_ups.append("invites")
 
+    def personal_room_reply_memberships_published(self, live_join: tuple[str, str] | None = None) -> None:
+        """Ignore personal-room onboarding in this fake."""
+
     async def revoke_reply_authorized_calls(self) -> None:
         """Record a call revocation."""
         self.follow_ups.append("revoke_calls")

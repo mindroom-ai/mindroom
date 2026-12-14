@@ -151,7 +151,9 @@ class ResponseRequest:
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO
     # Override which events show that this response waits, without changing which sources it owns.
     visible_event_ids: tuple[str, ...] | None = None
-    # Runs once the response holds its conversation's lock, so its dispatcher knows the turn left the lane.
+    # Room-scope dispatch can leave the batching lane once the runner acquires or queues on the thread lock.
+    on_lifecycle_reserved: Callable[[], None] | None = None
+    # A lane that plans turns in one conversation waits until the response holds the lock and passes authorization.
     on_lifecycle_lock_acquired: Callable[[], None] | None = None
     # This turn's own queued-human notices, held across pre-lock dispatch until the conversation lock is acquired
     # (or released on early failure/cancellation before lock acquisition).
