@@ -237,16 +237,18 @@ class RoomSetup:
         """Reconcile the optional root Space's child links, admins, and invitations."""
         client = self.owner_client()
         config = self.config_provider()
-        if client is None or not config.matrix_space.enabled or not room_ids:
+        if client is None or not config.matrix_space.enabled:
             return
-        root_space_id = await ensure_root_space(
-            client,
-            config,
-            self.runtime_paths,
-            room_ids,
-            admin_user_ids=_root_space_admin_user_ids(config),
-        )
-        # The Space may already be persisted even if managed-room linking failed.
+        root_space_id = None
+        if room_ids:
+            root_space_id = await ensure_root_space(
+                client,
+                config,
+                self.runtime_paths,
+                room_ids,
+                admin_user_ids=_root_space_admin_user_ids(config),
+            )
+        # The Space may already be persisted even if managed-room setup was skipped or failed.
         if config.matrix_space.include_personal_rooms and (
             root_space_id or matrix_state_for_runtime(self.runtime_paths).space_room_id
         ):

@@ -1551,7 +1551,7 @@ class RouterAccount(MatrixServer):
 
 async def _finish_root_space_setup(
     steward: PersonalRoomLifecycle,
-    lobby: str,
+    room_ids: dict[str, str],
     space: str,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -1563,7 +1563,8 @@ async def _finish_root_space_setup(
         update_matrix_state(steward.runtime_paths, lambda state: state.set_space_room_id(space))
         return space if managed_links_succeeded else None
 
-    monkeypatch.setattr("mindroom.orchestration.rooms.ensure_root_space", AsyncMock(side_effect=ensure_space))
+    ensure = AsyncMock(side_effect=ensure_space)
+    monkeypatch.setattr("mindroom.orchestration.rooms.ensure_root_space", ensure)
     setup = RoomSetup(
         runtime_paths=steward.runtime_paths,
         config_provider=lambda: steward.runtime.config,
@@ -1572,7 +1573,8 @@ async def _finish_root_space_setup(
         reconcile_room_states=AsyncMock(),
         on_root_space_ready=steward.root_space_ready,
     )
-    await setup.link_root_space({"lobby": lobby})
+    await setup.link_root_space(room_ids)
+    assert ensure.await_count == int(bool(room_ids))
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=steward.runtime)
 
 
@@ -1664,7 +1666,7 @@ async def test_root_space_links_eligible_existing_and_new_personal_rooms(  # noq
     monkeypatch.setattr(server, "room_invite", invite)
     if unavailable == "space":
         assert router._settled()
-        await _finish_root_space_setup(router, lobby, space, monkeypatch, managed_links_succeeded=False)
+        await _finish_root_space_setup(router, {"lobby": lobby}, space, monkeypatch, managed_links_succeeded=False)
     elif unavailable:
         monkeypatch.setattr(admin, "room_put_state", put_child)
         monkeypatch.setattr("mindroom.personal_room_lifecycle.monotonic", lambda: 1_000_000_000.0)
@@ -1676,11 +1678,13 @@ async def test_root_space_links_eligible_existing_and_new_personal_rooms(  # noq
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_managed_rooms", [True, False], ids=["same-id-success", "no-managed-rooms"])
 async def test_owner_recovery_reconciles_personal_rooms_for_the_same_root_space(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    has_managed_rooms: bool,
 ) -> None:
-    """Successful Space setup wakes the same onboarding steward after degraded startup."""
+    """Owner recovery wakes the steward for a saved Space, even if no managed rooms resolve."""
     server = MatrixServer()
     owner = service(tmp_path, server, monkeypatch)
     owner.runtime.config.matrix_space.include_personal_rooms = True
@@ -1688,6 +1692,7 @@ async def test_owner_recovery_reconciles_personal_rooms_for_the_same_root_space(
     steward.agent_name = owner.agent_name
     steward.owner_client = lambda: None
     alice, lobby, space = "@alice:localhost", "!lobby:localhost", "!space:localhost"
+    owner.runtime.config.room_defaults.invite_users = [alice]
     admin = RouterAccount(server, space)
     power = {"type": "m.room.power_levels", "state_key": "", "content": {"users": {admin.user_id: 100}}}
     server.state[space] = [power]
@@ -1700,10 +1705,11 @@ async def test_owner_recovery_reconciles_personal_rooms_for_the_same_root_space(
     assert server.state[space] == [power]
 
     steward.owner_client = lambda: admin
-    await _finish_root_space_setup(steward, lobby, space, monkeypatch)
+    await _finish_root_space_setup(steward, {"lobby": lobby} if has_managed_rooms else {}, space, monkeypatch)
     child = await server.room_get_state_event(space, "m.space.child", "!personal1:localhost")
     assert isinstance(child, nio.RoomGetStateEventResponse)
     assert child.content == {"via": ["localhost"], "suggested": False}
+    assert server.membership(space, alice) == ("invite" if has_managed_rooms else None)
     previously_linked = server.state[space].copy()
 
     async def disable_linking(*args: str) -> object:
