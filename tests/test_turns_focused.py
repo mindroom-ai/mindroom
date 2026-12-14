@@ -11101,7 +11101,7 @@ async def test_a_routed_responder_never_certifies_a_voice_message(tmp_path: Path
 
     [request] = harness.runner.requests
     assert request.prompt == prompt
-    assert request.eligible_prompts == ()
+    assert (await _prepare_response_request(harness, request)).eligible_prompts == ()
 
 
 @pytest.mark.asyncio

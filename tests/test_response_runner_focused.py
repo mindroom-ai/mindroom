@@ -32,7 +32,7 @@ from mindroom.agent_cli import cli_approval_waits
 from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.lifetime import current_cli_lifetime, response_cli_lifetime
 from mindroom.agent_cli.session import CliAuthenticationError, CliTurnOwner, TurnToolRegistry
-from mindroom.ai_runtime import queued_message_signal_context
+from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, queued_message_signal_context
 from mindroom.approval import receipt_readers as approval_receipt
 from mindroom.approval import response as approval_response
 from mindroom.approval.auto_approve_windows import start_auto_approve
@@ -273,6 +273,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
+    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.hooks.context import (
         AfterResponseContext,
         BeforeResponseContext,
@@ -1443,6 +1444,65 @@ async def test_locked_supersession_refuses_to_discard_a_replay_with_write_debt(
     assert reply.state is rl.ReplyState.COMPLETED
     assert reply.event_id == "$interrupted-placeholder"
     assert not await store.is_pending(source)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["collected", "streamed"])
+@pytest.mark.parametrize("answered", [False, True], ids=["notice-only", "model-text"])
+async def test_empty_attempt_notice_does_not_supersede_older_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    streaming: bool,
+    answered: bool,
+) -> None:
+    """Only an actual answer, even if the model uses the same wording, proves the older prompt stale."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    unique_room_send_responses(runner.locked.client())
+    store = runner.deps.replies.store
+    older = _plain_request(_target(thread_id="$thread", reply_to_event_id="$older"), source_event_id="$older")
+    newer = _plain_request(_target(thread_id="$thread", reply_to_event_id="$source"), source_event_id="$source")
+    prompt = EligiblePrompt("$source", "$source", "$source", newer.response_envelope.requester_id, None, 1)
+    await store.admit(
+        InboundEvent(
+            "$older",
+            older.room_id,
+            "$thread",
+            EventKind.MESSAGE,
+            EventClass.ACTIONABLE,
+            older.user_id,
+            0,
+            {},
+        ),
+    )
+    await _admit_approval_source(store)
+
+    async def try_supersede() -> bool:
+        return await store.has_newer_answered_thread_prompt(
+            room_id=older.room_id,
+            thread_id="$thread",
+            requester_id=prompt.requester_id,
+            speaker=None,
+            after_origin_server_ts=0,
+            source_event_ids=("$older",),
+        ) and await bot._turn_dispatcher.deps.visible_responses.settle_superseded_turn(
+            TurnRecord.create(["$older"], requester_id=prompt.requester_id),
+        )
+
+    model = ScriptedModel([answer(""), answer(EMPTY_RESPONSE_NOTICE if answered else ""), answer("Older answer")])
+    install_model_providers(monkeypatch, {"default": model})
+    with patch_response_runner_module(should_use_streaming=AsyncMock(return_value=streaming)):
+        assert await runner.generate_response(replace(newer, eligible_prompts=(prompt,))) == Owned()
+        final = await store.load_matrix_delivery(delivery_id="$source", stage=DeliveryStage.FINAL)
+        assert final is not None
+        assert final.acknowledged_event_id is not None
+        assert final.payload is not None
+        assert final.payload["body"].removeprefix("* ") == EMPTY_RESPONSE_NOTICE
+        assert await runner.generate_response(replace(older, try_supersede_before_claim=try_supersede)) == Owned()
+
+    assert len(model.requests) == (2 if answered else 3)
+    assert not await store.is_pending("$older")
 
 
 @pytest.mark.asyncio
@@ -4166,8 +4226,13 @@ def test_hidden_textless_team_pause_keeps_internal_continuation_snapshot() -> No
 
 
 @pytest.mark.asyncio
-async def test_detached_approval_certifies_its_frozen_prompt_on_final_ack(tmp_path: Path) -> None:
-    """The resumed run answers the exact source frozen at the original suspension."""
+@pytest.mark.parametrize("answered", [False, True], ids=["notice-only", "assistant-answer"])
+async def test_detached_approval_certifies_its_frozen_prompt_only_with_an_answer(
+    tmp_path: Path,
+    *,
+    answered: bool,
+) -> None:
+    """Only a resumed run that actually answers certifies the source frozen at suspension."""
     runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
     store = runner.deps.replies.store
     await _admit_approval_source(store, event_id="$older")
@@ -4197,20 +4262,30 @@ async def test_detached_approval_certifies_its_frozen_prompt_on_final_ack(tmp_pa
     continuation = await store.approvals.approval_continuation_for_source("$source")
     assert continuation is not None
     assert continuation.eligible_prompts == (prompt,)
-    with patch.object(
-        runner.approvals,
-        "_continue_entity_call",
-        new=AsyncMock(return_value=CompletedApprovalRun(response_text="Approved answer", metadata_content={})),
-    ):
+
+    async def resume(*_args: object, recorder: TurnRecorder, **_kwargs: object) -> CompletedApprovalRun:
+        text = "Approved answer" if answered else "Tool approval continuation completed"
+        recorder.record_completed(
+            run_id="run-1",
+            run_metadata=None,
+            assistant_text=text if answered else "",
+            completed_tools=(),
+        )
+        return CompletedApprovalRun(response_text=text, metadata_content={})
+
+    with patch.object(runner.approvals, "_continue_entity_call", new=resume):
         async with resumed_approval(restarted, continuation) as claimed:
             assert await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target) == Completed()
-    assert await store.has_newer_answered_thread_prompt(
-        room_id=target.room_id,
-        thread_id="$thread",
-        requester_id=prompt.requester_id,
-        speaker=None,
-        after_origin_server_ts=0,
-        source_event_ids=("$older",),
+    assert (
+        await store.has_newer_answered_thread_prompt(
+            room_id=target.room_id,
+            thread_id="$thread",
+            requester_id=prompt.requester_id,
+            speaker=None,
+            after_origin_server_ts=0,
+            source_event_ids=("$older",),
+        )
+        is answered
     )
 
 

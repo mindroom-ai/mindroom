@@ -51,6 +51,11 @@ class TurnRecorder:
 
     telemetry: TurnTelemetry | None = field(default=None, repr=False)
 
+    @property
+    def completed_with_answer(self) -> bool:
+        """Whether the turn recorded assistant text, not just a delivery-only notice."""
+        return self.outcome == "completed" and bool(self.assistant_text.strip())
+
     def start(self, *, user_message: str, user_message_is_structured: bool, run_metadata: Mapping[str, Any]) -> None:
         """Seed the record of a turn that starts: its user message, and the Matrix metadata it runs with."""
         self.user_message = user_message

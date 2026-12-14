@@ -1037,7 +1037,9 @@ class ApprovalContinuationRunner:
                     live_checkpoint=progress.live_checkpoint if progress is not None else None,
                     empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
                     run_succeeded=True,
-                    eligible_prompts=request.eligible_prompts,
+                    eligible_prompts=(
+                        request.eligible_prompts if recorder is not None and recorder.completed_with_answer else ()
+                    ),
                 ),
             )
             return replace(outcome, login_fallback=result.login_fallback), current
