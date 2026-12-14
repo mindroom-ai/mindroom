@@ -168,6 +168,14 @@ describe("AgentEditor", () => {
   };
 
   const { id: _mockAgentId, ...mockAgentConfig } = mockAgent;
+  const emptyCatalog = {
+    tools: [],
+    statusAuthoritative: true,
+    loading: false,
+    error: null,
+    refetch: vi.fn(),
+  };
+  const failedCatalog = { ...emptyCatalog, error: "HTTP 503: catalog failure" };
 
   // Render against the real store, loaded from a stubbed backend, so edits
   // re-render the editor with the store's next state.
@@ -273,6 +281,7 @@ describe("AgentEditor", () => {
 
   it("fails closed when agent policy preview is unavailable", () => {
     mockStoreWith(mockAgent, { agentPoliciesByAgent: {} });
+    vi.mocked(useTools).mockReturnValue(failedCatalog);
 
     render(<AgentEditor />);
 
@@ -289,6 +298,9 @@ describe("AgentEditor", () => {
     ).toBeInTheDocument();
     expect(
       screen.queryByText("Selected But Unavailable"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Could not load the tool catalog/),
     ).not.toBeInTheDocument();
     expect(
       screen.queryByText(
@@ -315,6 +327,50 @@ describe("AgentEditor", () => {
     expect(
       screen.queryByText("Loading available tools..."),
     ).not.toBeInTheDocument();
+  });
+
+  it("distinguishes catalog failure from loading and a successful empty catalog", () => {
+    mockStoreWith({ ...mockAgent, tools: [] });
+    vi.mocked(useTools).mockReturnValue({ ...emptyCatalog, loading: true });
+
+    const { rerender } = render(<AgentEditor />);
+    expect(screen.getByText("Loading available tools...")).toBeInTheDocument();
+
+    vi.mocked(useTools).mockReturnValue(emptyCatalog);
+    rerender(<AgentEditor />);
+    expect(screen.getByText(/No tools are available/)).toBeInTheDocument();
+
+    vi.mocked(useTools).mockReturnValue(failedCatalog);
+    rerender(<AgentEditor />);
+    expect(
+      screen.queryByText(/No tools are available/),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /Could not load the tool catalog/,
+    );
+    expect(screen.queryByText(/HTTP 503/)).not.toBeInTheDocument();
+  });
+
+  it("preserves selected tool entries when saving after a catalog failure", async () => {
+    const { store } = await loadRealStore({
+      display_name: "Writer",
+      tools: ["calculator", { file: { defer: true } }],
+    });
+    vi.mocked(useTools).mockReturnValue(failedCatalog);
+
+    render(<AgentEditor />);
+    expect(screen.queryByText(/uncheck to remove/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /tool selections are unchanged/i,
+    );
+    fireEvent.change(screen.getByLabelText("Display Name"), {
+      target: { value: "Editor" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    await waitFor(() => expect(store.getState().isDirty).toBe(false));
+    const savedAgent = store.getState().loadedConfig!.agents.test_agent;
+    expect(savedAgent.display_name).toBe("Editor");
+    expect(savedAgent.tools).toEqual(["calculator", { file: { defer: true } }]);
   });
 
   it("shows selectable setup-required tools instead of hiding them", () => {
