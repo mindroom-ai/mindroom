@@ -150,6 +150,34 @@ def test_plain_script_tool_translates_gateway_failures(
     assert [(method, path) for method, path, *_ in seen] == [("POST", "/api/script-gateway/calls")]
 
 
+@pytest.mark.parametrize("poll_owner", ["notebook", "other"], ids=["accepted", "conflicting-owner"])
+def test_background_exact_function_validates_receipt_and_pins_canonical_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    poll_owner: str,
+) -> None:
+    """A bare selector resolves once; a poll for a different canonical owner is a conflict."""
+
+    def respond(handler: BaseHTTPRequestHandler) -> None:
+        if handler.command == "POST":
+            _send_receipt(handler, seen[0][-1], "pending", toolkit_name="notebook")
+        else:
+            _send_receipt(handler, seen[0][-1], "completed", toolkit_name=poll_owner, result=8)
+
+    with _serve(respond) as (url, seen):
+        _configure(monkeypatch, tmp_path, gateway_url=url)
+        monkeypatch.setenv(ENTRY_ENV, "script")
+        if poll_owner == "notebook":
+            assert tool("tally", function="score", toolkit="memo") == 8
+        else:
+            with pytest.raises(ToolError, match="different tool request"):
+                tool("tally", function="score", toolkit="memo")
+    assert [method for method, *_ in seen] == ["POST", "GET"]
+    request = json.loads(seen[0][-1])
+    assert "toolkit_name" not in request
+    assert (request["function_name"], request["arguments"]) == ("tally", {"function": "score", "toolkit": "memo"})
+
+
 def test_background_tool_ignores_cached_keyword_but_accepts_it_in_payload_mapping(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

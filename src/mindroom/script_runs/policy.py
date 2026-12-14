@@ -8,10 +8,11 @@ from typing import TYPE_CHECKING
 from mindroom.script_runs.models import ScriptToolGrant
 from mindroom.tool_system.agent_tools import offered_without_room, resolve_agent_tools, turn_keeps_room_tools
 from mindroom.tool_system.placement import tool_placement
+from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     from mindroom.config.main import Config
     from mindroom.config.models import EffectiveToolConfig
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CurrentScriptTool",
+    "known_script_function_keys",
     "resolve_current_script_tool",
     "resolve_script_launch_grants",
     "resolve_script_launch_toolkit_names",
@@ -117,6 +119,32 @@ def resolve_current_script_tool(
             rejected_toolkit_cleanup(toolkit)
         return None
     return CurrentScriptTool(toolkit, function)
+
+
+def known_script_function_keys(
+    context: ToolExecutionContext,
+    name: str,
+    *,
+    run_kind: RunKind,
+    owner: str | None = None,
+) -> Iterator[ToolKey]:
+    """Read known, configured candidates without constructing unrelated toolkits."""
+    agent_tools, entries = _resolve_script_tools(context, context.current_config, run_kind=run_kind)
+    room_tools = turn_keeps_room_tools(context.execution_identity)
+    target = context.worker_target()
+    for entry in entries:
+        declared = agent_tools.tools.entries[entry.name].function_names
+        if (owner is not None and entry.name != owner) or (declared and name not in declared):
+            continue
+        if not room_tools and not offered_without_room(entry.name, name):
+            continue
+        try:
+            names, _ = agent_tools.functions_for(entry, context.runtime_paths, target, published_mcp=True)
+        except (OSError, ValueError, TypeError):
+            continue
+        # A plain run already has an exact launch grant even if this owner supplies no static names.
+        if owner is not None if names is None else name in names:
+            yield ToolKey(entry.name, name)
 
 
 def _resolve_script_tools(
@@ -219,7 +247,7 @@ def _grantable(context: ToolExecutionContext, function: ToolFunction) -> bool:
             turn_keeps_room_tools(context.execution_identity)
             or offered_without_room(function.registered_toolkit or "", function.name)
         )
-        and not function.requires_native_run
+        and not (function.requires_native_run or function.direct_only)
         and not (function.controls_run or function.require_explicit_approval or function.reviews_in_job)
         and (run_filter is None or run_filter(function))
     )

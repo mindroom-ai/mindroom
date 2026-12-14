@@ -483,7 +483,7 @@ def _script_gateway(
         receipt = {
             "run_id": "run-1",
             "call_id": "call-1",
-            "toolkit_name": payload["toolkit_name"],
+            "toolkit_name": payload.get("toolkit_name", "slack"),
             "function_name": payload["function_name"],
             "arguments_digest": digest_arguments(payload["arguments"]),
             "state": state,
@@ -560,20 +560,15 @@ def test_a_background_script_is_offered_only_tool_calls(argv, capsys, monkeypatc
     assert "background script" in json.loads(capsys.readouterr().out)["error"]
 
 
-def test_a_background_script_refuses_omitted_function_without_calling_sdk(
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
+def test_a_background_cli_uses_the_exact_function_with_its_script_capability(capsys, monkeypatch, tmp_path) -> None:
     _in_background_script(monkeypatch, tmp_path)
+    submitted = _script_gateway(monkeypatch, "completed", result={"messages": 3})
 
-    def fail_sdk() -> object:
-        pytest.fail("background script must refuse omitted function before instantiating MindRoomTools")
-
-    monkeypatch.setattr("mindroom.agent_cli.main.MindRoomTools", fail_sdk)
-    assert main(["tools", "call", "pull_requests", '{"action":"list"}']) == 2
-    error = json.loads(capsys.readouterr().out)["error"]
-    assert "TOOLKIT FUNCTION or TOOLKIT.FUNCTION" in error
+    assert main(["tools", "call", "slack_read", '{"query":"launch"}']) == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == {"messages": 3}
+    (request,) = submitted
+    assert "toolkit_name" not in request
+    assert (request["function_name"], request["arguments"]) == ("slack_read", {"query": "launch"})
 
 
 def test_a_background_script_prints_a_result_at_the_gateway_limit(capsys, monkeypatch, tmp_path) -> None:

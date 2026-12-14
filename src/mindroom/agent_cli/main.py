@@ -713,12 +713,10 @@ def _script_tool_call(args: argparse.Namespace) -> dict[str, object]:
     if (args.group, args.action) != ("tools", "call") or args.call_id is not None or args.timeout is not None:
         msg = "Inside a background script, mindroom-agent offers only `tools call`, which waits for the result, without --call-id or --timeout"
         raise ValueError(msg)
-    if args.function is None:
-        msg = "Inside a background script, `tools call` requires TOOLKIT FUNCTION or TOOLKIT.FUNCTION"
-        raise ValueError(msg)
-    receipt: dict[str, object] = {"toolkit": args.toolkit, "function": args.function}
+    toolkit, function = (None, args.toolkit) if args.function is None else (args.toolkit, args.function)
+    receipt: dict[str, object] = {"toolkit": toolkit, "function": function}
     try:
-        outcome = MindRoomTools().call(args.toolkit, args.function, **_read_call_arguments(args))
+        outcome = MindRoomTools().call(toolkit, function, **_read_call_arguments(args))
     except MindRoomToolCallError as exc:
         error = {"error": str(exc), "kind": exc.kind}
         # A failed receipt or a refused submission settles the call; any other error leaves whether the tool ran unknown.
@@ -730,7 +728,7 @@ def _script_tool_call(args: argparse.Namespace) -> dict[str, object]:
 
 
 def _resolve_single_function(client: AgentCliClient, toolkit: str) -> tuple[str, str]:
-    """Resolve one single-function toolkit via ``tools.describe`` before claiming a call ID."""
+    """Resolve one exact name or toolkit shorthand before claiming a call ID."""
     described = client.operation({"operation": "tools.describe", "toolkit": toolkit, "require_single": True})
     resolved_toolkit = described.get("toolkit")
     resolved_function = described.get("function")

@@ -846,7 +846,9 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
             metadata = catalog.metadata()
             assert all(item["toolkit"] != "code_mode" for item in metadata)
             assert any(item["toolkit"] == "calculator" and item.get("deferred") for item in metadata)
-            binding = await catalog.bind(ToolKey("calculator", "calculate"))
+            key = catalog.exact_key("calculate")
+            assert key == ToolKey("calculator", "calculate")
+            binding = await catalog.bind(key)
             assert binding.catalog.runtime_context.agent_name == "helper"
             assert binding.function.name == "calculate"
             assert any(item["toolkit"] == "duckduckgo" and item.get("deferred") for item in catalog.metadata())

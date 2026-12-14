@@ -1069,7 +1069,7 @@ def tool(
     cached: bool = True,
     **arguments: object,
 ) -> object:
-    """Call an owner's tool by `tool("kit.fn", ...)` or `tool("kit", "fn", ...)` and return its JSON result.
+    """Call an owner's tool by `tool("fn", ...)`, `tool("kit.fn", ...)`, or `tool("kit", "fn", ...)`.
 
     Inline Python also accepts a bare toolkit name when it has only one function.
     Keyword `cached` controls durable replay and is ignored inline and in background scripts.
@@ -1084,26 +1084,27 @@ def tool(
         arguments = {**tool_arguments, **arguments}
     if mode == "inline":
         return _inline_backend().tool(toolkit, function, arguments)
+    owner: str | None = toolkit
     if function is None:
         kit, dot, fn = toolkit.rpartition(".")
-        if not (dot and kit and fn):
-            msg = 'tool() requires "toolkit.function" or separate toolkit and function arguments outside inline Python'
+        if not fn or (dot and not kit):
+            msg = "tool() requires a nonempty function name or valid qualification outside inline Python"
             raise TypeError(msg)
-        toolkit, function = kit, fn
+        owner, function = (kit if dot else None), fn
     if mode == "durable":
-        return _tool_call(toolkit, function, arguments, cached=cached)
+        return _tool_call(owner, function, arguments, cached=cached)
     try:
         client = MindRoomTools(structured_shell=True)
     except RuntimeError as exc:
         raise ToolError(str(exc), kind="unavailable") from exc
     try:
-        return client.call(toolkit, function, **arguments)
+        return client.call(owner, function, **arguments)
     except MindRoomToolCallError as exc:
         raise ToolError(str(exc), kind=_script_tool_error_kind(exc)) from exc
 
 
 def _tool_call(
-    toolkit: str,
+    toolkit: str | None,
     function: str,
     arguments: dict[str, object],
     *,
@@ -1111,7 +1112,9 @@ def _tool_call(
     label: str | None = None,
     name: str | None = None,
 ) -> object:
-    request: dict[str, object] = {"toolkit": toolkit, "function": function, "arguments": arguments}
+    request: dict[str, object] = {"function": function, "arguments": arguments}
+    if toolkit is not None:
+        request["toolkit"] = toolkit
     return _call("tool", request, cached=cached, label=label, name=name)
 
 

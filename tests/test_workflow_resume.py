@@ -237,9 +237,10 @@ async def test_indeterminate_call_is_not_issued_again_until_rerun_names_it(stack
     """A call that may have run blocks its key on every attempt, until a resume names it."""
     node = await stack.leave_indeterminate("@0", _A)
 
+    bare = {key: value for key, value in _A.items() if key != "toolkit"}
     await _resume(stack)
     with pytest.raises(NodeFailed) as error:
-        await stack.result("@0", "tool", _A)
+        await stack.result("@0", "tool", bare)
 
     assert error.value.kind == "indeterminate"
     assert error.value.receipt.state == "failed"

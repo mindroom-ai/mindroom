@@ -35,6 +35,7 @@ from mindroom.tool_system.tool_access import (
     InvalidToolArgumentsError,
     ToolKey,
     UnknownToolError,
+    exact_function_key,
     validate_tool_arguments,
 )
 from mindroom.tool_system.tool_function import (
@@ -94,6 +95,7 @@ class DeferredAgentToolkit:
     name: str
     description: str
     materialize: Callable[[], Awaitable[AdaptedToolkit]]
+    functions: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,6 +399,12 @@ class PreparedAgentToolCatalog:
             if toolkit is None or item.name == toolkit
         )
         return records
+
+    def exact_key(self, name: str) -> ToolKey | None:
+        """Find an exact function without building toolkits; deferred hits still need binding and authorization."""
+        self._check_open()
+        deferred = (ToolKey(item.name, name) for item in self._deferred.values() if name in item.functions)
+        return exact_function_key(name, (*self._bindings, *deferred))
 
     def prepared_keys(self, toolkit: str) -> tuple[ToolKey, ...]:
         """Return the already-prepared function keys for this toolkit without loading it."""

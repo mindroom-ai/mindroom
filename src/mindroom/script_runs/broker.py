@@ -40,7 +40,7 @@ from mindroom.script_runs.models import (
     script_worker_key_for_run,
     utc_timestamp,
 )
-from mindroom.script_runs.policy import resolve_current_script_tool
+from mindroom.script_runs.policy import known_script_function_keys, resolve_current_script_tool
 from mindroom.script_runs.reasons import WORKFLOW_AUTO_RESUME_REASONS
 from mindroom.script_runs.store import (
     ScriptCallConflictError,
@@ -66,7 +66,12 @@ from mindroom.tool_system.invocation import (
 )
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
-from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate_tool_arguments
+from mindroom.tool_system.tool_access import (
+    InvalidToolArgumentsError,
+    ToolKey,
+    exact_function_key,
+    validate_tool_arguments,
+)
 from mindroom.tool_system.tool_calls import sanitize_failure_text
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
@@ -353,15 +358,42 @@ class ScriptToolBroker:
         authorization: str | None,
         authenticated: bool,
     ) -> ScriptCallClaim:
-        if not authenticated:
-            self._authenticate_plain(request.run_id, authorization)
+        run = None if authenticated else self._authenticate_plain(request.run_id, authorization)
         self._require_call_admission()
+        grant = request.grant
+        if not grant.toolkit_name:
+            if run is None or run.run_kind != "script":
+                raise ScriptBrokerAuthenticationError(_CALL_UNAVAILABLE)
+            grant = self._exact_launch_grant(run, request)
         return self.store.claim_call(
             run_id=request.run_id,
             call_id=request.call_id,
-            grant=request.grant,
+            grant=grant,
             arguments_digest=request.arguments_digest,
         )
+
+    def _exact_launch_grant(self, run: ScriptRunRecord, request: ScriptToolCallRequest) -> ScriptToolGrant:
+        name = request.grant.function_name
+        try:
+            key = exact_function_key(name, (ToolKey(g.toolkit_name, g.function_name) for g in run.grants))
+            if key is not None:
+                # A retry of an accepted claim must still reach its receipt after the live surface changes.
+                try:
+                    self.store.get_call(run.run_id, request.call_id)
+                except ScriptCallNotFoundError:
+                    context = self.runtime_resolver.resolve(
+                        run,
+                        correlation_id=f"background-script:{run.run_id}:{request.call_id}",
+                    )
+                    if (
+                        next(known_script_function_keys(context, name, run_kind="script", owner=key.toolkit), None)
+                        is None
+                    ):
+                        raise ScriptCapabilityError(_CALL_UNAVAILABLE) from None
+                return ScriptToolGrant(key.toolkit, key.function)
+        except ValueError as exc:
+            raise ScriptCapabilityError(_CALL_UNAVAILABLE) from exc
+        raise ScriptCapabilityError(_CALL_UNAVAILABLE)
 
     async def _accept_prepared_call(
         self,

@@ -57,6 +57,7 @@ from mindroom.script_runs.models import (
 )
 from mindroom.script_runs.store import (
     ScriptCallConflictError,
+    ScriptCallNotFoundError,
     ScriptCapabilityError,
     ScriptRunStore,
     mint_script_capability,
@@ -2658,6 +2659,43 @@ async def test_script_broker_rechecks_live_authorization_before_tool_body(
     assert receipt.state is ScriptCallState.FAILED
     assert receipt.error == {"kind": "approval_denied", "message": reason, "retryable": False}
     assert events == ["tool:before_call", "tool:after_call"]
+
+
+@pytest.mark.asyncio
+async def test_exact_script_function_claims_one_grant_and_does_not_rebind_after_reload(tmp_path: Path) -> None:
+    """An accepted call keeps its receipt; a newly attempted name must still be offered."""
+    events: list[str] = []
+    broker, token = _broker(tmp_path, events=events)
+    request = replace(_request(), grant=ScriptToolGrant("", "calculate"))
+    receipt = await _call_through_gateway(broker, request, token)
+    assert (receipt.state, receipt.grant) == (ScriptCallState.COMPLETED, _CALCULATE)
+    assert receipt == await _call_through_gateway(broker, _request(), token)
+
+    resolver = cast("_RuntimeResolver", broker.runtime_resolver)
+    removed = resolver.context.config.model_copy(update={"agents": {}})
+    resolver.context = replace(resolver.context, config_provider=lambda: removed)
+    assert receipt == await _call_through_gateway(broker, request, token)
+    with pytest.raises((ScriptBrokerAuthenticationError, ScriptCapabilityError), match="unavailable"):
+        await _call_through_gateway(broker, replace(request, call_id="new-after-removal"), token)
+    assert events.count("tool:before_call") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ambiguous", [False, True], ids=["missing", "ambiguous"])
+async def test_exact_script_name_not_unambiguous_in_launch_grants_is_unavailable(
+    tmp_path: Path,
+    ambiguous: bool,
+) -> None:
+    """Unknown and ambiguous launch matches use one refusal, with no claim or owner disclosure."""
+    broker, token = _broker(tmp_path, events=[])
+    run = broker.store.get_run("run-1")
+    grants = (*run.grants, ScriptToolGrant("other", "calculate")) if ambiguous else ()
+    broker.store.create_run(replace(run, run_id="different-run", grants=grants))
+    request = replace(_request(run_id="different-run"), grant=ScriptToolGrant("", "calculate"))
+    with pytest.raises(ScriptCapabilityError, match=r"^Background script call is unavailable\.$"):
+        await _call_through_gateway(broker, request, token)
+    with pytest.raises(ScriptCallNotFoundError):
+        broker.store.get_call(request.run_id, request.call_id)
 
 
 def test_script_broker_refuses_a_call_outside_its_launch_grants(tmp_path: Path) -> None:

@@ -426,6 +426,27 @@ async def test_tool_the_owner_no_longer_has_is_refused_at_the_call(stack: Workfl
 
 
 @pytest.mark.asyncio
+async def test_exact_name_and_qualified_replay_share_the_saved_effect(stack: WorkflowStack) -> None:
+    """Both changes of spelling retain the same digest even after the owner loses the toolkit."""
+    bare = {"function": "append", "arguments": {"line": "a"}}
+    assert await stack.result("@0", "tool", bare) == "appended"
+    assert await stack.result("@1", "tool", _APPEND) == "appended"
+    first = stack.store.get_node(stack.run_id, "@0")
+    assert first is not None
+    assert (first.digest, first.request) == (node_digest("tool", _APPEND), _APPEND)
+    await stack.finish_attempt(error="resume for the test")
+
+    without_counter = stack.context.config.model_copy(
+        update={"agents": {"watcher": AgentConfig(display_name="Watcher", tools=["shell"])}},
+    )
+    stack.context = stack.resolver.context = replace(stack.context, config_provider=lambda: without_counter)
+    await stack.resume(stack.run_id)
+    assert (await stack.submit("@0", "tool", _APPEND)).cached
+    assert (await stack.submit("@1", "tool", bare)).cached
+    assert stack.counting_tool.lines == ["a", "a"]
+
+
+@pytest.mark.asyncio
 async def test_broker_path_uses_live_broker_scope_without_duplicate_authorize_and_keeps_revoked_receipt(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,

@@ -232,13 +232,23 @@ def test_dotted_tool_calls_match_split_calls(
     sdk.tool("files.read", path="a.txt")
     sdk.tool("files", "read", path="a.txt")
     sdk.tool("acme.tools.read", path="a.txt")
-    for malformed in ("files", "files.", ".read"):
+    for malformed in ("", "files.", ".read"):
         with pytest.raises(TypeError, match="outside inline Python"):
             sdk.tool(malformed)
     if not background:
         calls = [node["args"] for node in gateway.nodes]
     assert calls[:2] == [{"toolkit": "files", "function": "read", "arguments": {"path": "a.txt"}}] * 2
     assert calls[2:] == [{"toolkit": "acme.tools", "function": "read", "arguments": {"path": "a.txt"}}]
+
+
+@pytest.mark.usefixtures("in_main")
+def test_exact_function_name_submits_the_original_tool_arguments(gateway: FakeWorkflowGateway, sdk: ModuleType) -> None:
+    """The durable SDK submits a bare name unmodified, not a guessed toolkit or wrapped keywords."""
+    sdk.tool("annotate", function="label", toolkit="material")
+    assert gateway.nodes[0]["args"] == {
+        "function": "annotate",
+        "arguments": {"function": "label", "toolkit": "material"},
+    }
 
 
 def test_inline_shell_ignores_display_label(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -199,12 +199,12 @@ async def test_outer_shell_cli_nested_shell_cli_mutation_and_late_rejection(
 
 
 def test_cli_operations_select_filesystem_by_its_other_names() -> None:
-    """A call, a description, and a search naming file or coding address the catalog's filesystem toolkit."""
+    """Toolkit-only fields normalize aliases; describe retains the possible exact function spelling."""
     call = ToolCallOperation(operation="tools.call", call_id=uuid4(), toolkit="coding", function="read_file")
     describe = ToolDescribeOperation(operation="tools.describe", toolkit="file", function="read_file")
     search = ToolSearchOperation(operation="tools.search", query="read", toolkit="coding")
 
-    assert (call.toolkit, describe.toolkit, search.toolkit) == ("filesystem", "filesystem", "filesystem")
+    assert (call.toolkit, describe.toolkit, search.toolkit) == ("filesystem", "file", "filesystem")
     assert ToolSearchOperation(operation="tools.search", query="read").toolkit is None
 
 
@@ -2485,13 +2485,19 @@ def _named_tool(name: str) -> Callable[[], str]:
     return fn
 
 
-def _deferred_toolkit(name: str, tools: list[object], loaded: list[str] | None = None) -> DeferredAgentToolkit:
+def _deferred_toolkit(
+    name: str,
+    tools: list[object],
+    loaded: list[str] | None = None,
+    *,
+    functions: frozenset[str] = frozenset(),
+) -> DeferredAgentToolkit:
     async def factory():
         if loaded is not None:
             loaded.append(name)
         return adapt_toolkit(Toolkit(name=name, tools=tools))
 
-    return DeferredAgentToolkit(name, name, factory)
+    return DeferredAgentToolkit(name, name, factory, functions)
 
 
 @pytest.mark.asyncio
@@ -2586,7 +2592,12 @@ async def test_single_function_resolution_rejects_ambiguous_missing_and_empty_to
     loaded: list[str] = []
     catalog = await _catalog(
         tmp_path,
-        [adapt_toolkit(Toolkit(name="multi", tools=[_named_tool("multi"), _named_tool("alpha")]))],
+        [
+            _toolkit("multi", _named_tool("beta"), _named_tool("alpha")),
+            _toolkit("collision", _named_tool("solo")),
+            _toolkit("other", _named_tool("collision"), _named_tool("file")),
+            _toolkit("filesystem", _named_tool("read_file")),
+        ],
     )
     catalog.add_deferred(_deferred_toolkit("empty", [], loaded))
     owner = live_turn_tools_for_test(
@@ -2598,7 +2609,9 @@ async def test_single_function_resolution_rejects_ambiguous_missing_and_empty_to
     try:
         async with owner._window("bash") as window:
             for toolkit, pattern in (
-                ("multi", r"^Toolkit 'multi' has multiple functions: alpha, multi; specify TOOLKIT\.FUNCTION$"),
+                ("multi", r"^Toolkit 'multi' has multiple functions: alpha, beta; specify TOOLKIT\.FUNCTION$"),
+                ("collision", r"^Tool is unavailable$"),
+                ("file", r"^Tool is unavailable$"),
                 ("missing", r"^No toolkit 'missing'$"),
                 ("empty", r"^No toolkit 'empty'$"),
                 ("empty", r"^No toolkit 'empty'$"),
@@ -2609,9 +2622,14 @@ async def test_single_function_resolution_rejects_ambiguous_missing_and_empty_to
                         operation=ToolDescribeOperation(
                             operation="tools.describe",
                             toolkit=toolkit,
-                            require_single=toolkit == "multi",
+                            require_single=toolkit in {"multi", "collision", "file"},
                         ),
                     )
+            described = await owner.operation(
+                window=window,
+                operation=ToolDescribeOperation(operation="tools.describe", toolkit="file", function="read_file"),
+            )
+            assert (described["toolkit"], described["function"]) == ("filesystem", "read_file")
     finally:
         await owner.close()
     assert loaded == ["empty"]
@@ -2636,11 +2654,21 @@ async def test_cli_and_python_discover_multi_function_toolkits(
 
     loaded: list[str] = []
     large_text = "📄" * (19000 if paged else 1)
-    parameters = {"type": "object", "description": large_text}
-    read = passthrough_tool(name="read", parameters=parameters)(lambda **_: None)
+    parameters = {"type": "object", "description": large_text, "properties": {"function": {"type": "string"}}}
+    read = passthrough_tool(name="polish", parameters=parameters)(lambda **kwargs: kwargs["function"])
     other = _toolkit("other", _named_tool("solo"))
     owner = await _native_owner(tmp_path, [], authorize, extra_toolkits=(other,))
-    owner.catalog.add_deferred(_deferred_toolkit("desktop", [read, _named_tool("control"), hidden], loaded))
+    owner.catalog.add_deferred(
+        _deferred_toolkit(
+            "desktop",
+            [read, _named_tool("desktop"), hidden],
+            loaded,
+            functions=frozenset({"polish", "desktop", "hidden"}),
+        ),
+    )
+    owner.catalog.add_deferred(
+        _deferred_toolkit("unrelated", [_named_tool("rest")], loaded, functions=frozenset({"rest"})),
+    )
     running_api.register(owner)
     grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
     address = get_api_server_address()
@@ -2656,29 +2684,37 @@ async def test_cli_and_python_discover_multi_function_toolkits(
             assert listing["next_cursor"] is None
             assert loaded == []
 
+            assert await asyncio.to_thread(cli_main, ["tools", "call", "polish", '{"function":"first"}']) == 0
+            receipt = json.loads(capsys.readouterr().out)
+            assert (receipt["toolkit"], receipt["function"], receipt["outcome"]) == ("desktop", "polish", "first")
+            code = "[tool('polish', function='second'), tool('desktop.polish', function='second'), tool('desktop')]"
+            assert await asyncio.to_thread(cli_main, ["python", "-c", code]) == 0
+            assert json.loads(capsys.readouterr().out) == ["second", "second", "desktop"]
+            assert loaded == ["desktop"]
+
             assert await asyncio.to_thread(cli_main, ["tools", "describe", "desktop"]) == 0
             described = json.loads(capsys.readouterr().out)
             assert described["toolkit"] == "desktop"
             if paged:
                 assert described["context"]["operation"] == "context.read"
             else:
-                assert [entry["function"] for entry in described["functions"]] == ["control", "read"]
+                assert [entry["function"] for entry in described["functions"]] == ["desktop", "polish"]
             assert loaded == ["desktop"]
 
             assert await asyncio.to_thread(cli_main, cli_list) == 0
             first = json.loads(capsys.readouterr().out)
-            assert first["items"][0]["function"] == "read"
+            assert first["items"][0]["function"] == "polish"
             assert await asyncio.to_thread(cli_main, [*cli_list, "--cursor", first["next_cursor"]]) == 0
-            assert json.loads(capsys.readouterr().out)["items"][0]["function"] == "control"
+            assert json.loads(capsys.readouterr().out)["items"][0]["function"] == "desktop"
 
             code = """assert any(row["toolkit"] == "other" for row in list_tools())
 assert any(row["toolkit"] == "other" for row in list_tools(limit=50))
-assert [row["function"] for row in list_tools("desktop", limit=1)] == ["read"]
+assert [row["function"] for row in list_tools("desktop", limit=1)] == ["polish"]
 assert all(row["toolkit"] == "desktop" for row in list_tools(toolkit="desktop", limit=50))
 assert describe_tool("other")["function"] == "solo"
 entries = describe_tool("desktop")
-assert [row["function"] for row in entries] == ["control", "read"]
-assert describe_tool("desktop.read") == describe_tool("desktop", "read") == entries[1]
+assert [row["function"] for row in entries] == ["desktop", "polish"]
+assert describe_tool("polish") == describe_tool("desktop.polish") == describe_tool("desktop", "polish") == entries[1]
 len(entries[1]["input_schema"]["description"])
 """
             assert await asyncio.to_thread(cli_main, ["python", "-c", code]) == 0

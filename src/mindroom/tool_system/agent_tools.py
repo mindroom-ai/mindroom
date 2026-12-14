@@ -262,8 +262,9 @@ class AgentTools:
         target: ResolvedWorkerTarget | None,
         *,
         validate_filters: bool = False,
+        published_mcp: bool = False,
     ) -> tuple[frozenset[str] | None, bool]:
-        """Return a candidate's configured functions and write access without building the toolkit."""
+        """Return configured functions without building; live selectors can include published MCP names."""
         allowed = (
             self.config.get_worker_grantable_credentials()
             if target is not None and target.worker_scope is not None
@@ -287,8 +288,16 @@ class AgentTools:
             from mindroom.tool_system.toolkits import toolkit_function_names  # noqa: PLC0415
 
             available_functions = toolkit_function_names(toolkit)
+        metadata = self.tools.entries[entry.name]
+        if published_mcp and metadata.mcp_server_id is not None:
+            # The server's published catalog is already in memory; do not connect to discover names.
+            from mindroom.mcp.registry import with_catalog_function_names  # noqa: PLC0415
+
+            published = with_catalog_function_names({entry.name: metadata})[entry.name]
+            if published is not metadata:
+                available_functions = published.function_names
         return offered_functions(
-            self.tools.entries[entry.name],
+            metadata,
             settings.values,
             available_functions=available_functions,
             validate_filters=validate_filters,

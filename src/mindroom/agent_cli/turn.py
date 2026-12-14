@@ -52,6 +52,7 @@ from mindroom.agent_cli.session import (
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, bound_agent_cli_shell_env
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
+from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.response_turn import PausedAttempt
 from mindroom.tool_jobs.resources import defer_execution_cleanup
@@ -1114,16 +1115,36 @@ class LiveTurnTools(TurnToolBridge):
             raise CliOperationError(msg)
         return {"toolkit": toolkit, "functions": functions}
 
+    async def _describe_unqualified(self, operation: ToolDescribeOperation, toolkit: str) -> dict[str, object]:
+        self._check_dispatch()
+        keys = self.catalog.prepared_keys(toolkit)
+        deferred = self.catalog.is_deferred(toolkit)
+        if (operation.require_single or not (keys or deferred)) and (
+            key := self.catalog.exact_key(operation.toolkit)
+        ) is not None:
+            # Preserve the old singleton shorthand, but never let it select a different call.
+            if (len(keys) == 1 and key != keys[0]) or (deferred and key.toolkit != toolkit):
+                msg = "Tool is unavailable"
+                raise CliOperationError(msg)
+            try:
+                return await self._describe_function(key)
+            except (CliOperationError, _StaleAttemptError):
+                raise
+            except (PermissionError, ValueError) as exc:
+                msg = "Tool is unavailable"
+                raise CliOperationError(msg) from exc
+        return await self._describe_toolkit(toolkit, require_single=operation.require_single)
+
     async def _describe_selector(self, operation: ToolDescribeOperation) -> dict[str, object]:
-        toolkit = operation.toolkit
-        result = (
-            await self._describe_toolkit(toolkit, require_single=operation.require_single)
-            if operation.function is None
-            else await self._describe_function(ToolKey(toolkit, operation.function))
-        )
+        toolkit = canonical_tool_name(operation.toolkit)
+        if operation.function is not None:
+            result = await self._describe_function(ToolKey(toolkit, operation.function))
+        else:
+            result = await self._describe_unqualified(operation, toolkit)
         document = schema_context_document(result)
         if len(document.encode()) > 32 * 1024:
             function = result.get("function")
+            toolkit = cast("str", result["toolkit"])
             schema_key = ToolKey(toolkit, function) if isinstance(function, str) else toolkit
             result = {"toolkit": toolkit}
             if isinstance(function, str):

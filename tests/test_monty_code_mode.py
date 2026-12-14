@@ -939,6 +939,7 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
             replace(function, name=name, **flags)
             for name, flags in [
                 ("gated", {"registered_toolkit": "gated", "gate": ToolGate.CONFIRM}),
+                ("native_direct", {"registered_toolkit": "hidden_lab", "direct_only": True}),
                 ("steer_subagent", {"registered_toolkit": "delegate"}),
                 ("control", {"registered_toolkit": "control", "may_stop_run": True}),
                 ("native_only", {"bind_run": _registered(authority).functions[0].bind_run}),
@@ -988,6 +989,7 @@ for qualified in {keys!r}:
     refusal(lambda: describe_tool(owner, name), 'describe offered a hidden tool')
     refusal(lambda: describe_tool(qualified), 'qualified describe offered a hidden tool')
     error = refusal(lambda: tool(qualified), 'a hidden tool ran')
+    assert refusal(lambda: tool(name), 'bare hidden tool ran') == refusal(lambda: tool('unknown'), 'unknown ran')
     if owner == 'desktop':
         assert error == "This tool is not available to Code Mode in this run; available functions in 'desktop': desktop_read."
 'filtered'
@@ -1001,9 +1003,9 @@ for qualified in {keys!r}:
         adapt_toolkit(JobTools(authority.runtime_paths)),
     )
     assert "Result: filtered" in result
-    assert f"{len(keys) + 3} attempted" in result
+    assert f"{3 * len(keys) + 3} attempted" in result
     footer = result.splitlines()[-1]
-    assert f"unavailable failed x{len(keys)}" in footer
+    assert f"unavailable failed x{3 * len(keys)}" in footer
     assert not any(key in footer for key in keys)
 
 
@@ -1233,12 +1235,36 @@ async def test_describe_tool_compact_schemas_are_display_only(authority: Detache
 
 
 @pytest.mark.asyncio
-async def test_unqualified_tool_call_explains_both_call_forms(authority: DetachedRequesterContext) -> None:
-    """A single function name without its toolkit is counted as an invalid call."""
-    result = await _script_result("tool('total')", authority, _data(), error=True)
-    assert "Use tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs)." in result
-    assert "1 attempted" in result
-    assert "invalid failed x1" in result
+async def test_exact_function_names_work_in_calls_and_batch(authority: DetachedRequesterContext) -> None:
+    """Single and mixed batch selectors dispatch exact names with the original tool keyword arguments."""
+
+    def sample(*, toolkit: str, function: str, name: str) -> str:
+        return f"{toolkit}/{function}/{name}"
+
+    lab = adapt_toolkit(Toolkit(name="lab", tools=[sample]), key="lab")
+    data = _data()
+    mixed = replace(data, functions=(replace(data.functions[0], name="data"), data.functions[1]))
+    result = await _script_result(
+        f"""{_REFUSAL}
+assert tool('sample', toolkit='a', function='b', name='c') == 'a/b/c'
+assert tool('data', toolkit='a', function='b')['labels'] == ['a', 'b']
+assert describe_tool('sample')['name'] == 'sample'
+assert [row['name'] for row in describe_tool('data')] == ['data', 'total']
+assert describe_tool('lab.sample') == describe_tool('lab', 'sample') == describe_tool('sample')
+unknown = refusal(lambda: tool('missing'), 'missing function ran')
+assert refusal(lambda: tool('lab'), 'toolkit shorthand ran') == unknown
+calls = batch([('total', {{'scores': [2, 3]}}), ('lab.sample', {{'toolkit': 'd', 'function': 'e', 'name': 'f'}}),
+               ('lab', 'total', {{'scores': [7]}}), ('.total', {{}}), ('data', 'total', {{'scores': [4]}})])
+assert [item['ok'] for item in calls] == [True, True, False, False, True]
+assert [item['result'] for item in calls if item['ok']] == [5, 'd/e/f', 4]
+'exact'
+""",
+        authority,
+        lab,
+        mixed,
+    )
+    assert "Result: exact" in result
+    assert "lab.sample ok x2" in result.splitlines()[-1]
 
 
 @pytest.mark.asyncio

@@ -32,6 +32,7 @@ __all__ = [
     "bm25_corpus_stats",
     "bm25_query_groups",
     "bm25_term_score",
+    "exact_function_key",
     "search_tool_metadata",
     "tokenize_search_text",
     "tool_definition",
@@ -89,6 +90,15 @@ class ToolKey:
 
     toolkit: str
     function: str
+
+
+def exact_function_key(name: str, keys: Iterable[ToolKey]) -> ToolKey | None:
+    """Match an exposed name over a caller's eligible identities, without choosing between owners."""
+    matches = {key for key in keys if key.function == name}
+    if len(matches) > 1:
+        msg = "Tool is unavailable"
+        raise UnknownToolError(msg)
+    return next(iter(matches), None)
 
 
 def tool_definition(tool: ToolSpec) -> dict[str, object]:

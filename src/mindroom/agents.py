@@ -1764,10 +1764,25 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
                 )
             return adapted
 
-        metadata = agent_tools.tools.get(deferred_entry.name)
-        cli_deferred.append(
-            DeferredAgentToolkit(deferred_entry.name, metadata.description if metadata else "", materialize),
+        name = deferred_entry.name
+        metadata = agent_tools.tools.get(name)
+        try:
+            functions, _ = agent_tools.functions_for(
+                deferred_entry,
+                runtime_paths,
+                agent_runtime.execution.worker_target,
+                published_mcp=True,
+            )
+        except (KeyError, OSError, ValueError, TypeError):
+            functions = None  # The normal qualified path still owns construction and error handling.
+        known = frozenset(
+            function
+            for function in functions or ()
+            if function not in reserved
+            and (room_tools or offered_without_room(name, function))
+            and (narrowed_tools is None or persona_allows(narrowed_tools, name, function))
         )
+        cli_deferred.append(DeferredAgentToolkit(name, metadata.description if metadata else "", materialize, known))
     prompt_tools = (
         _PromptToolCapabilities()
         if sandboxed

@@ -1279,7 +1279,11 @@ def workflow_stack(
 ) -> Iterator[WorkflowStack]:
     """Build the engine harness with its `counter` toolkit registered for the block."""
     counting_tool = CountingTool(tmp_path / "counter.txt")
-    with registered_toolkit("counter", counting_tool.toolkit()):
+    with registered_toolkit(
+        "counter",
+        counting_tool.toolkit(),
+        function_names=("append", "fail", "fail_once", "text", "count", "answer"),
+    ):
         stack = stack_type(tmp_path, counting_tool, **owner_options)
         try:
             yield stack

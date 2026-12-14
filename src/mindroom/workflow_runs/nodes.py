@@ -15,10 +15,12 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import NAMESPACE_OID, uuid5
 
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.delegation.personas import persona_allows
 from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.faults import hold
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptToolGrant, utc_timestamp
+from mindroom.script_runs.policy import known_script_function_keys
 from mindroom.script_runs.store import (
     ScriptCallNotFoundError,
     ScriptCallRateLimitError,
@@ -26,6 +28,7 @@ from mindroom.script_runs.store import (
     ScriptRunStoreError,
 )
 from mindroom.tool_jobs.resources import ExecutionResources, bind_execution_resources, execution_resources
+from mindroom.tool_system.tool_access import exact_function_key
 from mindroom.tool_system.tool_function import read_shell_service
 from mindroom.tool_system.worker_routing import shared_storage_root, visible_workspace_roots
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES
@@ -186,6 +189,66 @@ def _tool_grant(request: dict[str, object]) -> tuple[ScriptToolGrant, dict[str, 
         msg = "A tool call needs a toolkit, a function and its arguments."
         raise WorkflowRunStoreError(msg)
     return ScriptToolGrant(str(request["toolkit"]), str(request["function"])), arguments
+
+
+def _saved_toolkit(saved: WorkflowNode, args: dict[str, object], function: str) -> str | None:
+    if saved.kind == "tool" and saved.request.get("function") == function:
+        return cast("str | None", saved.request.get("toolkit"))
+    # A delegated tool saves an agent-shaped view, but its digest still names the tool that made it.
+    if (
+        saved.kind == "agent"
+        and function == RUN_SUBAGENT
+        and saved.digest == node_digest("tool", args | {"toolkit": "delegate"})
+    ):
+        return "delegate"
+    return None
+
+
+def _workflow_toolkit(context: ToolExecutionContext, run: WorkflowRun, function: str) -> str | None:
+    kept = cast("list[str] | None", (run.persona or {}).get("tools"))
+    key = exact_function_key(
+        function,
+        (
+            key
+            for key in known_script_function_keys(context, function, run_kind="workflow")
+            if kept is None or persona_allows(tuple(kept), key.toolkit, key.function)
+        ),
+    )
+    return key.toolkit if key is not None else None
+
+
+async def _bind_exact_request(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    request: NodeRequest,
+    saved: WorkflowNode | None,
+) -> NodeRequest:
+    args = request.args
+    if (
+        not isinstance(function := args.get("function"), str)
+        or not function
+        or not isinstance(args.get("arguments"), dict)
+    ):
+        msg = "A tool call needs a function and its arguments."
+        raise WorkflowRunStoreError(msg)
+    if saved is not None:
+        if toolkit := _saved_toolkit(saved, args, function):
+            return replace(request, args=args | {"toolkit": toolkit})
+        if (saved.attempt == run.attempt and not saved.stale) or (
+            saved.state is WorkflowNodeState.INDETERMINATE and saved.digest
+        ):
+            return request  # Neither replay path needs a live binding or dispatches this request.
+    context = engine.authorize(run)
+    if context is None:
+        raise ScriptRuntimeUnavailableError(OWNER_NOT_READY)
+    msg = "Tool is unavailable"
+    if not isinstance(context, str):
+        try:
+            if toolkit := await asyncio.to_thread(_workflow_toolkit, context, run, function):
+                return replace(request, args=args | {"toolkit": toolkit})
+        except ValueError as exc:
+            raise WorkflowRunStoreError(msg) from exc
+    raise WorkflowRunStoreError(msg)
 
 
 def _request_label(kind: str, args: dict[str, object], label: object) -> str:
@@ -377,6 +440,9 @@ async def _admit_gated(
         # Before anything is kept for the attempt: one that the run left behind leaves nothing behind here.
         msg = f"Run {run.run_id} takes no more calls from attempt {attempt.run_id}."
         raise SupersededAttemptError(msg)
+    saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key)
+    if request.kind == "tool" and "toolkit" not in request.args:
+        request = await _bind_exact_request(engine, run, request, saved)
     turn_ctx = (
         await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
         if request.kind == "turn"
@@ -384,7 +450,7 @@ async def _admit_gated(
     )
     digest = node_digest(request.kind, request.args) if turn_ctx is None else turn_ctx.digest
     members = _members(request.meta) if request.kind == "group" else None
-    saved, previous, reused = await _resolve_saved(engine, run, epoch, request, turn_ctx, digest, members)
+    saved, previous, reused = await _resolve_saved(engine, run, epoch, request, turn_ctx, digest, members, saved)
     if reused is not None:
         return reused
     return await _dispatch_new(engine, run, epoch, attempt, request, turn_ctx, digest, members, saved, previous)
@@ -398,9 +464,9 @@ async def _resolve_saved(
     turn_ctx: _TurnContext | None,
     digest: str,
     members: tuple[str, ...] | None,
+    saved: WorkflowNode | None,
 ) -> tuple[WorkflowNode | None, WorkflowNode | None, NodeReceipt | None]:
     """Apply the replay rules to any saved row at `request.key`; return `(saved, previous, reused_receipt)`."""
-    saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key)
     if saved is None:
         return None, None, None
     if saved.attempt == run.attempt and not saved.stale:

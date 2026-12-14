@@ -71,6 +71,7 @@ class MindRoomToolCallError(RuntimeError):
 @dataclass(frozen=True, slots=True)
 class _Receipt:
     call_id: str
+    toolkit_name: str
     state: str
     result: object | None
     error: object | None
@@ -98,19 +99,22 @@ class MindRoomTools:
         self._structured_shell = structured_shell
         self._next_warning_at = -math.inf
 
-    def call(self, toolkit_name: str, function_name: str, /, **arguments: object) -> object:
+    def call(self, toolkit_name: str | None, function_name: str, /, **arguments: object) -> object:
         """Execute one logical governed call and poll only its stable call ID."""
         call_id = uuid.uuid4().hex
         wire_arguments = json_wire_arguments(arguments, call_id=call_id)
-        structured_shell = self._structured_shell and (toolkit_name, function_name) == ("shell", "run_shell_command")
+        structured_shell = (
+            self._structured_shell and toolkit_name in (None, "shell") and function_name == "run_shell_command"
+        )
         arguments_digest = digest_arguments(wire_arguments, structured_shell=structured_shell)
         payload: dict[str, object] = {
             "run_id": self._transport.run_id,
             "call_id": call_id,
-            "toolkit_name": toolkit_name,
             "function_name": function_name,
             "arguments": wire_arguments,
         }
+        if toolkit_name is not None:
+            payload["toolkit_name"] = toolkit_name
         if structured_shell:
             payload["structured_shell"] = True
         run_id = urllib.parse.quote(self._transport.run_id, safe="")
@@ -130,6 +134,7 @@ class MindRoomTools:
                 return receipt.result
             if receipt.state != "pending":
                 raise MindRoomToolCallError.from_receipt(receipt)
+            toolkit_name = receipt.toolkit_name  # Pin the authenticated POST binding before any receipt lookup.
             method, path = "GET", receipt_path
             time.sleep(self._poll_interval_seconds)
 
@@ -140,7 +145,7 @@ class MindRoomTools:
         body: object = None,
         *,
         call_id: str,
-        toolkit_name: str,
+        toolkit_name: str | None,
         function_name: str,
         arguments_digest: str,
     ) -> _Receipt:
@@ -229,7 +234,7 @@ def _parse_receipt(
     *,
     expected_run_id: str,
     expected_call_id: str,
-    expected_toolkit_name: str,
+    expected_toolkit_name: str | None,
     expected_function_name: str,
     expected_arguments_digest: str,
 ) -> _Receipt:
@@ -245,6 +250,8 @@ def _parse_receipt(
     if (
         run_id != expected_run_id
         or call_id != expected_call_id
+        or not isinstance(toolkit_name, str)
+        or not 1 <= len(toolkit_name) <= 128
         or not isinstance(state, str)
         or state
         not in {
@@ -256,7 +263,7 @@ def _parse_receipt(
     ):
         raise _invalid_receipt(expected_call_id)
     if (
-        toolkit_name != expected_toolkit_name
+        (expected_toolkit_name is not None and toolkit_name != expected_toolkit_name)
         or function_name != expected_function_name
         or arguments_digest != expected_arguments_digest
     ):
@@ -268,6 +275,7 @@ def _parse_receipt(
         )
     return _Receipt(
         call_id=expected_call_id,
+        toolkit_name=toolkit_name,
         state=state,
         result=payload.get("result"),
         error=payload.get("error"),
