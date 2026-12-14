@@ -136,7 +136,9 @@ def has_newer_answered_thread_prompt(
               )
               AND NOT EXISTS (
                 SELECT 1 FROM event_redactions AS redaction WHERE redaction.agent_name = ? AND redaction.room_id = p.room_id
-                  AND redaction.event_id IN (p.logical_event_id, p.authored_event_id, p.revision_event_id)
+                  AND redaction.event_id IN (
+                    p.logical_event_id, p.authored_event_id, p.revision_event_id, d.acknowledged_event_id
+                  )
               )
         ) AS found
         """,  # noqa: S608 - generated placeholders and fixed SQL variants

@@ -209,6 +209,18 @@ def project(
     return None
 
 
+def _original_related_event_id(
+    event_type: str,
+    thread_id: str | None,
+    event_id: str,
+    content: Mapping[str, object],
+) -> str | None:
+    if thread_id is not None or not event_type_supports_thread_relations(event_type):
+        return None
+    info = EventInfo.from_event({"type": event_type, "content": dict(content)})
+    return storable_matrix_id(info.next_related_event_id(event_id))
+
+
 def _project_original(
     transaction: Transaction,
     principal_id: str,
@@ -224,10 +236,6 @@ def _project_original(
     revises was held, and is applied now that its target exists.
     """
     content_json, refresh_token = _stored_body(event.content, receipt_order)
-    related_event_id = None
-    if event.thread_id is None and event_type_supports_thread_relations(event.event_type):
-        info = EventInfo.from_event({"type": event.event_type, "content": dict(event.content)})
-        related_event_id = storable_matrix_id(info.next_related_event_id(event.event_id))
     transaction.execute(
         """
         INSERT INTO visible_messages (
@@ -250,7 +258,7 @@ def _project_original(
             refresh_token,
             membership_epoch,
             event.event_type,
-            related_event_id,
+            _original_related_event_id(event.event_type, event.thread_id, event.event_id, event.content),
         ),
     )
     record_projected_prompt(
@@ -510,11 +518,33 @@ def _install_revision(
     content: Mapping[str, object],
     receipt_order: int,
 ) -> None:
+    # LEGACY_COMPAT: A projected message from before its original relation was stored separately.
+    # Legacy format: the upgrade leaves original_related_event_id NULL on existing rows.
+    # Last legacy release: v2026.12.446 (stable base); the new projection stores the original relation at admission.
+    # Handling: recover the relation before overwriting the original body; never trust a selected edit's relation.
+    # Coverage: tests/test_turns_focused.py::test_edited_route_uses_original_reply_relation
+    original = transaction.fetchone(
+        """
+        SELECT event_type, content_json FROM visible_messages
+        WHERE principal_id = ? AND room_id = ? AND logical_event_id = ? AND revision_event_id = logical_event_id
+          AND thread_id = ? AND original_related_event_id IS NULL AND content_json IS NOT NULL
+        """,
+        (principal_id, room_id, logical_event_id, encode_thread_id(None)),
+    )
+    related_event_id = None
+    if original is not None:
+        related_event_id = _original_related_event_id(
+            original["event_type"],
+            None,
+            logical_event_id,
+            _loads(original["content_json"]),
+        )
     content_json, refresh_token = _stored_body(content, receipt_order)
     transaction.execute(
         """
         UPDATE visible_messages
-        SET revision_event_id = ?, revision_ts = ?, content_json = ?, refresh_token = ?
+        SET revision_event_id = ?, revision_ts = ?, content_json = ?, refresh_token = ?,
+            original_related_event_id = COALESCE(original_related_event_id, ?)
         WHERE principal_id = ? AND room_id = ? AND logical_event_id = ?
         """,
         (
@@ -522,6 +552,7 @@ def _install_revision(
             revision_ts,
             content_json,
             refresh_token,
+            related_event_id,
             principal_id,
             room_id,
             logical_event_id,

@@ -1183,7 +1183,7 @@ def _record_completed_turn(
         run_metadata=metadata,
         assistant_text=settle.recorded_text,
         completed_tools=(*run.prior_completed_tools, *settle.recorded_tools),
-        generated_answer=resolution.generated_answer and not resolution.is_empty,
+        generated_answer=settle.generated_answer,
         model_call_limit_reached=run.model_call_budget is not None
         and run.model_call_budget.stop_reason == "max_model_calls",
     )
@@ -1203,6 +1203,7 @@ class _CompletionSettle:
     # can differ from response_text (e.g. tool-rendered visible output).
     recorded_text: str = ""
     recorded_tools: tuple[ToolTraceEntry, ...] = ()
+    generated_answer: bool = False
     # Final text the turn's chunks did not stream: the empty-reply notice, a
     # continuation limit message, or an approval resume's restored text; the
     # driver emits it as a final chunk when non-empty.
@@ -1286,6 +1287,7 @@ def _settle_completed_attempt(
         continuation=continuation,
         recorded_text=resolution.replayable_text,
         recorded_tools=resolution.completed_tools,
+        generated_answer=resolution.generated_answer and not resolution.is_empty,
         response_text=resolution.response_text,
     )
     followup = completed_attempt_followup(
@@ -1320,7 +1322,12 @@ def _settle_completed_attempt(
         )
     if followup.limit_message is not None:
         if not resolution.has_visible_content:
-            settled = replace(settled, recorded_text=followup.limit_message, response_text=followup.limit_message)
+            settled = replace(
+                settled,
+                recorded_text=followup.limit_message,
+                response_text=followup.limit_message,
+                generated_answer=False,
+            )
     elif ctx.allow_no_report_response and not resolution.replayable_text.strip():
         # An approval resume already streamed its final text. Tool presentation is not semantic prose.
         settled = replace(settled, response_text="", reports_nothing=True)

@@ -10291,26 +10291,63 @@ async def test_answered_turn_supersession_requires_the_current_authored_route_re
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("inherited", [True, False], ids=["original-reply", "edit-only-reply"])
-async def test_edited_route_uses_original_reply_relation(tmp_path: Path, *, inherited: bool) -> None:
-    """The retained original relation proves membership, even after settlement and a conflicting edit."""
+@pytest.mark.parametrize(
+    ("inherited", "upgraded_revision", "certifies"),
+    [
+        pytest.param(True, None, True, id="original-reply"),
+        pytest.param(False, None, False, id="edit-only-reply"),
+        pytest.param(True, "original", True, id="upgraded-original"),
+        pytest.param(True, "edit", False, id="upgraded-edit"),
+    ],
+)
+async def test_edited_route_uses_original_reply_relation(
+    tmp_path: Path,
+    *,
+    inherited: bool,
+    upgraded_revision: str | None,
+    certifies: bool,
+) -> None:
+    """Certify inherited membership after an edit only if the original relation is still known."""
     config = _two_agent_config(tmp_path)
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general", "research")
     parent = _text_event("thread parent", event_id="$parent:localhost", thread_id=_THREAD_ROOT)
     original = _text_event("original", event_id="$question:localhost")
-    edit = _text_event("* changed", event_id="$edit:localhost", origin_server_ts=original.server_timestamp + 1)
     if inherited:
         original.source["content"]["m.relates_to"] = {"m.in_reply_to": {"event_id": parent.event_id}}
+    for event in (parent, original):
+        await _admit_prompt(harness, room, event)
+        await harness.journal_principal.settle(event.event_id)
+    if upgraded_revision == "edit":
+        prior_edit = _text_event(
+            "* earlier edit",
+            event_id="$prior-edit:localhost",
+            origin_server_ts=original.server_timestamp + 1,
+        )
+        prior_edit.source["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": original.event_id}
+        prior_edit.source["content"]["m.new_content"] = dict(original.source["content"])
+        await _admit_prompt(harness, room, prior_edit)
+        await harness.journal_principal.settle(prior_edit.event_id)
+    if upgraded_revision is not None:
+        # The upgrade adds a nullable column; existing rows initially have no recorded original relation.
+        await harness.turn_store.deps.turn_records.backend.write(
+            lambda tx: tx.execute(
+                "UPDATE visible_messages SET original_related_event_id = NULL WHERE logical_event_id = ?",
+                (original.event_id,),
+            ),
+        )
+    edit = _text_event("* changed", event_id="$edit:localhost", origin_server_ts=original.server_timestamp + 2)
     edit.source["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": original.event_id}
     edit.source["content"]["m.new_content"] = {
         "body": "changed",
         "msgtype": "m.text",
         "m.relates_to": {"m.in_reply_to": {"event_id": "$outside" if inherited else parent.event_id}},
     }
-    for event in (parent, original, edit):
-        await _admit_prompt(harness, room, event)
-        await harness.journal_principal.settle(event.event_id)
+    await _admit_prompt(harness, room, edit)
+    await harness.journal_principal.settle(edit.event_id)
+    retained = await harness.journal_principal.read_retained_message(room_id=room.room_id, event_id=original.event_id)
+    assert retained is not None
+    assert retained[1] == (parent.event_id if certifies else None)
     route = _route_message(config, steward="research", thread_id=_THREAD_ROOT, body="changed")
     route.source["content"][content_keys.ROUTE_REVISION_KEY] = [edit.server_timestamp, edit.event_id]
     await _admit_prompt(harness, room, route, kind=EventKind.ROUTE)
@@ -10326,7 +10363,7 @@ async def test_edited_route_uses_original_reply_relation(tmp_path: Path, *, inhe
         None,
         original.server_timestamp,
     )
-    assert prepared.eligible_prompts == ((expected,) if inherited else ())
+    assert prepared.eligible_prompts == ((expected,) if certifies else ())
 
 
 async def _route_with_file(sent: dict[str, Any]) -> tuple[dict[str, Any], bytes]:

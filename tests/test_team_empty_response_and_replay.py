@@ -667,6 +667,7 @@ async def test_a_quiet_scheduled_team_reply_is_the_no_reply_token_unless_a_membe
     )
 
     assert team.recorder.outcome == "completed"
+    assert team.recorder.completed_with_answer is (member_finding not in {None, SILENT_SCHEDULE_NO_REPLY_TOKEN})
     if member_finding in {None, SILENT_SCHEDULE_NO_REPLY_TOKEN}:
         assert text == SILENT_SCHEDULE_NO_REPLY_TOKEN
     else:
@@ -742,10 +743,13 @@ async def test_a_quiet_team_resume_reads_only_its_own_member_runs(
         approved=True,
         approvals=(member_approval("call-touch", "dangerous", agent="general"),),
         quiet=True,
+        turn_recorder=team.recorder,
     )
 
     assert isinstance(result, CompletedApprovalRun)
     assert result.response_text == final
+    assert team.recorder.outcome == "completed"
+    assert not team.recorder.completed_with_answer
 
 
 @pytest.mark.asyncio

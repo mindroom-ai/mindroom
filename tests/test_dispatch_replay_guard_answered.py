@@ -162,6 +162,25 @@ async def test_answer_requires_ack_current_revision_and_active_membership(
 
 
 @pytest.mark.asyncio
+async def test_redacting_the_acknowledged_answer_revokes_supersession(journal_store: EventJournalStore) -> None:
+    """A redacted bot reply no longer proves the newer prompt was answered."""
+    store = journal_store.principal(PRINCIPAL)
+    await _admit(store, "$older", 20)
+    await _admit(store, "$next", 25)
+    await answer_journal_source(
+        store,
+        prompt=EligiblePrompt("$next", "$next", "$next", ALICE, None, 25),
+        room_id=ROOM,
+        thread_id=THREAD,
+    )
+    assert await store.has_newer_answered_thread_prompt(**LOOKUP)
+
+    await _admit(store, "$redaction", 30, kind=EventKind.REDACTION, redacts="$answer-next")
+
+    assert not await store.has_newer_answered_thread_prompt(**LOOKUP)
+
+
+@pytest.mark.asyncio
 async def test_old_answers_are_unknown_after_upgrade_and_forgetting_cascades(
     journal_database: Callable[[], EventJournalStore],
 ) -> None:

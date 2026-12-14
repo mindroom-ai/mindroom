@@ -17,7 +17,7 @@ from mindroom.matrix.thread_membership import (
 from mindroom.response_sources import EligiblePrompt
 from mindroom.tool_system.events import body_without_tool_markers
 from mindroom.turn_record import SourceDisposition
-from mindroom.turns.facts import command_for, is_authored_prompt, is_voice_echo, source_disposition_for
+from mindroom.turns.facts import command_for, is_authored_prompt, is_voice_echo
 
 if TYPE_CHECKING:
     import structlog
@@ -96,24 +96,19 @@ def newest_source_timestamp(record: TurnRecord, event_timestamp: float | None) -
     return max(timestamps, default=None)
 
 
-def _is_requester_prompt(
-    facts: IngressFacts,
-    content: Mapping[str, object],
+def _is_routed_authored_prompt(
+    original: VisibleMessage,
     run_identity: RunIdentity,
+    classify: _Classify,
 ) -> bool:
-    """Read the human-authored prompt, not a relay's own visible message."""
-    if (
-        not isinstance(body := content.get("body"), str)
-        or facts.run_identity != run_identity
-        or not facts.origin.may_be_superseded_by_newer_requester_turn
-        or not facts.physical_sender_is_human
-        or facts.automation_origin is not None
-        or facts.contact_refused
-    ):
-        return False
-
-    text = body_without_tool_markers(body, content)
-    return command_for(facts, text) is None and source_disposition_for(facts, text) is None
+    """Classify the retained human message, not the reply-triggering relay."""
+    content = original.content
+    facts = classify(original.sender, {"content": content, "type": original.event_type})
+    return (
+        facts.run_identity == run_identity
+        and isinstance(body := content.get("body"), str)
+        and is_authored_prompt(facts, body_without_tool_markers(body, content))
+    )
 
 
 def _retained_event_info(message: VisibleMessage, related_event_id: str | None) -> EventInfo | None:
@@ -201,14 +196,9 @@ async def _routed_prompt_timestamp(
         event_id=event_id,
         selected_revision=selected_revision,
     )
-    if original is None:
-        return None
-    facts = classify(original.sender, {"content": original.content, "type": original.event_type})
-    return (
-        max(original.created_ts, original.revision_ts)
-        if _is_requester_prompt(facts, original.content, run_identity)
-        else None
-    )
+    if original is not None and _is_routed_authored_prompt(original, run_identity, classify):
+        return max(original.created_ts, original.revision_ts)
+    return None
 
 
 async def routed_eligible_prompt(
@@ -240,13 +230,10 @@ async def routed_eligible_prompt(
             and resolve_alias(original.sender) == resolve_alias(original_sender)
         ):
             content = original.content
-            facts = classify(original.sender, {"content": content, "type": original.event_type})
             if (
-                facts.run_identity == run_identity
-                and content.get("msgtype") != "m.audio"
+                content.get("msgtype") != "m.audio"
                 and not (content.get(VOICE_TRANSCRIPT_KEY) or content.get(VOICE_RAW_AUDIO_FALLBACK_KEY))
-                and isinstance(body := content.get("body"), str)
-                and is_authored_prompt(facts, body_without_tool_markers(body, content))
+                and _is_routed_authored_prompt(original, run_identity, classify)
             ):
                 return (
                     EligiblePrompt(

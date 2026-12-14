@@ -37,9 +37,12 @@ from mindroom.config.main import Config
 from mindroom.delegation.state import DelegationState, child_execution_identity
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalDecision
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.history.interrupted_replay import _render_interrupted_replay_content, persist_interrupted_replay_snapshot
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.storage import read_scope_seen_event_ids
+from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.context import HookBindings, MessageEnvelope, ToolBeforeCallContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
@@ -47,16 +50,18 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, TextDelta, TurnCompleted, UsageReported
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
+from mindroom.llm.runs import RUN_LOOP_STOP_DETAIL, RunRecord, RunStatus, TeamRunRecord, joined_texts
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.reply_lifecycle import WriteStage
 from mindroom.reply_turn.request import ResponseRequest
-from mindroom.response_sources import ResponseSources
+from mindroom.response_sources import EligiblePrompt, ResponseSources
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.teams import leader as leader_module
+from mindroom.teams.attempt import team_run_generated_answer
 from mindroom.teams.members import _as_member
 from mindroom.teams.presentation import NO_TEAM_RESPONSE
 from mindroom.teams.runtime import run_team
@@ -125,6 +130,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
     from contextlib import AbstractContextManager
     from pathlib import Path
+
+    from pytest_mock import MockerFixture
 
     from mindroom.bot import AgentBot
     from mindroom.event_journal.approval_calls import ApprovalCall
@@ -1816,6 +1823,40 @@ async def test_a_streamed_team_reply_shows_a_failed_member_run_s_reason_after_th
     text = f"{HEADER}**Checker**: {slot}\n\n\n**Team Consensus**:\n\nDone."
     assert rendered(chunks[-1]) == text
     assert team.recorder.assistant_text == text
+
+
+@pytest.mark.asyncio
+async def test_live_team_failure_diagnostic_is_not_an_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The failed member's reason is visible but cannot certify the prompt as answered."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("call-write", "writer", "Write"), answer("")],
+        writer=[[_provider_fails("Writer unavailable", status_code=503)]],
+    )
+
+    chunks = await team.stream(show_tool_calls=False)
+
+    assert "Writer unavailable" in rendered(chunks[-1])
+    assert "Writer unavailable" in team.recorder.assistant_text
+    assert team.recorder.outcome == "completed"
+    assert not team.recorder.completed_with_answer
+
+
+@pytest.mark.parametrize("authored_text", ["", "A finding"])
+def test_completed_member_loop_stop_detail_is_not_an_answer(authored_text: str) -> None:
+    """A loop stop leaves a completed run with a diagnostic after whatever the model wrote."""
+    detail = "Stopped after repeated tool errors."
+    record = TeamRunRecord(run_id="team", team_id="squad", status=RunStatus.completed)
+    member = RunRecord(
+        run_id="member",
+        parent_run_id=record.run_id,
+        status=RunStatus.completed,
+        content=joined_texts([authored_text, detail]),
+        metadata={RUN_LOOP_STOP_DETAIL: detail},
+    )
+
+    assert team_run_generated_answer(record, (member,)) is bool(authored_text)
 
 
 @pytest.mark.asyncio
@@ -3553,6 +3594,98 @@ def _shown(bot: AgentBot) -> str:
     content = bot.client.room_send.await_args_list[-1].kwargs["content"]
     shown = content.get("m.new_content", content)
     return str(tool_markers_in_text(shown)["body"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure_before_pause", "answer_from"),
+    [
+        pytest.param(False, None, id="failure-after-pause"),
+        pytest.param(True, None, id="failure-before-pause"),
+        pytest.param(False, "checker", id="successful-member-answer"),
+        pytest.param(True, "leader", id="leader-answer"),
+    ],
+)
+async def test_detached_team_approval_certifies_only_a_real_answer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    *,
+    failure_before_pause: bool,
+    answer_from: str | None,
+) -> None:
+    """An acknowledged failure diagnostic, even in the frozen pause, cannot supersede an older prompt."""
+    write = delegate("call-write", "writer", "Write")
+    check = delegate("call-check", "checker", "Check")
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[
+            *([write, check] if failure_before_pause else [check, write]),
+            answer("Leader answer" if answer_from == "leader" else ""),
+        ],
+        checker=[
+            calls(tool_call("touch", "call-touch", label="dangerous")),
+            answer("Checker answer" if answer_from == "checker" else ""),
+        ],
+        writer=[[_provider_fails("Writer unavailable", status_code=503)]],
+        approval_rules=_TOUCH_NEEDS_APPROVAL,
+    )
+    completion = mocker.spy(TurnRecorder, "record_completed")
+    certifies = answer_from is not None
+    older = "$older:localhost"
+    request = replace(
+        _request(),
+        eligible_prompts=(EligiblePrompt(EVENT_ID, EVENT_ID, EVENT_ID, REQUESTER_ID, None, 20),),
+    )
+    async with _approving_team_bot(team, streaming=False) as (bot, cards):
+        store = bot.journal_principal()
+        for event_id, ts, body in ((older, 10, "Older prompt"), (EVENT_ID, 20, request.prompt)):
+            content = {"msgtype": "m.text", "body": body}
+            inbound = InboundEvent(
+                event_id,
+                ROOM_ID,
+                THREAD_ID,
+                EventKind.MESSAGE,
+                EventClass.ACTIONABLE,
+                REQUESTER_ID,
+                ts,
+                {"content": content},
+            )
+            projected = ProjectedEvent(event_id, ROOM_ID, THREAD_ID, REQUESTER_ID, ts, content, None, None)
+            await store.admit(inbound, projected)
+
+        await bot._response_runner.generate_team_response_helper(
+            request,
+            member_names=team.member_names,
+            team_mode="coordinate",
+        )
+        assert _card_calls(cards) == [("touch", "call-touch")]
+        assert ("Writer unavailable" in _shown(bot)) is failure_before_pause
+
+        await _approve(bot, "$card-1")
+
+        assert "Writer unavailable" in _shown(bot)
+        completion.assert_called_once()
+        assert completion.call_args.args[0].completed_with_answer is certifies
+        final = await store.load_matrix_delivery(delivery_id=EVENT_ID, stage=WriteStage.FINAL)
+        assert final is not None
+        assert final.acknowledged_event_id is not None
+        proofs = await bot._journal_store.backend.read(
+            lambda tx: tx.fetchall("SELECT logical_event_id FROM reply_answered_prompts"),
+        )
+        assert [row["logical_event_id"] for row in proofs] == ([EVENT_ID] if certifies else [])
+        assert (
+            await store.has_newer_answered_thread_prompt(
+                room_id=ROOM_ID,
+                thread_id=THREAD_ID,
+                requester_id=REQUESTER_ID,
+                speaker=None,
+                after_origin_server_ts=10,
+                source_event_ids=(older,),
+            )
+            is certifies
+        )
 
 
 @pytest.mark.asyncio

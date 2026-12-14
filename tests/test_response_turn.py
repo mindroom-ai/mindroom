@@ -1613,21 +1613,29 @@ def test_a_stop_before_the_next_attempt_starts_records_none_of_the_spent_attempt
 
 
 def test_streaming_continuation_limit_yields_limit_message() -> None:
-    """Hitting the continuation limit mid-stream yields the limit notice chunk."""
+    """When the limit notice replaces an attempt with no visible text, it does not certify an answer."""
+    recorder = TurnRecorder()
 
     async def _attempt(
         _run: TurnRunState,
         _c: TurnContinuationRunState,
     ) -> AsyncGenerator[str | AttemptResolved]:
         yield AttemptResolved(
-            CompletedAttempt(attempt_run_id="run-1", tool_executions=(_model_switch_execution("after-toolcall"),)),
+            CompletedAttempt(
+                attempt_run_id="run-1",
+                has_visible_content=False,
+                generated_answer=True,
+                tool_executions=(_model_switch_execution("after-toolcall"),),
+            ),
         )
 
-    chunks = _run_turn(_attempt)
+    chunks = _run_turn(_attempt, sinks=TurnSinks(turn_recorder=recorder))
 
     assert len(chunks) == 1
     assert chunks[0].startswith("notice:")
     assert "did not produce a final answer" in chunks[0]
+    assert recorder.outcome == "completed"
+    assert not recorder.completed_with_answer
 
 
 @pytest.mark.parametrize(("saved_count", "expected_attempts"), [(0, 4), (2, 2), (4, 0)])

@@ -16,6 +16,7 @@ from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus, TeamRunRecord
+from mindroom.matrix_content_keys import is_standalone_no_reply
 from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.response_turn import TurnPartialSnapshot
 from mindroom.run_storage import TerminalRecord
@@ -25,7 +26,7 @@ from mindroom.timing import emit_timing_event
 from mindroom.tool_system.events import StructuredStreamChunk
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.history.types import PreparedHistoryState
@@ -47,6 +48,16 @@ def _unshown_handover(run: AnyRunRecord, *, streamed: bool) -> str | None:
     if run.status is RunStatus.paused or (streamed and run.status is not RunStatus.error):
         return None
     return run.new_handover_content
+
+
+def team_run_generated_answer(record: TeamRunRecord, member_runs: Sequence[AnyRunRecord]) -> bool:
+    """Check the completed runs for answer text, not the diagnostics in the reply document."""
+    for run in (record, *member_runs):
+        if run.status is RunStatus.completed and run.error is None:
+            text = run.content_without_loop_stop_detail.strip()
+            if text and not is_standalone_no_reply(text):
+                return True
+    return False
 
 
 @dataclass
@@ -200,4 +211,4 @@ class TeamAttempt:
         return content
 
 
-__all__ = ["TeamAttempt"]
+__all__ = ["TeamAttempt", "team_run_generated_answer"]

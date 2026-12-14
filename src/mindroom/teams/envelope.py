@@ -77,7 +77,7 @@ from mindroom.response_turn import (
 )
 from mindroom.run_storage import bind_turn_session, scope_run_storage
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope
-from mindroom.teams.attempt import TeamAttempt
+from mindroom.teams.attempt import TeamAttempt, team_run_generated_answer
 from mindroom.teams.leader import LeaderRun, team_usage_progress_hook
 from mindroom.teams.members import (
     ResolvedExactTeamMembers,
@@ -991,7 +991,7 @@ class _TeamTurn:
             response_text="" if shown else rendered,
             replayable_text=replayable_text,
             has_visible_content=has_visible_output,
-            generated_answer=bool(attempt.presentation.text_without_tool_markers(finished=False).strip()),
+            generated_answer=silent_answer is None and team_run_generated_answer(record, record.ended_member_runs),
             is_empty=is_empty,
             run_id=record.run_id,
             attempt_run_id=attempt.run_id,

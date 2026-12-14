@@ -42,7 +42,7 @@ from mindroom.matrix_content_keys import (
 from mindroom.owner_run_options import resume_owner_run
 from mindroom.response_turn import CompletedApprovalRun, pause_without_approval_error, paused_attempt_from_response
 from mindroom.run_storage import scope_run_storage
-from mindroom.teams.attempt import TeamAttempt
+from mindroom.teams.attempt import TeamAttempt, team_run_generated_answer
 from mindroom.teams.leader import LeaderRun, seed_team_resume_ai_run
 from mindroom.teams.members import (
     build_team_spec,
@@ -601,8 +601,8 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             raise pause_without_approval_error(continued, entity_label="team")
         if show_tool_calls:
             tool_trace_collector.extend(presentation.tool_trace)
-        # Each member run of this team run is a stored row of it, the resume's updated in place; read only when needed.
-        member_runs = (row for row in storage.session.runs if row.parent_run_id == run_id)
+        # Include both pre-pause member runs and the rows this continuation updated or added.
+        member_runs = tuple(row for row in storage.session.runs if row.parent_run_id == run_id)
         no_report_answer = (
             settle_team_no_report(presentation, continued, member_runs, quiet=quiet)
             if quiet or allow_standalone_no_report
@@ -626,7 +626,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                 if no_report_answer is not None
                 else presentation.text_without_tool_markers(finished=True),
                 completed_tools=presentation.tool_tracker.completed_tools,
-                generated_answer=bool(presentation.text_without_tool_markers(finished=False).strip()),
+                generated_answer=no_report_answer is None and team_run_generated_answer(continued, member_runs),
                 model_call_limit_reached=budget.stop_reason == "max_model_calls",
             )
         with receiving_subagent_cost(subagent_cost):
