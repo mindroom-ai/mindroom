@@ -21,24 +21,41 @@ exist so it cannot.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import pytest
 import structlog
 
-from mindroom.constants import SOURCE_KIND_KEY, VISIBLE_ROUTER_VOICE_ECHO_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY, VISIBLE_ROUTER_VOICE_ECHO_KEY
 from mindroom.dispatch_handoff import PreparedIngress
-from mindroom.dispatch_replay_guard import has_newer_unresponded_in_thread, has_newer_unresponded_journal_thread_event
-from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, source_kind_from_content
-from mindroom.event_journal.models import EventKind, JournalEvent
+from mindroom.dispatch_replay_guard import (
+    has_newer_answered_thread_turn,
+    has_newer_unresponded_in_thread,
+    has_newer_unresponded_journal_thread_event,
+)
+from mindroom.dispatch_source import (
+    EXTERNAL_TRIGGER_SOURCE_KIND,
+    HOOK_DISPATCH_SOURCE_KIND,
+    MESSAGE_SOURCE_KIND,
+    SCHEDULED_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+    source_kind_from_content,
+)
+from mindroom.event_journal import turn_rows
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, JournalEvent
+from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.turn_record import TurnRecord
+from tests.journal_helpers import answer_journal_source
 from tests.support.turn_inputs import make_ingress_facts
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
 
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.turns.facts import IngressFacts
 
 pytestmark = pytest.mark.asyncio
@@ -49,6 +66,7 @@ ALICE = "@alice:example.org"
 BOB = "@bob:example.org"
 OLDER = "$older"
 NEWER = "$newer"
+MANAGED = "@steward:example.org"
 
 
 def _classify(
@@ -345,3 +363,141 @@ class TestTheQueryIsAskedForTheRightWindow:
         pending_turns = _PendingTurns(events=(_pending(origin_server_ts=500),))
 
         assert await _guard(pending_turns) is False
+
+
+async def _admit_answer_candidate(
+    principal: PrincipalStore,
+    *,
+    event_id: str,
+    sender: str,
+    body: str,
+    kind: EventKind,
+) -> None:
+    content = {"body": body, "msgtype": "m.text"}
+    await principal.admit(
+        InboundEvent(event_id, ROOM, THREAD, kind, EventClass.ACTIONABLE, sender, 2_000, {"content": content}),
+        ProjectedEvent(event_id, ROOM, THREAD, sender, 2_000, content, replaces_event_id=None, redacts_event_id=None)
+        if kind is EventKind.MESSAGE
+        else None,
+    )
+
+
+def _classify_answer(sender: str, source: Mapping[str, object]) -> IngressFacts:
+    content = source["content"]
+    assert isinstance(content, dict)
+    original = content.get(ORIGINAL_SENDER_KEY) if sender == MANAGED else None
+    return replace(
+        make_ingress_facts(
+            sender,
+            source_kind=(source_kind_from_content(content) or MESSAGE_SOURCE_KIND)
+            if sender == MANAGED
+            else MESSAGE_SOURCE_KIND,
+            requester_user_id=original or sender,
+            original_sender=original,
+            original_sender_is_human=original is not None,
+            sender_entity_name="router" if sender == MANAGED else None,
+        ),
+        physical_sender_is_human=sender != MANAGED,
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "mutation"),
+    [
+        ("answered", ""),
+        ("routed", ""),
+        ("unverified-route", "DELETE FROM reply_span_sources WHERE role = 'discovery'"),
+        ("redacted-discovery", "INSERT INTO event_redactions VALUES ('general', '!room:example.org', '$original')"),
+        ("ignored", ""),
+        ("failed", "UPDATE reply_messages SET state = 'failed'"),
+        ("cancelled", "UPDATE reply_messages SET state = 'cancelled'"),
+        ("suppressed", "UPDATE reply_spans SET outcome = 'suppressed'"),
+        ("unacknowledged", "UPDATE matrix_delivery_outbox SET acknowledged_event_id = NULL"),
+        ("retired", "UPDATE matrix_delivery_outbox SET retired = 1"),
+        ("stale-epoch", "UPDATE matrix_delivery_outbox SET membership_epoch = membership_epoch + 1"),
+        ("failed-run", "UPDATE matrix_delivery_outbox SET result_json = '{\"run_succeeded\": false}'"),
+        ("non-boolean-result", "UPDATE matrix_delivery_outbox SET result_json = '{\"run_succeeded\": 1}'"),
+        ("other-thread", "UPDATE reply_messages SET thread_id = '$elsewhere'"),
+        ("redacted", "INSERT INTO event_redactions VALUES ('general', '!room:example.org', '$newer')"),
+        ("started-command", "UPDATE turns SET command_execution_started = TRUE"),
+        ("goal", "UPDATE turn_sources SET disposition = 'goal'"),
+        ("goal-resume", "UPDATE turn_sources SET disposition = 'goal_resume'"),
+        ("other-requester", "UPDATE turns SET requester_id = '@bob:example.org'"),
+        ("other-speaker", "UPDATE turn_sources SET speaker = '@bob:example.org'"),
+        ("no-attribution", "UPDATE turn_sources SET sender = NULL"),
+        ("equal", "UPDATE journal_events SET origin_server_ts = 1000"),
+        ("older", "UPDATE journal_events SET origin_server_ts = 999"),
+        ("expired", "UPDATE visible_messages SET content_json = NULL"),
+        ("missing", "DELETE FROM visible_messages"),
+        ("unreadable", "UPDATE visible_messages SET content_json = '{'"),
+        ("voice-echo", ""),
+        (SCHEDULED_SOURCE_KIND, ""),
+        (EXTERNAL_TRIGGER_SOURCE_KIND, ""),
+        (HOOK_DISPATCH_SOURCE_KIND, ""),
+        ("goal-text", ""),
+        ("command-text", ""),
+        ("claimed-command", ""),
+        ("own-source", ""),
+        ("db-error", ""),
+    ],
+    ids=lambda case: case if case and not case.startswith(("UPDATE", "INSERT", "DELETE")) else None,
+)
+async def test_answered_thread_turn_supersession(journal_store: EventJournalStore, case: str, mutation: str) -> None:
+    """An ACK alone isn't enough: require successful delivery of the same requester's newer prompt."""
+    turns = journal_store.turn_records("general")
+    principal = journal_store.principal("general@alice")
+    routed = case in {"routed", "unverified-route", "redacted-discovery"}
+    automated = case in {SCHEDULED_SOURCE_KIND, EXTERNAL_TRIGGER_SOURCE_KIND, HOOK_DISPATCH_SOURCE_KIND}
+    managed = routed or automated or case == "voice-echo"
+    body = {"goal-text": "/goal resume", "command-text": "!help"}.get(case, "newer prompt")
+    await _admit_answer_candidate(
+        principal,
+        event_id=NEWER,
+        sender=MANAGED if managed else ALICE,
+        body=body,
+        kind=EventKind.ROUTE if routed else EventKind.MESSAGE,
+    )
+    if routed:
+        await _admit_answer_candidate(principal, event_id="$original", sender=ALICE, body=body, kind=EventKind.MESSAGE)
+    if case == "ignored":
+        await turns.write(turn_rows.record_turn, TurnRecord.create([NEWER], requester_id=ALICE), room_id=ROOM)
+        await principal.settle(NEWER)
+    else:
+        await answer_journal_source(
+            principal,
+            turns,
+            event_id=NEWER,
+            room_id=ROOM,
+            thread_id=THREAD,
+            requester_id=ALICE,
+            discovery_event_id="$original" if routed else None,
+        )
+    if automated or case == "voice-echo":
+        content = {
+            "body": body,
+            SOURCE_KIND_KEY: case if automated else TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+            ORIGINAL_SENDER_KEY: ALICE,
+            VISIBLE_ROUTER_VOICE_ECHO_KEY: case == "voice-echo",
+        }
+        await turns.backend.write(
+            lambda tx: tx.execute("UPDATE visible_messages SET content_json = ?", (json.dumps(content),)),
+        )
+    if mutation:
+        await turns.backend.write(lambda tx: tx.execute(mutation))
+    assert not await principal.is_pending(NEWER)
+    assert await has_newer_answered_thread_turn(
+        agent_name="general",
+        room_id=ROOM,
+        thread_id=THREAD,
+        event=_older_turn(),
+        run_identity=(ALICE, None),
+        exclude_event_ids=(NEWER,) if case == "own-source" else (),
+        pending_turns=AsyncMock(
+            answered_thread_turn_sources_after=AsyncMock(side_effect=RuntimeError("journal unavailable")),
+        )
+        if case == "db-error"
+        else principal,
+        classify=_classify_answer,
+        has_command_claim=AsyncMock(return_value=case == "claimed-command"),
+        logger=structlog.get_logger("test"),
+    ) is (case in {"answered", "routed"})

@@ -6,10 +6,16 @@ import sqlite3
 from contextlib import closing, contextmanager
 from typing import TYPE_CHECKING, cast
 
-from mindroom.event_journal import journal
+from mindroom import reply_lifecycle as rl
+from mindroom.event_journal import journal, turn_rows
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, RoomMembershipPosition
+from mindroom.event_journal.outbox import RUN_SUCCEEDED_RESULT_KEY
+from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.event_journal.schema import SQLITE_DIALECT, render, schema_statements
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.message_target import MessageTarget
+from mindroom.response_sources import ResponseSources
+from mindroom.turn_record import SourceEventMetadata, TurnRecord
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -20,6 +26,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.backend import Transaction
     from mindroom.event_journal.history_recovery import RoomHistoryRecovery
     from mindroom.event_journal.store import PrincipalStore
+    from mindroom.event_journal.turn_rows import TurnRecordStore
     from mindroom.journal_dispatch import JournalDispatcher
 
 
@@ -54,6 +61,67 @@ async def admit_room_event(store: PrincipalStore, room_id: str, event_id: str) -
             origin_server_ts=0,
             source={},
         ),
+    )
+
+
+async def answer_journal_source(
+    principal: PrincipalStore,
+    turns: TurnRecordStore,
+    *,
+    event_id: str,
+    room_id: str,
+    thread_id: str,
+    requester_id: str,
+    generation: str = "answer-generation",
+    discovery_event_id: str | None = None,
+) -> None:
+    """Finish and acknowledge an admitted prompt through the real reply and outbox transitions."""
+    discovered = (discovery_event_id,) if discovery_event_id else ()
+    record = TurnRecord.create(
+        [event_id],
+        completed=False,
+        requester_id=requester_id,
+        conversation_target=MessageTarget.resolve(room_id, thread_id, discovery_event_id or event_id),
+        discovery_event_ids=discovered,
+        source_event_metadata={event_id: SourceEventMetadata(requester_id, discovery_event_id=discovery_event_id)},
+    )
+    assert isinstance(await turns.write(turn_rows.record_pending_turn, record, room_id=room_id), turn_rows.PendingTurn)
+    await principal.replies.write_generation(generation)
+    claim = rl.ClaimRequest(
+        span_id=f"span:{event_id}",
+        delivery_id=event_id,
+        sources=ResponseSources((event_id,), (event_id,), discovered),
+        bot_generation=generation,
+        now_ns=10,
+        membership_epoch=await principal.membership_epoch(room_id),
+        new_reply_id=f"reply:{event_id}",
+        entity_name=turns.agent_name,
+        room_id=room_id,
+        thread_id=thread_id,
+        empty_presentation="{}",
+    )
+    assert (await principal.replies.claim(claim)).transition.claimed is not None
+    final = await principal.enqueue_reply_row(
+        ReplyRowRequest(
+            reply_id=claim.new_reply_id,
+            span_id=claim.span_id,
+            decide=lambda reply, span: rl.finish(
+                reply,
+                span,
+                rl.TerminalWrite(shown="answer", prepared_revision=reply.revision, state=rl.ReplyState.COMPLETED),
+                now_ns=20,
+            ),
+        ),
+        PreparedReplyRow(payload={"body": "answer"}, result={RUN_SUCCEEDED_RESULT_KEY: True}),
+    )
+    assert final is not None
+    assert final.applied.transition.applied
+    assert await principal.claim_matrix_delivery(delivery_id=event_id, stage=rl.WriteStage.FINAL)
+    await principal.acknowledge_matrix_delivery(
+        delivery_id=event_id,
+        stage=rl.WriteStage.FINAL,
+        event_id=f"$answer-{event_id[1:]}",
+        delivered_projections=(),
     )
 
 

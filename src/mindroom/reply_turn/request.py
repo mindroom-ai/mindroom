@@ -160,6 +160,8 @@ class ResponseRequest:
     prepare_source_turn: Callable[[Sequence[ResolvedVisibleMessage]], Coroutine[Any, Any, SourcePreparation]] | None = (
         None
     )
+    # Dispatch's last chance to settle a stale replay under the conversation lock, before a reply is claimed.
+    try_supersede_before_claim: Callable[[], Awaitable[bool]] | None = None
     # Runs once the turn claimed its reply, before the response is prepared: an edit prunes the history it
     # replaces only then, so a Stop that refuses the claim leaves that history whole.
     on_reply_claimed: Callable[[], Awaitable[None]] | None = None

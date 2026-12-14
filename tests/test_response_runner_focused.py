@@ -126,6 +126,7 @@ from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.pipeline import retry
+from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
     _RESTART_INTERRUPTED_RESPONSE_NOTE,
@@ -134,6 +135,7 @@ from mindroom.reply_presentation import (
     Segment,
     encode_presentation,
 )
+from mindroom.reply_scope import current_span
 from mindroom.reply_turn.enrichment import prepare_memory_and_model_context
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.reply_turn.locked_turn import LockedTurns
@@ -202,7 +204,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_model import TurnModel
 from mindroom.turn_origin import SenderKind, TurnIntent, classify_turn_origin
 from mindroom.turn_policy import PreparedDispatch
-from mindroom.turn_record import TurnRecord
+from mindroom.turn_record import FixedReply, TurnRecord
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turn_store import SourcePreparation
 from tests.access_schema_support import OBSERVER_USER_ID, refresh_memberships
@@ -1344,6 +1346,43 @@ def _attempt_runner() -> ResponseAttemptRunner:
 # ---------------------------------------------------------------------------
 # 1. Lifecycle lock: serialization, post-lock history refresh, prepare ordering
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["refused", "error", "no_callback"])
+async def test_refused_locked_supersession_falls_through_to_reply(tmp_path: Path, refusal: str) -> None:
+    """The optional dispatcher hook is consulted after source preparation, and only a settled replay skips claim."""
+    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    client = runner.locked.client()
+    unique_room_send_responses(client)
+    request = _plain_request(_target(thread_id="$thread"))
+    assert request.try_supersede_before_claim is None
+    prepare = AsyncMock(return_value=SourcePreparation())
+
+    async def settle() -> bool:
+        prepare.assert_awaited_once()
+        assert current_span() is None
+        if refusal == "error":
+            msg = "settlement failed"
+            raise RuntimeError(msg)
+        return False
+
+    supersede = AsyncMock(side_effect=settle)
+    request = replace(
+        request,
+        prepare_source_turn=prepare,
+        try_supersede_before_claim=supersede if refusal != "no_callback" else None,
+    )
+    if refusal == "error":
+        with pytest.raises(RuntimeError, match="settlement failed"):
+            await runner.deliver_fixed_reply(request, FixedReply("answer"))
+        client.room_send.assert_not_awaited()
+    else:
+        assert await runner.deliver_fixed_reply(request, FixedReply("answer")) == Owned()
+        reply = await runner.deps.replies.store.replies.for_sources(request.sources.logical_source_event_ids)
+        assert reply is not None
+        assert reply.state is ReplyState.COMPLETED
+    assert supersede.await_count == (0 if refusal == "no_callback" else 1)
 
 
 @pytest.mark.asyncio

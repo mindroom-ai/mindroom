@@ -913,6 +913,10 @@ _INDEXES = (
     CREATE INDEX IF NOT EXISTS reply_messages_room ON reply_messages (principal_id, room_id, state)
     """,
     """
+    CREATE INDEX IF NOT EXISTS reply_messages_completed_thread ON reply_messages (principal_id, room_id, thread_id)
+    WHERE state = 'completed' AND thread_id IS NOT NULL
+    """,
+    """
     CREATE INDEX IF NOT EXISTS reply_messages_state ON reply_messages (principal_id, state, created_at_ns)
     """,
     """

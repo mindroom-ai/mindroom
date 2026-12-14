@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,22 +14,26 @@ import pytest
 from mindroom import reply_lifecycle as rl
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.bot_runtime_view import RunPhase
+from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner, build_prepared_turn
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.dispatch_source import EDIT_SOURCE_KIND
+from mindroom.dispatch_source import EDIT_SOURCE_KIND, MESSAGE_SOURCE_KIND
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.reply_presentation import INTERRUPTED_RESPONSE_NOTE, Presentation, Segment, encode_presentation
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_payload_preparation import DispatchPayloadInputs
 from mindroom.response_sources import ResponseSources
 from mindroom.turn_policy import PreparedDispatch, ResponseAction
 from mindroom.turn_record import RevisionSnapshotChangedError, TurnRecord
+from mindroom.turn_store import TurnClaim
+from mindroom.turns.dispatch import _PreparedTextDispatch
 from mindroom.visible_response_reconciliation import VisibleResponseReconciler
-from tests.journal_helpers import admit_dispatch_event
+from tests.journal_helpers import admit_dispatch_event, answer_journal_source
 from tests.matrix_room_events import (
     BOT_USER_ID,
 )
@@ -36,7 +41,7 @@ from tests.reply_span_helpers import no_reply_jobs
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import _bot, _envelope, _noop_typing
 from tests.support.turn_deps import unwrap_extracted_collaborator, update_turn_owner_deps
-from tests.support.turn_inputs import make_ingress_facts
+from tests.support.turn_inputs import make_ingress_facts, make_pending_event
 from tests.support.turn_mocks import make_visible_message, patch_response_runner_module
 from tests.test_edit_regenerator import _edit_event, _harness, _turn_record
 from tests.test_orderly_shutdown_recovery import _dispatcher
@@ -44,6 +49,7 @@ from tests.test_response_delivery_gateway import TestTurnDeliveryGoesThroughTheO
 from tests.test_response_delivery_gateway import _gateway
 from tests.test_response_redaction_recovery import _message, _redaction
 from tests.test_turn_store import _store
+from tests.turn_dispatch_helpers import nothing_else_queued
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -377,11 +383,14 @@ async def test_inbox_response_task_logs_retriable_handoff_errors_at_info(
         logger.info.assert_not_called()
 
 
-async def test_supersede_replay_releases_deferred_sources_without_lost_owner_warning(
+@pytest.mark.parametrize("placeholder_only", [True, False], ids=["placeholder", "progress"])
+async def test_supersede_replay_releases_deferred_sources_without_lost_owner_warning(  # noqa: PLR0915
     journal_store: EventJournalStore,
     tmp_path: Path,
+    *,
+    placeholder_only: bool,
 ) -> None:
-    """Superseding an interrupted replay releases its deferred sources before a lost-owner sweep runs."""
+    """A newer FINAL during lock wait ends the old reply before claim and releases its deferred sources."""
     principal = journal_store.principal("general@alice")
     room_id = "!room:localhost"
     room = nio.MatrixRoom(room_id, BOT_USER_ID)
@@ -413,17 +422,19 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
         deps=replace(gateway.deps, agent_name="general", reply_effects=replies.run_effects),
     )
     gateway.deps.runtime.client.room_redact = AsyncMock(return_value=nio.RoomRedactResponse("$redaction", room_id))
+    gateway.deps.runtime.client.room_send = AsyncMock(return_value=nio.RoomSendResponse("$interrupted-note", room_id))
 
-    for event_id in source_ids:
+    events = [_message(event_id=event_id, body=f"prompt {event_id}") for event_id in source_ids]
+    for event in events:
         await admit_dispatch_event(
             dispatcher,
             room,
-            _message(event_id=event_id, body=f"prompt {event_id}"),
+            event,
             EventKind.MESSAGE,
             EventClass.ACTIONABLE,
         )
 
-    # An earlier bot generation claimed a reply and acknowledged a placeholder before restarting.
+    # An earlier bot generation claimed a reply and showed a placeholder or some progress before restarting.
     await principal.replies.write_generation("gen-1")
     claimed = (
         await principal.replies.claim(
@@ -444,6 +455,7 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
     ).transition
     assert claimed.reply is not None
     assert claimed.claimed is not None
+    shown = Presentation(segments=() if placeholder_only else (Segment(kind="answer", text="Partial answer"),))
     await principal.enqueue_reply_row(
         ReplyRowRequest(
             reply_id=claimed.reply.reply_id,
@@ -451,12 +463,12 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
             decide=lambda reply, span: rl.enqueue_initial(
                 reply,
                 span,
-                shown="placeholder",
-                placeholder_only=True,
+                shown=encode_presentation(shown),
+                placeholder_only=placeholder_only,
                 prepared_revision=reply.revision,
                 now_ns=20,
             ),
-            placeholder_only=True,
+            placeholder_only=placeholder_only,
         ),
         PreparedReplyRow(payload={"body": "Thinking..."}),
     )
@@ -473,13 +485,104 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
     assert await dispatcher.drain_once() == len(source_ids)
     assert set(dispatcher._worker._deferred) == set(source_ids)
 
-    # Batch 1 supersedes the interrupted replay and drops its in-memory ownership.
+    bot = _bot(tmp_path, journal_store=journal_store)
+    runner = runner_for(
+        replace(unwrap_extracted_collaborator(bot._response_runner).deps, replies=replies, delivery_gateway=gateway),
+    )
+    dispatch = bot._turn_dispatcher
+    store = await _store(journal_store, agent_name="general")
+    reconciler = VisibleResponseReconciler(
+        replace(dispatch.deps.visible_responses.deps, turn_store=store, delivery_gateway=gateway, replies=replies),
+    )
+    dispatch.deps = replace(
+        dispatch.deps,
+        response_runner=runner,
+        pending_turns=principal,
+        visible_responses=reconciler,
+        turn_store=store,
+    )
+    requester = events[-1].sender
+    target = MessageTarget.resolve(room_id, "$thread", source_ids[-1])
+    turn = build_prepared_turn(
+        CoalescingKey(room_id, "$thread", RequesterCoalescingOwner(requester)),
+        [make_pending_event(event, room, source_kind=MESSAGE_SOURCE_KIND) for event in events],
+        queues_other_run=nothing_else_queued,
+    )
+    envelope = dispatch.deps.resolver.build_envelope(event=turn.event, facts=turn.facts, target=target)
+    prepared = _PreparedTextDispatch(
+        turn,
+        turn.handled_turn,
+        PreparedDispatch(
+            requester,
+            MessageContext(True, True, "$thread", [], [], False),
+            target,
+            source_ids[-1],
+            envelope,
+        ),
+        0.0,
+    )
+    assert await dispatch._blocked_before_plan(prepared) is False
+    turn_claim = await store.claim(prepared.handled_turn)
+    assert isinstance(turn_claim, TurnClaim)
+    waiting = asyncio.Event()
+
+    @asynccontextmanager
+    async def observe_lock_wait() -> AsyncIterator[None]:
+        waiting.set()
+        yield
+
+    async def finish_newer_while_replay_waits() -> None:
+        group.create_task(
+            dispatch._handoff_pending_response(
+                prepared,
+                ResponseAction(kind="individual"),
+                DispatchPayloadInputs((), (), ()),
+                prepared.handled_turn,
+                fixed=False,
+                take_claim=lambda: turn_claim,
+                detach_notices=lambda: None,
+            ),
+        )
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        newer = _message(event_id="$newer", body="Newer question")
+        newer.server_timestamp = newer.source["origin_server_ts"] = 2000
+        await admit_dispatch_event(dispatcher, room, newer, EventKind.MESSAGE, EventClass.ACTIONABLE)
+        await answer_journal_source(
+            principal,
+            journal_store.turn_records("general"),
+            event_id=newer.event_id,
+            room_id=room_id,
+            thread_id="$thread",
+            requester_id=requester,
+            generation=replies.generation,
+        )
+
+    # An interrupted replay is owned by the task waiting on the lock, not by the old deferred worker.
     owned.clear()
-    assert await gateway.supersede_replay(source_ids) is True
+    with (
+        patch.object(runner, "_lock_wait_indicator", return_value=observe_lock_wait),
+        patch.object(
+            runner,
+            "_claim_reply_span",
+            side_effect=AssertionError("superseded replay claimed a reply"),
+        ) as claim,
+    ):
+        async with asyncio.TaskGroup() as group:
+            await runner.lifecycle_coordinator.run_locked(target, runner.deps.runtime, finish_newer_while_replay_waits)
+        await runner.inbox.wait_for_source_owned_inbox_responses()
+    claim.assert_not_awaited()
     for event_id in source_ids:
         assert not await principal.is_pending(event_id)
     assert dispatcher._worker._deferred == {}
-    gateway.deps.runtime.client.room_redact.assert_awaited_once()
+    if placeholder_only:
+        gateway.deps.runtime.client.room_redact.assert_awaited_once()
+        gateway.deps.runtime.client.room_send.assert_not_awaited()
+    else:
+        gateway.deps.runtime.client.room_redact.assert_not_awaited()
+        gateway.deps.runtime.client.room_send.assert_awaited_once()
+        content = gateway.deps.runtime.client.room_send.await_args.kwargs["content"]
+        assert "Partial answer" in content["m.new_content"]["body"]
+        assert INTERRUPTED_RESPONSE_NOTE in content["m.new_content"]["body"]
 
     with patch("mindroom.pending_event_worker.logger.warning") as mock_warning:
         dispatcher._worker._queue_lost_owners()

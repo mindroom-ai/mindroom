@@ -190,7 +190,7 @@ from tests.authorization_helpers import (
 from tests.desktop_roster_helpers import seed_desktop_document
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
-from tests.journal_helpers import admit_dispatch_event
+from tests.journal_helpers import admit_dispatch_event, answer_journal_source
 from tests.reply_span_helpers import no_reply_jobs
 from tests.runtime_fakes import ReadyRuntime, ready_runtime
 from tests.runtime_fixture_helpers import (
@@ -1447,6 +1447,63 @@ async def _serve_newer_requester_message(
             ],
         )
     return newer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["root", "degraded", "history", "voice", "goal", "mixed_sources", "refused"])
+async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
+    config: Config,
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """An answered follow-up is proof even when the queue or unavailable history rules out pending-turn proof."""
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    if case == "degraded":
+        _serve_degraded_history(harness)
+    source_thread = _THREAD_ROOT if case in {"degraded", "history"} else None
+    older = _text_event("/goal resume" if case == "goal" else "older question", thread_id=source_thread)
+    thread = source_thread or older.event_id
+    newer = _text_event("newer question", event_id="$answered:localhost", thread_id=thread, origin_server_ts=2_000_000)
+    await harness.journal_principal.admit(
+        _inbound_event(_ROOM_ID, newer, EventKind.MESSAGE, EventClass.ACTIONABLE),
+        _projected_event(_ROOM_ID, newer, EventKind.MESSAGE, self_sender=room.own_user_id),
+    )
+    await answer_journal_source(
+        harness.journal_principal,
+        harness.journal_store.turn_records("general"),
+        event_id=newer.event_id,
+        room_id=_ROOM_ID,
+        thread_id=thread,
+        requester_id=_SENDER,
+    )
+    event = make_pending_event(
+        older,
+        room,
+        source_kind=MESSAGE_SOURCE_KIND,
+        facts=harness.ingress.deps.ingress.classify(older, room_id=_ROOM_ID),
+    )
+    turn = build_prepared_turn(
+        CoalescingKey(_ROOM_ID, source_thread, RequesterCoalescingOwner(_SENDER)),
+        [event],
+        queues_other_run=lambda _identity: True,
+    )
+    if case == "voice":
+        turn = replace(turn, payload=replace(turn.payload, voice_transcript=True))
+    if case == "mixed_sources":
+        # Even an otherwise matching answer cannot stand in for this whole batch.
+        turn = replace(turn, handled_turn=TurnRecord.create(["$other", older.event_id], completed=False))
+    if case == "refused":
+        harness.gateway.supersede_result = False
+    prepared = await harness.dispatcher._prepare_text_dispatch(turn, dispatch_timing=None)
+    assert prepared is not None
+    assert prepared.dispatch.target.source_thread_id == source_thread
+    assert prepared.dispatch.target.resolved_thread_id == thread
+    if source_thread is None:
+        assert not prepared.dispatch.context.thread_history
+    dropped = case in {"root", "degraded", "history"}
+    assert await harness.dispatcher._blocked_before_plan(prepared) is dropped
+    assert harness.ignored_dispatch_sources == ([(older.event_id,)] if dropped else [])
 
 
 @pytest.mark.asyncio

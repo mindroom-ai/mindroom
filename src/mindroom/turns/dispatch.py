@@ -25,6 +25,7 @@ from mindroom.constants import (
 )
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_replay_guard import (
+    has_newer_answered_thread_turn,
     has_newer_unresponded_in_thread,
     has_newer_unresponded_journal_thread_event,
 )
@@ -343,6 +344,17 @@ class _PreparedTextDispatch:
     handled_turn: TurnRecord
     dispatch: PreparedDispatch
     dispatch_started_at: float
+
+
+def _may_be_superseded_static(prepared: _PreparedTextDispatch) -> bool:
+    return (
+        prepared.dispatch.envelope.origin.may_be_superseded_by_newer_requester_turn
+        and prepared.handled_turn.sources_all_from_requester(prepared.dispatch.requester_user_id)
+        # A later prompt cannot stand in for an authored goal change before admission applies it.
+        and prepared.dispatch.source_disposition not in {SourceDisposition.GOAL, SourceDisposition.GOAL_RESUME}
+        # A later turn's history shows a voice message only as a file, not as the transcript the turn would post.
+        and not (prepared.turn.payload.voice_transcript or prepared.turn.payload.raw_audio_fallback)
+    )
 
 
 def _attachment_parts(prepared: _PreparedTextDispatch) -> tuple[list[str], list[str], dict[str, Any]]:
@@ -792,14 +804,9 @@ class TurnDispatcher:
                 await visible_responses.settle_source_events_ignored(prepared.handled_turn)
             return True
 
-        may_be_superseded = (
-            prepared.dispatch.envelope.origin.may_be_superseded_by_newer_requester_turn
-            and prepared.handled_turn.sources_all_from_requester(requester_user_id)
-            # A later prompt cannot stand in for an authored goal change before admission applies it.
-            and prepared.dispatch.source_disposition not in {SourceDisposition.GOAL, SourceDisposition.GOAL_RESUME}
-            # A later turn's history shows a voice message only as a file: its transcript is posted,
-            # and read, only by the turn that answers it.
-            and not (prepared.turn.payload.voice_transcript or prepared.turn.payload.raw_audio_fallback)
+        may_be_superseded = _may_be_superseded_static(prepared)
+        may_be_superseded_by_pending = (
+            may_be_superseded
             # While another run still waits in the queue, whether another
             # requester's follow-ups, an entity's reply written for this
             # requester, or this requester's message for another participant, a
@@ -812,13 +819,13 @@ class TurnDispatcher:
         thread_history = prepared.dispatch.context.thread_history
         thread_id = prepared.dispatch.target.resolved_thread_id
         if is_thread_history_degraded(thread_history):
-            # Thread history degraded, so only pending journal events can prove a newer message.
+            # Thread history degraded, so consult the journal for pending turns.
             newer_turn_found = await has_newer_unresponded_journal_thread_event(
                 room_id=room.room_id,
                 event=event,
                 run_identity=prepared.turn.facts.run_identity,
                 thread_id=thread_id,
-                may_be_superseded_by_newer_requester_turn=may_be_superseded,
+                may_be_superseded_by_newer_requester_turn=may_be_superseded_by_pending,
                 pending_turns=self.deps.pending_turns,
                 classify=partial(self.deps.ingress.classify_source, room_id=room.room_id),
                 is_handled=partial(self.deps.turn_store.handled_among, room.room_id),
@@ -826,7 +833,7 @@ class TurnDispatcher:
                 has_command_claim=partial(self.deps.turn_policy.has_command_claim, room.room_id),
                 logger=self.deps.logger,
             )
-            if may_be_superseded and not newer_turn_found:
+            if may_be_superseded_by_pending and not newer_turn_found:
                 self.deps.logger.warning(
                     "Thread replay guard degraded; proceeding without negative newer-message proof",
                     event_id=event.event_id,
@@ -840,16 +847,36 @@ class TurnDispatcher:
                 event,
                 prepared.turn.facts.run_identity,
                 thread_history,
-                may_be_superseded_by_newer_requester_turn=may_be_superseded,
+                may_be_superseded_by_newer_requester_turn=may_be_superseded_by_pending,
             )
-        if newer_turn_found and await visible_responses.settle_superseded_turn(prepared.handled_turn):
-            self.deps.logger.info(
-                "Skipping older message — a newer message from same sender in thread superseded it",
-                skipped_event_id=event.event_id,
-                thread_id=thread_id,
-            )
-            return True
-        return False
+        if not newer_turn_found:
+            return may_be_superseded and await self._try_supersede_before_claim(prepared)
+        if not await visible_responses.settle_superseded_turn(prepared.handled_turn):
+            return False
+        self.deps.logger.info(
+            "Skipping older message — a newer message from same sender in thread superseded it",
+            skipped_event_id=event.event_id,
+            thread_id=thread_id,
+        )
+        return True
+
+    async def _try_supersede_before_claim(self, prepared: _PreparedTextDispatch) -> bool:
+        """Settle a replay a newer answered turn made stale, unless its own reply still needs it."""
+        target = prepared.dispatch.target
+        if not await has_newer_answered_thread_turn(
+            agent_name=self.deps.agent_name,
+            room_id=target.room_id,
+            thread_id=target.resolved_thread_id,
+            event=prepared.turn.event,
+            run_identity=prepared.turn.facts.run_identity,
+            exclude_event_ids=(*prepared.handled_turn.source_event_ids, *prepared.handled_turn.discovery_event_ids),
+            pending_turns=self.deps.pending_turns,
+            classify=partial(self.deps.ingress.classify_source, room_id=target.room_id),
+            has_command_claim=partial(self.deps.turn_policy.has_command_claim, target.room_id),
+            logger=self.deps.logger,
+        ):
+            return False
+        return await self.deps.visible_responses.settle_superseded_turn(prepared.handled_turn)
 
     async def _apply_turn_plan(
         self,
@@ -960,6 +987,7 @@ class TurnDispatcher:
         # response lock; the response itself keeps running on a runner-owned task.
         own_notices = turn.notices
         response_started = asyncio.Event()
+        pending = replace(prepared, handled_turn=handled_turn)
         response_task = self.deps.response_runner.inbox.track_inbox_response(
             self._execute_response_action(
                 turn.room,
@@ -972,6 +1000,9 @@ class TurnDispatcher:
                 matrix_run_metadata=self.deps.turn_store.build_run_metadata(handled_turn),
                 on_lifecycle_lock_acquired=response_started.set,
                 on_participation_approved=publish_voice if response_action.participation is not None else None,
+                try_supersede_before_claim=partial(self._try_supersede_before_claim, pending)
+                if _may_be_superseded_static(pending)
+                else None,
                 human_route=turn.facts.human_route,
                 mention_names=turn.facts.mention_names,
                 on_model_response_selected=on_model_response_selected
@@ -1395,6 +1426,7 @@ class TurnDispatcher:
         matrix_run_metadata: dict[str, Any] | None = None,
         on_lifecycle_lock_acquired: Callable[[], None] | None = None,
         on_participation_approved: Callable[[], Awaitable[None]] | None = None,
+        try_supersede_before_claim: Callable[[], Awaitable[bool]] | None = None,
         human_route: bool = False,
         mention_names: tuple[str, ...] = (),
         on_model_response_selected: Callable[[], Awaitable[None]] | None = None,
@@ -1495,6 +1527,7 @@ class TurnDispatcher:
                     source_event_ids=handled_turn.source_event_ids,
                     thread_history=history,
                 ),
+                try_supersede_before_claim=try_supersede_before_claim,
             )
             fate = await run_response_action(self.deps.response_runner, response_request, action)
             # A reply's records settle the sources it took and record the turn answered; the rest settle here.

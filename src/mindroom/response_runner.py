@@ -1472,6 +1472,8 @@ class ResponseRunner:
         if not isinstance(prepared, ResponseRequest):
             assert not isinstance(prepared, _TerminalClaimedSource)
             return prepared
+        if prepared.try_supersede_before_claim is not None and await prepared.try_supersede_before_claim():
+            return Owned()
         claimed = await self._claim_reply_span(prepared, history_scope=history_scope)
         if not isinstance(claimed, ResponseRequest):
             return claimed

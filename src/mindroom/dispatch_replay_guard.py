@@ -8,22 +8,29 @@ decision short.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, cast
 
 from mindroom.tool_system.events import body_without_tool_markers
-from mindroom.turns.facts import command_for, is_voice_echo
+from mindroom.turn_record import PreparedVoiceSource
+from mindroom.turns.facts import command_for, is_voice_echo, source_disposition_for
 
 if TYPE_CHECKING:
     import structlog
 
     from mindroom.dispatch_handoff import PreparedIngress
+    from mindroom.event_journal.matrix_delivery_rows import AnsweredThreadTurnSource
     from mindroom.event_journal.models import JournalEvent
     from mindroom.event_journal.views import PendingTurnView
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.turns.facts import IngressFacts, RunIdentity
 
-__all__ = ["has_newer_unresponded_in_thread", "has_newer_unresponded_journal_thread_event"]
+__all__ = [
+    "has_newer_answered_thread_turn",
+    "has_newer_unresponded_in_thread",
+    "has_newer_unresponded_journal_thread_event",
+]
 
 # Classify a stored item from its sender and Matrix source the way ingress classifies a live event.
 type _Classify = Callable[[str, Mapping[str, object]], IngressFacts]
@@ -32,6 +39,96 @@ type _HandledLookup = Callable[[Collection[str]], Awaitable[frozenset[str]]]
 type _CommandClaimLookup = Callable[[str], Awaitable[bool]]
 # Whether a stored message may be for other agents or people only, with the same requester as live ingress.
 type _ForAnotherParticipant = Callable[[str, Mapping[str, object], IngressFacts], Awaitable[bool]]
+
+
+def _is_answered_requester_prompt(
+    candidate: AnsweredThreadTurnSource,
+    run_identity: RunIdentity,
+    classify: _Classify,
+) -> bool:
+    if (
+        candidate.visible_content_json is None
+        or candidate.visible_sender is None
+        or candidate.visible_event_type is None
+    ):
+        return False
+    content = json.loads(candidate.visible_content_json)
+    if not isinstance(content, dict) or not isinstance(body := content.get("body"), str):
+        return False
+    source = {"content": content, "type": candidate.visible_event_type}
+    facts = classify(candidate.visible_sender, source)
+    if (
+        facts.run_identity != run_identity
+        or not facts.origin.may_be_superseded_by_newer_requester_turn
+        or not (facts.physical_sender_is_human or facts.trusted_user_relay)
+        or facts.automation_origin is not None
+        or facts.contact_refused
+        or is_voice_echo(facts, content)
+    ):
+        return False
+
+    if candidate.prepared_voice_json is not None:
+        voice = PreparedVoiceSource._from_raw(json.loads(candidate.prepared_voice_json))
+        if voice is None:
+            return False
+        body, content = voice.body, voice.to_content()
+    text = body_without_tool_markers(body, content)
+    return command_for(facts, text) is None and source_disposition_for(facts, text) is None
+
+
+async def has_newer_answered_thread_turn(
+    *,
+    agent_name: str,
+    room_id: str,
+    thread_id: str | None,
+    event: PreparedIngress,
+    run_identity: RunIdentity,
+    exclude_event_ids: tuple[str, ...],
+    pending_turns: PendingTurnView | None,
+    classify: _Classify,
+    has_command_claim: _CommandClaimLookup,
+    logger: structlog.stdlib.BoundLogger,
+) -> bool:
+    """Find a newer requester prompt this agent durably answered, using only local evidence."""
+    if thread_id is None or pending_turns is None or event.server_timestamp is None:
+        return False
+    excluded = tuple(dict.fromkeys((event.event_id, *exclude_event_ids)))
+    try:
+        candidates = await pending_turns.answered_thread_turn_sources_after(
+            agent_name=agent_name,
+            room_id=room_id,
+            thread_id=thread_id,
+            after_origin_server_ts=int(event.server_timestamp),
+            exclude_event_ids=excluded,
+        )
+        for candidate in candidates:
+            if (
+                (candidate.requester_id, candidate.speaker) != run_identity
+                or candidate.sender != run_identity[0]
+                or candidate.discovery_event_id in excluded
+            ):
+                continue
+            try:
+                if not _is_answered_requester_prompt(candidate, run_identity, classify):
+                    logger.debug("No requester prompt proof for answered turn", candidate_event_id=candidate.event_id)
+                    continue
+            except (TypeError, ValueError):
+                logger.debug("Unreadable answered turn payload", candidate_event_id=candidate.event_id)
+                continue
+            if await has_command_claim(candidate.event_id) or (
+                candidate.discovery_event_id is not None and await has_command_claim(candidate.discovery_event_id)
+            ):
+                continue
+            logger.info(
+                "Newer answered thread turn may supersede older message",
+                older_event_id=event.event_id,
+                newer_event_id=candidate.event_id,
+                thread_id=thread_id,
+            )
+            return True
+    except Exception:
+        logger.exception("Failed to verify newer answered thread turns", event_id=event.event_id, thread_id=thread_id)
+    return False
 
 
 async def has_newer_unresponded_in_thread(

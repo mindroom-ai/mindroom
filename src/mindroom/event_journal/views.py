@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
     from .approval_signals import ApprovalSignals
+    from .matrix_delivery_rows import AnsweredThreadTurnSource
     from .models import (
         AdmissionFacts,
         ConversationCursor,
@@ -182,11 +183,11 @@ class DispatchView(ReplayView):
 
 
 class PendingTurnView(PrincipalRows):
-    """Asking what unfinished work one conversation is already holding.
+    """Asking what work in a conversation is still pending or was already answered.
 
     Deliberately not part of ``ReplayView``. The caller is a guard deciding
-    whether an older turn is still worth running, and it must be able to see
-    the pending set without being able to settle any of it.
+    whether an older turn is still worth running. It may read the evidence
+    without being able to settle any sources.
     """
 
     __slots__ = ()
@@ -215,6 +216,25 @@ class PendingTurnView(PrincipalRows):
         if not event_ids:
             return frozenset()
         return await self._read(journal.pending_among, tuple(event_ids))
+
+    async def answered_thread_turn_sources_after(
+        self,
+        *,
+        agent_name: str,
+        room_id: str,
+        thread_id: str,
+        after_origin_server_ts: int,
+        exclude_event_ids: tuple[str, ...],
+    ) -> tuple[AnsweredThreadTurnSource, ...]:
+        """Return newer sources with positive answer proof for this agent and thread."""
+        return await self._read(
+            matrix_delivery_rows.answered_thread_turn_sources_after,
+            agent_name=agent_name,
+            room_id=room_id,
+            thread_id=thread_id,
+            after_origin_server_ts=after_origin_server_ts,
+            exclude_event_ids=exclude_event_ids,
+        )
 
 
 class RelationView(PrincipalRows):
