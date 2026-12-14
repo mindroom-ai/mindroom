@@ -24,6 +24,7 @@ from mindroom.matrix.history_visibility import (
 )
 from mindroom.matrix.thread_forks import thread_fork_reference
 from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
+from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES, read_filtered_room_state
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id, is_persisted_managed_entity_id
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, parse_thread_tag_state_key
 
@@ -546,7 +547,7 @@ async def read_history_scoped_state_content(
 ) -> dict[str, Any] | nio.RoomGetStateError | nio.RoomGetEventError | Exception | None:
     """Read one history-scoped state event; the content-only endpoint cannot prove its timestamp."""
     try:
-        response = await context.client.room_get_state(room_id)
+        response = await read_filtered_room_state(context.client, room_id, (*AUTHORIZATION_STATE_TYPES, event_type))
     except Exception as exc:
         return exc
     if not isinstance(response, nio.RoomGetStateResponse):

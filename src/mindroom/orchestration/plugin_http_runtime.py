@@ -18,7 +18,7 @@ from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.matrix.rooms import is_dm_room
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
 
     from fastapi import FastAPI
 
@@ -75,14 +75,30 @@ def bind_room_members(app: FastAPI, bots: Mapping[str, AgentBot]) -> None:
 
     state = ensure_app_state(app)
     state.room_members = room_members
+    # Registered sources can inspect arbitrary state; HTTP power checks only need these three types.
     state.room_state = partial(_room_state, app)
+    state.room_power_state = partial(
+        _room_state,
+        app,
+        event_types=("m.room.create", "m.room.power_levels", "m.room.encryption"),
+    )
     state.room_direct = partial(_room_direct, app)
     state.room_history = partial(_room_history, app)
     state.room_bots = bots
 
 
-async def _room_state(app: FastAPI, room_id: str) -> RoomStateSnapshot:
-    state = await read_in_room(app, room_id, lambda client: read_room_state(client, room_id), _STATE_READ_FAILED)
+async def _room_state(
+    app: FastAPI,
+    room_id: str,
+    *,
+    event_types: Collection[str] | None = None,
+) -> RoomStateSnapshot:
+    state = await read_in_room(
+        app,
+        room_id,
+        lambda client: read_room_state(client, room_id, event_types=event_types),
+        _STATE_READ_FAILED,
+    )
     if state is None:
         raise HTTPException(503, _STATE_READ_FAILED)
     return state
@@ -109,6 +125,7 @@ def unbind_room_members(app: FastAPI) -> None:
     state = ensure_app_state(app)
     state.room_members = None
     state.room_state = None
+    state.room_power_state = None
     state.room_direct = None
     state.room_history = None
     state.room_bots = None

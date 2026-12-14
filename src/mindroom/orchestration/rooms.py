@@ -119,7 +119,7 @@ async def invite_configured_user_to_managed_rooms(
     for room_id in target_room_ids:
         try:
             # The joined-member roster does not include pending invites or bans.
-            snapshot = await read_room_state(client, room_id)
+            snapshot = await read_room_state(client, room_id, event_types=("m.room.member",))
             if snapshot is None:
                 continue
             membership = snapshot.events.get(("m.room.member", user_id), {}).get("membership")
@@ -260,7 +260,7 @@ class RoomSetup:
             return
         # Read members from room state: the durable client's member lookup fails when a sync
         # changes the new Space's membership mid-request, and nothing would retry this invite.
-        snapshot = await read_room_state(client, root_space_id)
+        snapshot = await read_room_state(client, root_space_id, event_types=("m.room.member",))
         if snapshot is None:
             logger.warning("room_invitations_skipped_members_unavailable", room_id=root_space_id)
             return

@@ -32,6 +32,7 @@ from mindroom.matrix.room_thread_pages import (
     room_threads_page,
     thread_root_ids_page,
 )
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 
 if TYPE_CHECKING:
@@ -465,11 +466,12 @@ async def fetch_room_thread_state(
     *,
     workflow: str | None,
     page_token: str | None = None,
+    event_types: Collection[str] | None = None,
 ) -> nio.RoomGetStateResponse:
     """Validate the listing cursor, then read room state for the mode and workflow labels."""
     _load_thread_cursor(page_token, room_id, client, workflow)
     try:
-        state = await client.room_get_state(room_id)
+        state = await read_filtered_room_state(client, room_id, event_types)
     except (ClientError, TimeoutError) as exc:
         raise RoomThreadsPageError(response=f"{type(exc).__name__}: {exc}") from exc
     if not isinstance(state, nio.RoomGetStateResponse):

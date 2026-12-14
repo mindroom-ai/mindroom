@@ -14,6 +14,7 @@ from aiohttp import ClientError, ClientResponse
 
 from mindroom.constants import EXACT_MENTIONS_KEY, ROUTER_AGENT_NAME, WAKE_MENTIONED_KEY
 from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.reminders.models import DeliveryError
 from mindroom.room_steward import room_poster
 
@@ -31,7 +32,7 @@ __all__ = ["ReminderDelivery", "is_private_dm"]
 
 _ALGORITHM = "m.megolm.v1.aes-sha2"
 _CONTENT_KEY = "io.mindroom.reminder"
-_PRIVACY_STATE_TYPES = {"m.room.member", "m.room.encryption", "m.room.join_rules", "m.room.history_visibility"}
+_PRIVACY_STATE_TYPES = ("m.room.member", "m.room.encryption", "m.room.join_rules", "m.room.history_visibility")
 
 
 @runtime_checkable
@@ -113,14 +114,14 @@ async def _dm_owner_membership(
     owner: str,
 ) -> Literal["join", "invite", False] | None:
     """Return the owner's verified membership, False for unsafe state, or None for an unreadable snapshot."""
-    response = await client.room_get_state(room)
+    response = await read_filtered_room_state(client, room, _PRIVACY_STATE_TYPES)
     if not isinstance(response, nio.RoomGetStateResponse):
         # An unreadable state is not a reason to provision another room.
         return False if response.status_code in {"M_FORBIDDEN", "M_NOT_FOUND"} else None
     if (
         response.room_id != room
         or getattr(response, "has_dropped_untyped_state_event", False)
-        or _PRIVACY_STATE_TYPES.intersection(getattr(response, "dropped_state_event_types", ()))
+        or any(kind in _PRIVACY_STATE_TYPES for kind in getattr(response, "dropped_state_event_types", ()))
     ):
         return None
     state = {}

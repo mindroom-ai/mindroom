@@ -46,6 +46,7 @@ from mindroom.matrix.olm_to_device import authenticated_sender_is_current
 from mindroom.matrix.personal_room_store import personal_room_ids
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.room_membership import cached_joined_member_ids
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.matrix_rtc.audio_process import ProcessLiveVoiceBridge, prewarm_call_audio_process
 from mindroom.matrix_rtc.call_backends import fetch_sfu_grant, resolve_livekit_service, resolve_voice_backend
 from mindroom.matrix_rtc.call_origin import (
@@ -1519,7 +1520,11 @@ class CallManager:
         """
         try:
             async with asyncio.timeout(_STATE_FETCH_TIMEOUT_S):
-                response = await self._client.room_get_state(room_id)
+                response = await read_filtered_room_state(
+                    self._client,
+                    room_id,
+                    ("m.room.member", CALL_MEMBER_EVENT_TYPE, AGENT_CALL_STATE_EVENT_TYPE),
+                )
         except _MATRIX_NETWORK_ERRORS as error:  # Includes the timeout's TimeoutError.
             logger.warning("call_state_fetch_failed", room_id=room_id, error=str(error) or type(error).__name__)
             return None

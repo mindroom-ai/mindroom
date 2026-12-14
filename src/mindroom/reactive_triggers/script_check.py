@@ -563,6 +563,7 @@ def is_owner_joined_in_state(
     runtime_paths: RuntimePaths,
 ) -> bool:
     """Return whether any equivalent Matrix ID for ``owner_user_id`` is joined in ``room_state``."""
+    room_state.require_fetched("m.room.member")
     return any(
         room_state.events.get(("m.room.member", user_id), {}).get("membership") == "join"
         for user_id in equivalent_requester_ids(owner_user_id, config, runtime_paths)

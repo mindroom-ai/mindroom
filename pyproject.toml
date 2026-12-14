@@ -793,6 +793,7 @@ exclude_also = [ '^\s*\.\.\.$' ]
   "emit",
   "hook",
 ]
+"mindroom.matrix.history_visibility" = [ "AUTHORIZATION_STATE_TYPES" ]
 "mindroom.plugin_api" = "*"
 "mindroom.plugin_http" = [
   "AgentWorkspace",
