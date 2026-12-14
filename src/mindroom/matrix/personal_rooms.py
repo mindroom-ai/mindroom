@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 
 import nio
 
-from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
+from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import create_background_task, run_blocking_until_complete
 from mindroom.constants import (
     HOOK_SOURCE_KEY,
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PersonalRoomLinkError",
+    "PersonalRoomMembershipPendingError",
     "PersonalRoomRosterMismatchError",
     "PersonalRoomService",
     "PersonalRoomValidationError",
@@ -118,6 +120,14 @@ async def is_onboarding_room_member(source_client: nio.AsyncClient, user_id: str
 
 class _PolicyChangedError(Exception):
     """Current policy no longer authorizes this provisioning attempt."""
+
+
+class PersonalRoomMembershipPendingError(ReplyMembershipPendingError):
+    """A personal-room authorization check is waiting for authoritative membership."""
+
+    def __init__(self, resolved: Callable[[], bool]) -> None:
+        super().__init__()
+        self.resolved = resolved
 
 
 class PersonalRoomLinkError(RuntimeError):
@@ -173,6 +183,22 @@ class PersonalRoomService:
         return client
 
     def _allowed(self, user_id: str, room_id: str) -> bool:
+        try:
+            return self._reply_allowed(user_id, room_id)
+        except ReplyMembershipPendingError:
+            resolved = partial(self._reply_membership_resolved, user_id, room_id)
+            raise PersonalRoomMembershipPendingError(resolved) from None
+
+    def _reply_membership_resolved(self, user_id: str, room_id: str) -> bool:
+        """Wake whether the grant now allows or denies; let the retry handle any other error."""
+        with suppress(Exception):
+            try:
+                self._reply_allowed(user_id, room_id)
+            except ReplyMembershipPendingError:
+                return False
+        return True
+
+    def _reply_allowed(self, user_id: str, room_id: str) -> bool:
         config = self.runtime.config
         return is_human_requester_id(user_id, config, self.runtime_paths) and is_sender_allowed_for_agent_reply_in_room(
             user_id,

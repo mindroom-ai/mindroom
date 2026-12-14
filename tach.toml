@@ -4873,7 +4873,6 @@ visibility = [
 [[modules]]
 path = "mindroom.personal_room_lifecycle"
 depends_on = [
-    "mindroom.authorization",
     "mindroom.config.personal_agents",
     "mindroom.matrix.client_room_admin",
     "mindroom.matrix.personal_room_store",

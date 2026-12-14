@@ -2620,6 +2620,9 @@ class _ManagerBot:
     def schedule_pending_invite_reconciliation(self) -> None:
         return None
 
+    def personal_room_reply_memberships_published(self) -> None:
+        """Ignore personal-room onboarding in this fake."""
+
     async def revoke_reply_authorized_calls(self) -> None:
         await self.manager.revoke_reply_authorization()
 

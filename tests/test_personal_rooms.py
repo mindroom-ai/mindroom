@@ -17,7 +17,9 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
@@ -314,12 +316,12 @@ def _lifecycle(service: PersonalRoomService, *, stewards_lobby: bool = False) ->
         service=service,
         lookup_target=lambda _agent: PersonalRoomTarget(service, True) if stewards_lobby else None,
         config_reload=Mock(),
-        refresh_reply_memberships=AsyncMock(),
         report_membership_change=Mock(),
         is_steward=lambda _room_id: stewards_lobby,
         poster_client=lambda _room_id, _device_id: service.runtime.client,
         owner_client=lambda: service.runtime.client,
         lookup_steward=lambda _room_id: lifecycle if stewards_lobby else None,
+        accepting_work=lambda: True,
     )
     return lifecycle
 
@@ -1989,6 +1991,109 @@ async def test_genuine_rejoin_reinvites_existing_personal_room(tmp_path: Path, m
     )
     assert membership["content"]["membership"] == "invite"
     assert server.create_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["live_first", "live_rejoin", "sweep", "publication_in_flight", "disable"])
+async def test_membership_publication_wakes_only_grant_blocked_onboarding(  # noqa: PLR0915 - one ordered lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trigger: str,
+) -> None:
+    """A partial publication can unblock an invite, even before its pending exception reaches the scheduler."""
+    alice, bob, lobby, personal = "@alice:localhost", "@bob:localhost", "!lobby:localhost", "!personal1:localhost"
+    server = MatrixServer()
+    live = trigger.startswith("live") or trigger == "disable"
+    rejoin = trigger == "live_rejoin"
+    router, target = bots(tmp_path, server, monkeypatch, backfill=not live)
+    runtime = router.orchestrator
+    lifecycle = router._personal_room_lifecycle
+    clock = 1000.0
+    monkeypatch.setattr("mindroom.personal_room_lifecycle.monotonic", lambda: clock)
+    runtime.config.rooms["unavailable"] = runtime.config.rooms["lobby"]
+    runtime.config.agents["helper"].access = ResponderAccessConfig(
+        users=[bob],
+        members_of_rooms=["lobby", "unavailable"],
+    )
+    joined = AsyncMock(return_value=nio.JoinedRoomsResponse([lobby]))
+    monkeypatch.setattr(server, "joined_rooms", joined, raising=False)
+    sync = runtime.agent_reply_membership_sync
+    sync.observer_loop_started(runtime.config, target.matrix_id.full_id)
+    sync.observer_frame_settled(target.matrix_id.full_id)
+
+    async def drain() -> None:
+        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=router._runtime_view)
+
+    async def publish(rooms: list[str]) -> None:
+        joined.return_value = nio.JoinedRoomsResponse(rooms)
+        assert await runtime.refresh_agent_reply_memberships() == "read_failed"  # Another grant is still unresolved.
+
+    await publish([lobby])
+    if rejoin:
+        await lifecycle._onboard(alice, lobby)
+        server.set_member(personal, alice, "leave")
+
+    read_state, ensure = server.room_get_state, target.personal_rooms.ensure
+    invite = AsyncMock(wraps=server.room_invite)
+    monkeypatch.setattr(server, "room_invite", invite)
+    server.refused_invites.add(alice)
+
+    async def lose_observer(room_id: str) -> object:
+        assert room_id == personal  # The first validation follows Alice's room creation (or finds her old room).
+        monkeypatch.setattr(server, "room_get_state", read_state)
+        joined.return_value = nio.JoinedRoomsResponse([])
+        sync.observer_closed(runtime.config, target.matrix_id.full_id, reason="test_gap")
+        sync.observer_loop_started(runtime.config, target.matrix_id.full_id)
+        sync.observer_frame_settled(target.matrix_id.full_id)
+        return await read_state(room_id)
+
+    async def ensure_with_publication(*args: Any, **kwargs: Any) -> str | None:
+        try:
+            return await ensure(*args, **kwargs)
+        except ReplyMembershipPendingError:
+            await publish([lobby])
+            raise
+
+    attempts = AsyncMock(side_effect=ensure_with_publication if trigger == "publication_in_flight" else ensure)
+    monkeypatch.setattr(target.personal_rooms, "ensure", attempts)
+    monkeypatch.setattr(server, "room_get_state", lose_observer)
+    if live:
+        await _dispatch_member(router, nio.MatrixRoom(lobby, router.agent_user.user_id), _room_member_event())
+    else:
+        lifecycle.schedule_reconciliation()
+        await drain()
+        assert server.membership("!personal2:localhost", bob) == "invite"  # A ready candidate was not held.
+    if trigger != "publication_in_flight":
+        before = attempts.await_count
+        await publish([])
+        await publish([])
+        await drain()
+        assert attempts.await_count == before  # Publishing without answering Alice's grant did not wake the pass.
+        assert invite.await_count == (0 if live else 1)
+        if trigger == "disable":
+            runtime.config.personal_rooms = None
+            router.apply_published_config()
+            target.apply_published_config()
+            await publish([lobby])
+            await drain()
+            assert attempts.await_count == before
+            invite.assert_not_awaited()
+            return
+        await publish([lobby])
+        await drain()
+
+    assert invite.await_count == (1 if live else 2)
+    assert server.membership(personal, alice) == ("leave" if rejoin else None)
+    server.refused_invites.clear()
+    await publish([lobby])
+    lifecycle.schedule_reconciliation()
+    await drain()
+    assert server.membership(personal, alice) == ("leave" if rejoin else None)  # Real invite failure still backs off.
+    clock += 60
+    lifecycle.schedule_reconciliation()
+    await drain()
+    assert server.membership(personal, alice) == "invite"
+    assert server.create_count == (1 if live else 2)
 
 
 @pytest.mark.asyncio

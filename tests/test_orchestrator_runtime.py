@@ -6267,6 +6267,7 @@ async def test_grant_refresh_follow_up_runs_only_after_a_publication(tmp_path: P
     published = outcome != "voided"
     bot.schedule_pending_invite_reconciliation.assert_called_once_with()
     assert recover_turns.call_count == published
+    assert bot.personal_room_reply_memberships_published.call_count == published
     assert bot.revoke_reply_authorized_calls.await_count == published
     assert bot.schedule_reply_authorized_call_reconciliation.call_count == published
 

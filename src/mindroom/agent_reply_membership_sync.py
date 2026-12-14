@@ -31,6 +31,10 @@ class _ReplyGrantEffects(Protocol):
         """Recheck cached invites in the background."""
         ...
 
+    def personal_room_reply_memberships_published(self) -> None:
+        """Nudge personal-room onboarding that was waiting for an authoritative grant."""
+        ...
+
     async def revoke_reply_authorized_calls(self) -> None:
         """End active calls whose requester no longer has reply access."""
         ...
@@ -265,9 +269,8 @@ class AgentReplyMembershipSync:
     async def apply_grant_change(self, *, published: bool = True) -> None:
         """Recheck every bot's invites and calls after a grant change: denied calls end before any allowed call starts.
 
-        A refresh that was voided changed no grant and passes ``published`` False, which rechecks the invites only.
-        Calls start even while a grant
-        room still awaits a refresh, because each call start rechecks its requester against the current grants.
+        A voided refresh rechecks invites only. A partial publication can already unblock personal-room onboarding
+        and calls; each operation still rechecks its requester against the current grants.
         Invite acceptance does not depend on grants; the invite recheck rides here because the authoritative refresh
         that room setup runs at startup and on reload is what retries invites recorded before a bot started or whose
         join failed.
@@ -275,6 +278,8 @@ class AgentReplyMembershipSync:
         bots = tuple(self._bots())
         for bot in bots:
             bot.schedule_pending_invite_reconciliation()
+            if published:
+                bot.personal_room_reply_memberships_published()
         if not published:
             return
         await asyncio.gather(*(bot.revoke_reply_authorized_calls() for bot in bots))
