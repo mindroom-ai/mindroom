@@ -31,6 +31,7 @@ The `logo-mark-movable-cube.svg` export is the static framed mark with an openin
 | `shading.py` | Samples illumination from the reference and encodes it as SVG gradients and masks. |
 | `generate.py` | Builds, shades, formats, and exports the artwork. |
 | `animation.py` | Cube pulse, curved electrical filaments, and their shared timing. |
+| `quarter_turn.py`, `quarter_turn.js` | Opt-in docs hero exporter and authored 3D motion, using the repository SVG for glass textures. |
 | `optimize.py` | Lossless sharing of identical gradients and stops, unused-paint removal, and compact XML. |
 | `publication.py` | Frames the unchanged M and derives the app, documentation, favicon, desktop, and Matrix avatar exports. |
 | `app_icons.py` | Composes dark-glass and light-porcelain app icon treatments around the shared vector M. |
@@ -45,6 +46,7 @@ The `logo-mark-movable-cube.svg` export is the static framed mark with an openin
 | `test_exports.py` | File-size budgets and exact SVGZ decompression checks. |
 | `test_optimize.py` | Preservation of repeated stops through shared gradient templates. |
 | `test_publication.py` | Complete M coverage, exact transparent PNG pixels, and unchanged artwork after reframing. |
+| `test_quarter_turn.py` | Opt-in browser/export regression for motion, transparent rest frames and finite playback metadata. |
 
 Faces and highlights refer to the same named corner coordinates.
 At a junction, adjacent offset edges intersect to form a shared miter, and each filled edge polygon reaches the corner center.
@@ -161,14 +163,34 @@ The animated SVGs can also be embedded as ordinary SVG images.
 ## Docs homepage Quarter turn
 
 The docs homepage alone uses `docs/assets/logo-quarter-turn.avif` for the cube's lift, 90° turn, seating and roof glint, with `docs/assets/logo.svg` as its reduced-motion and format fallback.
-Its frames came from an authored 3D motion study; that renderer and frame sequence are not included here, and encoding the static SVG cannot recreate the motion.
-`generate.py` neither updates nor checks this separately maintained AVIF.
-The export contains 148 transparent 384×384 frames at 30 fps (4.933 seconds); recorded encoding settings are `avifenc -q 55 --qalpha 75 -s 4 --fps 30 --repetition-count 0`.
+`quarter_turn.py` prepares front and cube-free textures from `logo-mark-animated.svg` with its SVG animation disabled, renders the authored projection, lighting and timing in `quarter_turn.js`, then encodes the AVIF.
+The JavaScript is export source only; the website loads the finished image.
+`generate.py` updates the SVG artwork but neither updates nor checks this separate animation.
 
-Treat changes to `logo-mark.svg`, its published `docs/assets/logo.svg`, or the AVIF as a paired artifact review before merging:
+Install `uv`, Chromium (the `chromium` executable) and libavif's `avifenc`, then run from the repository root:
+
+```sh
+uv run assets/logo/quarter_turn.py
+```
+
+The script resolves its pinned Pillow and Playwright dependencies separately from the application, uses system Chromium, and removes intermediate textures and frames after export.
+Use `--output path/to/review.avif` to inspect a new export without replacing the shipped asset.
+The sequence contains 148 transparent 384×384 frames at 30 fps (4.933 seconds), sampled from 0 through 4.9 seconds with `avifenc -q 55 --qalpha 75 -s 4 --fps 30 --repetition-count 0`.
+The reference toolchain is Linux x86-64, Chromium 145.0.7632.67 and libavif 1.4.2 with libaom 3.15.2 and libyuv 1908; different rasterizers or codecs can change output bytes.
+The exporter fixes the container creation/modification time to the original export's date so timestamps do not break byte reproducibility.
+
+With those tools and `avifdec` installed, run the optional real-render regression:
+
+```sh
+uv run --no-project --with pytest==8.4.2 --with pillow==13.0.0 --with playwright==1.66.0 \
+  pytest -c /dev/null -p no:cacheprovider assets/logo/test_quarter_turn.py -q
+```
+
+Treat changes to `logo-mark.svg`, `logo-mark-animated.svg`, the published `docs/assets/logo.svg`, either Quarter turn source file, or the AVIF as a paired artifact review before merging:
 
 - Compare the animation's first and resting frames with the docs SVG at 128 CSS px, DPR 1/2/3, in both themes; check sharpness, transparent edges and the existing glow.
-  If artwork differs, obtain or update the motion source and re-render the sequence before re-exporting the AVIF.
+  After artwork changes, regenerate the SVGs and re-export the sequence; geometry changes also require updating the face coordinates and clipping paths in `quarter_turn.js`.
+  Encoding the SVG alone cannot recreate the motion.
 - After re-exporting or re-encoding, watch the actual docs homepage in Chromium, Firefox and Safari through several full sequence durations to confirm the approved motion plays once and rests, including after navigation away and back.
   Verify the static SVG with reduced motion, and record unavailable browsers explicitly; headless WebKit coverage does not establish Safari behavior.
 
