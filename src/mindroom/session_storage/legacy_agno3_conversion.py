@@ -65,6 +65,7 @@ from mindroom.session_storage.schema import (
     OWNER_VERSION,
     TableNames,
     create_log_schema,
+    folded_messages_index_sql,
     is_current_layout,
     layout_version,
     quote_identifier,
@@ -346,6 +347,8 @@ def _prepare_at_startup(
         return
     with ExitStack() as descriptors, closing(connection):
         version = layout_version(connection, names)
+        if version == LOG_VERSION and not defer:
+            connection.execute(folded_messages_index_sql(names))
         if (version is not None and version >= LOG_VERSION) or not table_names(connection):
             return
         if defer:

@@ -3459,51 +3459,62 @@ class ManagedTuwunelStack:
         )
         return str(rows[0][0]) if rows else None
 
-    def _restart_event_projected_for_agent(self, room_id: str, event_id: str) -> bool:
-        """Return whether the managed agent durably projected one exact event."""
-        rows = self._journal_query(
-            "SELECT 1 FROM visible_messages WHERE principal_id = ? AND room_id = ? AND logical_event_id = ?",
+    def _restart_event_checkpointed(self, room_id: str, event_id: str) -> bool:
+        """Prove the latched event is still pending and its bound sync stream has been consumed."""
+        # Admission commits projection and consumer progress together, before nio can acknowledge.
+        # Read that frontier first, and refresh the exact pending obligation on every poll.
+        journal_rows = self._journal_query(
+            """
+            SELECT c.consumer_generation, c.stream_id, c.next_sequence
+            FROM matrix_sync_consumers AS c
+            JOIN journal_events AS e ON e.principal_id = c.principal_id
+            JOIN visible_messages AS v ON v.principal_id = e.principal_id
+                AND v.room_id = e.room_id AND v.logical_event_id = e.event_id
+            WHERE e.principal_id = ? AND e.room_id = ? AND e.event_id = ?
+                AND e.kind = 'message' AND e.state = 'pending'
+                AND c.stream_id IS NOT NULL AND c.next_sequence > 1
+            """,
             (journal_principal_id(AGENT_NAME, self.agent_id), room_id, event_id),
         )
-        return bool(rows)
+        if not journal_rows:
+            return False
+        generation, stream_id, next_sequence = journal_rows[0]
+        consumed_through = cast("int", next_sequence) - 1
 
-    def _restart_source_settled(self) -> bool:
-        """Read committed producer progress without interpreting opaque sync tokens."""
-        found = False
-        for path in (self.storage_path / "encryption_keys").glob("*/*.db"):
+        matched = False
+        for path in _durable_store_paths(self.storage_path):
             with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as database:
-                if not database.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='NioDurableMeta'",
-                ).fetchone():
-                    continue
-                row = database.execute(
+                rows = database.execute(
                     """
-                    SELECT cursor IS NOT NULL
-                        AND NOT EXISTS (SELECT 1 FROM NioDurableInput)
-                        AND NOT EXISTS (SELECT 1 FROM NioDurableBatch)
-                    FROM NioDurableMeta WHERE user_id=?
+                    SELECT m.cursor IS NOT NULL AND NOT EXISTS (SELECT 1 FROM NioDurableInput),
+                        m.acked_sequence, b.sequence, b.completes_sync = 1 AND b.records = '[]'
+                    FROM NioDurableMeta AS m LEFT JOIN NioDurableBatch AS b ON TRUE
+                    WHERE m.user_id = ? AND m.consumer_id = ? AND m.stream_id = ?
+                    LIMIT 2
                     """,
-                    (self.agent_id,),
-                ).fetchone()
-            if row is not None:
-                if not row[0]:
-                    return False
-                found = True
-        return found
+                    (self.agent_id, generation, stream_id),
+                ).fetchall()
+            if not rows:
+                continue
+            if matched or len(rows) != 1:
+                return False
+            ready, acked, sequence, empty_completion = rows[0]
+            if not ready:
+                return False
+            if sequence is None:
+                # A later producer snapshot can already cover more than the journal snapshot.
+                matched = acked >= consumed_through
+            else:
+                # nio defers persisting the ack of its final empty batch. Only a lone sync
+                # completion with all preceding work acked and admission proven is safe here.
+                matched = empty_completion and acked > 0 and sequence == consumed_through == acked + 1
+            if not matched:
+                return False
+        return matched
 
     def wait_for_restart_event_checkpoint(self, room_id: str, event_id: str, *, timeout: float) -> bool:
-        """Wait for exact event projection and producer settlement before hard restart."""
-        deadline = time.monotonic() + timeout
-        event_projected = _wait_until(
-            lambda: self._restart_event_projected_for_agent(room_id, event_id),
-            timeout=max(deadline - time.monotonic(), 0),
-        )
-        if not event_projected:
-            return False
-        return _wait_until(
-            self._restart_source_settled,
-            timeout=max(deadline - time.monotonic(), 0),
-        )
+        """Wait for the exact fresh event's committed checkpoint before hard restart."""
+        return _wait_until(lambda: self._restart_event_checkpointed(room_id, event_id), timeout=timeout)
 
     def restart_journal_event_state(self, event_id: str) -> str | None:
         """Return the durable state of one agent message without creating storage.
