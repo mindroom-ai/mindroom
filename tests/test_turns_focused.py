@@ -1641,7 +1641,7 @@ async def test_orderly_shutdown_recovers_locked_supersession_without_a_reply(tmp
             [task] = runner.inbox._inbox_response_tasks
             record = await harness.turn_store.get_turn_record(older.event_id)
             assert record is not None
-            # The newer answer arrives only once the old response is queued, past the pre-plan check.
+            # The newer answer arrives while the old response waits for the lifecycle lock.
             await _admit_prompt(harness, room, newer)
             await _answer_prompt(harness, newer, thread_id=_THREAD_ROOT)
 
@@ -1729,7 +1729,10 @@ async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
 ) -> None:
     """An answered follow-up is proof even when the queue or unavailable history rules out pending-turn proof."""
     harness = _build_harness(config, tmp_path)
+    harness.runner.answers = False
     room = _room_with_members(config, "general")
+    assert isinstance(harness.runtime.orchestrator, ReadyRuntime)
+    harness.runtime.orchestrator.steward = "general"
     if case in {"degraded", "degraded-idle"}:
         _serve_degraded_history(harness)
     source_thread = _THREAD_ROOT if case in {"degraded", "degraded-idle", "history", "promoted"} else None
@@ -1771,25 +1774,23 @@ async def test_newer_answer_supersedes_replay_even_with_another_queued_run(
         turn = replace(turn, handled_turn=TurnRecord.create(["$other", older.event_id], completed=False))
     if case == "refused":
         harness.gateway.supersede_result = False
-    prepared = await harness.dispatcher._prepare_text_dispatch(turn, dispatch_timing=None)
-    assert prepared is not None
-    assert prepared.dispatch.target.source_thread_id == source_thread
-    assert prepared.dispatch.target.resolved_thread_id == thread
-    if source_thread is None:
-        assert not prepared.dispatch.context.thread_history
-    dropped = case in {"root", "degraded", "degraded-idle", "history"}
     with capture_logs() as logs:
-        assert await harness.dispatcher._blocked_before_plan(prepared) is dropped
-    assert not any(
-        log["event"] == "Thread replay guard degraded; proceeding without negative newer-message proof" for log in logs
-    )
-    assert harness.ignored_dispatch_sources == ([(older.event_id,)] if dropped else [])
-    if case in {"upload-caption", "promoted"}:
         assert await harness.dispatcher.dispatch_turn(turn)
         await harness.runner.settle_inbox_responses()
-        [request] = harness.runner.requests
+    assert any(
+        log["event"] == "Thread replay guard degraded; proceeding without negative newer-message proof" for log in logs
+    ) is (case == "degraded-idle")
+    assert not harness.ignored_dispatch_sources
+    [request] = [*harness.runner.requests, *(request for request, _ in harness.runner.fixed_replies)]
+    target = request.response_envelope.target
+    assert (target.source_thread_id, target.resolved_thread_id) == (source_thread, thread)
+    if case in {"upload-caption", "promoted"}:
         assert request.sources.logical_source_event_ids == tuple(event.event_id for event in incoming)
-        assert request.try_supersede_before_claim is None
+    dropped = case in {"root", "degraded", "degraded-idle", "history"}
+    check = request.try_supersede_before_claim
+    assert (check is not None) is (dropped or case == "refused")
+    assert (await check() if check is not None else False) is dropped
+    assert harness.ignored_dispatch_sources == ([(older.event_id,)] if dropped else [])
 
 
 @pytest.mark.asyncio
@@ -1831,7 +1832,7 @@ async def test_answered_turn_does_not_supersede_a_promoted_upload(config: Config
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answer_before_plan", [True, False], ids=["before-plan", "before-claim"])
+@pytest.mark.parametrize("answer_before_plan", [True, False], ids=["already-answered", "answered-while-waiting"])
 @pytest.mark.parametrize(
     ("answer_ts", "first_ts_known", "edited", "late", "superseded"),
     [
@@ -1856,7 +1857,7 @@ async def test_answered_turn_must_be_newer_than_every_coalesced_source(
     late: str | None,
     superseded: bool,
 ) -> None:
-    """Receipt order need not match authored order; both replay checks must protect the whole batch."""
+    """The locked replay check needs both authored and receipt order for the whole batch."""
     harness = _build_harness(config, tmp_path)
     harness.runner.answers = False
     room = _room_with_members(config, "general")
@@ -1910,11 +1911,12 @@ async def test_answered_turn_must_be_newer_than_every_coalesced_source(
     assert await harness.dispatcher.dispatch_turn(turn)
     await harness.runner.settle_inbox_responses()
 
+    [request] = harness.runner.requests
+    assert request.try_supersede_before_claim is not None
+    assert not harness.ignored_dispatch_sources
     if not answer_before_plan:
-        [request] = harness.runner.requests
-        assert request.try_supersede_before_claim is not None
         await _answer_prompt(harness, answered, thread_id=_THREAD_ROOT)
-        assert await request.try_supersede_before_claim() is superseded
+    assert await request.try_supersede_before_claim() is superseded
     assert harness.ignored_dispatch_sources == ([(first.event_id, last.event_id)] if superseded else [])
 
 
@@ -8320,7 +8322,14 @@ async def test_interactive_selection_replay_adopts_durable_ack(config: Config, t
         selection_event_id,
         selection_event_id,
     ]
-    assert len(harness.runner.requests) == 2
+    assert [request.reply_write.span.sources.discovery_event_ids for request in harness.gateway.sent] == [
+        (selection.question_event_id,),
+        (selection.question_event_id,),
+    ]
+    assert [request.sources.discovery_event_ids for request in harness.runner.requests] == [
+        (selection.question_event_id,),
+        (selection.question_event_id,),
+    ]
     assert await harness.turn_store.is_handled(_ROOM_ID, selection.question_event_id) is True
 
 
@@ -10149,9 +10158,10 @@ async def test_answered_turn_supersession_requires_the_current_authored_route_re
     tmp_path: Path,
     change: str,
 ) -> None:
-    """Neither replay check may settle a stale route before locked refresh can see a goal edit."""
+    """An answer cannot supersede a route of an edited prompt before locked refresh can see the edit."""
     config = _two_agent_config(tmp_path)
     harness = _build_harness(config, tmp_path)
+    harness.runner.answers = False
     room = _room_with_members(config, "general", "research")
     original = _text_event("earlier question", event_id="$question:localhost", thread_id=_THREAD_ROOT)
     route = _route_message(config, steward="research", thread_id=_THREAD_ROOT, body=original.body)
@@ -10183,14 +10193,11 @@ async def test_answered_turn_supersession_requires_the_current_authored_route_re
 
     await harness.deliver(room, route)
 
-    if change == "unchanged":
-        assert not harness.runner.requests
-        assert harness.ignored_dispatch_sources == [(route.event_id,)]
-    else:
-        [request] = harness.runner.requests
-        assert request.try_supersede_before_claim is not None
-        assert await request.try_supersede_before_claim() is False
-        assert not harness.ignored_dispatch_sources
+    [request] = harness.runner.requests
+    assert request.try_supersede_before_claim is not None
+    assert not harness.ignored_dispatch_sources
+    assert await request.try_supersede_before_claim() is (change == "unchanged")
+    assert harness.ignored_dispatch_sources == ([(route.event_id,)] if change == "unchanged" else [])
 
 
 async def _route_with_file(sent: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
@@ -10441,7 +10448,9 @@ async def test_a_route_too_large_to_read_gets_no_title_and_posts_only_its_fixed_
 
     early_title.assert_not_called()
     assert harness.runner.requests == []
-    assert [reply.text for _, reply in harness.runner.fixed_replies] == [_TOO_LONG]
+    [(request, reply)] = harness.runner.fixed_replies
+    assert reply.text == _TOO_LONG
+    assert request.try_supersede_before_claim is None
     record = await harness.turn_store.get_turn_record(route.event_id)
     assert record is not None
     assert record.history_scope is None
@@ -10841,6 +10850,44 @@ async def test_a_route_runs_nothing_in_an_agent_it_does_not_name(tmp_path: Path)
 
     assert observed == []
     assert harness.runner.requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_steward_still_routes_a_root_after_answering_a_follow_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later reply from the steward does not discharge an earlier prompt it owes to another responder."""
+    config = _two_agent_config(tmp_path)
+    harness = _build_harness(config, tmp_path)
+    assert isinstance(harness.runtime.orchestrator, ReadyRuntime)
+    harness.runtime.orchestrator.steward = "general"
+    room = _room_with_members(config, "general", "research")
+    monkeypatch.setattr(
+        "mindroom.router.relay.suggest_responder_for_message",
+        AsyncMock(return_value=ResponderSelection("research")),
+    )
+    root = _text_event("Who can help with this?", event_id=_THREAD_ROOT)
+    follow_up = _text_event(
+        "Question for the steward",
+        event_id="$follow-up:localhost",
+        thread_id=root.event_id,
+        origin_server_ts=2_000_000,
+    )
+    follow_up.source["content"]["m.mentions"] = {"user_ids": [_entity_user_id(config, "general")]}
+    # The original handoff did not go through: the root is still pending when the follow-up is answered.
+    await _admit_prompt(harness, room, root)
+    await _admit_prompt(harness, room, follow_up)
+    await _answer_prompt(harness, follow_up, thread_id=root.event_id)
+
+    await harness.deliver(room, root)
+
+    [content] = harness.gateway.routes
+    route = content[content_keys.ROUTE_EVENT_TYPE]
+    assert route["entity"] == _entity_user_id(config, "research")
+    assert route["event_ids"] == [root.event_id]
+    assert route["thread_id"] == root.event_id
+    assert not harness.runner.requests
 
 
 @pytest.mark.asyncio

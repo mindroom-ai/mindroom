@@ -75,17 +75,21 @@ async def answer_journal_source(
     requester_id: str,
     generation: str = "answer-generation",
     discovery_event_id: str | None = None,
+    discovery_aliases: tuple[str, ...] = (),
     other_event_ids: tuple[str, ...] = (),
     payload: Mapping[str, object] | None = None,
 ) -> None:
-    """Finish and acknowledge admitted prompts through the real reply and outbox transitions."""
+    """Finish and acknowledge admitted prompts through the real reply and outbox transitions.
+
+    Unlike turn-wide discovery aliases, ``discovery_event_id`` links the first source to its routed original.
+    """
     source_ids = (event_id, *other_event_ids)
-    discovered = (discovery_event_id,) if discovery_event_id else ()
+    discovered = (discovery_event_id, *discovery_aliases) if discovery_event_id else discovery_aliases
     record = TurnRecord.create(
         source_ids,
         completed=False,
         requester_id=requester_id,
-        conversation_target=MessageTarget.resolve(room_id, thread_id, discovery_event_id or event_id),
+        conversation_target=MessageTarget.resolve(room_id, thread_id, discovered[0] if discovered else event_id),
         discovery_event_ids=discovered,
         source_event_metadata={
             source_id: SourceEventMetadata(

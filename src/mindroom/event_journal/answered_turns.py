@@ -163,7 +163,7 @@ def answered_thread_turn_sources_after(
             OR (visible.thread_id = ? AND visible.revision_event_id = visible.logical_event_id))
           -- A steward can route an old message after a later one was written. Compare authored timestamps.
           AND ({_AUTHORED_TS}) > ?
-          -- A text selection is not an independent prompt; only its consumption tombstone survives settlement.
+          -- A text selection is not an independent prompt even after settlement removes the live selection.
           AND NOT EXISTS (
               SELECT 1 FROM interactive_questions AS question
               WHERE question.principal_id = event.principal_id
@@ -175,7 +175,12 @@ def answered_thread_turn_sources_after(
                 AND redaction.event_id IN (event.event_id, source.discovery_event_id)
           )
           AND (
-              (source.discovery_event_id IS NULL AND visible.sender = event.sender)
+              -- A question redaction removes the consumption record, but not the selection span's discovery alias.
+              (source.discovery_event_id IS NULL AND visible.sender = event.sender AND NOT EXISTS (
+                  SELECT 1 FROM reply_span_sources AS discovery
+                  WHERE discovery.principal_id = span.principal_id AND discovery.span_id = span.span_id
+                    AND discovery.role = 'discovery'
+              ))
               OR (event.kind = 'route' AND EXISTS (
                   SELECT 1 FROM reply_span_sources AS discovery
                   WHERE discovery.principal_id = span.principal_id AND discovery.span_id = span.span_id

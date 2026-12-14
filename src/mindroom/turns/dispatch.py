@@ -839,12 +839,6 @@ class TurnDispatcher:
                 logger=self.deps.logger,
             )
         if not newer_turn_found:
-            if may_be_superseded_by_answered_turn(
-                prepared.turn,
-                prepared.dispatch,
-                prepared.handled_turn,
-            ) and await self._try_supersede_before_claim(prepared, prepared.handled_turn):
-                return True
             if history_degraded and may_be_superseded_by_pending:
                 self.deps.logger.warning(
                     "Thread replay guard degraded; proceeding without negative newer-message proof",
@@ -868,7 +862,7 @@ class TurnDispatcher:
         prepared: _PreparedTextDispatch,
         record: TurnRecord,
         *,
-        on_superseded: Callable[[], None] | None = None,
+        on_superseded: Callable[[], None],
     ) -> bool:
         """Settle a replay a newer answered turn made stale, unless its own reply still needs it."""
         target = prepared.dispatch.target
@@ -898,7 +892,7 @@ class TurnDispatcher:
 
         async def _commit_supersession() -> bool:
             superseded = await self.deps.visible_responses.settle_superseded_turn(record)
-            if superseded and on_superseded is not None:
+            if superseded:
                 on_superseded()
             return superseded
 
@@ -1049,7 +1043,7 @@ class TurnDispatcher:
                     handled_turn,
                     on_superseded=on_superseded,
                 )
-                if may_be_superseded_by_answered_turn(turn, prepared.dispatch, handled_turn)
+                if not fixed and may_be_superseded_by_answered_turn(turn, prepared.dispatch, handled_turn)
                 else None,
                 human_route=turn.facts.human_route,
                 mention_names=turn.facts.mention_names,

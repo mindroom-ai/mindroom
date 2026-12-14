@@ -27,6 +27,7 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.event_journal.views import PendingTurnView
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
+from mindroom.reply_lifecycle import ReplyState
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.turn_record import TurnRecord
 from tests.journal_helpers import PlanRecorder, answer_journal_source, sqlite_plan_database
@@ -327,9 +328,8 @@ async def test_answered_text_selection_is_not_a_newer_prompt(journal_store: Even
         timestamp=500,
         thread_id=None,
     )
-    question_id = "$question"
-    question = InteractivePrompt("general", "Choose an option", {"1": "one"}, {"1": "One"}, THREAD)
-    content = {"msgtype": "m.text", "body": question.question_text, **interactive_prompt_content(question)}
+    question_id, revision_id = "$question", "$question-edit"
+    original = {"msgtype": "m.text", "body": "Preparing a question"}
     await principal.admit(
         InboundEvent(
             question_id,
@@ -338,10 +338,30 @@ async def test_answered_text_selection_is_not_a_newer_prompt(journal_store: Even
             EventKind.MESSAGE,
             EventClass.CONTEXT_ONLY,
             agent,
+            700,
+            {"content": original},
+        ),
+        ProjectedEvent(question_id, ROOM, THREAD, agent, 700, original, replaces_event_id=None, redacts_event_id=None),
+    )
+    question = InteractivePrompt("general", "Choose an option", {"1": "one"}, {"1": "One"}, THREAD)
+    content = {
+        "msgtype": "m.text",
+        "body": f"* {question.question_text}",
+        "m.relates_to": {"rel_type": "m.replace", "event_id": question_id},
+        "m.new_content": {"msgtype": "m.text", "body": question.question_text, **interactive_prompt_content(question)},
+    }
+    await principal.admit(
+        InboundEvent(
+            revision_id,
+            ROOM,
+            THREAD,
+            EventKind.MESSAGE,
+            EventClass.CONTEXT_ONLY,
+            agent,
             750,
             {"content": content},
         ),
-        ProjectedEvent(question_id, ROOM, THREAD, agent, 750, content, replaces_event_id=None, redacts_event_id=None),
+        ProjectedEvent(revision_id, ROOM, THREAD, agent, 750, content, replaces_event_id=None, redacts_event_id=None),
     )
     await _admit_answer_candidate(
         principal,
@@ -364,6 +384,7 @@ async def test_answered_text_selection_is_not_a_newer_prompt(journal_store: Even
         room_id=ROOM,
         thread_id=THREAD,
         requester_id=ALICE,
+        discovery_aliases=(selection.question_event_id,),
     )
     assert not await principal.is_pending(selection_id)
     # Settlement removes the live selection but leaves the one-shot consumption record.
@@ -372,10 +393,11 @@ async def test_answered_text_selection_is_not_a_newer_prompt(journal_store: Even
     )
     assert not selections
     consumed = await journal_store.backend.read(
-        lambda tx: tx.fetchone("SELECT consumed_by_source_event_id FROM interactive_questions"),
+        lambda tx: tx.fetchone("SELECT revision_event_id, consumed_by_source_event_id FROM interactive_questions"),
     )
     assert consumed is not None
     assert consumed["consumed_by_source_event_id"] == selection_id
+    assert consumed["revision_event_id"] == revision_id
     superseded = partial(
         has_newer_answered_thread_turn,
         agent_name="general",
@@ -390,6 +412,39 @@ async def test_answered_text_selection_is_not_a_newer_prompt(journal_store: Even
         has_command_claim=AsyncMock(return_value=False),
         logger=structlog.get_logger("test"),
     )
+    assert not await superseded()
+
+    redaction_id = "$redaction"
+    await principal.admit(
+        InboundEvent(
+            redaction_id,
+            ROOM,
+            None,
+            EventKind.REDACTION,
+            EventClass.ACTIONABLE,
+            agent,
+            2_500,
+            {"redacts": revision_id},
+        ),
+        ProjectedEvent(
+            redaction_id,
+            ROOM,
+            None,
+            agent,
+            2_500,
+            {},
+            replaces_event_id=None,
+            redacts_event_id=revision_id,
+            event_type="m.room.redaction",
+        ),
+    )
+    assert not await journal_store.backend.read(lambda tx: tx.fetchall("SELECT 1 FROM interactive_questions"))
+    reply = await principal.replies.for_sources((selection_id,))
+    assert reply is not None
+    assert reply.state is ReplyState.COMPLETED
+    span = await principal.replies.span(reply.last_span_id)
+    assert span is not None
+    assert span.sources.discovery_event_ids == (question_id,)
     assert not await superseded()
     assert await principal.is_pending(OLDER)
 
@@ -626,4 +681,9 @@ def test_answered_turn_query_starts_at_completed_replies_in_the_thread(
     assert (
         "SEARCH question USING COVERING INDEX sqlite_autoindex_interactive_questions_2 "
         "(principal_id=? AND consumed_by_source_event_id=?)" in answer_plan
+    ), answer_plan
+    assert any(
+        step.startswith("SEARCH discovery USING COVERING INDEX sqlite_autoindex_reply_span_sources_")
+        and step.endswith("(principal_id=? AND span_id=? AND role=?)")
+        for step in answer_plan.split(" | ")
     ), answer_plan
