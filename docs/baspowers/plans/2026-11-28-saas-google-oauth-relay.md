@@ -4,7 +4,9 @@
 
 **Execution:** `baspowers:subagent-driven-development` — delegated to a `sol@xhigh` minimal subagent per `AGENTS.md`, followed by parallel `opus` + `astra` code reviews on the full diff.
 
-**Goal:** Enable hosted SaaS MindRoom instances (`<customer>.mindroom.chat`) and paired local installs to share one Google Cloud OAuth project (`mindroom-468605`) for free-to-verify Google Workspace scopes (`google_calendar`, `google_docs`, `google_sheets`, `google_tasks`) via a stateless tenant-bound relay in `platform-backend`, plus homepage privacy policy compliance for Google OAuth verification.
+**Goal:** Hosted SaaS MindRoom instances (`<customer>.mindroom.chat`) and paired local installs share one verified Google Cloud project (`mindroom-468605`) for free-to-verify Google Workspace scopes (`google_calendar`, `google_docs`, `google_sheets`, `google_tasks`).
+Hosted instances use the stateless tenant-bound relay in `platform-backend`, while paired local installs fetch a separate Desktop OAuth client from the local provisioning service.
+Update the homepage privacy policy for Google OAuth verification.
 
 **Architecture:** `platform-backend` owns the Web OAuth `client_id`/`client_secret` and exposes three stateless endpoints under `/oauth/google/{client,callback,token}` authenticated per-instance via HMAC derived from `instance_platform_sso_secret(iid)` and platform-only Fernet sealing for authorization codes (`mr1c.`) and refresh tokens (`mr1r.`). MindRoom's runtime bootstraps non-secret relay metadata (`client_id`, `allowed_providers`) into `google_oauth_client`, derives the per-instance `client_secret` in memory, pins `token_uri` in both refresh paths (`providers.py` and `oauth/client.py`), disables `include_granted_scopes` on the shared client, and keeps unverified providers out of `Connect all`.
 

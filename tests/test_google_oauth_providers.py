@@ -809,19 +809,17 @@ def test_google_oauth_provider_bootstrapped_client_authorization_uses_pkce(
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize("for_refresh", [False, True], ids=["connect", "refresh"])
 def test_google_oauth_provider_refreshes_stale_provisioned_client(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    for_refresh: bool,
 ) -> None:
-    """A stale provisioned client is refreshed after the app secret rotates."""
-    now = 1000.0 + _GOOGLE_PROVISIONED_CLIENT_TTL_SECONDS
+    """Connect and token refresh both pick up a rotated secret for the same paired desktop client."""
+    now = 1001.0 + 24 * 60 * 60
     rotated_client_secret = "rotated-client-secret"  # noqa: S105
     monkeypatch.setattr("mindroom.oauth.google.time.time", lambda: now)
-    requests = _install_provisioning_transport(
-        monkeypatch,
-        client_id="rotated-client.apps.googleusercontent.com",
-        client_secret=rotated_client_secret,
-    )
+    requests = _install_provisioning_transport(monkeypatch, client_secret=rotated_client_secret)
     runtime_paths = _paired_runtime_paths(tmp_path)
     manager = get_runtime_credentials_manager(runtime_paths)
     manager.save_credentials(
@@ -834,15 +832,15 @@ def test_google_oauth_provider_refreshes_stale_provisioned_client(
         },
     )
 
-    asyncio.run(google_oauth_provider("google_drive").runtime_endpoints(runtime_paths))
+    asyncio.run(google_oauth_provider("google_drive").runtime_endpoints(runtime_paths, for_refresh=for_refresh))
 
-    assert len(requests) == 1
     assert manager.load_credentials("google_oauth_client") == {
-        "client_id": "rotated-client.apps.googleusercontent.com",
+        "client_id": PROVISIONED_CLIENT_ID,
         "client_secret": rotated_client_secret,
         RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY: True,
         _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY: now,
     }
+    assert len(requests) == 1
 
 
 def test_google_oauth_provider_keeps_stale_client_when_refresh_is_unavailable(

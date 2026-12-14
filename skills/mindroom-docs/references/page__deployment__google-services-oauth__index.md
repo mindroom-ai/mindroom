@@ -13,16 +13,25 @@ Hosted users connect on their own instance's public MindRoom URL.
 The platform's shared Google Web app uses exactly one Google callback, `https://api.<platform-domain>/oauth/google/callback`.
 The relay redirects the browser back to the requesting instance with a tenant-bound authorization code, then exchanges or refreshes grants on that instance's behalf.
 The Web app's Google client secret stays in `platform-backend`; tenants cache only non-secret client metadata and derive a per-instance relay credential in memory.
-The relay does not store codes or tokens or read Google Workspace data. The tenant stores access tokens and sealed refresh handles in its credential store.
+The relay does not store codes or tokens or read Google Workspace data.
+The tenant stores access tokens and sealed refresh handles in its credential store.
 A saved custom OAuth client takes precedence; grants from custom and relayed clients are not interchangeable, so reconnect after changing the client or token endpoint.
 
 For platform operators:
 
 1. In the Google Cloud project, enable the selected Workspace APIs and create a **Web application** OAuth client with the single callback above (no wildcard or per-tenant Google redirect URIs).
-2. Set `googleOAuth.clientId` in the platform Helm chart and put `google_oauth_client_secret` in the backend's `platform-secrets` Secret. If Helm creates the Secret, its value comes from `googleOAuth.clientSecret`.
-3. The hosted instance chart sets `MINDROOM_PLATFORM_GOOGLE_OAUTH_URL` and reuses the instance's existing platform SSO key. Keep the platform's root secret stable: rotating it invalidates outstanding codes and sealed refresh handles.
-4. Limit `googleOAuth.allowedProviders` to providers approved for the shared app. The defaults are Calendar, Docs, Sheets, and Tasks. These are the free-to-verify path (sensitive scopes may still need review, but this path omits restricted Gmail and Drive scopes). Google Cloud is also excluded by default.
-5. Submit the branding and required scope justifications with an end-to-end demo. The hosted homepage's [privacy link](https://app.mindroom.chat/privacy) includes the Google Limited Use disclosure. Verify test-user consent and **Connect all** before enabling access for general users.
+2. Set `googleOAuth.clientId` in the platform Helm chart.
+   Put `google_oauth_client_secret` in the backend's Secret named by `platformSecrets.name` (default: `platform-secrets`).
+   If Helm creates the Secret, its value comes from `googleOAuth.clientSecret`.
+3. The hosted instance chart sets `MINDROOM_PLATFORM_GOOGLE_OAUTH_URL` and reuses the instance's existing platform SSO key.
+   Keep the platform's root secret stable: rotating it invalidates outstanding codes and sealed refresh handles.
+4. Limit `googleOAuth.allowedProviders` to providers approved for the shared app.
+   The defaults are Calendar, Docs, Sheets, and Tasks.
+   These are the free-to-verify path (sensitive scopes may still need review, but this path omits restricted Gmail and Drive scopes).
+   Google Cloud is also excluded by default.
+5. Submit the branding and required scope justifications with an end-to-end demo.
+   The hosted homepage's [privacy link](https://app.mindroom.chat/privacy) includes the Google Limited Use disclosure.
+   Verify test-user consent and **Connect all** before enabling access for general users.
 
 Changing the Helm-managed Web client secret rolls the backend automatically on `helm upgrade`.
 For an externally managed Secret, update it and then run `kubectl -n mindroom-production rollout restart deployment/platform-backend`, substituting your environment's namespace.

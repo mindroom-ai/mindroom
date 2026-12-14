@@ -32,10 +32,15 @@ Three stateless endpoints mounted under `/oauth/google` (no Supabase writes on r
    - Redirects `302` (`Cache-Control: no-store`, `Referrer-Policy: no-referrer`) to `https://<iid>.<INSTANCE_BASE_DOMAIN>/api/oauth/<pid>/callback` with query params `state=<st>` plus either `code=<sealed_code>` or `error=<error>`.
 
 3. **`POST /oauth/google/token`**
-   - Accepts OAuth2 `application/x-www-form-urlencoded` with `client_secret_post` (`client_id == GOOGLE_OAUTH_CLIENT_ID`, `client_secret == mr1.<iid>.<relay_key>`) — matching both Authlib (`AsyncOAuth2Client`) and `google-auth` (`Credentials.refresh`). Rejects duplicate/conflicting auth fields.
-   - Rate-limited per authenticated `iid` (and IP). When `supabase` is configured, rejects `deprovisioned` instances (403).
+   - Accepts OAuth2 `application/x-www-form-urlencoded` with `client_secret_post` (`client_id == GOOGLE_OAUTH_CLIENT_ID`, `client_secret == mr1.<iid>.<relay_key>`) — matching both Authlib (`AsyncOAuth2Client`) and `google-auth` (`Credentials.refresh`).
+     Rejects duplicate/conflicting auth fields.
+   - Rate-limited per authenticated `iid` (and IP).
+     Returns `400 invalid_grant` when the instance record is missing, including after a deprovisioned instance's record is removed.
+     Returns `503 temporarily_unavailable` when an existing instance is inactive (including a retained `deprovisioned` record) or the status check is unavailable, preserving the grant.
    - `grant_type == "authorization_code"`: unseals `mr1c.<token>`, verifies `typ == "code"`, `iid` matches caller, `cid == GOOGLE_OAUTH_CLIENT_ID`, not expired; sends `{grant_type, code, code_verifier (if present), redirect_uri, client_id, client_secret}` to `https://oauth2.googleapis.com/token` (redirects disabled). On `200`, validates every scope in Google's returned `scope` string against the union of allowed provider scopes + Google OpenID identity scopes (`openid`, `email`, `profile`, `userinfo.email`, `userinfo.profile`); rejects with `403` if missing/empty or containing any disallowed scope. Seals any returned `refresh_token` into `mr1r.<fernet({"typ": "refresh", "iid": iid, "cid": client_id, "rt": refresh_token, "scopes": granted_scopes})>`.
-   - `grant_type == "refresh_token"`: unseals `mr1r.<token>`, verifies `typ == "refresh"`, `iid` matches caller, `cid == GOOGLE_OAUTH_CLIENT_ID`, and every scope in its stored `scopes` is still permitted by current `GOOGLE_OAUTH_ALLOWED_PROVIDERS`; forwards `{grant_type, refresh_token, client_id, client_secret}` to `https://oauth2.googleapis.com/token`. Validates any returned `scope` if present, re-seals any rotated `refresh_token`, and passes through Google's status code/error JSON (preserving `invalid_grant` vs transient 5xx cleanly).
+   - `grant_type == "refresh_token"`: unseals `mr1r.<token>`, verifies `typ == "refresh"`, `iid` matches caller, `cid == GOOGLE_OAUTH_CLIENT_ID`, and every scope in its stored `scopes` is still permitted by current `GOOGLE_OAUTH_ALLOWED_PROVIDERS`; forwards `{grant_type, refresh_token, client_id, client_secret}` to `https://oauth2.googleapis.com/token`.
+     Validates any returned `scope`, re-seals any rotated `refresh_token`, and passes through Google OAuth 4xx errors such as `400 invalid_grant`.
+   - Normalizes upstream 5xx errors to `503 temporarily_unavailable` for Google 503s and `502 temporarily_unavailable` for other Google 5xx responses.
    - Never logs codes, tokens, or secrets; returns `Cache-Control: no-store`.
 
 ### 2. MindRoom Runtime (`src/mindroom/oauth/`, `src/mindroom/api/`)
@@ -43,7 +48,7 @@ Three stateless endpoints mounted under `/oauth/google` (no Supabase writes on r
 - **Zero public `OAuthProvider` signature change** (`tests/test_plugin_api.py` stays untouched).
 - `OAuthRuntimeEndpoints` gains optional defaulted fields:
   - `prepare_authorization_state: Callable[[str], str] | None = None`
-  - `extra_auth_params_overrides: Mapping[str, str | None] | None = None` (lets the relay drop `include_granted_scopes` so Google never folds prior restricted grants into a shared-client consent)
+  - `omitted_auth_params: tuple[str, ...] = ()` (the relay sets `omitted_auth_params=("include_granted_scopes",)` so Google does not fold prior restricted grants into shared-client consent)
 - `OAuthClientConfigResolution` gains `platform_relayed: bool = False`.
 - **Platform relay bootstrap (`src/mindroom/oauth/google.py`):**
   - Reads `MINDROOM_PLATFORM_GOOGLE_OAUTH_URL` (must be HTTPS, or HTTP loopback for dev/tests), `MINDROOM_PLATFORM_SSO_SECRET`, and `CUSTOMER_ID` (canonical numeric label).
@@ -52,7 +57,7 @@ Three stateless endpoints mounted under `/oauth/google` (no Supabase writes on r
   - Never falls back to the local desktop provisioning client when `MINDROOM_PLATFORM_GOOGLE_OAUTH_URL` is configured.
   - Derives `redirect_uri = f"{base}/callback"` and `token_url = f"{base}/token"` from configured `MINDROOM_PLATFORM_GOOGLE_OAUTH_URL` (never trusts URLs from cached JSON) and computes `client_secret = f"mr1.{customer_id}.{relay_key}"` in memory only.
   - Returns `None` from `client_config_resolution` when `_oauth_platform_relay` is True and `self.id not in allowed_providers` (or when `MINDROOM_PLATFORM_GOOGLE_OAUTH_URL` / `MINDROOM_PLATFORM_SSO_SECRET` / `CUSTOMER_ID` is missing or mismatched).
-  - Returns `OAuthRuntimeEndpoints(authorization_url=..., token_url=f"{base}/token", token_endpoint_auth_method="client_secret_post", prepare_authorization_state=..., extra_auth_params_overrides={"include_granted_scopes": None})`.
+  - Returns `OAuthRuntimeEndpoints(authorization_url=..., token_url=f"{base}/token", token_endpoint_auth_method="client_secret_post", prepare_authorization_state=..., omitted_auth_params=("include_granted_scopes",))`.
 - **Refresh pinning in BOTH refresh paths:**
   - `providers.py:refresh_token_data` already verifies `stored_token_url == endpoints.token_url`.
   - `oauth/client.py:_raw_credentials_from_token_data` MUST also verify `token_data.get("token_uri") == expected_token_url` (where `expected_token_url` is the resolved runtime token URL for relay vs direct Google) before constructing `GoogleOAuthCredentials` with `client_secret`.
