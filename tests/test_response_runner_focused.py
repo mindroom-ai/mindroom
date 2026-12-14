@@ -111,13 +111,23 @@ from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.runs import (
+    RUN_LOOP_STOP_DETAIL,
+    RUN_LOOP_STOP_REASON,
+    RunRecord,
+    RunRequirement,
+    RunStatus,
+    TeamRunRecord,
+    ToolExecution,
+    joined_texts,
+)
 from mindroom.logging_config import get_logger
 from mindroom.matrix import typing as typing_module
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix_content_keys import (
+    SILENT_SCHEDULE_NO_REPLY_TOKEN,
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_CANCELLED,
     STREAM_STATUS_COMPLETED,
@@ -228,7 +238,7 @@ from tests.approval_continuation_helpers import (
 )
 from tests.bot_helpers import _hook_plugin, unique_room_send_responses
 from tests.delegation_helpers import turn_tool_context
-from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import make_room_get_state_mock, save_matrix_state
 from tests.memory_plugin_support import memory_provider, memory_turn, note_state, record_reply_hooks
@@ -1454,7 +1464,10 @@ async def test_locked_supersession_refuses_to_discard_a_replay_with_write_debt(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True], ids=["collected", "streamed"])
-@pytest.mark.parametrize("ending", ["empty", "reload-stopped", "model-text"])
+@pytest.mark.parametrize(
+    "ending",
+    ["empty", "reload-stopped", "model-text", "no-reply", "tool-stop-only", "prose-and-tool-stop"],
+)
 async def test_only_model_text_supersedes_older_prompt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1496,12 +1509,30 @@ async def test_only_model_text_supersedes_older_prompt(
             TurnRecord.create(["$older"], requester_id=prompt.requester_id),
         )
 
-    answered = ending == "model-text"
-    stopped = ending == "reload-stopped"
-    retry = [] if stopped else [answer(EMPTY_RESPONSE_NOTICE if answered else "")]
-    model = ScriptedModel([answer(""), *retry, answer("Older answer")])
+    answered = ending in {"model-text", "prose-and-tool-stop"}
+    prose = "I tried the calculation."
+    if ending in {"tool-stop-only", "prose-and-tool-stop"}:
+        bot.config.agents["general"].tools = ["calculator"]
+        # One failed call, then the model repeats it twice despite the breaker refusing it.
+        monkeypatch.setattr("mindroom.agent_loop.tools.MAX_CONSECUTIVE_TOOL_FAILURES", 1)
+        turns = [
+            calls(tool_call("calculate", "try", action="add"), content=prose if answered else None),
+            calls(tool_call("calculate", "first-refusal", action="add")),
+            calls(tool_call("calculate", "second-refusal", action="add")),
+        ]
+        expected = "Stopped: tool calculate failed"
+    elif ending == "no-reply":
+        expected = SILENT_SCHEDULE_NO_REPLY_TOKEN
+        turns = [answer(expected)]
+    elif ending == "reload-stopped":
+        expected = RELOAD_STOPPED
+        turns = [answer("")]
+    else:
+        expected = EMPTY_RESPONSE_NOTICE
+        turns = [answer(""), answer(expected if answered else "")]
+    model = ScriptedModel([*turns, answer("Older answer")])
     install_model_providers(monkeypatch, {"default": model})
-    if stopped:
+    if ending == "reload-stopped":
         reload_call = ReportedCall("reload", CONFIG_RELOAD_CALL, None, RELOAD_STOPPED)
         monkeypatch.setattr(
             "mindroom.ai.cli_control_calls",
@@ -1513,10 +1544,11 @@ async def test_only_model_text_supersedes_older_prompt(
         assert final is not None
         assert final.acknowledged_event_id is not None
         assert final.payload is not None
-        assert final.payload["body"].removeprefix("* ") == (RELOAD_STOPPED if stopped else EMPTY_RESPONSE_NOTICE)
+        assert expected in final.payload["body"]
+        assert (prose in final.payload["body"]) is (ending == "prose-and-tool-stop")
         assert await runner.generate_response(replace(older, try_supersede_before_claim=try_supersede)) == Owned()
 
-    assert len(model.requests) == (2 if answered or stopped else 3)
+    assert len(model.requests) == len(turns) + (not answered)
     assert not await store.is_pending("$older")
 
 
@@ -4241,14 +4273,25 @@ def test_hidden_textless_team_pause_keeps_internal_continuation_snapshot() -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answer_at", [None, "before-pause", "terminal"], ids=["notice-only", "prior-text", "handover"])
+@pytest.mark.parametrize(
+    ("tool_stop", "answer_at"),
+    [
+        pytest.param(False, None, id="reload-notice-only"),
+        pytest.param(False, "before-pause", id="reload-prior-text"),
+        pytest.param(False, "terminal", id="reload-handover"),
+        pytest.param(True, None, id="tool-stop-only"),
+        pytest.param(True, "before-pause", id="tool-stop-carried-prose"),
+        pytest.param(True, "resumed", id="tool-stop-resumed-prose"),
+    ],
+)
 async def test_detached_approval_certifies_its_frozen_prompt_only_with_an_answer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
+    tool_stop: bool,
     answer_at: str | None,
 ) -> None:
-    """Restored tool markers plus a reload-stop notice cannot certify the paused prompt by themselves."""
+    """The resumed reply needs model prose, not restored tool markers or runtime notices, to certify the prompt."""
     runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
     store = runner.deps.replies.store
     await _admit_approval_source(store, event_id="$older")
@@ -4299,21 +4342,38 @@ async def test_detached_approval_certifies_its_frozen_prompt_only_with_an_answer
     assert continuation is not None
     assert continuation.eligible_prompts == (prompt,)
 
-    async def events() -> AsyncIterator[ToolCompleted | RunFinished]:
+    diagnostic = "Stopped: tool inspect failed in 8 requests with no success in between. Its last error: offline"
+    new_prose = "Approved answer" if answer_at in {"terminal", "resumed"} else ""
+
+    async def events() -> AsyncIterator[TextDelta | ToolCompleted | RunFinished]:
         completed = replace(tool, result="done", is_error=False)
         yield ToolCompleted(completed.call)
+        if answer_at == "resumed":
+            yield TextDelta(new_prose)
+        if tool_stop:
+            yield TextDelta(diagnostic)
         yield RunFinished(
             replace(
                 persisted,
                 status=RunStatus.completed,
-                content="Approved answer" if answer_at == "terminal" else before_pause,
+                content=joined_texts([before_pause or "", new_prose, diagnostic if tool_stop else ""]),
                 carried_content=before_pause,
                 tools=[completed],
+                metadata=(
+                    {
+                        **(persisted.metadata or {}),
+                        RUN_LOOP_STOP_REASON: "failing_tool",
+                        RUN_LOOP_STOP_DETAIL: diagnostic,
+                    }
+                    if tool_stop
+                    else persisted.metadata
+                ),
             ),
         )
 
-    reload_call = ReportedCall("reload", CONFIG_RELOAD_CALL, None, RELOAD_STOPPED)
-    monkeypatch.setattr("mindroom.approval.execution.cli_control_calls", lambda _run_id: (reload_call,))
+    if not tool_stop:
+        reload_call = ReportedCall("reload", CONFIG_RELOAD_CALL, None, RELOAD_STOPPED)
+        monkeypatch.setattr("mindroom.approval.execution.cli_control_calls", lambda _run_id: (reload_call,))
     monkeypatch.setattr("mindroom.approval.execution.resume_from_approval", lambda *_: (events(), ()))
     async with resumed_approval(restarted, continuation) as claimed:
         assert await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target) == Completed()
@@ -4321,7 +4381,8 @@ async def test_detached_approval_certifies_its_frozen_prompt_only_with_an_answer
     assert final is not None
     assert final.acknowledged_event_id is not None
     assert final.payload is not None
-    assert RELOAD_STOPPED in final.payload["body"]
+    assert (diagnostic if tool_stop else RELOAD_STOPPED) in final.payload["body"]
+    assert (before_pause or new_prose) in final.payload["body"]
     assert await store.has_newer_answered_thread_prompt(
         room_id=target.room_id,
         thread_id="$thread",

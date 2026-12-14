@@ -31,7 +31,7 @@ from mindroom.dispatch_replay_guard import (
     may_be_superseded_by_answered_turn,
     may_be_superseded_static,
     newest_source_timestamp,
-    routed_eligible_prompt,
+    prepare_answer_proof,
 )
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
@@ -72,7 +72,7 @@ from mindroom.matrix_content_keys import (
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_payload_preparation import DispatchPayloadInputs, ResponsePayloadPreparation
-from mindroom.response_sources import EligiblePrompt, ResponseSources
+from mindroom.response_sources import ResponseSources
 from mindroom.router.relay import execute_router_relay
 from mindroom.teams.formation import TeamIntent
 from mindroom.thread_models import apply_root_thread_model, copy_thread_model_override
@@ -126,7 +126,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.identity import MatrixID
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_runner import ResponseRunner
-    from mindroom.response_sources import SourceFate
+    from mindroom.response_sources import EligiblePrompt, SourceFate
     from mindroom.turn_policy import DispatchPlan, TurnPolicy
     from mindroom.turn_record import SourceEventRevision
     from mindroom.turn_store import TurnClaim, TurnStore
@@ -1078,46 +1078,16 @@ class TurnDispatcher:
         handoff_on_reservation = (
             turn.coalescing_key.thread_id is None and prepared.dispatch.target.resolved_thread_id is not None
         )
-        thread_id = prepared.dispatch.target.resolved_thread_id
-        identity = (prepared.dispatch.requester_user_id, prepared.dispatch.envelope.origin.speaker_id)
-        eligible_prompts: tuple[EligiblePrompt, ...] = ()
-        certify_route = None
-        if thread_id is not None and response_action.kind in {"individual", "team"} and turn.selection is None:
-            if (
-                turn.facts.human_route
-                and len(turn.facts.routed_event_ids) == 1
-                and not (
-                    payload_inputs.raw_audio_fallback
-                    or payload_inputs.voice_transcript
-                    or handled_turn.is_coalesced
-                    or turn.event.source.get("content", {}).get(ROUTE_VOICE_TRANSCRIPTS_KEY)
-                )
-            ):
-                certify_route = partial(
-                    routed_eligible_prompt,
-                    pending_turns=self.deps.pending_turns,
-                    room_id=prepared.dispatch.target.room_id,
-                    thread_id=thread_id,
-                    logical_event_id=turn.event.event_id,
-                    event_id=turn.facts.routed_event_ids[0],
-                    original_sender=turn.facts.original_sender,
-                    run_identity=identity,
-                    classify=partial(self.deps.ingress.classify_source, room_id=turn.room.room_id),
-                    resolve_alias=self.deps.ingress.resolve_requester_alias,
-                    logger=self.deps.logger,
-                )
-            else:
-                # Lane promotion can mix thread members with unrelated uploads; certify each source separately.
-                revisions = handled_turn.source_event_revisions or {}
-                eligible_prompts = tuple(
-                    replace(
-                        prompt,
-                        revision_event_id=revisions.get(prompt.logical_event_id, (0, prompt.logical_event_id))[1],
-                    )
-                    for prompt, admitted in turn.eligible_prompts
-                    if (prompt.requester_id, prompt.speaker) == identity
-                    and (admitted == thread_id or (admitted is None and prompt.authored_event_id == thread_id))
-                )
+        eligible_prompts, certify_route = prepare_answer_proof(
+            turn,
+            prepared.dispatch,
+            response_action,
+            handled_turn,
+            payload_inputs,
+            pending_turns=self.deps.pending_turns,
+            ingress=self.deps.ingress,
+            logger=self.deps.logger,
+        )
         own_notices = turn.notices
         handed_off = asyncio.Event()
         superseded_before_claim = False

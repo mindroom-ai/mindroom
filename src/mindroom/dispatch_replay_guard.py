@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, cast
 
 from mindroom.constants import VOICE_RAW_AUDIO_FALLBACK_KEY, VOICE_TRANSCRIPT_KEY
@@ -14,6 +15,7 @@ from mindroom.matrix.thread_membership import (
     ThreadResolutionState,
     resolve_event_thread_membership,
 )
+from mindroom.matrix_content_keys import ROUTE_VOICE_TRANSCRIPTS_KEY
 from mindroom.response_sources import EligiblePrompt
 from mindroom.tool_system.events import body_without_tool_markers
 from mindroom.turn_record import SourceDisposition
@@ -26,8 +28,10 @@ if TYPE_CHECKING:
     from mindroom.dispatch_handoff import PreparedIngress
     from mindroom.event_journal.models import JournalEvent, VisibleMessage
     from mindroom.event_journal.views import PendingTurnView
+    from mindroom.ingress_validation import IngressValidator
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-    from mindroom.turn_policy import PreparedDispatch
+    from mindroom.response_payload_preparation import DispatchPayloadInputs
+    from mindroom.turn_policy import PreparedDispatch, ResponseAction
     from mindroom.turn_record import SourceEventRevision, TurnRecord
     from mindroom.turns.facts import IngressFacts, RunIdentity
 
@@ -38,7 +42,7 @@ __all__ = [
     "may_be_superseded_by_answered_turn",
     "may_be_superseded_static",
     "newest_source_timestamp",
-    "routed_eligible_prompt",
+    "prepare_answer_proof",
 ]
 
 # Classify a stored item from its sender and Matrix source the way ingress classifies a live event.
@@ -201,7 +205,7 @@ async def _routed_prompt_timestamp(
     return None
 
 
-async def routed_eligible_prompt(
+async def _routed_eligible_prompt(
     selected_revision: SourceEventRevision | None,
     *,
     pending_turns: PendingTurnView,
@@ -247,6 +251,59 @@ async def routed_eligible_prompt(
     except Exception:
         logger.exception("Could not verify a routed prompt for answer projection", event_id=event_id)
     return ()
+
+
+def prepare_answer_proof(
+    turn: PreparedTurn,
+    dispatch: PreparedDispatch,
+    action: ResponseAction,
+    record: TurnRecord,
+    payload: DispatchPayloadInputs,
+    *,
+    pending_turns: PendingTurnView,
+    ingress: IngressValidator,
+    logger: structlog.stdlib.BoundLogger,
+) -> tuple[
+    tuple[EligiblePrompt, ...],
+    Callable[[SourceEventRevision | None], Awaitable[tuple[EligiblePrompt, ...]]] | None,
+]:
+    """Select authored prompts a model reply may certify, deferring a route's revision check to the response lock."""
+    thread_id = dispatch.target.resolved_thread_id
+    if thread_id is None or action.kind not in {"individual", "team"} or turn.selection is not None:
+        return (), None
+    identity = (dispatch.requester_user_id, dispatch.envelope.origin.speaker_id)
+    if (
+        turn.facts.human_route
+        and len(turn.facts.routed_event_ids) == 1
+        and not (
+            payload.raw_audio_fallback
+            or payload.voice_transcript
+            or record.is_coalesced
+            or turn.event.source.get("content", {}).get(ROUTE_VOICE_TRANSCRIPTS_KEY)
+        )
+    ):
+        return (), partial(
+            _routed_eligible_prompt,
+            pending_turns=pending_turns,
+            room_id=dispatch.target.room_id,
+            thread_id=thread_id,
+            logical_event_id=turn.event.event_id,
+            event_id=turn.facts.routed_event_ids[0],
+            original_sender=turn.facts.original_sender,
+            run_identity=identity,
+            classify=partial(ingress.classify_source, room_id=turn.room.room_id),
+            resolve_alias=ingress.resolve_requester_alias,
+            logger=logger,
+        )
+    # Lane promotion can mix thread members with unrelated uploads; certify each source separately.
+    revisions = record.source_event_revisions or {}
+    prompts = tuple(
+        replace(prompt, revision_event_id=revisions.get(prompt.logical_event_id, (0, prompt.logical_event_id))[1])
+        for prompt, admitted in turn.eligible_prompts
+        if (prompt.requester_id, prompt.speaker) == identity
+        and (admitted == thread_id or (admitted is None and prompt.authored_event_id == thread_id))
+    )
+    return prompts, None
 
 
 async def has_newer_answered_thread_turn(

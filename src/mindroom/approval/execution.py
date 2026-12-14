@@ -77,6 +77,7 @@ from mindroom.response_turn import (
     pause_without_approval_error,
     paused_attempt_from_response,
     pending_approval_requirements,
+    run_generated_answer,
 )
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY, GOAL_START_INVOCATION_METADATA_KEY
 from mindroom.run_storage import TerminalRecord, scope_run_storage
@@ -89,7 +90,6 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     append_stream_text,
-    strip_visible_tool_markers,
     with_stored_calls,
 )
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -504,13 +504,12 @@ async def _continue_persisted_agent(  # noqa: C901, PLR0912, PLR0915 - settle th
     terminal_text = collected.terminal_content
     text = append_stream_text(terminal_text, stopped, separate=True)
     displayed_text = presentation.final_text()
-    assistant_text = strip_visible_tool_markers(displayed_text) if presentation.show_tool_calls else displayed_text
     attempt = CompletedAttempt(
         response_text=text or ("" if displayed_text else "Tool approval continuation completed"),
         # Text the run handed over whole is its answer too, which a quiet turn must not read as reporting nothing.
         replayable_text=append_stream_text(displayed_text, text, separate=True),
         has_visible_content=collected.has_visible_content or bool(stopped),
-        generated_answer=bool(assistant_text.strip() or terminal_text.strip()),
+        generated_answer=run_generated_answer(response, streamed_text=displayed_text),
         run_id=response.run_id,
         attempt_run_id=response.run_id,
         record=response,

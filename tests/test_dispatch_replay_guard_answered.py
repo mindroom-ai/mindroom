@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, TypedDict
 
 import pytest
 
+from mindroom import reply_lifecycle as rl
 from mindroom.event_journal import answered_turns, reply_messages
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
@@ -162,20 +163,42 @@ async def test_answer_requires_ack_current_revision_and_active_membership(
 
 
 @pytest.mark.asyncio
-async def test_redacting_the_acknowledged_answer_revokes_supersession(journal_store: EventJournalStore) -> None:
+@pytest.mark.parametrize(
+    ("initial_event_id", "redacted_event_id"),
+    [
+        pytest.param("$visible-reply", "$visible-reply", id="visible-reply"),
+        pytest.param("$visible-reply", "$answer-next", id="final-edit"),
+        pytest.param(None, "$answer-next", id="no-bound-event"),
+    ],
+)
+async def test_redacting_the_acknowledged_answer_revokes_supersession(
+    journal_store: EventJournalStore,
+    initial_event_id: str | None,
+    redacted_event_id: str,
+) -> None:
     """A redacted bot reply no longer proves the newer prompt was answered."""
     store = journal_store.principal(PRINCIPAL)
     await _admit(store, "$older", 20)
     await _admit(store, "$next", 25)
-    await answer_journal_source(
+    request = await answer_journal_source(
         store,
         prompt=EligiblePrompt("$next", "$next", "$next", ALICE, None, 25),
         room_id=ROOM,
         thread_id=THREAD,
+        initial_event_id=initial_event_id,
     )
+    final = await store.load_matrix_delivery(delivery_id="$next", stage=rl.WriteStage.FINAL)
+    assert final is not None
+    assert final.acknowledged_event_id == "$answer-next"
+    assert final.edits_event_id == initial_event_id
+    if initial_event_id is None:
+        # Exercise a completed, acknowledged delivery without a bound visible event in the reply row.
+        await journal_store.backend.write(
+            lambda tx: tx.execute("UPDATE reply_messages SET event_id = NULL WHERE reply_id = ?", (request.reply_id,)),
+        )
     assert await store.has_newer_answered_thread_prompt(**LOOKUP)
 
-    await _admit(store, "$redaction", 30, kind=EventKind.REDACTION, redacts="$answer-next")
+    await _admit(store, "$redaction", 30, kind=EventKind.REDACTION, redacts=redacted_event_id)
 
     assert not await store.has_newer_answered_thread_prompt(**LOOKUP)
 

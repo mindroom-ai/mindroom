@@ -16,9 +16,8 @@ from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus, TeamRunRecord
-from mindroom.matrix_content_keys import is_standalone_no_reply
 from mindroom.providers.login_notices import FallbackLoginCapture
-from mindroom.response_turn import TurnPartialSnapshot
+from mindroom.response_turn import TurnPartialSnapshot, run_generated_answer
 from mindroom.run_storage import TerminalRecord
 from mindroom.teams.presentation import apply_team_event
 from mindroom.teams.runtime import MemberEvent
@@ -52,12 +51,7 @@ def _unshown_handover(run: AnyRunRecord, *, streamed: bool) -> str | None:
 
 def team_run_generated_answer(record: TeamRunRecord, member_runs: Sequence[AnyRunRecord]) -> bool:
     """Check the completed runs for answer text, not the diagnostics in the reply document."""
-    for run in (record, *member_runs):
-        if run.status is RunStatus.completed and run.error is None:
-            text = run.content_without_loop_stop_detail.strip()
-            if text and not is_standalone_no_reply(text):
-                return True
-    return False
+    return any(run_generated_answer(run) for run in (record, *member_runs))
 
 
 @dataclass

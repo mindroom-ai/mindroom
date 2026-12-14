@@ -115,6 +115,7 @@ from mindroom.response_turn import (
     paused_attempt_from_response,
     publish_error_run_metadata,
     replays_as_turn,
+    run_generated_answer,
     skip_unapproved_attempt,
     stream_response_turn,
     stream_with_llm_request_log_context,
@@ -1899,7 +1900,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
 
         control_calls = cli_control_calls(attempt.run_id)
         final_text = record.content or ""
-        generated_answer = bool(state.assistant_text.strip() or final_text.strip())
+        generated_answer = run_generated_answer(record, streamed_text=state.assistant_text)
         if stopped := reload_stop_text(control_calls):
             # The run stopped after the refused call, before the model could answer: the reply ends with why.
             shown = state.assistant_text

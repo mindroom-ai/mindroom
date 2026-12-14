@@ -70,6 +70,7 @@ async def answer_journal_source(
     thread_id: str,
     generation: str = "answer-generation",
     acknowledge: bool = True,
+    initial_event_id: str | None = None,
 ) -> ReplyRowRequest:
     """Exercise the real span and FINAL enqueue with evidence supplied by its caller."""
     event_id = prompt.logical_event_id
@@ -90,6 +91,33 @@ async def answer_journal_source(
         empty_presentation="{}",
     )
     assert (await principal.replies.claim(claim)).transition.claimed is not None
+    if initial_event_id is not None:
+        initial = await principal.enqueue_reply_row(
+            ReplyRowRequest(
+                reply_id=claim.new_reply_id,
+                span_id=claim.span_id,
+                stage=rl.WriteStage.INITIAL,
+                placeholder_only=True,
+                decide=lambda reply, span: rl.enqueue_initial(
+                    reply,
+                    span,
+                    shown="Thinking",
+                    placeholder_only=True,
+                    prepared_revision=reply.revision,
+                    now_ns=15,
+                ),
+            ),
+            PreparedReplyRow(payload={"msgtype": "m.text", "body": "Thinking"}),
+        )
+        assert initial is not None
+        assert initial.applied.transition.applied
+        assert await principal.claim_matrix_delivery(delivery_id=event_id, stage=rl.WriteStage.INITIAL)
+        await principal.acknowledge_matrix_delivery(
+            delivery_id=event_id,
+            stage=rl.WriteStage.INITIAL,
+            event_id=initial_event_id,
+            delivered_projections=(),
+        )
     request = ReplyRowRequest(
         reply_id=claim.new_reply_id,
         span_id=claim.span_id,

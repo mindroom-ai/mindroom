@@ -48,6 +48,7 @@ from mindroom.llm.messages import wake_prompt_event
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
+from mindroom.matrix_content_keys import is_standalone_no_reply
 from mindroom.owner_run_options import owner_run_metadata
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
@@ -67,6 +68,7 @@ from mindroom.tool_system.events import (
     StreamingLifecycleSuspensionError,
     StreamingPresentation,
     StreamInputChunk,
+    strip_visible_tool_markers,
 )
 from mindroom.tool_system.runtime_context import retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
@@ -142,6 +144,7 @@ __all__ = [
     "pending_approval_requirements",
     "publish_error_run_metadata",
     "replays_as_turn",
+    "run_generated_answer",
     "skip_unapproved_attempt",
     "stream_response_turn",
     "stream_with_llm_request_log_context",
@@ -657,6 +660,20 @@ class CompletedAttempt:
     build_run_metadata: Callable[[], dict[str, Any]] | None = None
     status: RunStatus = RunStatus.completed
     login_fallback: FallbackLoginNotice | None = None
+
+
+def run_generated_answer(record: AnyRunRecord, *, streamed_text: str = "") -> bool:
+    """Check the model's text, including text carried from a pause, not runtime reply decoration."""
+    if record.status is not RunStatus.completed or record.error is not None:
+        return False
+    text = record.content_without_loop_stop_detail.strip()
+    if text and not is_standalone_no_reply(text):
+        return True
+    # A provider can stream more text than it hands over in the record. Unlike the record, the diagnostic
+    # in the stream is not necessarily separated by a paragraph; a restored approval can also have tool markers.
+    streamed = streamed_text.rstrip().removesuffix((record.loop_stop_detail or "").strip())
+    text = strip_visible_tool_markers(streamed).strip()
+    return bool(text) and not is_standalone_no_reply(text)
 
 
 @dataclass(frozen=True)

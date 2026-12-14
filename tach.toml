@@ -1042,6 +1042,7 @@ depends_on = [
     "mindroom.history.session_context",
     "mindroom.history.turn_recorder",
     "mindroom.llm",
+    "mindroom.matrix_content_keys",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution_scope",
     "mindroom.tool_system.context_bound_streams",
@@ -11756,6 +11757,7 @@ visibility = [
 path = "mindroom.dispatch_replay_guard"
 depends_on = [
     "mindroom.constants",
+    "mindroom.matrix_content_keys",
     "mindroom.response_sources",
     "mindroom.matrix.event_info",
     "mindroom.matrix.thread_membership",
