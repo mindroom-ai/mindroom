@@ -336,7 +336,7 @@ class PersonalRoomService:
                     space_id,
                     record.room_id,
                     runtime_matrix_domain(self.runtime_paths),
-                    suggested=False,
+                    personal_room=True,
                     write_allowed=write_allowed,
                 ):
                     return True

@@ -192,8 +192,8 @@ def test_config_allows_colliding_room_key_when_space_disabled() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("child_cached", [True, False])
-@pytest.mark.parametrize("suggested", [True, False])
-async def test_add_room_to_space_is_idempotent_when_child_link_matches(child_cached: bool, suggested: bool) -> None:
+@pytest.mark.parametrize("personal", [True, False])
+async def test_add_room_to_space_is_idempotent_when_child_link_matches(child_cached: bool, personal: bool) -> None:
     """Existing child links are verified against `m.space.child` state whether or not the cached space lists them."""
     client = AsyncMock()
     space = nio.MatrixRoom("!space:example.com", "@router:example.com")
@@ -201,7 +201,7 @@ async def test_add_room_to_space_is_idempotent_when_child_link_matches(child_cac
         space.children.add("!room:example.com")
     client.rooms = {"!space:example.com": space}
     client.room_get_state_event.return_value = nio.RoomGetStateEventResponse(
-        content={"via": ["example.com"], "suggested": suggested},
+        content={"via": ["example.com"], "suggested": not personal},
         event_type="m.space.child",
         state_key="!room:example.com",
         room_id="!space:example.com",
@@ -212,7 +212,7 @@ async def test_add_room_to_space_is_idempotent_when_child_link_matches(child_cac
         "!space:example.com",
         "!room:example.com",
         "example.com",
-        suggested=suggested,
+        personal_room=personal,
     )
 
     assert result is True
@@ -225,13 +225,37 @@ async def test_add_room_to_space_is_idempotent_when_child_link_matches(child_cac
 
 
 @pytest.mark.asyncio
-async def test_add_room_to_space_writes_child_link_when_missing() -> None:
-    """Missing child state should be written with the expected `via` payload."""
+@pytest.mark.parametrize(
+    ("personal", "child", "success", "rewrite"),
+    [
+        pytest.param(False, {"via": ["other.example"], "order": "A"}, True, True, id="managed"),
+        pytest.param(False, "M_NOT_FOUND", True, True, id="managed-missing"),
+        pytest.param(
+            True,
+            {"via": ["other.example", "third.example"], "order": "A", "suggested": True, "example.extra": 1},
+            True,
+            False,
+            id="manual-personal-link",
+        ),
+        pytest.param(True, {}, True, True, id="tombstone"),
+        pytest.param(True, {"via": []}, True, True, id="empty-routing"),
+        pytest.param(True, {"via": "other.example"}, True, True, id="invalid-routing"),
+        pytest.param(True, "M_NOT_FOUND", True, True, id="missing"),
+        pytest.param(True, "M_LIMIT_EXCEEDED", False, False, id="transient-read"),
+    ],
+)
+async def test_add_room_to_space_preserves_valid_personal_child_state(
+    personal: bool,
+    child: str | dict[str, object],
+    success: bool,
+    rewrite: bool,
+) -> None:
+    """Personal-room reconciliation repairs missing routing but leaves manual links and unreadable state alone."""
     client = AsyncMock()
-    client.room_get_state_event.return_value = nio.RoomGetStateEventError(
-        "missing",
-        status_code="M_NOT_FOUND",
-        room_id="!space:example.com",
+    client.room_get_state_event.return_value = (
+        nio.RoomGetStateEventError("read failed", child, room_id="!space:example.com")
+        if isinstance(child, str)
+        else nio.RoomGetStateEventResponse(child, "m.space.child", "!room:example.com", "!space:example.com")
     )
     client.room_put_state.return_value = nio.RoomPutStateResponse.from_dict(
         {"event_id": "$state"},
@@ -243,13 +267,17 @@ async def test_add_room_to_space_writes_child_link_when_missing() -> None:
         "!space:example.com",
         "!room:example.com",
         "example.com",
+        personal_room=personal,
     )
 
-    assert result is True
+    assert result is success
+    if not rewrite:
+        client.room_put_state.assert_not_awaited()
+        return
     client.room_put_state.assert_awaited_once_with(
         room_id="!space:example.com",
         event_type="m.space.child",
-        content={"via": ["example.com"], "suggested": True},
+        content={"via": ["example.com"], "suggested": not personal},
         state_key="!room:example.com",
     )
 
