@@ -333,6 +333,8 @@ def test_triggers_write_documents_watch_script_envelope() -> None:
     watch_script = doc.partition("- `watch_script`")[2].partition("- `subscribe_event`")[0]
     for field in ("title", "summary", "text", "actor", "dedupe_key", "data"):
         assert f"`{field}`" in watch_script
+    assert "string/`None`" in watch_script
+    assert "non-blank" in watch_script
 
 
 @pytest.mark.parametrize(
