@@ -111,7 +111,8 @@ If your operator configured [named Codex connections](configuration/models.md#se
 Select **Show usage** to load usage for all configured rows. It does not load automatically on a visit or sign-in.
 Each configured row then shows reported tokens for that connection over the last seven days, from currently configured agents and other visible sessions.
 Removing an agent can lower this total even if its sessions are still on disk.
-If some usage reports could not be read, the row warns that any token total shown is partial.
+If any usage snapshots could not be read, the row warns that the displayed total may be incomplete.
+Unreadable snapshots do not necessarily mean tokens are missing from that total.
 This is not an estimate of your subscription allowance; older untracked requests and API fallbacks are not included.
 The row also shows the last reported allowance usage for the current sign-in, but only for windows whose Codex-reported reset time is still in the future.
 The last reported time refers to the allowance reading as a whole, not the reset of any individual window.

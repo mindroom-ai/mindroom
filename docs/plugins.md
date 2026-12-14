@@ -225,7 +225,8 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
-It does not contain requester IDs, connection names, or credentials. Plugins that create provider attempts can leave it unset.
+It does not contain requester IDs, connection names, or credentials.
+Plugins that create provider attempts can leave it unset.
 Plugin API 1.70 adds [`runtime_room_reader`](#reading-a-room) for trusted background room reads.
 Plugin API 1.69 adds verified plaintext power reads for [routes](#reading-a-room) and [tools](#tool-runtime-context), and the [requester identity helpers](#people-agents-and-administrators).
 Plugin API 1.68 adds [`OAuthDiscoveryConfig.client_registration`](#oauth-providers), an opt-in registration preference of `"auto"`, `"dcr"`, or `"cimd"`.

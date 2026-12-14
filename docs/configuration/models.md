@@ -430,7 +430,7 @@ The work model can use `approved_api` only when configured as shown and allowed 
 The personal model has no fallback in this example.
 Automatic fallback can use aliases on the selected named Codex connection, but cannot switch Codex connections or enter a named connection from an API model, even through another fallback model.
 A dedicated [compaction model](history.md#agent-compaction-settings) also will not reuse the active turn's Codex connection if it belongs to a different slot.
-That also skips warm idle compaction when it would use a different connection.
+[Idle compaction](history.md#idle-compaction) skips a scope with an explicit summary model on a different Codex connection, even if the active provider could run a warm summary.
 For a named Codex summary model, list any approved API fallback in its fallback chain rather than relying on the active turn's model.
 `budgets.fallback_model` cannot target a named connection.
 When a named connection has a priced model, including a price inherited from an alias with the same provider and upstream model ID, keep the budget fallback and its chain off Codex.
