@@ -1318,7 +1318,9 @@ async def test_relay_binds_exchange_and_both_refresh_paths(
     token_url = f"{_RELAY}/token"
     exchanged = await provider.exchange_code("mr1c.mock", runtime_paths, token_url=token_url, code_verifier="pkce")
     token = {**exchanged.token_data, "expires_at": 1.0}
-    assert (await provider.refresh_token_data(token, runtime_paths))["token_uri"] == token_url
+    refreshed = await provider.refresh_token_data(token, runtime_paths)
+    assert refreshed is not None
+    assert refreshed["token_uri"] == token_url
     for request, grant_type in zip(requests, ("authorization_code", "refresh_token"), strict=True):
         assert request.url == token_url
         assert "authorization" not in request.headers

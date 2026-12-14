@@ -28,6 +28,8 @@ from backend.deps import limiter
 from backend.routes import sso
 from backend.services import instances_data, provisioner_service
 
+__all__ = ["NO_STORE", "PREFIX", "router"]
+
 PREFIX = "/oauth/google"
 NO_STORE = {"Cache-Control": "no-store"}
 router = APIRouter(prefix=PREFIX, include_in_schema=False)

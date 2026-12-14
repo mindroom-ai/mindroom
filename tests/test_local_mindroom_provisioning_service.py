@@ -319,7 +319,7 @@ def test_paired_client_fetches_google_oauth_client(
     assert missing_auth.status_code == 401
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "no-store"
-    expected = {
+    expected: dict[str, str | list[str]] = {
         "client_id": "google-client-id",
         "client_secret": "google-client-secret",
     }
