@@ -38,7 +38,6 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.commands.parsing import Command
-    from mindroom.message_target import ResponseLifecycleKey
     from mindroom.model_selection import ThreadModelChoice
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.turn_store import TurnClaim
@@ -131,7 +130,6 @@ class PendingEvent:
     claim: TurnClaim | None = None
     notice: QueuedHumanNoticeReservation | None = None
     selection: InteractiveSelectionDispatch | None = None
-    replay_target: ResponseLifecycleKey | None = None  # Only when the ingress target agrees with the batch scope.
 
     def close(self) -> None:
         """Release this event's claim and queued notice when it will not dispatch; idempotent."""

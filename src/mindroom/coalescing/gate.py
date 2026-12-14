@@ -16,6 +16,7 @@ from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import VOICE_SOURCE_KIND, source_kind_bypasses_coalescing
 from mindroom.logging_config import get_logger
+from mindroom.message_target import ResponseLifecycleKey
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import (
@@ -57,7 +58,6 @@ from .policy import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 
-    from mindroom.message_target import ResponseLifecycleKey
     from mindroom.turn_store import TurnClaim
     from mindroom.turns.facts import RunIdentity
 
@@ -254,9 +254,9 @@ class CoalescingGate:
     ) -> None:
         """Build the gate on the response owner's conversation state and the journal's source handoffs.
 
-        ``wait_for_thread_response_idle`` and ``active_thread_ids_for_room`` read
-        which conversations have a response running; ``on_dispatch_failure``,
-        ``on_undelivered_source``, and ``on_intentionally_ignored_sources`` hand
+        ``is_preparing_replay`` and ``active_thread_ids_for_room`` distinguish preparing
+        work from a running response, while ``wait_for_thread_response_idle`` waits for both.
+        ``on_dispatch_failure``, ``on_undelivered_source``, and ``on_intentionally_ignored_sources`` hand
         sources the gate no longer owns back to the journal.
         """
         self._dispatch_turn = dispatch_turn
@@ -951,19 +951,21 @@ class CoalescingGate:
         marker = submission_marker(pending_event)
         if marker is not None and self._has_queued_submission(key, event.sender, marker.submission_id):
             return key
-        target = pending_event.replay_target
-        if target is not None and pending_event.claim is not None and pending_event.claim.prepares_replay(target):
+        target = ResponseLifecycleKey(key.room_id, key.thread_id)
+        if pending_event.claim is not None and pending_event.claim.prepares_replay(target):
             return key
         active_response = self._conversation_is_busy(key)
-        # Leave the owner's existing batch intact while it is still collecting a prompt or caption.
+        # A top-level lane in a threaded room collects unrelated roots, not one conversation.
         preparing = (
-            target is not None
-            and self._is_preparing_replay is not None
-            and self._is_preparing_replay(target)
-            and not any(
-                queued.claim is not None and queued.claim.prepares_replay(target)
-                for queued in self._queued_pending_events(key)
+            self._is_preparing_replay is not None
+            and (
+                key.thread_id is not None
+                or (
+                    self._room_scope_is_single_conversation is not None
+                    and self._room_scope_is_single_conversation(key.room_id)
+                )
             )
+            and self._is_preparing_replay(target)
         )
         follow_up_key = active_follow_up_coalescing_key(key.room_id, key.thread_id)
         # An idle notification wakes the follow-up drain, but it may not have claimed its queue yet.
@@ -972,7 +974,8 @@ class CoalescingGate:
         ):
             return key
         if (
-            pending_event.facts.origin.blocks_unmentioned_managed_sender
+            not preparing
+            and pending_event.facts.origin.blocks_unmentioned_managed_sender
             and event.raw_event is None
             and event.for_another_participant is not False
             and not any(queued.event.sender == event.sender for queued in self._queued_pending_events(follow_up_key))

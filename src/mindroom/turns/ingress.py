@@ -91,7 +91,6 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import MessageEnvelope
     from mindroom.ingress_validation import IngressValidator
     from mindroom.matrix.identity import MatrixID
-    from mindroom.message_target import ResponseLifecycleKey
     from mindroom.response_runner import ResponseRunner
     from mindroom.turn_policy import TurnPolicy
     from mindroom.turn_store import TurnStore
@@ -259,10 +258,8 @@ class TurnIngress:
         """Queue one prepared text or media event; the gate decides busy-conversation routing."""
         target = envelope.target
         conversations = self.deps.response_runner.lifecycle_coordinator
-        key = target.lifecycle_key
-        same_scope = key.thread_id == coalescing_thread_id
         if ticket.claim is not None and event.event_id in conversations.interrupted_targets:
-            ordering_key = key
+            ordering_key = target.lifecycle_key
             if coalescing_thread_id is None and (room_event := room_level_context_event(event)) is not event:
                 # Dispatch targets a room-lane singleton without its quote. Keep ingress policy on the original target.
                 ordering_key = self.deps.resolver.build_message_target(
@@ -298,7 +295,6 @@ class TurnIngress:
             facts=facts,
             ticket=ticket,
             coalescing_key=requester_coalescing_key(room.room_id, coalescing_thread_id, facts.lane_requester_id),
-            replay_target=key if same_scope else None,
         )
         if may_be_for_me:
             mark_waiting_for_approval(self.deps, target, envelope)
@@ -702,7 +698,6 @@ class TurnIngress:
         facts: IngressFacts,
         ticket: IngressTicket,
         coalescing_key: CoalescingKey,
-        replay_target: ResponseLifecycleKey | None = None,
     ) -> None:
         """Route one prepared inbound event through the live coalescing gate."""
         dispatch_timing = get_dispatch_pipeline_timing(event.source)
@@ -718,7 +713,6 @@ class TurnIngress:
         # Coalescing keys and lanes stay on the sender; the batch runs, and splits, by the effective requester.
         pending_event = PendingEvent(
             text_debounce_seconds=text_debounce_seconds,
-            replay_target=replay_target,
             event=replace(
                 event,
                 turn_dispatch_recovery=turn_dispatch_recovery_active(),

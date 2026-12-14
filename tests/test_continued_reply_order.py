@@ -12,19 +12,19 @@ import pytest
 
 from mindroom import reply_lifecycle as rl
 from mindroom.config.agent import RoomConfig
-from mindroom.constants import MID_TURN_MODE_KEY
+from mindroom.constants import MID_TURN_MODE_KEY, VOICE_PREFIX
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.hooks.context import ResponseDraft
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
-from mindroom.matrix.media import is_matrix_media_dispatch_event
-from mindroom.message_target import MessageTarget
+from mindroom.matrix.media import MATRIX_MEDIA_EVENT_TYPES
 from mindroom.response_lifecycle import ResponseHookService
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE
 from mindroom.response_runner import ResponseRunner
 from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
 from mindroom.session_ids import create_session_id
 from mindroom.tool_jobs.control import current_pending_human_messages
-from tests.bot_helpers import _matrix_room, unique_room_send_responses
+from mindroom.voice import handler as voice_handler
+from tests.bot_helpers import _matrix_room, _room_audio_event, unique_room_send_responses
 from tests.response_runner_helpers import _noop_typing
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_mocks import patch_response_runner_module
@@ -54,8 +54,14 @@ _PARTIAL = "Here is the first finding."
 
 
 @asynccontextmanager
-async def _bot(path: Path, prefix: str, *, mode: Literal["thread", "room"] = "thread") -> AsyncIterator[AgentBot]:
-    bot = _make_bot(path, debounce_ms=0 if mode == "thread" else 500)
+async def _bot(
+    path: Path,
+    prefix: str,
+    *,
+    mode: Literal["thread", "room"] = "thread",
+    debounce_ms: int = 0,
+) -> AsyncIterator[AgentBot]:
+    bot = _make_bot(path, debounce_ms=debounce_ms)
     bot.config.agents[bot.agent_name].thread_mode = mode
     bot.client.rooms = {_ROOM: _matrix_room(_ROOM, _BOT, user_ids=(_USER, _BOT))}
     unique_room_send_responses(bot.client, prefix=prefix)
@@ -84,7 +90,7 @@ def _start_replay(bot: AgentBot) -> None:
 async def _admit(bot: AgentBot, *events: nio.Event, actionable: bool = True) -> None:
     event_class = EventClass.ACTIONABLE if actionable else EventClass.CONTEXT_ONLY
     for event in events:
-        kind = EventKind.MEDIA if is_matrix_media_dispatch_event(event) else EventKind.MESSAGE
+        kind = EventKind.MEDIA if isinstance(event, MATRIX_MEDIA_EVENT_TYPES) else EventKind.MESSAGE
         await bot.journal_principal().admit(
             _inbound_event(_ROOM, event, kind, event_class),
             _projected_event(_ROOM, event, kind, self_sender=_BOT),
@@ -173,6 +179,17 @@ def _follow_up(mode: str) -> nio.RoomMessageText:
     return event
 
 
+def _voice_follow_up(bot: AgentBot, monkeypatch: pytest.MonkeyPatch) -> nio.RoomMessageAudio:
+    bot.config.voice.enabled = True
+    bot.client.download = AsyncMock(return_value=nio.DownloadResponse(b"OggS" + b"\0" * 32, "audio/ogg", "voice.ogg"))
+    monkeypatch.setattr(voice_handler, "_handle_voice_message", AsyncMock(return_value=f"{VOICE_PREFIX}Loading dock?"))
+    event = _room_audio_event(sender=_USER, event_id=_NEXT, room_id=_ROOM, server_timestamp=_AT + 60_000)
+    content = event.source["content"]
+    content["m.relates_to"] = {"rel_type": "m.thread", "event_id": _ROOT}
+    content[MID_TURN_MODE_KEY] = "queue"
+    return event
+
+
 async def _assert_idle(bot: AgentBot, thread_id: str | None, *source_ids: str) -> None:
     assert (await bot._coalescing_gate.drain_all()).completed
     assert await bot._response_runner.inbox.drain_inbox_responses()
@@ -182,9 +199,9 @@ async def _assert_idle(bot: AgentBot, thread_id: str | None, *source_ids: str) -
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("older", "quoted"),
-    [(_ROOT, False), ("$interrupted", False), (_ROOT, True)],
-    ids=["root-overtake", "pending-thread-prompt", "quoted-room-reply"],
+    ("older", "quoted", "voice"),
+    [(_ROOT, False, False), ("$interrupted", False, False), (_ROOT, True, False), (_ROOT, False, True)],
+    ids=["root-overtake", "pending-thread-prompt", "quoted-room-reply", "voice-follow-up"],
 )
 async def test_interrupted_reply_completes_in_place_before_queued_prompt(
     tmp_path: Path,
@@ -192,6 +209,7 @@ async def test_interrupted_reply_completes_in_place_before_queued_prompt(
     older: str,
     *,
     quoted: bool,
+    voice: bool,
 ) -> None:
     """An unrelated root can answer while interrupted work prepares in the same room."""
     source = _text_event(
@@ -208,6 +226,8 @@ async def test_interrupted_reply_completes_in_place_before_queued_prompt(
     order: list[str | None] = []
 
     async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
+        if voice and ctx.reply_to_event_id == _NEXT:
+            assert f"{VOICE_PREFIX}Loading dock?" in str(ctx.model_prompt)
         if ctx.thread_id == _ROOT:
             order.append(ctx.reply_to_event_id)
         yield "An answer."
@@ -215,20 +235,28 @@ async def test_interrupted_reply_completes_in_place_before_queued_prompt(
     with patch_response_runner_module(stream_agent_response=stream, typing_indicator=_noop_typing):
         async with _bot(tmp_path, "$after-") as bot:
             store = bot.journal_principal()
+            follow_up = _voice_follow_up(bot, monkeypatch) if voice else _follow_up("queue")
+            waiting = asyncio.Event()
+            lifecycle = bot._response_runner.lifecycle_coordinator
+
+            async def wait_for_idle(room_id: str, thread_id: str | None) -> None:
+                if thread_id == _ROOT:
+                    waiting.set()
+                await lifecycle.wait_for_thread_idle(room_id, thread_id)
+
+            monkeypatch.setattr(bot._coalescing_gate, "_wait_for_thread_response_idle", wait_for_idle)
             async with _pause_preparation(bot, monkeypatch, older):
                 await _admit(
                     bot,
-                    _follow_up("queue"),
+                    follow_up,
                     _text_event(event_id=_OTHER, body="When is lunch?", server_timestamp=_AT + 120_000),
                 )
                 await _settled(bot, _OTHER)
                 other = await store.replies.for_sources((_OTHER,))
                 assert other is not None
                 assert other.state is rl.ReplyState.COMPLETED
-                if older == _ROOT:
-                    lifecycle = bot._response_runner.lifecycle_coordinator
-                    target = MessageTarget.resolve(_ROOM, _ROOT, _NEXT)
-                    await _wait_for(lambda: _NEXT in order or lifecycle.has_waiting_messages_from(target, _USER))
+                await _wait_for(lambda: waiting.is_set() or _NEXT in order)
+                assert not order
             await _settled(bot, older, _NEXT)
             recovered = await store.replies.load(shown.reply_id)
             assert recovered is not None
@@ -310,8 +338,12 @@ async def test_only_a_real_replay_grants_mentions_follow_up(
 
 
 @pytest.mark.asyncio
-async def test_mode_switch_does_not_retarget_a_fresh_prompt_batched_with_replayed_media(tmp_path: Path) -> None:
-    """The ordinary room-mode media batch owns the model target and session, not the old upload's reply."""
+@pytest.mark.parametrize("mode", ["thread", "room"], ids=["same-thread-separates", "changed-room-route-batches"])
+async def test_only_same_conversation_queue_waits_for_collecting_replayed_media(
+    tmp_path: Path,
+    mode: Literal["room", "thread"],
+) -> None:
+    """A native-thread replay owns its old reply; after a mode switch, ordinary room batching owns the target."""
     upload = _image_event(event_id="$photo", thread_id=_ROOT, server_timestamp=_AT + 1)
     shown = await _interrupt(tmp_path, upload)
     assert shown.thread_id == _ROOT
@@ -322,15 +354,29 @@ async def test_mode_switch_does_not_retarget_a_fresh_prompt_batched_with_replaye
         yield "An answer."
 
     with patch_response_runner_module(stream_agent_response=stream, typing_indicator=_noop_typing):
-        async with _bot(tmp_path, "$after-", mode="room") as bot:
-            await _admit(
-                bot,
-                _text_event(event_id=_NEXT, body="Count the boxes in the photo", server_timestamp=_AT + 2),
+        async with _bot(tmp_path, "$after-", mode=mode, debounce_ms=500) as bot:
+            follow_up = (
+                _follow_up("queue")
+                if mode == "thread"
+                else _text_event(event_id=_NEXT, body="Count the boxes in the photo", server_timestamp=_AT + 2)
             )
+            await _admit(bot, follow_up)
             _start_replay(bot)
             await _settled(bot, upload.event_id, _NEXT)
-            assert targets == [(None, create_session_id(_ROOM, None))]
             record = await bot._turn_store.get_turn_record(_NEXT)
             assert record is not None
-            assert record.source_event_ids == (upload.event_id, _NEXT)
-            await _assert_idle(bot, None, upload.event_id, _NEXT)
+            if mode == "thread":
+                assert record.source_event_ids == (_NEXT,)
+                assert targets == [(_ROOT, create_session_id(_ROOM, _ROOT))] * 2
+                store = bot.journal_principal()
+                recovered = await store.replies.load(shown.reply_id)
+                assert recovered is not None
+                assert recovered.state is rl.ReplyState.COMPLETED
+                assert recovered.event_id == shown.event_id
+                follow_up_reply = await store.replies.for_sources((_NEXT,))
+                assert follow_up_reply is not None
+                assert follow_up_reply.reply_id != shown.reply_id
+            else:
+                assert record.source_event_ids == (upload.event_id, _NEXT)
+                assert targets == [(None, create_session_id(_ROOM, None))]
+            await _assert_idle(bot, _ROOT if mode == "thread" else None, upload.event_id, _NEXT)

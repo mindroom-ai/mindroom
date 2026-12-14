@@ -11508,6 +11508,7 @@ depends_on = [
     "mindroom.response_admission",
     "mindroom.dispatch_source",
     "mindroom.logging_config",
+    "mindroom.message_target",
     "mindroom.runtime_shutdown",
     "mindroom.timing",
 ]
