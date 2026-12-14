@@ -601,8 +601,15 @@ def _supersede_replay(
             reply,
             last,
             durable_write_debt=has_unresolved_rows(transaction, principal_id, reply.reply_id),
-            # The superseded sources are pending until this settles them.
-            sources_pending=_sources_pending(transaction, principal_id, last, besides=source_event_ids),
+            # The replay batch and the unfinished reply's last span must have the same pending sources.
+            sources_pending=(
+                _sources_pending(transaction, principal_id, last, besides=source_event_ids)
+                or bool(
+                    journal.pending_among(transaction, principal_id, source_event_ids).difference(
+                        last.sources.pending_event_ids,
+                    ),
+                )
+            ),
             now_ns=now_ns,
         ),
     )

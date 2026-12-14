@@ -37,7 +37,7 @@ from tests.journal_helpers import admit_dispatch_event, answer_journal_source
 from tests.matrix_room_events import (
     BOT_USER_ID,
 )
-from tests.reply_span_helpers import no_reply_jobs
+from tests.reply_span_helpers import no_reply_jobs, reply_span
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import _bot, _envelope, _noop_typing
 from tests.support.turn_deps import unwrap_extracted_collaborator, update_turn_owner_deps
@@ -644,6 +644,82 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
         if call.args and call.args[0] == "pending_event_deferral_owner_lost"
     ]
     assert lost_owner_warnings == []
+
+
+async def test_supersede_replay_defers_batch_with_an_extra_pending_source(
+    journal_store: EventJournalStore,
+    tmp_path: Path,
+) -> None:
+    """An interrupted reply must not leave a coalesced replay only partly settled at shutdown."""
+    bot = _bot(tmp_path, journal_store=journal_store)
+    principal = bot.journal_principal()
+    reconciler = bot._visible_responses
+    store = reconciler.deps.turn_store
+    inbox = unwrap_extracted_collaborator(bot._response_runner).inbox
+    room_id, thread_id = "!room:localhost", "$thread"
+    source_ids = ("$event-1", "$event-2")
+    async with reply_span(
+        principal,
+        source_event_id=source_ids[0],
+        room_id=room_id,
+        thread_id=thread_id,
+        entity_name="general",
+        placeholder_event_id="$reply",
+    ):
+        pass  # The old generation went away after showing its placeholder.
+    room = nio.MatrixRoom(room_id, BOT_USER_ID)
+    extra = _message(event_id=source_ids[1], body="Follow-up prompt")
+    extra.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread_id}
+    await admit_dispatch_event(bot._journal_dispatcher, room, extra, EventKind.MESSAGE, EventClass.ACTIONABLE)
+    assert await bot._reply_runtime.start() == frozenset({source_ids[0]})
+
+    record = TurnRecord.create(
+        source_ids,
+        completed=False,
+        conversation_target=MessageTarget.resolve(room_id, thread_id, source_ids[-1]),
+    )
+    assert await store.response_recovery_ready(record)
+    waiting = asyncio.Event()
+
+    async def wait_for_shutdown(*_args: object, **_kwargs: object) -> None:
+        waiting.set()
+        await asyncio.Future[None]()
+
+    client = bot.client
+    assert client is not None
+    redact = client.room_redact = AsyncMock(side_effect=wait_for_shutdown)
+    send = client.room_send = AsyncMock(side_effect=wait_for_shutdown)
+    superseded: bool | None = None
+
+    async def replay() -> None:
+        nonlocal superseded
+        superseded = await reconciler.settle_superseded_turn(record)
+        await wait_for_shutdown()
+
+    task = inbox.track_inbox_response(
+        replay(),
+        name="inbox_response:coalesced_replay",
+        room_id=room_id,
+        recovery_proof_ready=lambda: store.response_recovery_ready(record),
+        source_event_ids=source_ids,
+    )
+    try:
+        # Without the guard the replay blocks in Matrix cleanup instead of reaching its normal continuation.
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+    finally:
+        inbox.begin_process_shutdown()
+        recovered = await inbox.finish_process_shutdown_recovery(timeout_seconds=1)
+
+    assert recovered
+    assert task.cancelled()
+    assert superseded is False
+    assert await principal.pending_among(source_ids) == frozenset(source_ids)
+    reply = await principal.replies.for_sources(source_ids)
+    assert reply is not None
+    assert not reply.terminal
+    assert await store.response_recovery_ready(record)
+    redact.assert_not_awaited()
+    send.assert_not_awaited()
 
 
 async def test_agent_bot_wires_reply_runtime_release_sources(tmp_path: Path) -> None:
