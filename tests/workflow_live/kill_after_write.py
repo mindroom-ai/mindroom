@@ -492,8 +492,8 @@ def main() -> int:
     say(f"slot {deployment.slot}: restarting the backend with the {barrier} barrier")
     deployment.give_workflow_toolkit()
     backend.stop()
-    backend.start(MINDROOM_WORKFLOW_FAULT_DIR=str(faults))
     try:
+        backend.start(MINDROOM_WORKFLOW_FAULT_DIR=str(faults))
         root = start_run(deployment, _WRITE_ONCE.format(counter=counter, report=report), token, dev)
         until(f"the {barrier} barrier", (faults / f"{barrier}.reached").exists, 300)
         _wait_for_initial_reply(deployment, token, root, barrier)
