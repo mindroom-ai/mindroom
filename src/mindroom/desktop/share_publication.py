@@ -142,7 +142,7 @@ async def _publish_snapshot(
         if snapshot() != shares:
             return None
         if needs_marker:
-            await run_blocking_until_complete(write_file_within_root, marker.parent, marker.name, b"")
+            await asyncio.to_thread(write_file_within_root, marker.parent, marker.name, b"")
             if snapshot() != shares:
                 return None
         response = await client.put(
