@@ -22,6 +22,7 @@ from mindroom.logging_config import get_logger
 from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
 from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
 from mindroom.providers.extra_kwargs import force_prewarm_kwargs, sdk_request_body, settings_params
+from mindroom.providers.names import is_openrouter_anthropic_upstream_only
 from mindroom.providers.openai.adapter_common import (
     SDKClients,
     dynamic_routing_headers,
@@ -285,7 +286,11 @@ class ChatAdapter:
             if not takes_automatic_markers(kwargs):
                 reason = "authored_cache_markers"
                 raise WarmCacheUnavailableError(reason)
-            if request.prewarm and (not self.capabilities.prompt_cache_prewarm or cache_control is None):
+            if request.prewarm and (
+                not self.capabilities.prompt_cache_prewarm
+                or cache_control is None
+                or not is_openrouter_anthropic_upstream_only(sdk_request_body(kwargs, SDK_OPTION_KEYS).get("provider"))
+            ):
                 reason = "prewarm_unsupported"
                 raise WarmCacheUnavailableError(reason)
         if request.prewarm:

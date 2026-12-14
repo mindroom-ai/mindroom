@@ -250,7 +250,14 @@ async def test_claude_prewarm_sends_zero_nonstreaming_tokens(
         extra_kwargs={
             "base_url": ANTHROPIC_OPENROUTER_BASE_URL if beta else None,
             "thinking": {"type": "adaptive"},
-            "request_params": {"max_tokens": 998, "extra_body": {"max_tokens": 999, "stream": True}},
+            "request_params": {
+                "max_tokens": 998,
+                "extra_body": {
+                    "max_tokens": 999,
+                    "stream": True,
+                    **({"provider": {"only": ["anthropic"]}} if beta else {}),
+                },
+            },
         },
     )
     assert provider.capabilities.prompt_cache_prewarm
@@ -274,6 +281,8 @@ async def test_claude_prewarm_sends_zero_nonstreaming_tokens(
     assert (completed.stop_reason, completed.message.metrics.tokens.cache_read_tokens) == ("output_limit", 60_000)
     assert not any(log["event"] == "claude_output_limit_reached" for log in logs)
     body = wire.body()
+    if beta:
+        assert body["provider"] == {"only": ["anthropic"]}
     assert (body["max_tokens"], body["stream"], body["thinking"]["type"]) == (0, False, "adaptive")
     assert body["tools"][0]["name"] == "lookup"
     assert body["system"][0]["cache_control"] == {"type": "ephemeral", **({"ttl": "1h"} if ttl is None else {})}
@@ -334,7 +343,7 @@ async def test_openrouter_prewarm_parses_nonstreaming_completion(
         "max_completion_tokens": 456,
         "stream_options": {"include_usage": True},
         "stream": True,
-        "provider": {"order": ["Anthropic"]},
+        "provider": {"only": ["anthropic"], "order": ["Anthropic"]},
         "reasoning": {"effort": "medium"},
     }
     provider = build_provider(
@@ -407,8 +416,17 @@ async def test_openrouter_prewarm_parses_nonstreaming_completion(
 )
 def test_openrouter_prewarm_excludes_unpinned_models_and_responses(tmp_path: Path, overrides: dict[str, Any]) -> None:
     """A configured model name alone is not proof that OpenRouter will send to it."""
+    extra = overrides.get("extra_kwargs", {})
+    params = extra.get("request_params", {})
+    body = {"provider": {"only": ["anthropic"]}, **params.get("extra_body", {})}
     model = ModelConfig.model_validate(
-        {"provider": "openrouter", "id": "anthropic/claude-sonnet-5.5", "api_key": "test-key", **overrides},
+        {
+            "provider": "openrouter",
+            "id": "anthropic/claude-sonnet-5.5",
+            "api_key": "test-key",
+            **overrides,
+            "extra_kwargs": {**extra, "request_params": {**params, "extra_body": body}},
+        },
     )
     assert not build_provider(model, provider_runtime(test_runtime_paths(tmp_path))).capabilities.prompt_cache_prewarm
 
@@ -495,6 +513,42 @@ def test_session_warmth_survives_nondestination_model_reload(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["anthropic", "openrouter"], ids=["messages", "chat"])
+@pytest.mark.parametrize(
+    "provider",
+    [None, {"order": ["anthropic"]}, {"only": ["anthropic", "amazon-bedrock"]}, {"only": ["amazon-bedrock"]}],
+    ids=["missing", "order-only", "multiple", "other"],
+)
+async def test_openrouter_prewarm_requires_anthropic_to_be_the_only_effective_upstream(
+    tmp_path: Path,
+    route: str,
+    provider: dict[str, list[str]] | None,
+) -> None:
+    """A raw SDK body override can replace the pin; an ineligible request never reaches the wire."""
+    wire = Wire()
+    params = {"provider": {"only": ["anthropic"]}, "extra_body": {"provider": provider}} if provider else {}
+    model_id = "anthropic/claude-sonnet-5.5"
+    if route == "anthropic":
+        adapter = route_provider(
+            "anthropic",
+            tmp_path,
+            wire,
+            id=model_id,
+            extra_kwargs={"base_url": ANTHROPIC_OPENROUTER_BASE_URL, "request_params": params},
+        )
+    else:
+        adapter = build_provider(
+            ModelConfig(provider=route, id=model_id, api_key="test-key", extra_kwargs={"request_params": params}),
+            provider_runtime(test_runtime_paths(tmp_path), http_client=wire.client),
+        )
+    assert not adapter.capabilities.prompt_cache_prewarm
+    request = ModelRequest(messages=(Message(role="user", content="Task"),), prewarm=True)
+    with pytest.raises(WarmCacheUnavailableError, match="prewarm_unsupported"):
+        _ = [event async for event in adapter.stream(request)]
+    assert not wire.requests
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("body_override", [False, True])
 async def test_openrouter_messages_does_not_prewarm_non_claude_models(tmp_path: Path, *, body_override: bool) -> None:
     """The Anthropic-compatible gateway wire alone is not a promise of Claude's zero-output contract."""
@@ -507,7 +561,9 @@ async def test_openrouter_messages_does_not_prewarm_non_claude_models(tmp_path: 
         id="anthropic/claude-sonnet-5-5" if body_override else gemini,
         extra_kwargs={
             "base_url": ANTHROPIC_OPENROUTER_BASE_URL,
-            "request_params": {"extra_body": {"model": gemini}} if body_override else None,
+            "request_params": {
+                "extra_body": {"provider": {"only": ["anthropic"]}, **({"model": gemini} if body_override else {})},
+            },
         },
     )
     assert not adapter.capabilities.prompt_cache_prewarm

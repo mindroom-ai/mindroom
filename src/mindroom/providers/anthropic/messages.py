@@ -123,6 +123,7 @@ from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import (
     ENDPOINT_VARIABLES,
     is_openrouter_anthropic_model,
+    is_openrouter_anthropic_upstream_only,
     is_unpinned_openrouter_route,
     provider_route,
 )
@@ -708,7 +709,15 @@ class ClaudeProvider:
     def _prepare(self, request: ModelRequest) -> tuple[_AsyncClaudeClient, _RequestBody]:
         """Build the wire body and the SDK client of one request."""
         body = self._request_body(request)
-        if request.prewarm and not (self.capabilities.prompt_cache_prewarm and request.overrides.prompt_cache):
+        if request.prewarm and (
+            not (self.capabilities.prompt_cache_prewarm and request.overrides.prompt_cache)
+            or (
+                self.identity.endpoint == ANTHROPIC_OPENROUTER_BASE_URL
+                and not is_openrouter_anthropic_upstream_only(
+                    sdk_request_body(body.kwargs, _SDK_OPTION_KEYS).get("provider"),
+                )
+            )
+        ):
             reason = "prewarm_unsupported"
             raise WarmCacheUnavailableError(reason)
         client = self._client()
@@ -1093,6 +1102,7 @@ def _claude_capabilities(
                     and is_openrouter_anthropic_model(sent_model_id)
                     and has_claude_model_marker(sent_model_id)
                     and not is_unpinned_openrouter_route(sent_model_id, authored_body)
+                    and is_openrouter_anthropic_upstream_only(authored_body.get("provider"))
                 )
             )
             and prompt_cache is not None

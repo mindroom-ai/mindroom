@@ -435,7 +435,12 @@ async def test_tool_schema_cache_control_property_preserves_automatic_markers(tm
 async def test_prewarm_keeps_the_openrouter_prefix_and_changes_only_output_controls(tmp_path: Path) -> None:
     """The non-streaming request preserves the exact Claude prefix, even with a tool call in history."""
     messages = _conversation()
-    settings = {"request_params": {"max_tokens": 400, "extra_body": {"stream": True, "max_completion_tokens": 800}}}
+    settings = {
+        "request_params": {
+            "max_tokens": 400,
+            "extra_body": {"stream": True, "max_completion_tokens": 800, "provider": {"only": ["anthropic"]}},
+        },
+    }
     model_id = "~anthropic/claude-haiku-4.5"
     regular, _ = await _send(tmp_path / "normal", messages, tools=_TOOLS, model_id=model_id, **settings)
     root = tmp_path / "prewarm"
@@ -481,7 +486,10 @@ async def test_openrouter_prewarm_rejects_incompatible_authored_body(
     model_config = {
         "provider": "openrouter",
         "id": "anthropic/claude-haiku-4.5",
-        "extra_kwargs": {"api_key": "test-key", "request_params": {"extra_body": body}},
+        "extra_kwargs": {
+            "api_key": "test-key",
+            "request_params": {"extra_body": {"provider": {"only": ["anthropic"]}, **body}},
+        },
     }
     reply = {"status": 200, "headers": {"content-type": "text/event-stream"}, "sse": _STREAM}
     built = golden_provider({"input": {"model_config": model_config}, "response_raw": reply}, tmp_path)

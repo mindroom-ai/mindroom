@@ -41,7 +41,7 @@ from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings
 from mindroom.providers.identity import model_identity, resolve_base_url
 from mindroom.providers.model_families import parse_openai_gpt_version
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
-from mindroom.providers.names import provider_route
+from mindroom.providers.names import is_openrouter_anthropic_upstream_only, provider_route
 from mindroom.providers.openai.adapter_common import (
     SDKClients,
     is_openrouter_endpoint,
@@ -509,6 +509,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
             and identity.endpoint == OPENROUTER_BASE_URL_DEFAULT
             and prompt_cache is not None
             and sent_model_id is not None
+            and is_openrouter_anthropic_upstream_only(settings.effective_body_field("provider"))
             and not settings.has_body_overrides((*_MODEL_REROUTING_KEYS, "fallbacks", "messages"))
             and not (isinstance(thinking, Mapping) and thinking.get("type") == "enabled")
             and takes_automatic_markers(

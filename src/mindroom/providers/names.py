@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
+from collections.abc import Mapping
 
 __all__ = [
     "ENDPOINT_VARIABLES",
@@ -13,6 +10,7 @@ __all__ = [
     "ROUTE_PROVIDERS",
     "display_provider_name",
     "is_openrouter_anthropic_model",
+    "is_openrouter_anthropic_upstream_only",
     "is_openrouter_gemini_model",
     "is_unpinned_openrouter_route",
     "normalized_provider_name",
@@ -108,3 +106,8 @@ def is_unpinned_openrouter_route(model: str, body: Mapping[str, object]) -> bool
         or "@preset/" in normalized
         or any(key in body for key in ("models", "fallbacks", "route", "preset"))
     )
+
+
+def is_openrouter_anthropic_upstream_only(preferences: object) -> bool:
+    """Require the merged body's explicit Anthropic-only allowlist, not a routing preference."""
+    return isinstance(preferences, Mapping) and preferences.get("only") == ["anthropic"]

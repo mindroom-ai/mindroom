@@ -195,6 +195,21 @@ Set `defaults.prompt_cache_keep_warm` globally, or override individual fields on
 | `min_tokens` | int, >= 1 | `50000` | Minimum cached input tokens reported by the last reply |
 | `max_pings` | int, >= 0 | `1` | Upper limit on refresh requests after one reply; `0` disables them |
 
+For OpenRouter Messages and Chat Completions, automatic paid refresh requires `provider.only: [anthropic]` on the effective request body.
+For either API, add this to the model's configuration:
+
+```yaml
+extra_kwargs:
+  request_params:
+    extra_body:
+      provider:
+        only: [anthropic]
+```
+
+MindRoom never adds the pin itself. `provider.order` alone or an allowlist with multiple upstreams is not enough.
+Opting in routes ordinary requests to Anthropic and gives up OpenRouter failover to other upstreams; foreground routing and compaction otherwise work as before.
+Even with the pin, a cache miss can still be billed. OpenRouter refreshes do not supply an early routing hint for the cold-cache model switch or turn planner; the foreground request checks the exact stored answer instead.
+
 ### Manual compaction
 
 Add the `compact_context` tool to an agent's `tools` to let it request compaction itself.
